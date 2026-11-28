@@ -136,6 +136,27 @@ def valid_unicode(value):
     return value
 
 
+# The longest integer JSON from a user's files or sockets may hold. Turning
+# a run of decimal digits into an int takes quadratic time on a python
+# without the digit limit 3.11 added (the stock macOS 3.9 the root helper
+# runs on there), and the GIL is held throughout: one user's few MB of
+# digits stalls every thread of the root helper for minutes, Grok's hook
+# answers among them. 4300 is the limit python itself settled on.
+INT_DIGITS_MAX = 4300
+
+
+def bounded_int(text):
+    if len(text.lstrip("-")) > INT_DIGITS_MAX:
+        raise ValueError("integer too long")
+    return int(text)
+
+
+def loads_untrusted(text):
+    """json.loads for text another user wrote: an integer longer than
+    INT_DIGITS_MAX raises ValueError before it is ever converted."""
+    return json.loads(text, parse_int=bounded_int)
+
+
 def json_line(obj):
     """One line of JSON for the Mac, every string in it valid Unicode."""
     return json.dumps(valid_unicode(obj)) + "\n"
@@ -592,7 +613,7 @@ def has_timestamp(line):
     not ValueError, and is just as malformed: one user's transcript must
     not fail the whole host's snapshot."""
     try:
-        record = json.loads(line.decode("utf-8"))
+        record = loads_untrusted(line.decode("utf-8"))
     except (ValueError, RecursionError):
         return False
     return isinstance(record, dict) and isinstance(record.get("timestamp"), str)
@@ -897,13 +918,15 @@ class HomeWalk(object):
     def list(self, directory):
         """Names in a directory. A directory that is not there is empty;
         one that is there but cannot be read is recorded, never read as
-        empty."""
+        empty. Only as many entries as the walk has left are read, so one
+        directory of any size costs at most the home's budget, and one
+        holding more is recorded as only partly looked at."""
         if self.left <= 0:
             self.unreadable[directory] = "over its home's walk budget, not looked at"
             return []
         try:
             if self.foreign is None:
-                names = os.listdir(directory)
+                names, whole = self.read_names(directory)
             else:
                 parts = self.resolved_parts(directory)
                 if parts is None:
@@ -911,7 +934,7 @@ class HomeWalk(object):
                     return []
                 fd = owned_dir_fd(self.real_home, self.foreign, parts)
                 try:
-                    names = os.listdir(fd)
+                    names, whole = self.read_names(fd)
                 finally:
                     os.close(fd)
         except OSError as error:
@@ -919,7 +942,20 @@ class HomeWalk(object):
                 self.unreadable[directory] = "cannot list: %s" % error.strerror
             return []
         self.left -= len(names) + 1
+        if not whole:
+            self.unreadable[directory] = "over its home's walk budget, only partly looked at"
         return sorted(names)
+
+    def read_names(self, directory):
+        """(names, whole): at most `left` names from a directory, a path or
+        a descriptor, and whether that was all of them."""
+        names = []
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if len(names) >= self.left:
+                    return names, False
+                names.append(entry.name)
+        return names, True
 
     def holds(self, path):
         """Whether `path` exists, tested in another user's home only as
@@ -1080,6 +1116,18 @@ def stat_entry(path, info):
 HOME_BYTES_BUDGET = 20 * 1024 * 1024
 SNAPSHOT_BYTES_BUDGET = 48 * 1024 * 1024
 MAX_FILES_PER_HOME = 4096
+# And the records it lists, per home and in all: each file and each of its
+# chunks, each directory, and each omission or path not looked at. Empty
+# files cost nothing against the byte budgets, and the Mac refuses a
+# snapshot past 200,000 records (homes, warnings, processes and their open
+# files counted too), so one home's few hundred thousand empty files would
+# otherwise fail the whole host's view on every poll. A home over its share
+# is summarised as one omission of the home itself, which keeps its whole
+# mirror as it was: could not look, not nothing there. A file is at most
+# three records, so a full file budget leaves a quarter of the share for
+# directories and omissions.
+MAX_RECORDS_PER_HOME = 16384
+SNAPSHOT_RECORDS_BUDGET = 131072
 
 
 def read_cost(spec, info, prev):
@@ -1104,21 +1152,40 @@ def manifest(now, warnings, shipped_before):
                     os.path.dirname(projects))
                    for projects in claude_roots(warnings)]
     files, dirs, omitted = [], {}, []
+    # Paths not looked at, per home, so each counts against its own home.
     unreadable = {}
     seen = set()
     shipped = {}
     spent, listed, spent_total = collections.Counter(), collections.Counter(), 0
+    records, records_total, summarised = collections.Counter(), 0, []
     openers, foreign, walks = {}, {}, {}
     for home in homes:
         openers[home] = shipped_opener(home)
-        walks[home] = HomeWalk(home, unreadable)
+        walks[home] = HomeWalk(home, unreadable.setdefault(home, {}))
         if cross_user(home) is not None:
             foreign[home] = os.path.realpath(home)
     for home, _ in claude_dirs:
-        walks.setdefault(home, HomeWalk(home, unreadable))
+        walks.setdefault(home, HomeWalk(home, unreadable.setdefault(home, {})))
+
+    def take(home, count):
+        """Whether `home` may list `count` more records. The first refusal
+        summarises the home and stops its walk: nothing more of it is
+        listed this snapshot."""
+        nonlocal records_total
+        if home in summarised:
+            return False
+        if records[home] + count > MAX_RECORDS_PER_HOME \
+                or records_total + count > SNAPSHOT_RECORDS_BUDGET:
+            summarised.append(home)
+            walks[home].left = 0
+            return False
+        records[home] += count
+        records_total += count
+        return True
+
     for spec in SPECS:
         for home, path in expand(spec, homes, claude_dirs, walks):
-            if path in seen:
+            if path in seen or home in summarised:
                 continue
             # Another user's link out of their home is never followed, not
             # even to stat or to learn whether its target exists: what it
@@ -1126,9 +1193,10 @@ def manifest(now, warnings, shipped_before):
             # is there.
             if home in foreign and not inside(os.path.realpath(path), foreign[home]):
                 seen.add(path)
-                omitted.append({"path": path, "reason": "leads outside its home"})
+                if take(home, 1):
+                    omitted.append({"path": path, "reason": "leads outside its home"})
                 continue
-            info = stat_or_note(path, unreadable)
+            info = stat_or_note(path, unreadable[home])
             if info is None:
                 continue
             is_dir = stat_module.S_ISDIR(info.st_mode)
@@ -1142,16 +1210,20 @@ def manifest(now, warnings, shipped_before):
                 continue
             seen.add(path)
             if is_dir:
+                if not take(home, 1):
+                    continue
                 dirs[path] = stat_entry(path, info)
             else:
                 cost = read_cost(spec, info, shipped_before.get(path))
                 if listed[home] >= MAX_FILES_PER_HOME:
-                    omitted.append({"path": path, "reason": "over its home's file budget"})
+                    if take(home, 1):
+                        omitted.append({"path": path, "reason": "over its home's file budget"})
                     continue
                 if cost and (spent[home] + cost > HOME_BYTES_BUDGET
                              or spent_total + cost > SNAPSHOT_BYTES_BUDGET):
-                    omitted.append({"path": path,
-                                    "reason": "over this snapshot's byte budget, ships later"})
+                    if take(home, 1):
+                        omitted.append({"path": path,
+                                        "reason": "over this snapshot's byte budget, ships later"})
                     continue
                 # One file's failure is that file's omission, never the
                 # snapshot's: a user who can plant a file must not be able
@@ -1166,9 +1238,12 @@ def manifest(now, warnings, shipped_before):
                 # recoverable on the next poll. Shipping it empty would wipe
                 # the Mac's copy and delete its row, which is not.
                 if not isinstance(result, tuple):
-                    omitted.append({"path": path, "reason": result})
+                    if take(home, 1):
+                        omitted.append({"path": path, "reason": result})
                     continue
                 reset, chunks, record = result
+                if not take(home, 1 + len(chunks)):
+                    continue
                 taken = sum(len(data) for _, data in chunks)
                 spent[home] += taken
                 spent_total += taken
@@ -1186,11 +1261,22 @@ def manifest(now, warnings, shipped_before):
             for parent in ancestors(home, path):
                 if parent in dirs:
                     continue
-                parent_info = stat_or_note(parent, unreadable)
+                parent_info = stat_or_note(parent, unreadable[home])
                 if parent_info is not None:
+                    if not take(home, 1):
+                        break
                     dirs[parent] = stat_entry(parent, parent_info)
-    omitted.extend({"path": path, "reason": unreadable[path]}
-                   for path in sorted(unreadable))
+    notes = []
+    for home, table in unreadable.items():
+        for path in sorted(table):
+            if not take(home, 1):
+                break
+            notes.append({"path": path, "reason": table[path]})
+    omitted.extend(sorted(notes, key=lambda note: note["path"]))
+    # One record for all the rest of each home over its share, outside the
+    # share: there is one per home, and the homes are root's to make.
+    omitted.extend({"path": home, "reason": "over its home's record budget, the rest not listed"}
+                   for home in summarised)
     return files, [dirs[path] for path in sorted(dirs)], omitted, shipped
 
 
@@ -2639,7 +2725,7 @@ def grok_events_quiet(anchor):
         if not raw.strip():
             continue
         try:
-            record = json.loads(raw.decode("utf-8"))
+            record = loads_untrusted(raw.decode("utf-8"))
         except ValueError:
             return False
         kind = record.get("type") if isinstance(record, dict) else None
@@ -3472,6 +3558,10 @@ LOCK_RETRY_SECONDS = 2.0
 SERVE_POLL_SECONDS = 0.5
 # The peer and its ancestors, at most this many names.
 PEER_DEPTH = 8
+# A process name is a file name, at most 255 bytes. A longer one is a
+# process's own argv0, which its user chooses, and is left out of the
+# chain: no agent's name is that long, and every name rides each event.
+PEER_NAME_MAX = 255
 # The whole decision to hold, peer lookup and Grok checks together, runs on
 # a thread given this long. Grok counts a hook that takes about 3 seconds as
 # consent, so a decision that is late is a refusal, answered {}.
@@ -3486,6 +3576,17 @@ HOOK_READ_TIMEOUT = 10
 # the owner's broadcasts.
 BROKER_SEND_TIMEOUT = 2
 MAX_BROKER_LINE = 8 * 1024 * 1024
+# What a follower takes from its broker for one hook event, which may be the
+# home's own user rather than another helper, so nothing it relays may be
+# bigger than a home's own socket would take: a rid as the owner makes one
+# (uuid4().hex, with room to spare), an account no longer than http.server
+# lets a header line run, and a whole event line no longer than the most an
+# owner sends for a body at MAX_HOOK_BODY, which python's escaping can grow
+# to six bytes for each one read. The Mac drops its whole channel, every
+# home's holds with it, for one event line past 4 MB.
+RELAYED_RID = re.compile(r"^[0-9A-Za-z_-]{1,64}$")
+HOOK_HEADER_MAX = 65536
+MAX_RELAYED_EVENT = 2 * 1024 * 1024
 # Events for this helper's Mac wait here for the one writer thread. A Mac
 # that stops reading costs dropped events, never a stalled request: a held
 # request whose event is dropped times out to {}.
@@ -3502,6 +3603,12 @@ MAX_HOOK_CONNECTIONS = 64
 MAX_FOLLOWERS = 8
 HOOK_REQUEST_SECONDS = 10
 EMIT_HOME_SHARE = 32
+# Decisions to hold (permission_check) running at once for one home. A
+# decision answered {} at DECIDE_SECONDS cannot be stopped, so its thread
+# runs on, and it counts here until it really ends: past this share a
+# PermissionRequest is answered {} with no decision started, and one home's
+# slow Grok state never piles up threads in the process every home shares.
+MAX_DECIDING = 8
 # sun_path is 104 bytes on Darwin and 108 on Linux, NUL included.
 MAX_SOCKET_PATH = 103
 # None runs each home step in a child exactly when running as root. True runs
@@ -3511,6 +3618,10 @@ STEP_CHILD = True if os.environ.get("SWARMBAR_HELPER_STEP_CHILD") == "1" else No
 # A step child that has not answered by then is killed.
 USER_STEP_SECONDS = 5
 GROK_INDEX_MAX_BYTES = 4 * 1024 * 1024
+# Entries of ~/.grok/sessions looked at before the session counts as Grok
+# unexamined. Grok makes one per working directory; past this the listing
+# is one user's input sized to slow the decision every home waits behind.
+GROK_SESSION_DIRS_MAX = 4096
 
 HOOK_PATH = re.compile(r"^/hook/([A-Za-z0-9_]+)$")
 GROK_SESSION_KEYS = ("id", "session_id", "sessionId", "sessionID")
@@ -3519,6 +3630,16 @@ GROK_SESSION_KEYS = ("id", "session_id", "sessionId", "sessionID")
 # 600 from the start, with no chmod by path afterwards. A step child starts
 # with that umask and needs no lock.
 _UMASK_LOCK = threading.Lock()
+
+
+def peer_names(peer):
+    """A peer chain as events carry it: strings no longer than
+    PEER_NAME_MAX, at most PEER_DEPTH of them. Anything else is left out,
+    which never makes a name an agent's."""
+    if not isinstance(peer, list):
+        return []
+    return [name for name in peer
+            if isinstance(name, str) and len(name) <= PEER_NAME_MAX][:PEER_DEPTH]
 
 
 def nearest_agent(peer):
@@ -3595,21 +3716,36 @@ def grok_session(home, session_id):
         finally:
             os.close(fd)
         try:
-            if names_session(json.loads(data.decode("utf-8")), session_id):
+            if names_session(loads_untrusted(data.decode("utf-8")), session_id):
                 return True
         except (ValueError, RecursionError):
             return True
     sessions = os.path.join(grok, "sessions")
     try:
-        directories = os.listdir(sessions)
+        directories = session_dir_names(sessions)
     except FileNotFoundError:
         return False
     except OSError:
+        return True
+    if directories is None:
         return True
     # lexists, like the Swift fileExists: any entry by that name counts,
     # even a dangling link.
     return any(os.path.lexists(os.path.join(sessions, name, session_id))
                for name in directories)
+
+
+def session_dir_names(directory):
+    """Names in ~/.grok/sessions (a path or a descriptor), or None when
+    there are more than GROK_SESSION_DIRS_MAX: the rest are never read, and
+    the session counts as Grok. Raises OSError as os.scandir does."""
+    names = []
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if len(names) >= GROK_SESSION_DIRS_MAX:
+                return None
+            names.append(entry.name)
+    return names
 
 
 def grok_dir_parts(real_home, uid):
@@ -3685,7 +3821,7 @@ def grok_session_walked(real_home, uid, session_id):
             finally:
                 os.close(fd)
             try:
-                if names_session(json.loads(data.decode("utf-8")), session_id):
+                if names_session(loads_untrusted(data.decode("utf-8")), session_id):
                     return True
             except (ValueError, RecursionError):
                 return True
@@ -3698,8 +3834,10 @@ def grok_session_walked(real_home, uid, session_id):
         try:
             if os.fstat(sessions).st_uid != uid:
                 return True
-            names = os.listdir(sessions)
+            names = session_dir_names(sessions)
         except OSError:
+            return True
+        if names is None:
             return True
         try:
             for name in names:
@@ -4389,7 +4527,7 @@ def read_lines(sock, stopping):
 def parse_line(line):
     """A JSON object, or None for anything else, deeply nested input included."""
     try:
-        message = json.loads(line.decode("utf-8"))
+        message = loads_untrusted(line.decode("utf-8"))
     except (ValueError, RecursionError):
         return None
     return message if isinstance(message, dict) else None
@@ -4618,6 +4756,8 @@ class HookHome(object):
         self.relayed = set()
         self.replayed = set()
         self.error = None
+        # Decisions running for this home, past their deadline or not.
+        self.deciding = 0
 
     def owner(self):
         return self.user, self.uid, self.gid
@@ -4762,10 +4902,14 @@ class HookHome(object):
             self.replayed &= still
             return
         if kind == "held":
-            if isinstance(rid, str):
+            if isinstance(rid, str) and RELAYED_RID.match(rid):
                 if rid in self.relayed:
                     self.replayed.add(rid)
-                self.relayed.add(rid)
+                elif len(self.relayed) < MAX_HOLDS:
+                    # An owner holds at most MAX_HOLDS here at once, so a
+                    # broker announcing more is not one, and its extra
+                    # holds are relayed as plain events.
+                    self.relayed.add(rid)
             return
         event = message.get("event")
         if event == "hook" and rid in self.replayed:
@@ -4796,25 +4940,30 @@ class HookHome(object):
         held only when the broker announced the hold first, as the owner
         does; the rest is checked for shape and taken as data."""
         rid, path, body = message.get("rid"), message.get("path"), message.get("body")
-        if not isinstance(rid, str) or not rid or not isinstance(path, str) \
+        if not isinstance(rid, str) or not RELAYED_RID.match(rid) or not isinstance(path, str) \
                 or not HOOK_PATH.match(path) or not isinstance(body, dict):
             return None
-        peer = message.get("peer")
-        peer = [name for name in peer if isinstance(name, str)][:PEER_DEPTH] \
-            if isinstance(peer, list) else []
         account = message.get("account")
-        return {
+        if isinstance(account, str) and len(account) > HOOK_HEADER_MAX:
+            return None
+        rebuilt = {
             "event": "hook",
             "rid": rid,
             "home": self.home,
             "user": self.user,
             "path": path,
             "account": account if isinstance(account, str) else None,
-            "peer": peer,
+            "peer": peer_names(message.get("peer")),
             "agent": valid_agent(message.get("agent")),
             "body": body,
             "held": message.get("held") is True and rid in self.relayed,
         }
+        try:
+            if len(json_line(rebuilt)) > MAX_RELAYED_EVENT:
+                return None
+        except (ValueError, TypeError, RecursionError):
+            return None
+        return rebuilt
 
     def forward_reply(self, rid, body):
         conn = self.broker
@@ -4909,14 +5058,36 @@ class HookHome(object):
         process (peer_agent) is looked up only where the nearest agent is a
         Kimi-family one: it is never held, and the Mac answers it by
         keystrokes only into that process."""
-        peer = peer_chain(sock)
-        if not isinstance(peer, list):
-            peer = []
+        peer = peer_names(peer_chain(sock))
         if nearest_agent(peer) in KIMI_AGENTS:
             return peer, False, peer_agent(sock)
         if not is_holdable("PermissionRequest", peer):
             return peer, False, None
         return peer, not grok_session(self.home, body.get("session_id")), None
+
+    def decide(self, sock, body):
+        """permission_check, bounded at DECIDE_SECONDS and by this home's
+        MAX_DECIDING share. A late or refused decision is ([], False, None):
+        answered {} at once, so the agent shows its own prompt."""
+        refused = ([], False, None)
+        with self.lock:
+            if self.deciding >= MAX_DECIDING:
+                return refused
+            self.deciding += 1
+
+        def work():
+            try:
+                return self.permission_check(sock, body)
+            finally:
+                with self.lock:
+                    self.deciding -= 1
+        try:
+            return bounded(work, DECIDE_SECONDS, refused)
+        except RuntimeError:
+            # No thread could be started, so work() never ran.
+            with self.lock:
+                self.deciding -= 1
+            return refused
 
     def handle_post(self, handler):
         match = HOOK_PATH.match(handler.path)
@@ -4934,9 +5105,7 @@ class HookHome(object):
         # decision is a refusal. Every other event is answered without one.
         peer, holdable, agent = [], event == "OpenCodePermission", None
         if event == "PermissionRequest":
-            peer, holdable, agent = bounded(
-                lambda: self.permission_check(handler.connection, payload),
-                DECIDE_SECONDS, ([], False, None))
+            peer, holdable, agent = self.decide(handler.connection, payload)
         account = handler.headers.get("X-Claude-Account", "").strip() or None
         message = {
             "event": "hook",
