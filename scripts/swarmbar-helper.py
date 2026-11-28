@@ -136,6 +136,27 @@ def valid_unicode(value):
     return value
 
 
+# The longest integer JSON from a user's files or sockets may hold. Turning
+# a run of decimal digits into an int takes quadratic time on a python
+# without the digit limit 3.11 added (the stock macOS 3.9 the root helper
+# runs on there), and the GIL is held throughout: one user's few MB of
+# digits stalls every thread of the root helper for minutes, Grok's hook
+# answers among them. 4300 is the limit python itself settled on.
+INT_DIGITS_MAX = 4300
+
+
+def bounded_int(text):
+    if len(text.lstrip("-")) > INT_DIGITS_MAX:
+        raise ValueError("integer too long")
+    return int(text)
+
+
+def loads_untrusted(text):
+    """json.loads for text another user wrote: an integer longer than
+    INT_DIGITS_MAX raises ValueError before it is ever converted."""
+    return json.loads(text, parse_int=bounded_int)
+
+
 def json_line(obj):
     """One line of JSON for the Mac, every string in it valid Unicode."""
     return json.dumps(valid_unicode(obj)) + "\n"
@@ -592,7 +613,7 @@ def has_timestamp(line):
     not ValueError, and is just as malformed: one user's transcript must
     not fail the whole host's snapshot."""
     try:
-        record = json.loads(line.decode("utf-8"))
+        record = loads_untrusted(line.decode("utf-8"))
     except (ValueError, RecursionError):
         return False
     return isinstance(record, dict) and isinstance(record.get("timestamp"), str)
@@ -2639,7 +2660,7 @@ def grok_events_quiet(anchor):
         if not raw.strip():
             continue
         try:
-            record = json.loads(raw.decode("utf-8"))
+            record = loads_untrusted(raw.decode("utf-8"))
         except ValueError:
             return False
         kind = record.get("type") if isinstance(record, dict) else None
@@ -3502,6 +3523,12 @@ MAX_HOOK_CONNECTIONS = 64
 MAX_FOLLOWERS = 8
 HOOK_REQUEST_SECONDS = 10
 EMIT_HOME_SHARE = 32
+# Decisions to hold (permission_check) running at once for one home. A
+# decision answered {} at DECIDE_SECONDS cannot be stopped, so its thread
+# runs on, and it counts here until it really ends: past this share a
+# PermissionRequest is answered {} with no decision started, and one home's
+# slow Grok state never piles up threads in the process every home shares.
+MAX_DECIDING = 8
 # sun_path is 104 bytes on Darwin and 108 on Linux, NUL included.
 MAX_SOCKET_PATH = 103
 # None runs each home step in a child exactly when running as root. True runs
@@ -3511,6 +3538,10 @@ STEP_CHILD = True if os.environ.get("SWARMBAR_HELPER_STEP_CHILD") == "1" else No
 # A step child that has not answered by then is killed.
 USER_STEP_SECONDS = 5
 GROK_INDEX_MAX_BYTES = 4 * 1024 * 1024
+# Entries of ~/.grok/sessions looked at before the session counts as Grok
+# unexamined. Grok makes one per working directory; past this the listing
+# is one user's input sized to slow the decision every home waits behind.
+GROK_SESSION_DIRS_MAX = 4096
 
 HOOK_PATH = re.compile(r"^/hook/([A-Za-z0-9_]+)$")
 GROK_SESSION_KEYS = ("id", "session_id", "sessionId", "sessionID")
@@ -3595,21 +3626,36 @@ def grok_session(home, session_id):
         finally:
             os.close(fd)
         try:
-            if names_session(json.loads(data.decode("utf-8")), session_id):
+            if names_session(loads_untrusted(data.decode("utf-8")), session_id):
                 return True
         except (ValueError, RecursionError):
             return True
     sessions = os.path.join(grok, "sessions")
     try:
-        directories = os.listdir(sessions)
+        directories = session_dir_names(sessions)
     except FileNotFoundError:
         return False
     except OSError:
+        return True
+    if directories is None:
         return True
     # lexists, like the Swift fileExists: any entry by that name counts,
     # even a dangling link.
     return any(os.path.lexists(os.path.join(sessions, name, session_id))
                for name in directories)
+
+
+def session_dir_names(directory):
+    """Names in ~/.grok/sessions (a path or a descriptor), or None when
+    there are more than GROK_SESSION_DIRS_MAX: the rest are never read, and
+    the session counts as Grok. Raises OSError as os.scandir does."""
+    names = []
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if len(names) >= GROK_SESSION_DIRS_MAX:
+                return None
+            names.append(entry.name)
+    return names
 
 
 def grok_dir_parts(real_home, uid):
@@ -3685,7 +3731,7 @@ def grok_session_walked(real_home, uid, session_id):
             finally:
                 os.close(fd)
             try:
-                if names_session(json.loads(data.decode("utf-8")), session_id):
+                if names_session(loads_untrusted(data.decode("utf-8")), session_id):
                     return True
             except (ValueError, RecursionError):
                 return True
@@ -3698,8 +3744,10 @@ def grok_session_walked(real_home, uid, session_id):
         try:
             if os.fstat(sessions).st_uid != uid:
                 return True
-            names = os.listdir(sessions)
+            names = session_dir_names(sessions)
         except OSError:
+            return True
+        if names is None:
             return True
         try:
             for name in names:
@@ -4389,7 +4437,7 @@ def read_lines(sock, stopping):
 def parse_line(line):
     """A JSON object, or None for anything else, deeply nested input included."""
     try:
-        message = json.loads(line.decode("utf-8"))
+        message = loads_untrusted(line.decode("utf-8"))
     except (ValueError, RecursionError):
         return None
     return message if isinstance(message, dict) else None
@@ -4618,6 +4666,8 @@ class HookHome(object):
         self.relayed = set()
         self.replayed = set()
         self.error = None
+        # Decisions running for this home, past their deadline or not.
+        self.deciding = 0
 
     def owner(self):
         return self.user, self.uid, self.gid
@@ -4918,6 +4968,30 @@ class HookHome(object):
             return peer, False, None
         return peer, not grok_session(self.home, body.get("session_id")), None
 
+    def decide(self, sock, body):
+        """permission_check, bounded at DECIDE_SECONDS and by this home's
+        MAX_DECIDING share. A late or refused decision is ([], False, None):
+        answered {} at once, so the agent shows its own prompt."""
+        refused = ([], False, None)
+        with self.lock:
+            if self.deciding >= MAX_DECIDING:
+                return refused
+            self.deciding += 1
+
+        def work():
+            try:
+                return self.permission_check(sock, body)
+            finally:
+                with self.lock:
+                    self.deciding -= 1
+        try:
+            return bounded(work, DECIDE_SECONDS, refused)
+        except RuntimeError:
+            # No thread could be started, so work() never ran.
+            with self.lock:
+                self.deciding -= 1
+            return refused
+
     def handle_post(self, handler):
         match = HOOK_PATH.match(handler.path)
         try:
@@ -4934,9 +5008,7 @@ class HookHome(object):
         # decision is a refusal. Every other event is answered without one.
         peer, holdable, agent = [], event == "OpenCodePermission", None
         if event == "PermissionRequest":
-            peer, holdable, agent = bounded(
-                lambda: self.permission_check(handler.connection, payload),
-                DECIDE_SECONDS, ([], False, None))
+            peer, holdable, agent = self.decide(handler.connection, payload)
         account = handler.headers.get("X-Claude-Account", "").strip() or None
         message = {
             "event": "hook",

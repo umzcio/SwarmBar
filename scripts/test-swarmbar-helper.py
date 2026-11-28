@@ -1038,6 +1038,28 @@ class CrossUserProbeTests(unittest.TestCase):
     def test_no_grok_state_is_not_grok(self):
         self.assertFalse(self.answers("claude-session"))
 
+    def test_a_huge_integer_in_the_index_counts_as_grok_at_once(self):
+        # A python without the int digit limit (the stock macOS 3.9) takes
+        # quadratic time, holding the GIL, to turn a long run of digits
+        # into an int: a few MB stalls every thread of the root helper.
+        os.makedirs(os.path.join(self.home, ".grok"))
+        with open(os.path.join(self.home, ".grok", "active_sessions.json"), "w") as handle:
+            handle.write("[" + "7" * 1000000 + "]")
+        for check in (lambda: helper.grok_session(self.home, "claude-session"),
+                      lambda: self.answers("claude-session")):
+            began = time.monotonic()
+            self.assertTrue(check())
+            self.assertLess(time.monotonic() - began, 0.5)
+
+    def test_more_session_directories_than_are_looked_at_count_as_grok(self):
+        for index in range(5):
+            os.makedirs(os.path.join(self.home, ".grok", "sessions", "cwd-%d" % index))
+        with mock.patch.object(helper, "GROK_SESSION_DIRS_MAX", 3):
+            self.assertTrue(helper.grok_session(self.home, "claude-session"))
+            self.assertTrue(self.answers("claude-session"))
+        self.assertFalse(helper.grok_session(self.home, "claude-session"))
+        self.assertFalse(self.answers("claude-session"))
+
     def test_grok_state_not_owned_by_the_homes_user_counts_as_grok(self):
         os.makedirs(os.path.join(self.home, ".grok", "sessions"))
         with self.foreign(os.geteuid() + 1):
@@ -3477,6 +3499,65 @@ class HookBudgetTests(unittest.TestCase):
         self.assertTrue(dropped)
         self.assertLess(time.monotonic() - began, 3)
 
+    def grok_index(self, home, text):
+        os.makedirs(os.path.join(home, ".grok"), exist_ok=True)
+        with open(os.path.join(home, ".grok", "active_sessions.json"), "w") as handle:
+            handle.write(text)
+
+    def test_one_homes_grok_index_cannot_stall_another_homes_answer(self):
+        # Home a's index is the heaviest one the helper reads: digits up to
+        # nearly GROK_INDEX_MAX_BYTES. Home b's Grok must still hear {}
+        # well inside the 3 seconds Grok waits before taking a hook as
+        # consent.
+        self.grok_index(self.a, "[" + "7" * (2 * 1024 * 1024) + "]")
+        self.grok_index(self.b, json.dumps({"sessions": [{"id": "g1"}]}))
+        # Timed from before home a's request: the servers run in this
+        # process, so a stall holding the GIL stalls this thread too, and
+        # a clock started after it would never see it.
+        began = time.monotonic()
+        heavy = post_hook(self.a, "PermissionRequest", {"session_id": "s1"})
+        self.clients.append(heavy)
+        time.sleep(0.2)
+        victim = post_hook(self.b, "PermissionRequest", {"session_id": "g1"})
+        self.clients.append(victim)
+        self.assertTrue(answered_within(victim, 2.5))
+        self.assertEqual(read_response(victim)[2], {})
+        self.assertLess(time.monotonic() - began, 2.5)
+
+    def test_decisions_past_their_deadline_count_against_their_home(self):
+        # A decision that never ends is answered {} at its deadline, but
+        # its thread lives on. Past the home's share no more are started.
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        started = []
+        original = helper.HookHome.permission_check
+
+        def check(hub, sock, body):
+            if hub.home == self.a:
+                started.append(1)
+                gate.wait(10)
+                return [], False, None
+            return original(hub, sock, body)
+        with mock.patch.object(helper.HookHome, "permission_check", check), \
+                mock.patch.object(helper, "DECIDE_SECONDS", 0.1), \
+                mock.patch.object(helper, "MAX_HOOK_CONNECTIONS", 64):
+            for _ in range(helper.MAX_DECIDING + 4):
+                client = post_hook(self.a, "PermissionRequest", {"session_id": "s1"})
+                self.clients.append(client)
+                self.assertEqual(read_response(client)[2], {})
+            self.assertEqual(len(started), helper.MAX_DECIDING)
+            self.grok_index(self.b, json.dumps({"sessions": [{"id": "g1"}]}))
+            client = post_hook(self.b, "PermissionRequest", {"session_id": "g1"})
+            self.clients.append(client)
+            self.assertTrue(answered_within(client, 1))
+            gate.set()
+            # Once those threads end, the home has its share again.
+            self.assertTrue(wait_until(lambda: self.relay.hubs[self.a].deciding == 0))
+            client = post_hook(self.a, "PermissionRequest", {"session_id": "s1"})
+            self.clients.append(client)
+            read_response(client)
+            self.assertEqual(len(started), helper.MAX_DECIDING + 1)
+
     def test_one_home_cannot_fill_the_queue_to_the_mac(self):
         self.sink.gate = threading.Event()
         self.addCleanup(self.sink.gate.set)
@@ -3552,12 +3633,126 @@ class FollowerRelayTests(unittest.TestCase):
             self.hub.relay_message(self.hook(agent=bad))
             self.assertIsNone(self.sent[-1]["agent"], bad)
 
+    def test_lines_with_overlong_integers_are_refused_before_conversion(self):
+        self.assertEqual(helper.parse_line(b'{"pid": 4242, "n": -3, "f": 1.5e3}'),
+                         {"pid": 4242, "n": -3, "f": 1500.0})
+        edge = "9" * helper.INT_DIGITS_MAX
+        self.assertEqual(helper.parse_line(('{"n": -%s}' % edge).encode()), {"n": -int(edge)})
+        began = time.monotonic()
+        self.assertIsNone(helper.parse_line(b'{"n": ' + b"7" * 4000000 + b"}"))
+        self.assertFalse(helper.has_timestamp(b'{"timestamp": "t", "n": ' + b"7" * 1000000 + b"}"))
+        self.assertLess(time.monotonic() - began, 0.5)
+
     def test_only_announced_holds_can_be_resolved(self):
         self.hub.relay_message({"event": "hook_resolved", "rid": "someone-elses"})
         self.assertEqual(self.sent, [])
         self.hub.relay_message({"type": "held", "rid": "r4"})
         self.hub.relay_message({"event": "hook_resolved", "rid": "r4", "home": "/root"})
         self.assertEqual(self.sent, [{"event": "hook_resolved", "rid": "r4"}])
+
+
+class BridgeScriptTests(unittest.TestCase):
+    """swarmbar-remote-hook.sh itself, with ps and curl replaced on PATH.
+
+    Grok imports Claude-compatible hooks, so it runs this same script, and
+    it takes a hook that runs past about 3 seconds as consent. Only Claude
+    Code's PermissionRequest is ever held, so everything else has a short,
+    fixed wait whether or not the helper answers."""
+
+    SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "swarmbar-remote-hook.sh")
+
+    def setUp(self):
+        self.base = os.path.realpath(tempfile.mkdtemp(dir="/tmp", prefix="sbb-"))
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.bin = os.path.join(self.base, "bin")
+        os.mkdir(self.bin)
+        self.args = os.path.join(self.base, "curl-args")
+
+    def tool(self, name, text):
+        path = os.path.join(self.bin, name)
+        with open(path, "w") as handle:
+            handle.write("#!/bin/sh\n" + text)
+        os.chmod(path, 0o755)
+
+    def table(self, names):
+        """A process table in which the script's parent is names[0], its
+        parent names[1], and so on."""
+        pid, rows = os.getpid(), []
+        for depth, name in enumerate(names):
+            parent = 90000 + depth
+            rows.append("%d %d %s %s --flag" % (pid, parent, name, name))
+            pid = parent
+        return "\n".join(rows) + "\n"
+
+    def run_bridge(self, event, names=None, ps_fails=False, real_curl=False):
+        if ps_fails:
+            self.tool("ps", "exit 1\n")
+        else:
+            self.tool("ps", "cat <<'EOF'\n%sEOF\n" % self.table(names or []))
+        if not real_curl:
+            self.tool("curl", 'printf "%%s\\n" "$@" > "%s"\nprintf "{}"\n' % self.args)
+        env = {"PATH": self.bin + ":/usr/bin:/bin", "HOME": self.base}
+        began = time.monotonic()
+        done = subprocess.run(["sh", self.SCRIPT, event], input=b"{}", env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+        return done, time.monotonic() - began
+
+    def wait(self):
+        with open(self.args) as handle:
+            args = handle.read().split("\n")
+        return args[args.index("-m") + 1]
+
+    def test_claude_permission_request_may_be_held(self):
+        self.run_bridge("PermissionRequest", ["bash", "claude", "zsh"])
+        self.assertEqual(self.wait(), "350")
+
+    def test_grok_permission_request_never_waits_long(self):
+        for chain in (["grok"], ["sh", "grok"], ["claude", "grok"], ["bash", "claude", "grok"]):
+            self.run_bridge("PermissionRequest", chain)
+            self.assertEqual(self.wait(), "2", chain)
+
+    def test_grok_by_argv0_counts(self):
+        # Darwin cuts comm, a full path, to 16 characters.
+        self.tool("ps", "cat <<'EOF'\n%d 90000 /Users/u/.local/ /Users/u/.local/bin/grok\nEOF\n"
+                  % os.getpid())
+        self.tool("curl", 'printf "%%s\\n" "$@" > "%s"\n' % self.args)
+        subprocess.run(["sh", self.SCRIPT, "PermissionRequest"], input=b"{}",
+                       env={"PATH": self.bin + ":/usr/bin:/bin", "HOME": self.base},
+                       stdout=subprocess.PIPE, timeout=30)
+        self.assertEqual(self.wait(), "2")
+
+    def test_an_unreadable_process_table_keeps_the_long_wait(self):
+        # Only Grok seen in the chain shortens a PermissionRequest: anything
+        # else might be Claude Code waiting on a held approval.
+        self.run_bridge("PermissionRequest", ps_fails=True)
+        self.assertEqual(self.wait(), "350")
+
+    def test_events_never_held_wait_briefly(self):
+        for event in ("PreToolUse", "Notification", "Stop", "SessionStart"):
+            self.run_bridge(event, ["bash", "claude"])
+            self.assertEqual(self.wait(), "2", event)
+
+    def test_answer_is_printed(self):
+        done, _ = self.run_bridge("Stop", ["claude"])
+        self.assertEqual(done.stdout, b"{}")
+        self.assertEqual(done.returncode, 0)
+
+    @unittest.skipUnless(shutil.which("curl"), "needs curl")
+    def test_a_stalled_helper_leaves_grok_at_its_own_prompt(self):
+        # The helper's socket accepts and never answers, as a stalled helper
+        # does. Grok hears nothing well inside its 3 seconds, so it shows
+        # its own prompt.
+        directory = os.path.join(self.base, ".swarmbar")
+        os.mkdir(directory, 0o700)
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(server.close)
+        server.bind(os.path.join(directory, "hook.sock"))
+        server.listen(8)
+        self.tool("curl", 'exec "%s" "$@"\n' % shutil.which("curl"))
+        done, took = self.run_bridge("PermissionRequest", ["sh", "grok"], real_curl=True)
+        self.assertEqual(done.stdout, b"")
+        self.assertEqual(done.returncode, 0)
+        self.assertLess(took, 2.8)
 
 
 class PeerChainTests(unittest.TestCase):
