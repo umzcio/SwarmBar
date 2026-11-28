@@ -49,20 +49,24 @@ struct RemoteAnswerTests {
         let command = RemoteAnswerPlan.command(
             route: .numberedSelector, screen: screen,
             choose: TuiPromptLayout.approveOnceOption(in:))
-        #expect(command == RemoteKeyCommand(keys: ["1"], expect: ["1. Approve once"]))
+        #expect(command == RemoteKeyCommand(
+            keys: ["1"], expect: [], expectOption: [.init(number: 1, label: "Approve once")]))
 
         let deny = RemoteAnswerPlan.command(
             route: .numberedSelector, screen: screen,
             choose: TuiPromptLayout.rejectOption(in:))
-        #expect(deny == RemoteKeyCommand(keys: ["3"], expect: ["3. Reject"]))
+        #expect(deny == RemoteKeyCommand(keys: ["3"], expect: [], expectOption: [.init(number: 3, label: "Reject")]))
+        #expect(deny?.expectJSON == .array([
+            .object(["option": .object(["number": .int(3), "label": .string("Reject")])]),
+        ]))
 
-        // What is confirmed is the label at that digit, not the label
-        // anywhere: a prompt redrawn with Reject at 2 no longer holds it,
-        // and neither does one with something else at 3. A cursor marker
-        // in front of the line does not get in the way.
-        #expect(!"1. Approve once\n2. Reject".contains("3. Reject"))
-        #expect(!"1. Approve once\n2. Reject\n3. Approve always".contains("3. Reject"))
-        #expect("1. Approve once\n2. Approve for session\n> 3. Reject".contains("3. Reject"))
+        // find_014NEdLZp9vYeZ6qwyDT8Yj1: what is confirmed is the label AT
+        // that digit, on the line the selector draws for it, never "3.
+        // Reject" as a bare substring, which prose or a command echo can
+        // hold while option 3 reads otherwise. The helper reads it
+        // (option_label_at, tested in test-swarmbar-helper.py), and an
+        // older helper refuses the object and presses nothing.
+        #expect(command?.expect.isEmpty == true && deny?.expect.isEmpty == true)
     }
 
     @Test func navigatePlanWalksFromCursor() {
@@ -70,14 +74,16 @@ struct RemoteAnswerTests {
         let command = RemoteAnswerPlan.command(
             route: .navigateSelector, screen: screen,
             choose: TuiPromptLayout.rejectOption(in:))
-        #expect(command == RemoteKeyCommand(keys: ["DOWN", "\n"], expect: ["Deny"], expectOnce: ["> 1. Approve"]))
+        #expect(command == RemoteKeyCommand(
+            keys: ["DOWN", "\n"], expect: ["Deny", "2. Deny"], expectOnce: ["> 1. Approve"]))
 
         // Already on the option: no arrows, just the submit, and the marked
         // line is still what is confirmed.
         let approve = RemoteAnswerPlan.command(
             route: .navigateSelector, screen: screen,
             choose: TuiPromptLayout.approveOnceOption(in:))
-        #expect(approve == RemoteKeyCommand(keys: ["\n"], expect: ["Approve"], expectOnce: ["> 1. Approve"]))
+        #expect(approve == RemoteKeyCommand(
+            keys: ["\n"], expect: ["Approve", "> 1. Approve"], expectOnce: ["> 1. Approve"]))
     }
 
     @Test func fixedKeysPassThrough() {
@@ -99,14 +105,16 @@ struct RemoteAnswerTests {
         let approve = RemoteAnswerPlan.command(
             route: ApprovalRouter.route(tool: .grokBuild, allow: true, in: .init()),
             screen: screen, choose: TuiPromptLayout.approveOnceOption(in:))
-        #expect(approve == RemoteKeyCommand(keys: ["\n"], expect: ["Yes, proceed"], expectOnce: ["┃  2 (●) Yes, proceed"]))
+        #expect(approve == RemoteKeyCommand(
+            keys: ["\n"], expect: ["Yes, proceed", "┃  2 (●) Yes, proceed"], expectOnce: ["┃  2 (●) Yes, proceed"]))
 
         let deny = RemoteAnswerPlan.command(
             route: ApprovalRouter.route(tool: .grokBuild, allow: false, in: .init()),
             screen: screen, choose: TuiPromptLayout.rejectOption(in:))
         #expect(deny == RemoteKeyCommand(
             keys: ["DOWN", "\n"],
-            expect: ["No, reject (type to add feedback)"], expectOnce: ["┃  2 (●) Yes, proceed"]))
+            expect: ["No, reject (type to add feedback)", "┃  3 (○) No, reject (type to add feedback)"],
+            expectOnce: ["┃  2 (●) Yes, proceed"]))
         #expect(deny?.keys.contains { Int($0) != nil } == false)
     }
 
@@ -558,7 +566,9 @@ struct RemoteAnswerTests {
         #expect(calls[0].arguments == ["pane": paneValue])
         #expect(calls[1].arguments["pane"] == paneValue)
         #expect(calls[1].arguments["keys"] == .array([.string("1")]))
-        #expect(calls[1].arguments["expect"] == .array([.string("1. Approve once")]))
+        #expect(calls[1].arguments["expect"] == .array([
+            .object(["option": .object(["number": .int(1), "label": .string("Approve once")])]),
+        ]))
         // And with the process it was meant for, so the helper can refuse
         // if that pid is gone, is another agent, or has left the pane.
         #expect(calls[1].arguments["pid"] == .int(4242))
@@ -675,7 +685,7 @@ struct RemoteAnswerTests {
         // helper confirms on the host, as it presses, that Grok has opened
         // or closed no prompt since.
         #expect(calls[1].arguments["expect"] == .array([
-            .string("No, reject"), .object(["once": .string("2 (●) Yes, proceed")]),
+            .string("No, reject"), .string("3 (○) No, reject"), .object(["once": .string("2 (●) Yes, proceed")]),
             .object(["grok_events": .object([
                 "path": .string(bound.hostPath), "size": .int(bound.size),
             ])]),
@@ -817,7 +827,7 @@ struct RemoteAnswerTests {
         #expect(calls.map(\.command) == ["capture", "keys"])
         #expect(calls[1].arguments["keys"] == .array([.string("DOWN"), .string("\n")]))
         #expect(calls[1].arguments["expect"] == .array([
-            .string("Deny"), .object(["once": .string("> 1. Approve")]),
+            .string("Deny"), .string("2. Deny"), .object(["once": .string("> 1. Approve")]),
         ]))
         #expect(calls[1].arguments["pid"] == .int(4242))
         #expect(calls[1].arguments["comm"] == .string("agy"))

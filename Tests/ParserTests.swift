@@ -661,7 +661,8 @@ struct TuiPromptLayoutTests {
         #expect(RemoteAnswerPlan.command(
             route: .navigateSelector, screen: honest, choose: TuiPromptLayout.rejectOption(in:))
             == RemoteKeyCommand(keys: ["DOWN", "\n"],
-                                expect: ["No, reject (type to add feedback)"],
+                                expect: ["No, reject (type to add feedback)",
+                                         "┃  3 (○) No, reject (type to add feedback)"],
                                 expectOnce: ["┃  2 (●) Yes, proceed"]))
     }
 

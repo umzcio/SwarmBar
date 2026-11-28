@@ -1811,6 +1811,68 @@ class TmuxCommandTests(unittest.TestCase):
             self.assertEqual(out, expected, screen)
             self.assertEqual(len(rec.sent()), 2 if sent else 0, screen)
 
+    # find_014NEdLZp9vYeZ6qwyDT8Yj1: a digit is pressed only while the line
+    # the selector draws for that option still carries the label, exactly.
+    # "N. Label" anywhere on screen proved nothing.
+    def press_option(self, screen, number=3, label="Reject"):
+        rec = TmuxRecorder(screen=screen)
+        out = self.call({"cmd": "keys", "pane": self.pane, "keys": [str(number)],
+                         "expect": [{"option": {"number": number, "label": label}}]}, rec)
+        return out, rec.sent()
+
+    def test_option_at_its_digit_presses(self):
+        for screen in ("1. Approve once\n2. Approve for session\n3. Reject",
+                       "1. Approve once\n2. Approve for session\n> 3. Reject",
+                       "  │ 1. Approve once\n  │ ❯ 3. Reject  │\n",
+                       "Earlier: 3. Approve always\n1. Approve once\n3. Reject"):
+            out, sent = self.press_option(screen)
+            self.assertEqual(out, {"sent": True}, screen)
+            self.assertEqual(len(sent), 1, screen)
+
+    def test_option_elsewhere_on_screen_sends_nothing(self):
+        for screen in (
+                # Only in prose or a command echo, above the real selector.
+                "run: echo '3. Reject'\n1. Approve once\n2. Approve for session\n3. Approve always",
+                "3. Reject\n1. Approve once\n3. Approve always",
+                # A longer label that opens with it.
+                "1. Approve once\n3. Reject and remember",
+                # Another case, or no option 3 at all.
+                "1. Approve once\n3. reject",
+                "1. Approve once\n2. Reject"):
+            out, sent = self.press_option(screen)
+            self.assertEqual(out, {"sent": False, "reason": "changed"}, screen)
+            self.assertEqual(sent, [], screen)
+
+    def test_malformed_option_is_bad_keys(self):
+        for bad in ({"option": {"number": 0, "label": "x"}},
+                    {"option": {"number": 10, "label": "x"}},
+                    {"option": {"number": True, "label": "x"}},
+                    {"option": {"number": "3", "label": "x"}},
+                    {"option": {"number": 3, "label": ""}},
+                    {"option": {"number": 3, "label": 3}},
+                    {"option": {"number": 3, "label": "x", "more": 1}},
+                    {"option": {"number": 3}},
+                    {"option": "3. x"},
+                    {"option": {"number": 3, "label": "x"}, "once": "x"}):
+            rec = TmuxRecorder(screen="3. x")
+            out = self.call({"cmd": "keys", "pane": self.pane, "keys": ["3"],
+                             "expect": [bad]}, rec)
+            self.assertEqual(out, {"ok": False, "error": "bad keys"}, bad)
+            self.assertEqual(rec.sent(), [])
+
+    def test_walk_needs_its_target_line(self):
+        # The Mac sends the target's own drawn line beside the marked one,
+        # so the same marked line with another option at the target's
+        # place sends nothing, even with the label elsewhere on screen.
+        request = {"cmd": "keys", "pane": self.pane, "keys": ["DOWN", "\n"],
+                   "expect": ["Deny", "2. Deny", {"once": "> 1. Approve"}]}
+        for screen, sent in (("> 1. Approve\n  2. Deny", True),
+                             ("Deny it?\n> 1. Approve\n  2. Approve always", False)):
+            rec = TmuxRecorder(screen=screen)
+            expected = {"sent": True} if sent else {"sent": False, "reason": "changed"}
+            self.assertEqual(self.call(dict(request), rec), expected, screen)
+            self.assertEqual(len(rec.sent()), 2 if sent else 0, screen)
+
     def test_malformed_expect_once_is_bad_keys(self):
         for bad in ({"once": 3}, {"once": ""}, {"once": "x", "more": 1}, {"twice": "x"}, {}, 3):
             rec = TmuxRecorder(screen="x")

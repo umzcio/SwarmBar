@@ -2551,12 +2551,15 @@ def valid_expect(entries):
     there exactly once (non-overlapping, as str.count counts).
 
     An item may also be {"grok_events": {"path": str, "size": int}}, which
-    is checked against a file rather than the screen (grok_events_quiet).
+    is checked against a file rather than the screen (grok_events_quiet),
+    or {"option": {"number": 1 to 9, "label": non-empty str}}, which the
+    bottom-most line drawn as that option must carry exactly
+    (option_label_at).
 
     Helpers older than the "once" form require every item to be a string
     and answer "bad keys" to anything else, so a Mac that sends "once" to
     one gets nothing pressed rather than a weaker check. The same holds for
-    "grok_events" on a helper from before it."""
+    "grok_events" and "option" on a helper from before them."""
     if not isinstance(entries, list):
         return False
     for entry in entries:
@@ -2564,6 +2567,10 @@ def valid_expect(entries):
             continue
         if isinstance(entry, dict) and set(entry) == {"grok_events"}:
             if not valid_grok_events(entry["grok_events"]):
+                return False
+            continue
+        if isinstance(entry, dict) and set(entry) == {"option"}:
+            if not valid_option(entry["option"]):
                 return False
             continue
         if not isinstance(entry, dict) or set(entry) != {"once"}:
@@ -2583,6 +2590,43 @@ def valid_grok_events(anchor):
     return not isinstance(size, bool) and isinstance(size, int) and size >= 0
 
 
+def valid_option(option):
+    """Whether `option` is {"number": int 1 to 9, "label": non-empty str}."""
+    if not isinstance(option, dict) or set(option) != {"number", "label"}:
+        return False
+    number, label = option["number"], option["label"]
+    if isinstance(number, bool) or not isinstance(number, int) or not 1 <= number <= 9:
+        return False
+    return isinstance(label, str) and bool(label)
+
+
+# What a line of a selector may carry around its "N. Label": cursor markers,
+# box edges (light, Grok 1.0's heavy, a left eighth block), spaces and tabs.
+# TerminalFocuser.optionLineHandlers trims the same set on this Mac.
+OPTION_EDGES = "\u25b6\u25ba>\u276f\u203a\u279c\u2502\u2503\u258f \t"
+
+
+def option_label_at(screen, number):
+    """The label on the bottom-most line drawn as option `number`, or None
+    when no line is. Each line is trimmed of OPTION_EDGES, and one that
+    then opens with "N." is that option; the label is the rest, trimmed of
+    spaces and tabs. The bottom-most wins because the selector is drawn
+    last, below any prose or command echo that quotes an option.
+
+    The local digit answer reads the screen the same way
+    (TerminalFocuser.optionLineHandlers), and a label found anywhere else
+    proves nothing: the prompt can be answered at the terminal and redrawn
+    with another option at that digit while the old label still shows in
+    the agent's text."""
+    prefix = "%d." % number
+    found = None
+    for line in re.split("\r\n|\r|\n", screen):
+        text = line.strip(OPTION_EDGES)
+        if text.startswith(prefix):
+            found = text[len(prefix):].strip(" \t")
+    return found
+
+
 def expectations_hold(screen, expect, expect_more):
     """Whether the press-time screen still shows what the Mac read.
     "grok_events" items are not about the screen; grok_events_quiet checks
@@ -2592,6 +2636,9 @@ def expectations_hold(screen, expect, expect_more):
             if entry not in screen:
                 return False
         elif "once" in entry and screen.count(entry["once"]) != 1:
+            return False
+        elif "option" in entry and option_label_at(
+                screen, entry["option"]["number"]) != entry["option"]["label"]:
             return False
     # str.count is non-overlapping, as the Mac counts.
     return not any(screen.count(m["text"]) <= m["before"] for m in expect_more)
@@ -2814,6 +2861,11 @@ def handle_tmux(request):
     int}}: a Grok answer presses only while nothing written to that
     session's events.jsonl past `size` opens or closes a prompt
     (grok_events_quiet), and answers "changed" otherwise.
+
+    An `expect` item may also be {"option": {"number": int, "label": str}}: a digit
+    answer presses only while the bottom-most line drawn as that option
+    carries exactly that label (option_label_at), and answers "changed"
+    otherwise.
 
     keys may also carry `expect_more`, a list of {"text": str, "before":
     int}: each text must occur more times on the press-time screen than
