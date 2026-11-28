@@ -2554,12 +2554,13 @@ def valid_expect(entries):
     is checked against a file rather than the screen (grok_events_quiet),
     or {"option": {"number": 1 to 9, "label": non-empty str}}, which the
     bottom-most line drawn as that option must carry exactly
-    (option_label_at).
+    (option_label_at), or {"no_selector": {"typed": str}}, which the screen
+    must not satisfy (shows_selector).
 
     Helpers older than the "once" form require every item to be a string
     and answer "bad keys" to anything else, so a Mac that sends "once" to
     one gets nothing pressed rather than a weaker check. The same holds for
-    "grok_events" and "option" on a helper from before them."""
+    "grok_events", "option" and "no_selector" on a helper from before them."""
     if not isinstance(entries, list):
         return False
     for entry in entries:
@@ -2571,6 +2572,12 @@ def valid_expect(entries):
             continue
         if isinstance(entry, dict) and set(entry) == {"option"}:
             if not valid_option(entry["option"]):
+                return False
+            continue
+        if isinstance(entry, dict) and set(entry) == {"no_selector"}:
+            spec = entry["no_selector"]
+            if not isinstance(spec, dict) or set(spec) != {"typed"} \
+                    or not isinstance(spec["typed"], str):
                 return False
             continue
         if not isinstance(entry, dict) or set(entry) != {"once"}:
@@ -2627,6 +2634,81 @@ def option_label_at(screen, number):
     return found
 
 
+# A selector's cursor markers, as TuiPromptLayout.cursorMarkers lists them.
+CURSOR_MARKERS = "\u25b6\u25ba>\u276f\u203a\u279c"
+
+
+def trim_edges(text, edges):
+    """`text` without any run of whitespace or `edges` at either end, as
+    Swift's trimmingCharacters(in:) trims a set."""
+    start, end = 0, len(text)
+    while start < end and (text[start].isspace() or text[start] in edges):
+        start += 1
+    while end > start and (text[end - 1].isspace() or text[end - 1] in edges):
+        end -= 1
+    return text[start:end]
+
+
+def radio_option(line):
+    """(number, label, marked) for a Grok 1.0 radio line such as "2 (●) Yes,
+    proceed", or None, read as TuiPromptLayout.radioOption reads it."""
+    if not line or line[0] not in "123456789" or line[1:2] != " ":
+        return None
+    button = line[1:].lstrip(" ")
+    if button.startswith("(\u25cf)"):
+        marked = True
+    elif button.startswith("(\u25cb)"):
+        marked = False
+    else:
+        return None
+    rest = button[3:]
+    if not rest.startswith(" "):
+        return None
+    label = rest.strip().split("  ")[0]
+    return (int(line[0]), label, marked) if label else None
+
+
+def shows_selector(screen, typed=""):
+    """Whether the screen shows a selector or a permission dialog rather
+    than a composer, by TerminalFocuser.showsSelector's rule: a key hint
+    for arrows ("↑/↓ ...") as the last line, or a highlighted option line
+    ("❯ 1. Yes", "> 1. Approve", Grok's "2 (●) Yes, proceed").
+
+    `typed` is the reply just pasted. A composer draws it after its own
+    prompt marker, so a reply opening "1. rebase first" reads as a marked
+    option; a line that is one of the reply's own lines is the composer.
+
+    A reply's Enter is pressed into a selector's cursor otherwise, which
+    confirms whatever option it sits on: over a permission gate, often the
+    approve."""
+    lines = [line.strip() for line in screen.split("\n")]
+    typed_lines = set(line.strip() for line in typed.split("\n") if line.strip())
+    last = next((line for line in reversed(lines) if line), None)
+    if last is not None and last.startswith("\u2191/\u2193") and last not in typed_lines:
+        return True
+    for raw in lines:
+        line = trim_edges(raw, "\u2502\u2503\u258f")
+        radio = radio_option(line)
+        if radio is not None:
+            if radio[2] and line not in typed_lines:
+                return True
+            continue
+        if not line or line[0] not in CURSOR_MARKERS:
+            continue
+        option = trim_edges(line, CURSOR_MARKERS)
+        dot = option.find(".")
+        if dot <= 0:
+            continue
+        digits = option[:dot]
+        if not re.match(r"^[+-]?[0-9]+$", digits) or not 1 <= int(digits) <= 9:
+            continue
+        if not option[dot + 1:].strip():
+            continue
+        if option not in typed_lines:
+            return True
+    return False
+
+
 def expectations_hold(screen, expect, expect_more):
     """Whether the press-time screen still shows what the Mac read.
     "grok_events" items are not about the screen; grok_events_quiet checks
@@ -2639,6 +2721,8 @@ def expectations_hold(screen, expect, expect_more):
             return False
         elif "option" in entry and option_label_at(
                 screen, entry["option"]["number"]) != entry["option"]["label"]:
+            return False
+        elif "no_selector" in entry and shows_selector(screen, entry["no_selector"]["typed"]):
             return False
     # str.count is non-overlapping, as the Mac counts.
     return not any(screen.count(m["text"]) <= m["before"] for m in expect_more)
@@ -2866,6 +2950,11 @@ def handle_tmux(request):
     answer presses only while the bottom-most line drawn as that option
     carries exactly that label (option_label_at), and answers "changed"
     otherwise.
+
+    An `expect` item may also be {"no_selector": {"typed": str}}: a reply's
+    Enter is pressed only while the screen shows no selector or permission
+    dialog, apart from the reply's own lines (shows_selector), and answers
+    "changed" otherwise.
 
     keys may also carry `expect_more`, a list of {"text": str, "before":
     int}: each text must occur more times on the press-time screen than

@@ -1873,6 +1873,44 @@ class TmuxCommandTests(unittest.TestCase):
             self.assertEqual(self.call(dict(request), rec), expected, screen)
             self.assertEqual(len(rec.sent()), 2 if sent else 0, screen)
 
+    # find_013mZoTuEEMuZ97c2Q2bJSmf: a reply's Enter goes only while the
+    # screen shows no selector or permission dialog, apart from the reply's
+    # own lines, by TerminalFocuser.showsSelector's rule.
+    def press_enter(self, screen, typed="rebase first"):
+        rec = TmuxRecorder(screen=screen)
+        out = self.call({"cmd": "keys", "pane": self.pane, "keys": ["\n"],
+                         "expect": [{"no_selector": {"typed": typed}}]}, rec)
+        return out, rec.sent()
+
+    def test_reply_enter_into_a_composer_presses(self):
+        for screen, typed in (("> rebase first", "rebase first"),
+                              ("Steps:\n1. build\n2. test\n> rebase first", "rebase first"),
+                              ("> 1. rebase first", "1. rebase first"),
+                              ("  \u2502 > 2. dev  \u2502", "2. dev")):
+            out, sent = self.press_enter(screen, typed)
+            self.assertEqual(out, {"sent": True}, screen)
+            self.assertEqual(len(sent), 1, screen)
+
+    def test_reply_enter_into_a_selector_sends_nothing(self):
+        for screen in ("Allow?\n\u276f 1. Yes\n  2. No",
+                       "Run it?\n> 1. Approve once\n  2. Reject",
+                       "  \u2503  2 (\u25cf) Yes, proceed\n  \u2503  3 (\u25cb) No, reject",
+                       "Pick\n  1. main\n  2. dev\n\n  \u2191/\u2193 Navigate \u00b7 enter Select",
+                       "\u2191/\u2193 select"):
+            out, sent = self.press_enter(screen)
+            self.assertEqual(out, {"sent": False, "reason": "changed"}, screen)
+            self.assertEqual(sent, [], screen)
+
+    def test_malformed_no_selector_is_bad_keys(self):
+        for bad in ({"no_selector": {"typed": 3}}, {"no_selector": {}},
+                    {"no_selector": {"typed": "x", "more": 1}}, {"no_selector": "x"},
+                    {"no_selector": {"typed": "x"}, "once": "x"}):
+            rec = TmuxRecorder(screen="x")
+            out = self.call({"cmd": "keys", "pane": self.pane, "keys": ["\n"],
+                             "expect": [bad]}, rec)
+            self.assertEqual(out, {"ok": False, "error": "bad keys"}, bad)
+            self.assertEqual(rec.sent(), [])
+
     def test_malformed_expect_once_is_bad_keys(self):
         for bad in ({"once": 3}, {"once": ""}, {"once": "x", "more": 1}, {"twice": "x"}, {}, 3):
             rec = TmuxRecorder(screen="x")

@@ -1228,7 +1228,56 @@ struct RemoteAnswerTests {
         #expect(calls[3].arguments["expect_more"] == .array([
             .object(["text": .string("ok"), "before": .int(1)]),
         ]))
-        #expect(calls[3].arguments["expect"] == nil)
+        // And the reply, so the helper presses only while no selector has
+        // come up since (find_013mZoTuEEMuZ97c2Q2bJSmf).
+        #expect(calls[3].arguments["expect"] == .array([
+            .object(["no_selector": .object(["typed": .string("ok")])]),
+        ]))
+    }
+
+    /// find_013mZoTuEEMuZ97c2Q2bJSmf: a row can be a poll behind its pane,
+    /// which may already show a question selector or a permission gate.
+    /// A pasted digit could pick an option there and Enter confirms the
+    /// cursor's, so nothing is pasted and nothing pressed.
+    @Test func aReplyIntoASelectorPastesNothing() async throws {
+        for screen in [
+            #"Allow this?\n❯ 1. Yes\n  2. No"#,
+            #"  ┃  2 (●) Yes, proceed\n  ┃  3 (○) No, reject"#,
+            #"Pick one\n  1. main\n  2. dev\n\n  ↑/↓ Navigate · enter Select"#,
+        ] {
+            let rig = Rig(replies: [
+                "capture": #"{"text":"\#(screen)"}"#, "paste": #"{"sent":true}"#, "keys": #"{"sent":true}"#,
+            ])
+            rig.land(try Self.snapshot(pid: 4242, pane: Self.pane))
+            let session = waiting()
+            rig.store.upsert(session)
+            #expect(await rig.supervisor.performReply(session, text: "1") == .failed(
+                "The session on devbox is showing a list of choices, so nothing was sent. Answer it in its terminal."),
+                "\(screen)")
+            #expect(await rig.helper.commands == ["capture"], "\(screen)")
+            #expect(rig.store.sessions.first?.status == session.status)
+        }
+    }
+
+    /// One that comes up while pasting gets no Enter. The reply's own
+    /// lines drawn after the composer's marker are not a selector.
+    @Test func aSelectorAfterThePasteGetsNoEnter() async throws {
+        let rig = Rig(
+            replies: ["paste": #"{"sent":true}"#, "keys": #"{"sent":true}"#],
+            sequences: ["capture": [#"{"text":"> "}"#, #"{"text":"> rebase first\nAllow?\n> 1. Approve\n  2. Deny"}"#]])
+        rig.land(try Self.snapshot(pid: 4242, pane: Self.pane))
+        let session = waiting()
+        rig.store.upsert(session)
+        #expect(await rig.supervisor.performReply(session, text: "rebase first") == .failed(
+            "The session on devbox is showing a list of choices, so the reply was not submitted, but some of it may have been typed there. Answer it in its terminal and check before sending again."))
+        #expect(await rig.helper.commands == ["capture", "paste", "capture"])
+
+        let composer = Rig(
+            replies: ["paste": #"{"sent":true}"#, "keys": #"{"sent":true}"#],
+            sequences: ["capture": [#"{"text":"> "}"#, #"{"text":"> 1. rebase first"}"#]])
+        composer.land(try Self.snapshot(pid: 4242, pane: Self.pane))
+        composer.store.upsert(session)
+        #expect(await composer.supervisor.performReply(session, text: "1. rebase first") == .sent)
     }
 
     @Test func noEnterWhenTheCountDoesNotRise() async throws {
@@ -1277,6 +1326,7 @@ struct RemoteAnswerTests {
         #expect(calls[3].arguments == [
             "pane": Self.paneValue, "keys": .array([.string("\n")]),
             "expect_more": .array([.object(["text": .string(probe), "before": .int(0)])]),
+            "expect": .array([.object(["no_selector": .object(["typed": .string(text)])])]),
             "pid": .int(4242), "comm": .string("kimi"),
         ])
         #expect(rig.supervisor.answering.isEmpty)
