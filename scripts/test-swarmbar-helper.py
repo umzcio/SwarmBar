@@ -2767,6 +2767,16 @@ class HookRelayTests(unittest.TestCase):
     def hub(self, relay):
         return relay.hubs[self.home]
 
+    def test_overlong_peer_names_never_reach_the_mac(self):
+        # A process's argv0 is its own user's to choose, and every event
+        # line the Mac takes must stay under its 4 MB ceiling.
+        self.peer = ["curl", "é" * 600000, "bash", "claude"]
+        relay, sink = self.relay()
+        self.post("PermissionRequest", {"session_id": "s1"})
+        event = sink.wait_for(is_hook("/hook/PermissionRequest"))
+        self.assertEqual(event["peer"], ["curl", "bash", "claude"])
+        self.assertIs(event["held"], True)
+
     def test_non_held_event_answers_immediately(self):
         relay, sink = self.relay()
         sink.gate = threading.Event()
@@ -3632,6 +3642,47 @@ class FollowerRelayTests(unittest.TestCase):
                     {"pid": 42, "name": "kimi"}):
             self.hub.relay_message(self.hook(agent=bad))
             self.assertIsNone(self.sent[-1]["agent"], bad)
+
+    def test_oversized_events_are_dropped_and_the_rest_still_flow(self):
+        # The Mac drops its whole channel, every home's holds with it, for
+        # one event line past 4 MB. A broker may be the home's own user, so
+        # nothing it sends may be bigger than its own socket would take.
+        big = "x" * (5 * 1024 * 1024)
+        for fields in ({"body": {"tool_input": {"command": big}}},
+                       {"rid": big},
+                       {"rid": "r" * 65},
+                       {"account": big}):
+            self.hub.relay_message(self.hook(**fields))
+            self.assertEqual(self.sent, [], list(fields))
+        # A name longer than any process name goes, as a non-string does.
+        self.hub.relay_message(self.hook(rid="r8", peer=["curl", big, "claude"]))
+        self.hub.relay_message(self.hook(rid="r9"))
+        self.assertEqual([event["rid"] for event in self.sent], ["r8", "r9"])
+        self.assertEqual(self.sent[0]["peer"], ["curl", "claude"])
+
+    def test_the_largest_body_a_home_socket_takes_still_relays(self):
+        # Everything the owner accepts reaches the follower's Mac: a body
+        # at MAX_HOOK_BODY, re-escaped by the owner's json.dumps (each
+        # character here becomes six bytes), with an account header at
+        # http.server's own line limit.
+        body = {"tool_input": {"command": "é" * (helper.MAX_HOOK_BODY // 2 - 64)}}
+        self.assertLessEqual(len(json.dumps(body, ensure_ascii=False).encode("utf-8")),
+                             helper.MAX_HOOK_BODY)
+        line = helper.encode_lines([self.hook(body=body, account="é" * 60000)])
+        self.hub.relay_message(helper.parse_line(line.rstrip(b"\n")))
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.sent[0]["body"], body)
+        self.assertLess(len(helper.json_line(self.sent[0])), 4 * 1024 * 1024)
+
+    def test_announced_holds_are_bounded(self):
+        for index in range(helper.MAX_HOLDS + 50):
+            self.hub.relay_message({"type": "held", "rid": "h%d" % index})
+        self.hub.relay_message({"type": "held", "rid": "y" * (1024 * 1024)})
+        self.assertEqual(len(self.hub.relayed), helper.MAX_HOLDS)
+        self.assertNotIn("y" * (1024 * 1024), self.hub.relayed)
+        # Announced again, a hold already known is a replay as before.
+        self.hub.relay_message({"type": "held", "rid": "h0"})
+        self.assertIn("h0", self.hub.replayed)
 
     def test_lines_with_overlong_integers_are_refused_before_conversion(self):
         self.assertEqual(helper.parse_line(b'{"pid": 4242, "n": -3, "f": 1.5e3}'),

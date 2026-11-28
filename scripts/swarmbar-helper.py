@@ -3493,6 +3493,10 @@ LOCK_RETRY_SECONDS = 2.0
 SERVE_POLL_SECONDS = 0.5
 # The peer and its ancestors, at most this many names.
 PEER_DEPTH = 8
+# A process name is a file name, at most 255 bytes. A longer one is a
+# process's own argv0, which its user chooses, and is left out of the
+# chain: no agent's name is that long, and every name rides each event.
+PEER_NAME_MAX = 255
 # The whole decision to hold, peer lookup and Grok checks together, runs on
 # a thread given this long. Grok counts a hook that takes about 3 seconds as
 # consent, so a decision that is late is a refusal, answered {}.
@@ -3507,6 +3511,17 @@ HOOK_READ_TIMEOUT = 10
 # the owner's broadcasts.
 BROKER_SEND_TIMEOUT = 2
 MAX_BROKER_LINE = 8 * 1024 * 1024
+# What a follower takes from its broker for one hook event, which may be the
+# home's own user rather than another helper, so nothing it relays may be
+# bigger than a home's own socket would take: a rid as the owner makes one
+# (uuid4().hex, with room to spare), an account no longer than http.server
+# lets a header line run, and a whole event line no longer than the most an
+# owner sends for a body at MAX_HOOK_BODY, which python's escaping can grow
+# to six bytes for each one read. The Mac drops its whole channel, every
+# home's holds with it, for one event line past 4 MB.
+RELAYED_RID = re.compile(r"^[0-9A-Za-z_-]{1,64}$")
+HOOK_HEADER_MAX = 65536
+MAX_RELAYED_EVENT = 2 * 1024 * 1024
 # Events for this helper's Mac wait here for the one writer thread. A Mac
 # that stops reading costs dropped events, never a stalled request: a held
 # request whose event is dropped times out to {}.
@@ -3550,6 +3565,16 @@ GROK_SESSION_KEYS = ("id", "session_id", "sessionId", "sessionID")
 # 600 from the start, with no chmod by path afterwards. A step child starts
 # with that umask and needs no lock.
 _UMASK_LOCK = threading.Lock()
+
+
+def peer_names(peer):
+    """A peer chain as events carry it: strings no longer than
+    PEER_NAME_MAX, at most PEER_DEPTH of them. Anything else is left out,
+    which never makes a name an agent's."""
+    if not isinstance(peer, list):
+        return []
+    return [name for name in peer
+            if isinstance(name, str) and len(name) <= PEER_NAME_MAX][:PEER_DEPTH]
 
 
 def nearest_agent(peer):
@@ -4812,10 +4837,14 @@ class HookHome(object):
             self.replayed &= still
             return
         if kind == "held":
-            if isinstance(rid, str):
+            if isinstance(rid, str) and RELAYED_RID.match(rid):
                 if rid in self.relayed:
                     self.replayed.add(rid)
-                self.relayed.add(rid)
+                elif len(self.relayed) < MAX_HOLDS:
+                    # An owner holds at most MAX_HOLDS here at once, so a
+                    # broker announcing more is not one, and its extra
+                    # holds are relayed as plain events.
+                    self.relayed.add(rid)
             return
         event = message.get("event")
         if event == "hook" and rid in self.replayed:
@@ -4846,25 +4875,30 @@ class HookHome(object):
         held only when the broker announced the hold first, as the owner
         does; the rest is checked for shape and taken as data."""
         rid, path, body = message.get("rid"), message.get("path"), message.get("body")
-        if not isinstance(rid, str) or not rid or not isinstance(path, str) \
+        if not isinstance(rid, str) or not RELAYED_RID.match(rid) or not isinstance(path, str) \
                 or not HOOK_PATH.match(path) or not isinstance(body, dict):
             return None
-        peer = message.get("peer")
-        peer = [name for name in peer if isinstance(name, str)][:PEER_DEPTH] \
-            if isinstance(peer, list) else []
         account = message.get("account")
-        return {
+        if isinstance(account, str) and len(account) > HOOK_HEADER_MAX:
+            return None
+        rebuilt = {
             "event": "hook",
             "rid": rid,
             "home": self.home,
             "user": self.user,
             "path": path,
             "account": account if isinstance(account, str) else None,
-            "peer": peer,
+            "peer": peer_names(message.get("peer")),
             "agent": valid_agent(message.get("agent")),
             "body": body,
             "held": message.get("held") is True and rid in self.relayed,
         }
+        try:
+            if len(json_line(rebuilt)) > MAX_RELAYED_EVENT:
+                return None
+        except (ValueError, TypeError, RecursionError):
+            return None
+        return rebuilt
 
     def forward_reply(self, rid, body):
         conn = self.broker
@@ -4959,9 +4993,7 @@ class HookHome(object):
         process (peer_agent) is looked up only where the nearest agent is a
         Kimi-family one: it is never held, and the Mac answers it by
         keystrokes only into that process."""
-        peer = peer_chain(sock)
-        if not isinstance(peer, list):
-            peer = []
+        peer = peer_names(peer_chain(sock))
         if nearest_agent(peer) in KIMI_AGENTS:
             return peer, False, peer_agent(sock)
         if not is_holdable("PermissionRequest", peer):
