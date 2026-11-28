@@ -1934,6 +1934,106 @@ class TmuxCommandTests(unittest.TestCase):
             self.assertEqual(out, expected, screen)
             self.assertEqual(len(rec.sent()), 2 if sent else 0, screen)
 
+    # find_014NEdLZp9vYeZ6qwyDT8Yj1: a digit is pressed only while the line
+    # the selector draws for that option still carries the label, exactly.
+    # "N. Label" anywhere on screen proved nothing.
+    def press_option(self, screen, number=3, label="Reject"):
+        rec = TmuxRecorder(screen=screen)
+        out = self.call({"cmd": "keys", "pane": self.pane, "keys": [str(number)],
+                         "expect": [{"option": {"number": number, "label": label}}]}, rec)
+        return out, rec.sent()
+
+    def test_option_at_its_digit_presses(self):
+        for screen in ("1. Approve once\n2. Approve for session\n3. Reject",
+                       "1. Approve once\n2. Approve for session\n> 3. Reject",
+                       "  │ 1. Approve once\n  │ ❯ 3. Reject  │\n",
+                       "Earlier: 3. Approve always\n1. Approve once\n3. Reject"):
+            out, sent = self.press_option(screen)
+            self.assertEqual(out, {"sent": True}, screen)
+            self.assertEqual(len(sent), 1, screen)
+
+    def test_option_elsewhere_on_screen_sends_nothing(self):
+        for screen in (
+                # Only in prose or a command echo, above the real selector.
+                "run: echo '3. Reject'\n1. Approve once\n2. Approve for session\n3. Approve always",
+                "3. Reject\n1. Approve once\n3. Approve always",
+                # A longer label that opens with it.
+                "1. Approve once\n3. Reject and remember",
+                # Another case, or no option 3 at all.
+                "1. Approve once\n3. reject",
+                "1. Approve once\n2. Reject"):
+            out, sent = self.press_option(screen)
+            self.assertEqual(out, {"sent": False, "reason": "changed"}, screen)
+            self.assertEqual(sent, [], screen)
+
+    def test_malformed_option_is_bad_keys(self):
+        for bad in ({"option": {"number": 0, "label": "x"}},
+                    {"option": {"number": 10, "label": "x"}},
+                    {"option": {"number": True, "label": "x"}},
+                    {"option": {"number": "3", "label": "x"}},
+                    {"option": {"number": 3, "label": ""}},
+                    {"option": {"number": 3, "label": 3}},
+                    {"option": {"number": 3, "label": "x", "more": 1}},
+                    {"option": {"number": 3}},
+                    {"option": "3. x"},
+                    {"option": {"number": 3, "label": "x"}, "once": "x"}):
+            rec = TmuxRecorder(screen="3. x")
+            out = self.call({"cmd": "keys", "pane": self.pane, "keys": ["3"],
+                             "expect": [bad]}, rec)
+            self.assertEqual(out, {"ok": False, "error": "bad keys"}, bad)
+            self.assertEqual(rec.sent(), [])
+
+    def test_walk_needs_its_target_line(self):
+        # The Mac sends the target's own drawn line beside the marked one,
+        # so the same marked line with another option at the target's
+        # place sends nothing, even with the label elsewhere on screen.
+        request = {"cmd": "keys", "pane": self.pane, "keys": ["DOWN", "\n"],
+                   "expect": ["Deny", "2. Deny", {"once": "> 1. Approve"}]}
+        for screen, sent in (("> 1. Approve\n  2. Deny", True),
+                             ("Deny it?\n> 1. Approve\n  2. Approve always", False)):
+            rec = TmuxRecorder(screen=screen)
+            expected = {"sent": True} if sent else {"sent": False, "reason": "changed"}
+            self.assertEqual(self.call(dict(request), rec), expected, screen)
+            self.assertEqual(len(rec.sent()), 2 if sent else 0, screen)
+
+    # find_013mZoTuEEMuZ97c2Q2bJSmf: a reply's Enter goes only while the
+    # screen shows no selector or permission dialog, apart from the reply's
+    # own lines, by TerminalFocuser.showsSelector's rule.
+    def press_enter(self, screen, typed="rebase first"):
+        rec = TmuxRecorder(screen=screen)
+        out = self.call({"cmd": "keys", "pane": self.pane, "keys": ["\n"],
+                         "expect": [{"no_selector": {"typed": typed}}]}, rec)
+        return out, rec.sent()
+
+    def test_reply_enter_into_a_composer_presses(self):
+        for screen, typed in (("> rebase first", "rebase first"),
+                              ("Steps:\n1. build\n2. test\n> rebase first", "rebase first"),
+                              ("> 1. rebase first", "1. rebase first"),
+                              ("  \u2502 > 2. dev  \u2502", "2. dev")):
+            out, sent = self.press_enter(screen, typed)
+            self.assertEqual(out, {"sent": True}, screen)
+            self.assertEqual(len(sent), 1, screen)
+
+    def test_reply_enter_into_a_selector_sends_nothing(self):
+        for screen in ("Allow?\n\u276f 1. Yes\n  2. No",
+                       "Run it?\n> 1. Approve once\n  2. Reject",
+                       "  \u2503  2 (\u25cf) Yes, proceed\n  \u2503  3 (\u25cb) No, reject",
+                       "Pick\n  1. main\n  2. dev\n\n  \u2191/\u2193 Navigate \u00b7 enter Select",
+                       "\u2191/\u2193 select"):
+            out, sent = self.press_enter(screen)
+            self.assertEqual(out, {"sent": False, "reason": "changed"}, screen)
+            self.assertEqual(sent, [], screen)
+
+    def test_malformed_no_selector_is_bad_keys(self):
+        for bad in ({"no_selector": {"typed": 3}}, {"no_selector": {}},
+                    {"no_selector": {"typed": "x", "more": 1}}, {"no_selector": "x"},
+                    {"no_selector": {"typed": "x"}, "once": "x"}):
+            rec = TmuxRecorder(screen="x")
+            out = self.call({"cmd": "keys", "pane": self.pane, "keys": ["\n"],
+                             "expect": [bad]}, rec)
+            self.assertEqual(out, {"ok": False, "error": "bad keys"}, bad)
+            self.assertEqual(rec.sent(), [])
+
     def test_malformed_expect_once_is_bad_keys(self):
         for bad in ({"once": 3}, {"once": ""}, {"once": "x", "more": 1}, {"twice": "x"}, {}, 3):
             rec = TmuxRecorder(screen="x")
@@ -2830,6 +2930,10 @@ class HookRelayTests(unittest.TestCase):
             mock.patch.object(helper, "HOLD_POLL_SECONDS", 0.05),
             mock.patch.object(helper, "peer_chain", side_effect=self.fake_peer),
             mock.patch.object(helper, "peer_agent", side_effect=lambda sock: self.agent),
+            # The agent is taken as this home's owner's. HomeAgentTests
+            # covers the check itself.
+            mock.patch.object(helper, "home_agent",
+                              side_effect=lambda agent, uid: self.owned(agent, uid)),
             mock.patch.object(helper, "peer_uid", side_effect=lambda sock: os.getuid(),
                               create=True),
             mock.patch.object(helper, "agent_processes", return_value=[]),
@@ -2847,6 +2951,13 @@ class HookRelayTests(unittest.TestCase):
             client.close()
         for relay in self.relays:
             relay.close()
+
+    def owned(self, agent, uid):
+        self.agent_owner = uid
+        return helper.valid_agent(agent) if self.agent_owned else None
+
+    agent_owned = True
+    agent_owner = None
 
     def fake_peer(self, sock):
         if isinstance(self.peer, Exception):
@@ -3333,6 +3444,19 @@ class HookRelayTests(unittest.TestCase):
         event = sink.wait_for(is_hook("/hook/PermissionRequest"))
         self.assertEqual(event["agent"], self.agent)
         self.assertIs(event["held"], False)
+        # Only as this home's owner's process.
+        self.assertEqual(self.agent_owner, self.hub(relay).uid)
+
+    def test_kimi_permission_drops_an_agent_of_another_user(self):
+        # find_016mzuMYya7ZeBd9XHGFMMit: a process this helper cannot see
+        # running as the home's owner is never named to the Mac.
+        relay, sink = self.relay()
+        self.peer = ["curl", "sh", "kimi-code", "bash", "tmux: server"]
+        self.agent = {"pid": 4242, "name": "kimi-code", "start": "12345"}
+        self.agent_owned = False
+        client = self.post("PermissionRequest", {"session_id": "session_k1"})
+        self.assertEqual(read_response(client, timeout=1)[2], {})
+        self.assertIsNone(sink.wait_for(is_hook("/hook/PermissionRequest"))["agent"])
 
     def test_only_a_kimi_permission_looks_up_its_agent(self):
         relay, sink = self.relay()
@@ -3733,8 +3857,11 @@ class FollowerRelayTests(unittest.TestCase):
 
     def test_agent_is_checked_for_shape(self):
         good = {"pid": 4242, "name": "bearcode", "start": "12345"}
-        self.hub.relay_message(self.hook(agent=good))
+        with mock.patch.object(helper, "home_agent",
+                               side_effect=lambda agent, uid: helper.valid_agent(agent)) as check:
+            self.hub.relay_message(self.hook(agent=good))
         self.assertEqual(self.sent[-1]["agent"], good)
+        self.assertEqual(check.call_args[0][1], self.hub.uid)
         for bad in (None, 7, {"pid": True, "name": "kimi", "start": "1"},
                     {"pid": 1, "name": "kimi", "start": "1"},
                     {"pid": 42, "name": "claude", "start": "1"},
@@ -3794,6 +3921,18 @@ class FollowerRelayTests(unittest.TestCase):
         self.assertIsNone(helper.parse_line(b'{"n": ' + b"7" * 4000000 + b"}"))
         self.assertFalse(helper.has_timestamp(b'{"timestamp": "t", "n": ' + b"7" * 1000000 + b"}"))
         self.assertLess(time.monotonic() - began, 0.5)
+
+    def test_agent_of_another_user_is_dropped(self):
+        # find_016mzuMYya7ZeBd9XHGFMMit: the broker may be the home's own
+        # user, naming another account's Kimi process. Relayed without the
+        # agent, the Mac's row stays terminal-only.
+        theirs = {"pid": 4242, "name": "kimi-code", "start": "12345"}
+        table = "4242 1 %d victim pts/2 kimi-code kimi-code\n" % (self.hub.uid + 1)
+        with mock.patch.object(helper, "run_command", side_effect=FakeRunner(ps=table)), \
+                mock.patch.object(helper, "process_start", return_value="12345"):
+            self.hub.relay_message(self.hook(agent=theirs))
+        self.assertIsNone(self.sent[-1]["agent"])
+        self.assertEqual(self.sent[-1]["body"], {"session_id": "victim"})
 
     def test_only_announced_holds_can_be_resolved(self):
         self.hub.relay_message({"event": "hook_resolved", "rid": "someone-elses"})
@@ -3905,6 +4044,45 @@ class BridgeScriptTests(unittest.TestCase):
         self.assertEqual(done.stdout, b"")
         self.assertEqual(done.returncode, 0)
         self.assertLess(took, 2.8)
+
+class HomeAgentTests(unittest.TestCase):
+    """home_agent: a relayed agent stands only as a process this helper
+    sees running as the home's owner, under that name and start token."""
+
+    AGENT = {"pid": 700, "name": "kimi-code", "start": "12345"}
+
+    def check(self, table, start="12345", uid=1000, agent=None, code=0):
+        runner = FakeRunner(ps=table, ps_code=code)
+        with mock.patch.object(helper, "run_command", side_effect=runner), \
+                mock.patch.object(helper, "process_start", return_value=start), \
+                mock.patch("pwd.getpwuid", side_effect=KeyError("no such uid")):
+            result = helper.home_agent(dict(agent or self.AGENT), uid)
+        return result, runner.calls
+
+    def test_the_owners_own_process_stands(self):
+        result, calls = self.check("  700   600  1000 u pts/1 kimi-code kimi-code\n")
+        self.assertEqual(result, self.AGENT)
+        self.assertEqual(calls[0][0], "ps")
+        self.assertEqual(calls[0][-2:], ["-p", "700"])
+
+    def test_another_users_process_is_dropped(self):
+        self.assertIsNone(self.check("  700   600     0 root pts/1 kimi-code kimi-code\n")[0])
+        self.assertIsNone(self.check("  700   600  1001 v pts/1 kimi-code kimi-code\n")[0])
+
+    def test_anything_unproven_is_dropped(self):
+        row = "  700   600  1000 u pts/1 kimi-code kimi-code\n"
+        # Gone, another program, a new process handed the pid, ps failing.
+        self.assertIsNone(self.check("")[0])
+        self.assertIsNone(self.check(row.replace("kimi-code kimi-code", "bash -bash"))[0])
+        self.assertIsNone(self.check(row, start="99999")[0])
+        self.assertIsNone(self.check(row, start=None)[0])
+        self.assertIsNone(self.check(row, code=1)[0])
+        # A malformed claim or owner never reaches ps.
+        result, calls = self.check(row, agent={"pid": 700, "name": "claude", "start": "1"})
+        self.assertIsNone(result)
+        self.assertEqual(calls, [])
+        self.assertIsNone(self.check(row, uid=None)[0])
+        self.assertIsNone(self.check(row, uid=True)[0])
 
 
 class PeerChainTests(unittest.TestCase):

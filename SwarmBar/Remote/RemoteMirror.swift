@@ -566,6 +566,17 @@ struct RemoteMirror: Sendable {
         return nil
     }
 
+    /// Whether `apply` leaves this record's mirror copy as it was, wholly
+    /// (an oversized record, an omission) or in part (a chunk whose end is
+    /// past `maxFileBytes`, which `write` skips). Either way the mirror
+    /// cannot vouch that its copy is what the host holds now
+    /// (RemoteStateVouch).
+    nonisolated static func keepsOldCopy(of record: RemoteFileRecord) -> Bool {
+        oversizeReason(record) != nil || record.chunks.contains { chunk in
+            chunk.data.count > maxFileBytes || chunk.offset > maxFileBytes - chunk.data.count
+        }
+    }
+
     /// True when one chunk carries the whole file. That is the helper's
     /// "whole" mode (JSON indexes and sqlite databases, bounded by the
     /// helper's own ceiling), and keeping only the last 4 MB of a database

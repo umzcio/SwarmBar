@@ -62,6 +62,12 @@ private enum ReplyMessage {
     static func changedWhilePasting(_ host: String) -> String {
         "The session on \(host) changed while pasting, so the reply was not submitted, but it may be sitting in the composer. Check the terminal before sending again, or it will be pasted twice."
     }
+    static func selectorShown(_ host: String) -> String {
+        "The session on \(host) is showing a list of choices, so nothing was sent. Answer it in its terminal."
+    }
+    static func selectorAfterPaste(_ host: String) -> String {
+        "The session on \(host) is showing a list of choices, so the reply was not submitted, but some of it may have been typed there. Answer it in its terminal and check before sending again."
+    }
     static func unconfirmed(_ host: String) -> String {
         "Could not confirm the reply was submitted in the session on \(host). It may be sitting in the composer or already sent. Check the terminal before sending again."
     }
@@ -108,6 +114,13 @@ extension RemoteMonitorSupervisor: RemoteActing {
     /// helper's at press time. Every failure once a paste has landed, or
     /// may have, says so, because sending again would paste the text a
     /// second time.
+    ///
+    /// A selector or a permission dialog takes arrows and Enter, not text:
+    /// a pasted digit could pick an option, and Enter confirms whatever the
+    /// cursor sits on. So nothing is pasted while one shows, and Enter goes
+    /// only while neither the Mac's read after the paste nor the helper's
+    /// at press time shows one, apart from the reply's own lines, by the
+    /// local rule (TerminalFocuser.showsSelector, deliverReply).
     ///
     /// The approval switches do not gate this. A reply is not an answer,
     /// and the local reply goes through whatever the keystroke switches
@@ -159,6 +172,12 @@ extension RemoteMonitorSupervisor: RemoteActing {
             remoteAnswerLog.notice("reply: capture on \(host, privacy: .public) failed, nothing sent")
             return .failed("Could not read the screen on \(host), so nothing was sent.")
         }
+        // A row can be a poll behind its pane, which may already show a
+        // question or a permission gate.
+        guard !TerminalFocuser.showsSelector(before) else {
+            remoteAnswerLog.notice("reply: \(host, privacy: .public) shows a selector, nothing sent")
+            return .failed(ReplyMessage.selectorShown(host))
+        }
         let seen = RemoteAnswerPlan.occurrences(of: probe, in: before)
         guard targetHeld() else {
             remoteAnswerLog.notice("reply: \(host, privacy: .public) changed while reading the screen, nothing sent")
@@ -193,6 +212,10 @@ extension RemoteMonitorSupervisor: RemoteActing {
         guard RemoteAnswerPlan.occurrences(of: probe, in: after) > seen else {
             return .failed(ReplyMessage.notVisible(host))
         }
+        guard !TerminalFocuser.showsSelector(after, typed: pasted) else {
+            remoteAnswerLog.notice("reply: \(host, privacy: .public) shows a selector after the paste, Enter not sent")
+            return .failed(ReplyMessage.selectorAfterPaste(host))
+        }
         guard targetHeld() else {
             remoteAnswerLog.notice("reply: \(host, privacy: .public) changed while pasting, Enter not sent")
             return .failed(ReplyMessage.changedWhilePasting(host))
@@ -201,11 +224,14 @@ extension RemoteMonitorSupervisor: RemoteActing {
         do {
             // The probe and its count before the paste go along, so the
             // helper re-confirms the paste is still on screen at the moment
-            // it presses Enter.
+            // it presses Enter, and so does the reply, so it presses only
+            // while no selector has come up since. A helper from before
+            // "no_selector" answers "bad keys" and presses nothing.
             let more: JSONValue = .array([.object(["text": .string(probe), "before": .int(seen)])])
+            let calm: JSONValue = .array([.object(["no_selector": .object(["typed": .string(pasted)])])])
             let reply = try await requester.request(
                 "keys", process.merging([
-                    "pane": pane, "keys": .array([.string("\n")]), "expect_more": more,
+                    "pane": pane, "keys": .array([.string("\n")]), "expect_more": more, "expect": calm,
                 ]) { $1 },
                 timeout: .seconds(30))
             switch RemoteAnswerPlan.keysOutcome(from: reply) {
@@ -284,6 +310,9 @@ extension RemoteMonitorSupervisor: RemoteActing {
         // snapshot taken after the click (and after the capture above),
         // which must still show this very request, as the local path
         // re-reads the rollout or the conversation database at press time.
+        // A poll counts only if it read that request's own files: one that
+        // omitted them redraws the old row from the mirror's old copy, and
+        // the keystrokeTarget check below refuses a row no poll vouched for.
         if Self.needsStateAfterClick(session.tool) {
             guard await freshState(target.connection, session.tool),
                   store.sessions.contains(where: { $0.id == session.id })
@@ -398,7 +427,8 @@ extension RemoteMonitorSupervisor: RemoteActing {
     /// directory, which can be another session's, so an approval for one
     /// (`forAnswer`) goes only to the process its own prompt came from
     /// (RemoteProcessBinding), still running with the start time it had
-    /// then. Unbound, it gets no keys at all. A reply, which answers no
+    /// then, and as the owner of the row's home. Unbound, it gets no keys
+    /// at all. A reply, which answers no
     /// prompt, uses that process when there is one and otherwise the
     /// directory's, as on this Mac (TerminalFocuser.tty(forSession:)).
     private func paneTarget(for session: AgentSession, forAnswer: Bool = false) -> PaneTarget? {
@@ -406,8 +436,9 @@ extension RemoteMonitorSupervisor: RemoteActing {
               store.remoteReachability[hostName] == .reachable,
               let connection = connection(forHostName: hostName),
               connection.helperIsCurrent,
-              let processes = connection.lastSnapshot?.processes
+              let snapshot = connection.lastSnapshot
         else { return nil }
+        let processes = snapshot.processes
         let process: RemoteProcessRecord?
         if RemoteProcessBinding.applies(to: session.tool),
            RemoteProcessBinding.bound(session.id) != nil || forAnswer {
@@ -415,7 +446,8 @@ extension RemoteMonitorSupervisor: RemoteActing {
             // the directory's process: that is how a dead row reached a
             // live session's prompt.
             process = RemoteProcessBinding.record(
-                for: session.id, hostID: connection.host.id, tool: session.tool, in: processes)
+                for: session.id, hostID: connection.host.id, tool: session.tool,
+                in: processes, homes: snapshot.homes)
         } else {
             guard let pid = session.pid, !sharesPid(session) else { return nil }
             process = processes.first { $0.pid == Int(pid) }
@@ -438,7 +470,8 @@ extension RemoteMonitorSupervisor: RemoteActing {
     }
 
     /// `paneTarget`, for an approval: also nil when approvals are off for
-    /// this tool on this host, or its keystroke switch is off.
+    /// this tool on this host, its keystroke switch is off, or, for Codex
+    /// and Antigravity, the newest poll did not read the row's state files.
     private func keystrokeTarget(for session: AgentSession) -> PaneTarget? {
         guard let target = paneTarget(for: session, forAnswer: true) else { return nil }
         let connection = target.connection
@@ -446,6 +479,15 @@ extension RemoteMonitorSupervisor: RemoteActing {
         // approvals off in Settings applies at once without a restart.
         let off = registry.host(id: connection.host.id)?.approvalsOff ?? connection.host.approvalsOff
         guard !off.contains(session.tool) else { return nil }
+        // A Codex or Antigravity row drawn from a mirror copy the newest
+        // poll did not read (its file omitted, too large, or left for a
+        // later snapshot) may show a request the session has since moved
+        // past, and its keys name no request. It points to the terminal
+        // until a snapshot ships that file again.
+        if Self.needsStateAfterClick(session.tool),
+           !connection.vouchedSessions.contains(session.id) {
+            return nil
+        }
         let toggles = keystrokeToggles()
         switch session.tool {
         case .grokBuild where !toggles.grok: return nil

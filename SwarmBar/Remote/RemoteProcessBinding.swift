@@ -29,6 +29,9 @@ enum RemoteProcessBinding {
 
     struct Bound: Equatable, Sendable {
         var hostID: UUID
+        /// The remote home the session's id is scoped to. Only a process
+        /// its owner runs can be this session's.
+        var home: String
         var agent: Agent
         /// Set once a full process table from the host no longer shows the
         /// process, so its pinned prompt can go.
@@ -67,17 +70,24 @@ enum RemoteProcessBinding {
     /// a new prompt from an unknown process must not leave keys aimed at
     /// an old one. A process holds one session at a time, so a session it
     /// raised earlier (before /new, say) loses its binding.
-    nonisolated static func bind(_ id: UUID, hostID: UUID, agent: Agent?, tool: AgentTool) {
+    ///
+    /// Only a session of the same home loses it. A process runs as one
+    /// user and holds sessions of that user's home alone, so a prompt from
+    /// another home naming it (another account's broker, say) proves
+    /// nothing about it, and must not take the buttons off its own row.
+    nonisolated static func bind(
+        _ id: UUID, hostID: UUID, home: String, agent: Agent?, tool: AgentTool
+    ) {
         table.withLock { table in
             guard let agent, names(for: tool).contains(agent.name) else {
                 table.removeValue(forKey: id)
                 return
             }
             for (other, bound) in table
-            where other != id && bound.hostID == hostID && bound.agent == agent {
+            where other != id && bound.hostID == hostID && bound.home == home && bound.agent == agent {
                 table.removeValue(forKey: other)
             }
-            table[id] = Bound(hostID: hostID, agent: agent)
+            table[id] = Bound(hostID: hostID, home: home, agent: agent)
         }
     }
 
@@ -90,16 +100,27 @@ enum RemoteProcessBinding {
     }
 
     /// The bound process's record in a host's process table while it is
-    /// still that process: same pid, one of the tool's own names, and the
-    /// start time recorded when it was bound. Nil for a session never
-    /// bound, one bound on another host, and a record that carries no
-    /// start time to compare, as from a helper that predates it.
+    /// still that process: same pid, one of the tool's own names, the
+    /// start time recorded when it was bound, and run by the owner of the
+    /// session's home as the same snapshot's `homes` names it. Nil for a
+    /// session never bound, one bound on another host, a home the snapshot
+    /// does not list, and a record that carries no start time to compare,
+    /// as from a helper that predates it.
+    ///
+    /// The owner check is what keeps one account's relayed prompt from
+    /// aiming keys at another's: a pid and start time of any process are
+    /// readable by everyone on the host, so an unprivileged user's broker
+    /// could name root's Kimi beside a request of their own.
     nonisolated static func record(
-        for id: UUID, hostID: UUID, tool: AgentTool, in processes: [RemoteProcessRecord]
+        for id: UUID, hostID: UUID, tool: AgentTool,
+        in processes: [RemoteProcessRecord], homes: [RemoteHome]
     ) -> RemoteProcessRecord? {
-        guard let bound = bound(id), bound.hostID == hostID, !bound.gone else { return nil }
+        guard let bound = bound(id), bound.hostID == hostID, !bound.gone,
+              let owner = homes.first(where: { $0.path == bound.home })?.user
+        else { return nil }
         return processes.first {
-            $0.pid == bound.agent.pid && names(for: tool).contains($0.comm) && $0.started == bound.agent.start
+            $0.pid == bound.agent.pid && names(for: tool).contains($0.comm)
+                && $0.started == bound.agent.start && $0.user == owner
         }
     }
 

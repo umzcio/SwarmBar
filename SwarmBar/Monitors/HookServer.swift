@@ -508,7 +508,8 @@ final class HookServer: ApprovalResponding {
                     remote: (rid, origin.hostID))
             },
             bindRemoteProcess: { sessionID, tool in
-                RemoteProcessBinding.bind(sessionID, hostID: origin.hostID, agent: origin.agent, tool: tool)
+                RemoteProcessBinding.bind(
+                    sessionID, hostID: origin.hostID, home: origin.home, agent: origin.agent, tool: tool)
             })
         dispatch(event: event, body: body, context: context)
     }

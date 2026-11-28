@@ -2637,12 +2637,16 @@ def valid_expect(entries):
     there exactly once (non-overlapping, as str.count counts).
 
     An item may also be {"grok_events": {"path": str, "size": int}}, which
-    is checked against a file rather than the screen (grok_events_quiet).
+    is checked against a file rather than the screen (grok_events_quiet),
+    or {"option": {"number": 1 to 9, "label": non-empty str}}, which the
+    bottom-most line drawn as that option must carry exactly
+    (option_label_at), or {"no_selector": {"typed": str}}, which the screen
+    must not satisfy (shows_selector).
 
     Helpers older than the "once" form require every item to be a string
     and answer "bad keys" to anything else, so a Mac that sends "once" to
     one gets nothing pressed rather than a weaker check. The same holds for
-    "grok_events" on a helper from before it."""
+    "grok_events", "option" and "no_selector" on a helper from before them."""
     if not isinstance(entries, list):
         return False
     for entry in entries:
@@ -2650,6 +2654,16 @@ def valid_expect(entries):
             continue
         if isinstance(entry, dict) and set(entry) == {"grok_events"}:
             if not valid_grok_events(entry["grok_events"]):
+                return False
+            continue
+        if isinstance(entry, dict) and set(entry) == {"option"}:
+            if not valid_option(entry["option"]):
+                return False
+            continue
+        if isinstance(entry, dict) and set(entry) == {"no_selector"}:
+            spec = entry["no_selector"]
+            if not isinstance(spec, dict) or set(spec) != {"typed"} \
+                    or not isinstance(spec["typed"], str):
                 return False
             continue
         if not isinstance(entry, dict) or set(entry) != {"once"}:
@@ -2669,6 +2683,118 @@ def valid_grok_events(anchor):
     return not isinstance(size, bool) and isinstance(size, int) and size >= 0
 
 
+def valid_option(option):
+    """Whether `option` is {"number": int 1 to 9, "label": non-empty str}."""
+    if not isinstance(option, dict) or set(option) != {"number", "label"}:
+        return False
+    number, label = option["number"], option["label"]
+    if isinstance(number, bool) or not isinstance(number, int) or not 1 <= number <= 9:
+        return False
+    return isinstance(label, str) and bool(label)
+
+
+# What a line of a selector may carry around its "N. Label": cursor markers,
+# box edges (light, Grok 1.0's heavy, a left eighth block), spaces and tabs.
+# TerminalFocuser.optionLineHandlers trims the same set on this Mac.
+OPTION_EDGES = "\u25b6\u25ba>\u276f\u203a\u279c\u2502\u2503\u258f \t"
+
+
+def option_label_at(screen, number):
+    """The label on the bottom-most line drawn as option `number`, or None
+    when no line is. Each line is trimmed of OPTION_EDGES, and one that
+    then opens with "N." is that option; the label is the rest, trimmed of
+    spaces and tabs. The bottom-most wins because the selector is drawn
+    last, below any prose or command echo that quotes an option.
+
+    The local digit answer reads the screen the same way
+    (TerminalFocuser.optionLineHandlers), and a label found anywhere else
+    proves nothing: the prompt can be answered at the terminal and redrawn
+    with another option at that digit while the old label still shows in
+    the agent's text."""
+    prefix = "%d." % number
+    found = None
+    for line in re.split("\r\n|\r|\n", screen):
+        text = line.strip(OPTION_EDGES)
+        if text.startswith(prefix):
+            found = text[len(prefix):].strip(" \t")
+    return found
+
+
+# A selector's cursor markers, as TuiPromptLayout.cursorMarkers lists them.
+CURSOR_MARKERS = "\u25b6\u25ba>\u276f\u203a\u279c"
+
+
+def trim_edges(text, edges):
+    """`text` without any run of whitespace or `edges` at either end, as
+    Swift's trimmingCharacters(in:) trims a set."""
+    start, end = 0, len(text)
+    while start < end and (text[start].isspace() or text[start] in edges):
+        start += 1
+    while end > start and (text[end - 1].isspace() or text[end - 1] in edges):
+        end -= 1
+    return text[start:end]
+
+
+def radio_option(line):
+    """(number, label, marked) for a Grok 1.0 radio line such as "2 (●) Yes,
+    proceed", or None, read as TuiPromptLayout.radioOption reads it."""
+    if not line or line[0] not in "123456789" or line[1:2] != " ":
+        return None
+    button = line[1:].lstrip(" ")
+    if button.startswith("(\u25cf)"):
+        marked = True
+    elif button.startswith("(\u25cb)"):
+        marked = False
+    else:
+        return None
+    rest = button[3:]
+    if not rest.startswith(" "):
+        return None
+    label = rest.strip().split("  ")[0]
+    return (int(line[0]), label, marked) if label else None
+
+
+def shows_selector(screen, typed=""):
+    """Whether the screen shows a selector or a permission dialog rather
+    than a composer, by TerminalFocuser.showsSelector's rule: a key hint
+    for arrows ("↑/↓ ...") as the last line, or a highlighted option line
+    ("❯ 1. Yes", "> 1. Approve", Grok's "2 (●) Yes, proceed").
+
+    `typed` is the reply just pasted. A composer draws it after its own
+    prompt marker, so a reply opening "1. rebase first" reads as a marked
+    option; a line that is one of the reply's own lines is the composer.
+
+    A reply's Enter is pressed into a selector's cursor otherwise, which
+    confirms whatever option it sits on: over a permission gate, often the
+    approve."""
+    lines = [line.strip() for line in screen.split("\n")]
+    typed_lines = set(line.strip() for line in typed.split("\n") if line.strip())
+    last = next((line for line in reversed(lines) if line), None)
+    if last is not None and last.startswith("\u2191/\u2193") and last not in typed_lines:
+        return True
+    for raw in lines:
+        line = trim_edges(raw, "\u2502\u2503\u258f")
+        radio = radio_option(line)
+        if radio is not None:
+            if radio[2] and line not in typed_lines:
+                return True
+            continue
+        if not line or line[0] not in CURSOR_MARKERS:
+            continue
+        option = trim_edges(line, CURSOR_MARKERS)
+        dot = option.find(".")
+        if dot <= 0:
+            continue
+        digits = option[:dot]
+        if not re.match(r"^[+-]?[0-9]+$", digits) or not 1 <= int(digits) <= 9:
+            continue
+        if not option[dot + 1:].strip():
+            continue
+        if option not in typed_lines:
+            return True
+    return False
+
+
 def expectations_hold(screen, expect, expect_more):
     """Whether the press-time screen still shows what the Mac read.
     "grok_events" items are not about the screen; grok_events_quiet checks
@@ -2678,6 +2804,11 @@ def expectations_hold(screen, expect, expect_more):
             if entry not in screen:
                 return False
         elif "once" in entry and screen.count(entry["once"]) != 1:
+            return False
+        elif "option" in entry and option_label_at(
+                screen, entry["option"]["number"]) != entry["option"]["label"]:
+            return False
+        elif "no_selector" in entry and shows_selector(screen, entry["no_selector"]["typed"]):
             return False
     # str.count is non-overlapping, as the Mac counts.
     return not any(screen.count(m["text"]) <= m["before"] for m in expect_more)
@@ -2900,6 +3031,16 @@ def handle_tmux(request):
     int}}: a Grok answer presses only while nothing written to that
     session's events.jsonl past `size` opens or closes a prompt
     (grok_events_quiet), and answers "changed" otherwise.
+
+    An `expect` item may also be {"option": {"number": int, "label": str}}: a digit
+    answer presses only while the bottom-most line drawn as that option
+    carries exactly that label (option_label_at), and answers "changed"
+    otherwise.
+
+    An `expect` item may also be {"no_selector": {"typed": str}}: a reply's
+    Enter is pressed only while the screen shows no selector or permission
+    dialog, apart from the reply's own lines (shows_selector), and answers
+    "changed" otherwise.
 
     keys may also carry `expect_more`, a list of {"text": str, "before":
     int}: each text must occur more times on the press-time screen than
@@ -3946,6 +4087,37 @@ def valid_agent(agent):
     return {"pid": pid, "name": name, "start": start}
 
 
+def home_agent(agent, uid):
+    """`agent` as valid_agent shapes it, but only while this helper itself
+    sees that pid running as `uid`, the home's owner, as the agent `name`,
+    with the start token `start`. None otherwise, and when any of it cannot
+    be read.
+
+    A follower's broker may be the home's own user, and a pid and start
+    token of anyone's process are readable by everyone on the host. Taken
+    on its word, that user could name another account's, or root's, Kimi
+    process beside a request of their own, and the Mac would aim Approve
+    at that process's pane. The start token is read after the table, so a
+    pid handed to a new process in between does not pass either."""
+    agent = valid_agent(agent)
+    if agent is None or isinstance(uid, bool) or not isinstance(uid, int):
+        return None
+    try:
+        done = run_command(["ps", "-o", "pid=,ppid=,uid=,user=,tty=,comm=,args=",
+                            "-p", str(agent["pid"])], timeout=PEER_PS_TIMEOUT)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode != 0:
+        return None
+    rows = [row for row in parse_ps(done.stdout.decode("utf-8", "replace"))
+            if row["pid"] == agent["pid"]]
+    if len(rows) != 1 or rows[0]["uid"] != uid or agent_name(rows[0]) != agent["name"]:
+        return None
+    if process_start(agent["pid"]) != agent["start"]:
+        return None
+    return agent
+
+
 def peer_walk(sock):
     """[(pid, row)] for the peer of a Unix socket and its ancestors, nearest
     first and at most PEER_DEPTH of them, each row as `ps` printed it
@@ -4954,7 +5126,9 @@ class HookHome(object):
             "path": path,
             "account": account if isinstance(account, str) else None,
             "peer": peer_names(message.get("peer")),
-            "agent": valid_agent(message.get("agent")),
+            # Only a process this helper sees running as this home's owner,
+            # never another account's that the broker named.
+            "agent": home_agent(message.get("agent"), self.uid),
             "body": body,
             "held": message.get("held") is True and rid in self.relayed,
         }
@@ -5057,10 +5231,11 @@ class HookHome(object):
         check runs only for a chain that already proves claude. The agent
         process (peer_agent) is looked up only where the nearest agent is a
         Kimi-family one: it is never held, and the Mac answers it by
-        keystrokes only into that process."""
+        keystrokes only into that process, so it must be this home's
+        owner's (home_agent)."""
         peer = peer_names(peer_chain(sock))
         if nearest_agent(peer) in KIMI_AGENTS:
-            return peer, False, peer_agent(sock)
+            return peer, False, home_agent(peer_agent(sock), self.uid)
         if not is_holdable("PermissionRequest", peer):
             return peer, False, None
         return peer, not grok_session(self.home, body.get("session_id")), None

@@ -3,24 +3,35 @@ import Foundation
 /// What to press in a remote session's tmux pane, and what must still be
 /// on its screen when the helper presses it. The helper re-reads the pane
 /// immediately before sending and sends nothing if any `expect` string is
-/// missing, or any `expectOnce` string is not there exactly once, which is
-/// the remote form of the local path's one-script read and press.
+/// missing, any `expectOnce` string is not there exactly once, or any
+/// `expectOption` is not what the bottom-most line drawn as that option
+/// carries, which is the remote form of the local path's one-script read
+/// and press.
 struct RemoteKeyCommand: Equatable, Sendable {
     var keys: [String]
     var expect: [String]
     var expectOnce: [String] = []
+    /// Each option's label, confirmed AT its number: on the bottom-most
+    /// line that opens "N." once cursor markers and box edges are trimmed,
+    /// exactly and with case, as TerminalFocuser.optionLineHandlers reads
+    /// it on this Mac.
+    var expectOption: [TuiPromptLayout.Option] = []
     /// For Grok: the events.jsonl the row's request was read from, and how
     /// much of it was read (GrokAnswerCheck.remoteBinding).
     var events: RemoteEventsAnchor?
 
     /// The request's `expect` list: each `expect` string as itself, each
-    /// `expectOnce` one as {"once": text}, and `events` as {"grok_events":
+    /// `expectOnce` one as {"once": text}, each `expectOption` as
+    /// {"option": {"number", "label"}}, and `events` as {"grok_events":
     /// {"path", "size"}}. A helper from before a form requires every item
     /// to be one it knows and answers "bad keys", so a mixed install
     /// presses nothing rather than checking less.
     var expectJSON: JSONValue {
         .array(expect.map(JSONValue.string)
             + expectOnce.map { .object(["once": .string($0)]) }
+            + expectOption.map { .object(["option": .object([
+                "number": .int($0.number), "label": .string($0.label),
+            ])]) }
             + (events.map { [.object(["grok_events": .object([
                 "path": .string($0.path), "size": .int($0.size),
             ])])] } ?? []))
@@ -64,13 +75,15 @@ enum RemoteAnswerPlan {
 
         case .numberedSelector:
             // The digit is read off the screen, never assumed, and the helper
-            // re-confirms the label is still AT that digit, not merely
-            // somewhere on screen: between the capture and the press the
+            // re-confirms the label is still AT that digit, on the line the
+            // selector draws for it: between the capture and the press the
             // prompt can be answered at the terminal and redrawn, with
-            // "Reject" still showing at another number. The visible line
-            // holds "N. Label" with or without a cursor marker in front.
+            // "Reject" still showing at another number, and "N. Label" as
+            // a bare substring was satisfied by the agent's prose or a
+            // command echo quoting it, or by a longer label that opens
+            // with it.
             guard let screen, let option = choose(screen) else { return nil }
-            return RemoteKeyCommand(keys: ["\(option.number)"], expect: ["\(option.number). \(option.label)"])
+            return RemoteKeyCommand(keys: ["\(option.number)"], expect: [], expectOption: [option])
 
         case .navigateSelector:
             // Walked by label from the marked line, only ever the distance
@@ -79,7 +92,11 @@ enum RemoteAnswerPlan {
             // label is on screen wherever the cursor happens to be, and it
             // must be there exactly once, as in
             // TerminalFocuser.answerByNavigation: the Mac's read refused two
-            // marked lines, but the pane can change before the press.
+            // marked lines, but the pane can change before the press. So is
+            // the target's own line, number included: with the marked line
+            // alone, a selector redrawn with the cursor where it was and
+            // another option at the target's place takes the same presses
+            // to that option.
             guard let screen, let option = choose(screen) else { return nil }
             // Antigravity's gate is its own selector last on screen, never a
             // list the model wrote, as on this Mac.
@@ -87,11 +104,12 @@ enum RemoteAnswerPlan {
             let selector = TuiPromptLayout.selector(in: screen)
             guard let cursor = selector.cursor,
                   let cursorLine = selector.cursorLine,
+                  let targetLine = TuiPromptLayout.drawnLine(of: option, in: screen),
                   let move = TuiPromptLayout.navigation(from: cursor, to: option.number)
             else { return nil }
             return RemoteKeyCommand(
                 keys: Array(repeating: move.key, count: move.presses) + ["\n"],
-                expect: [option.label], expectOnce: [cursorLine])
+                expect: [option.label, targetLine], expectOnce: [cursorLine])
 
         case .focusTerminal, .mockTransition:
             return nil
