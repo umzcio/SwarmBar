@@ -918,13 +918,15 @@ class HomeWalk(object):
     def list(self, directory):
         """Names in a directory. A directory that is not there is empty;
         one that is there but cannot be read is recorded, never read as
-        empty."""
+        empty. Only as many entries as the walk has left are read, so one
+        directory of any size costs at most the home's budget, and one
+        holding more is recorded as only partly looked at."""
         if self.left <= 0:
             self.unreadable[directory] = "over its home's walk budget, not looked at"
             return []
         try:
             if self.foreign is None:
-                names = os.listdir(directory)
+                names, whole = self.read_names(directory)
             else:
                 parts = self.resolved_parts(directory)
                 if parts is None:
@@ -932,7 +934,7 @@ class HomeWalk(object):
                     return []
                 fd = owned_dir_fd(self.real_home, self.foreign, parts)
                 try:
-                    names = os.listdir(fd)
+                    names, whole = self.read_names(fd)
                 finally:
                     os.close(fd)
         except OSError as error:
@@ -940,7 +942,20 @@ class HomeWalk(object):
                 self.unreadable[directory] = "cannot list: %s" % error.strerror
             return []
         self.left -= len(names) + 1
+        if not whole:
+            self.unreadable[directory] = "over its home's walk budget, only partly looked at"
         return sorted(names)
+
+    def read_names(self, directory):
+        """(names, whole): at most `left` names from a directory, a path or
+        a descriptor, and whether that was all of them."""
+        names = []
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if len(names) >= self.left:
+                    return names, False
+                names.append(entry.name)
+        return names, True
 
     def holds(self, path):
         """Whether `path` exists, tested in another user's home only as
@@ -1101,6 +1116,18 @@ def stat_entry(path, info):
 HOME_BYTES_BUDGET = 20 * 1024 * 1024
 SNAPSHOT_BYTES_BUDGET = 48 * 1024 * 1024
 MAX_FILES_PER_HOME = 4096
+# And the records it lists, per home and in all: each file and each of its
+# chunks, each directory, and each omission or path not looked at. Empty
+# files cost nothing against the byte budgets, and the Mac refuses a
+# snapshot past 200,000 records (homes, warnings, processes and their open
+# files counted too), so one home's few hundred thousand empty files would
+# otherwise fail the whole host's view on every poll. A home over its share
+# is summarised as one omission of the home itself, which keeps its whole
+# mirror as it was: could not look, not nothing there. A file is at most
+# three records, so a full file budget leaves a quarter of the share for
+# directories and omissions.
+MAX_RECORDS_PER_HOME = 16384
+SNAPSHOT_RECORDS_BUDGET = 131072
 
 
 def read_cost(spec, info, prev):
@@ -1125,21 +1152,40 @@ def manifest(now, warnings, shipped_before):
                     os.path.dirname(projects))
                    for projects in claude_roots(warnings)]
     files, dirs, omitted = [], {}, []
+    # Paths not looked at, per home, so each counts against its own home.
     unreadable = {}
     seen = set()
     shipped = {}
     spent, listed, spent_total = collections.Counter(), collections.Counter(), 0
+    records, records_total, summarised = collections.Counter(), 0, []
     openers, foreign, walks = {}, {}, {}
     for home in homes:
         openers[home] = shipped_opener(home)
-        walks[home] = HomeWalk(home, unreadable)
+        walks[home] = HomeWalk(home, unreadable.setdefault(home, {}))
         if cross_user(home) is not None:
             foreign[home] = os.path.realpath(home)
     for home, _ in claude_dirs:
-        walks.setdefault(home, HomeWalk(home, unreadable))
+        walks.setdefault(home, HomeWalk(home, unreadable.setdefault(home, {})))
+
+    def take(home, count):
+        """Whether `home` may list `count` more records. The first refusal
+        summarises the home and stops its walk: nothing more of it is
+        listed this snapshot."""
+        nonlocal records_total
+        if home in summarised:
+            return False
+        if records[home] + count > MAX_RECORDS_PER_HOME \
+                or records_total + count > SNAPSHOT_RECORDS_BUDGET:
+            summarised.append(home)
+            walks[home].left = 0
+            return False
+        records[home] += count
+        records_total += count
+        return True
+
     for spec in SPECS:
         for home, path in expand(spec, homes, claude_dirs, walks):
-            if path in seen:
+            if path in seen or home in summarised:
                 continue
             # Another user's link out of their home is never followed, not
             # even to stat or to learn whether its target exists: what it
@@ -1147,9 +1193,10 @@ def manifest(now, warnings, shipped_before):
             # is there.
             if home in foreign and not inside(os.path.realpath(path), foreign[home]):
                 seen.add(path)
-                omitted.append({"path": path, "reason": "leads outside its home"})
+                if take(home, 1):
+                    omitted.append({"path": path, "reason": "leads outside its home"})
                 continue
-            info = stat_or_note(path, unreadable)
+            info = stat_or_note(path, unreadable[home])
             if info is None:
                 continue
             is_dir = stat_module.S_ISDIR(info.st_mode)
@@ -1163,16 +1210,20 @@ def manifest(now, warnings, shipped_before):
                 continue
             seen.add(path)
             if is_dir:
+                if not take(home, 1):
+                    continue
                 dirs[path] = stat_entry(path, info)
             else:
                 cost = read_cost(spec, info, shipped_before.get(path))
                 if listed[home] >= MAX_FILES_PER_HOME:
-                    omitted.append({"path": path, "reason": "over its home's file budget"})
+                    if take(home, 1):
+                        omitted.append({"path": path, "reason": "over its home's file budget"})
                     continue
                 if cost and (spent[home] + cost > HOME_BYTES_BUDGET
                              or spent_total + cost > SNAPSHOT_BYTES_BUDGET):
-                    omitted.append({"path": path,
-                                    "reason": "over this snapshot's byte budget, ships later"})
+                    if take(home, 1):
+                        omitted.append({"path": path,
+                                        "reason": "over this snapshot's byte budget, ships later"})
                     continue
                 # One file's failure is that file's omission, never the
                 # snapshot's: a user who can plant a file must not be able
@@ -1187,9 +1238,12 @@ def manifest(now, warnings, shipped_before):
                 # recoverable on the next poll. Shipping it empty would wipe
                 # the Mac's copy and delete its row, which is not.
                 if not isinstance(result, tuple):
-                    omitted.append({"path": path, "reason": result})
+                    if take(home, 1):
+                        omitted.append({"path": path, "reason": result})
                     continue
                 reset, chunks, record = result
+                if not take(home, 1 + len(chunks)):
+                    continue
                 taken = sum(len(data) for _, data in chunks)
                 spent[home] += taken
                 spent_total += taken
@@ -1207,11 +1261,22 @@ def manifest(now, warnings, shipped_before):
             for parent in ancestors(home, path):
                 if parent in dirs:
                     continue
-                parent_info = stat_or_note(parent, unreadable)
+                parent_info = stat_or_note(parent, unreadable[home])
                 if parent_info is not None:
+                    if not take(home, 1):
+                        break
                     dirs[parent] = stat_entry(parent, parent_info)
-    omitted.extend({"path": path, "reason": unreadable[path]}
-                   for path in sorted(unreadable))
+    notes = []
+    for home, table in unreadable.items():
+        for path in sorted(table):
+            if not take(home, 1):
+                break
+            notes.append({"path": path, "reason": table[path]})
+    omitted.extend(sorted(notes, key=lambda note: note["path"]))
+    # One record for all the rest of each home over its share, outside the
+    # share: there is one per home, and the homes are root's to make.
+    omitted.extend({"path": home, "reason": "over its home's record budget, the rest not listed"}
+                   for home in summarised)
     return files, [dirs[path] for path in sorted(dirs)], omitted, shipped
 
 

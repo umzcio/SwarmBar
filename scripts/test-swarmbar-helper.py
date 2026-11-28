@@ -701,6 +701,107 @@ class SnapshotBudgetTests(unittest.TestCase):
         self.assertEqual(len(snap["files"]), 3)
         self.assertEqual(len([e for e in snap["omitted"] if "budget" in e["reason"]]), 2)
 
+    def locks(self, home, count):
+        presence = os.path.join(home, ".gemini", "antigravity-cli", "presence")
+        os.makedirs(presence, exist_ok=True)
+        for index in range(count):
+            open(os.path.join(presence, "c%05d.lock" % index), "w").close()
+        return presence
+
+    def records(self, snap, home):
+        """What `home` adds to RemoteSnapshot.decode's record count."""
+        def mine(path):
+            return path == home or path.startswith(home + "/")
+        return (sum(1 + len(item["chunks"]) for item in snap["files"] if mine(item["path"]))
+                + len([d for d in snap["dirs"] if mine(d["path"])])
+                + len([o for o in snap["omitted"] if mine(o["path"])]))
+
+    def test_records_per_home_are_bounded_and_the_rest_summarised(self):
+        # Empty files cost nothing against the byte budgets, and each one
+        # was a record on its own. The Mac refuses a snapshot past 200,000
+        # records, and with it the whole host.
+        self.locks(self.a, 300)
+        other = self.put(os.path.join(self.b, ".grok", "active_sessions.json"), b"{}")
+        with mock.patch.object(helper, "MAX_RECORDS_PER_HOME", 50):
+            snap = helper.snapshot()
+        self.assertLessEqual(self.records(snap, self.a), 51)
+        summary = [o for o in snap["omitted"] if o["path"] == self.a]
+        self.assertEqual(len(summary), 1)
+        self.assertIn("record budget", summary[0]["reason"])
+        self.assertIn(other, [item["path"] for item in snap["files"]])
+
+    def test_omissions_count_against_a_homes_records(self):
+        self.locks(self.a, 300)
+        self.put(os.path.join(self.b, ".grok", "active_sessions.json"), b"{}")
+        unreadable = os.path.join(self.b, ".codex", "sessions", "2026")
+        os.makedirs(unreadable)
+        os.chmod(unreadable, 0)
+        self.addCleanup(os.chmod, unreadable, 0o755)
+        with mock.patch.object(helper, "MAX_FILES_PER_HOME", 3), \
+                mock.patch.object(helper, "MAX_RECORDS_PER_HOME", 40):
+            snap = helper.snapshot()
+        self.assertLessEqual(self.records(snap, self.a), 41)
+        self.assertEqual(len([f for f in snap["files"] if f["path"].startswith(self.a)]), 3)
+        # The other home's file and its own omission are still there.
+        self.assertTrue([o for o in snap["omitted"] if o["path"] == unreadable])
+        self.assertTrue([f for f in snap["files"] if f["path"].startswith(self.b + "/")])
+
+    def test_the_records_of_all_homes_are_bounded_in_total(self):
+        self.locks(self.a, 100)
+        self.locks(self.b, 100)
+        with mock.patch.object(helper, "MAX_RECORDS_PER_HOME", 80), \
+                mock.patch.object(helper, "SNAPSHOT_RECORDS_BUDGET", 100):
+            snap = helper.snapshot()
+        self.assertLessEqual(self.records(snap, self.a) + self.records(snap, self.b), 102)
+        # Each home's share leaves the rest of the total to the other.
+        self.assertGreater(self.records(snap, self.a), 10)
+        self.assertGreater(self.records(snap, self.b), 10)
+
+    def test_one_huge_directory_is_listed_only_up_to_the_walk_budget(self):
+        presence = self.locks(self.a, 100)
+        with mock.patch.object(helper, "MAX_WALK_ENTRIES", 20):
+            snap = helper.snapshot()
+        self.assertLessEqual(len([f for f in snap["files"] if f["path"].startswith(presence)]), 20)
+        note = [o for o in snap["omitted"] if o["path"] == presence]
+        self.assertEqual(len(note), 1)
+        self.assertIn("walk budget", note[0]["reason"])
+
+    def mac_records(self, snap):
+        """RemoteSnapshot.decode's count, which must stay within 200,000."""
+        return (len(snap["homes"]) + len(snap["files"]) + len(snap["dirs"])
+                + len(snap["omitted"]) + len(snap["warnings"]) + len(snap["processes"])
+                + sum(len(item["chunks"]) for item in snap["files"])
+                + sum(len(process["open"]) for process in snap["processes"]))
+
+    def test_a_home_of_many_empty_files_is_summarised_at_the_real_share(self):
+        self.locks(self.a, helper.MAX_RECORDS_PER_HOME + 3000)
+        other = self.put(os.path.join(self.b, ".grok", "active_sessions.json"), b"{}")
+        snap = helper.snapshot()
+        self.assertLessEqual(self.records(snap, self.a), helper.MAX_RECORDS_PER_HOME + 1)
+        self.assertTrue([o for o in snap["omitted"] if o["path"] == self.a])
+        self.assertIn(other, [item["path"] for item in snap["files"]])
+
+    @unittest.skipUnless(os.environ.get("SWARMBAR_SLOW_TESTS") == "1",
+                         "creates 210,000 files; set SWARMBAR_SLOW_TESTS=1")
+    def test_hundreds_of_thousands_of_files_give_a_snapshot_the_mac_decodes(self):
+        presence = self.locks(self.a, 0)
+        for index in range(210000):
+            os.close(os.open(os.path.join(presence, "c%06d.lock" % index),
+                             os.O_CREAT | os.O_WRONLY, 0o644))
+        other = self.put(os.path.join(self.b, ".grok", "active_sessions.json"), b"{}")
+        snap = json.loads(helper.json_line(helper.snapshot()))
+        self.assertLessEqual(self.mac_records(snap), 200000)
+        self.assertIn(other, [item["path"] for item in snap["files"]])
+
+    def test_record_budgets_fit_the_macs_limit(self):
+        # RemoteSnapshot.Limits.standard.records, which also counts homes,
+        # warnings, processes and their open files.
+        mac_records = 200000
+        self.assertLessEqual(helper.SNAPSHOT_RECORDS_BUDGET, mac_records * 2 // 3)
+        # A home within its file budget is never cut short by its records:
+        # a file is at most three (itself, a head and a tail).
+        self.assertGreaterEqual(helper.MAX_RECORDS_PER_HOME, 3 * helper.MAX_FILES_PER_HOME)
+
     def test_sparse_files_just_under_the_whole_limit_stay_within_the_budget(self):
         for i in range(12):
             path = os.path.join(self.a, ".claude", "sessions", "s%02d.json" % i)
