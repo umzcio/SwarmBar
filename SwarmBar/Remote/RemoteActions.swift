@@ -284,6 +284,9 @@ extension RemoteMonitorSupervisor: RemoteActing {
         // snapshot taken after the click (and after the capture above),
         // which must still show this very request, as the local path
         // re-reads the rollout or the conversation database at press time.
+        // A poll counts only if it read that request's own files: one that
+        // omitted them redraws the old row from the mirror's old copy, and
+        // the keystrokeTarget check below refuses a row no poll vouched for.
         if Self.needsStateAfterClick(session.tool) {
             guard await freshState(target.connection, session.tool),
                   store.sessions.contains(where: { $0.id == session.id })
@@ -438,7 +441,8 @@ extension RemoteMonitorSupervisor: RemoteActing {
     }
 
     /// `paneTarget`, for an approval: also nil when approvals are off for
-    /// this tool on this host, or its keystroke switch is off.
+    /// this tool on this host, its keystroke switch is off, or, for Codex
+    /// and Antigravity, the newest poll did not read the row's state files.
     private func keystrokeTarget(for session: AgentSession) -> PaneTarget? {
         guard let target = paneTarget(for: session, forAnswer: true) else { return nil }
         let connection = target.connection
@@ -446,6 +450,15 @@ extension RemoteMonitorSupervisor: RemoteActing {
         // approvals off in Settings applies at once without a restart.
         let off = registry.host(id: connection.host.id)?.approvalsOff ?? connection.host.approvalsOff
         guard !off.contains(session.tool) else { return nil }
+        // A Codex or Antigravity row drawn from a mirror copy the newest
+        // poll did not read (its file omitted, too large, or left for a
+        // later snapshot) may show a request the session has since moved
+        // past, and its keys name no request. It points to the terminal
+        // until a snapshot ships that file again.
+        if Self.needsStateAfterClick(session.tool),
+           !connection.vouchedSessions.contains(session.id) {
+            return nil
+        }
         let toggles = keystrokeToggles()
         switch session.tool {
         case .grokBuild where !toggles.grok: return nil

