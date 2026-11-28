@@ -120,10 +120,26 @@ enum AntigravityConversation {
     /// the newest call could put Approve on a different one. When more than
     /// one unsettled step carries a tool call, the row says it cannot tell
     /// which call is being asked about and offers the terminal.
+    ///
+    /// A step that may hold a call SwarmBar cannot see counts toward that
+    /// too. The frame reader cannot see every tool name (an MCP name with a
+    /// dash or a dot), and the summary keys that otherwise mark an unframed
+    /// call are the model's to leave off, so a step holding an argument
+    /// object with neither once counted as no call, and the readable call
+    /// beside it passed for the only one. Alone, such a step still proves
+    /// nothing is being asked, as before.
     nonisolated static func pending(inMetadata blobs: [Data]) -> Pending? {
-        let calls = blobs.compactMap { pending(inMetadata: $0) }
+        var calls: [Pending] = []
+        var unseen = 0
+        for blob in blobs {
+            if let call = pending(inMetadata: blob) {
+                calls.append(call)
+            } else if mayHoldArguments(String(decoding: blob, as: UTF8.self)) {
+                unseen += 1
+            }
+        }
         guard let newest = calls.first else { return nil }
-        guard calls.count == 1 else {
+        guard calls.count == 1, unseen == 0 else {
             return Pending(
                 question: nil, options: [], summary: newest.summary,
                 prompt: .unreadable(
@@ -145,6 +161,23 @@ enum AntigravityConversation {
         // Invalid protobuf bytes become replacement characters; the ASCII
         // JSON in the middle survives intact.
         return pending(inText: String(decoding: blob, as: UTF8.self))
+    }
+
+    /// Whether the text holds anything that could open a call's argument
+    /// object: a `{` followed, after any whitespace, by a key's quote or
+    /// by the object's own `}`. Only text with no such opening is positive
+    /// evidence that a step holds no call. The quote or brace after it
+    /// keeps a stray `{` byte in the protobuf around it from counting.
+    nonisolated static func mayHoldArguments(_ text: String) -> Bool {
+        var afterBrace = false
+        for scalar in text.unicodeScalars {
+            if afterBrace {
+                if scalar == "\"" || scalar == "}" { return true }
+                if scalar.properties.isWhitespace { continue }
+            }
+            afterBrace = scalar == "{"
+        }
+        return false
     }
 
     /// A step that may hold a tool call SwarmBar cannot read. It counts as

@@ -49,15 +49,37 @@ struct CodexMonitor: SessionMonitor {
     /// alert history. Replayed against a real 48MB rollout, that was about
     /// one poll in ten. Those records never change status, so the newest
     /// readable line further back is still the session's current state.
-    nonisolated static func parsedStatus(of file: URL, tail: String, now: Date) -> ParsedStatus? {
-        if let parsed = CodexSessionParser.parseDetails(tail: tail, now: now) {
-            return reviewed(parsed, of: file, tail: tail, now: now)
+    ///
+    /// A waiting escalation is read further back too, when the tail does
+    /// not reach the current turn's start. Approve is offered only when
+    /// exactly one escalation waits in the turn, and an earlier one whose
+    /// record ended before the tail began was invisible, so a harmless
+    /// later call passed for the only one while `y` approved the earlier.
+    /// The parser names no request until the text holds the turn's start
+    /// or the file's, and this gives it the most it will get: past the
+    /// ceiling the row says it cannot tell and offers the terminal.
+    ///
+    /// `fromStart` says `tail` runs from the file's real start. The
+    /// discovery cache keeps only the text, so callers that do not know
+    /// pass false, and the wider read below finds out.
+    nonisolated static func parsedStatus(
+        of file: URL, tail: String, fromStart: Bool = false, now: Date
+    ) -> ParsedStatus? {
+        if let parsed = CodexSessionParser.parseDetails(tail: tail, now: now, fromStart: fromStart) {
+            if CodexSessionParser.needsEarlierText(tail: tail, fromStart: fromStart),
+               let wider = ClaudeCodeMonitor.tailText(of: file, startingAt: ClaudeCodeMonitor.maxTailBytes),
+               let widerParsed = CodexSessionParser.parseDetails(
+                   tail: wider.text, now: now, fromStart: wider.fromStart) {
+                return reviewed(widerParsed, of: file, tail: wider.text, fromStart: wider.fromStart, now: now)
+            }
+            return reviewed(parsed, of: file, tail: tail, fromStart: fromStart, now: now)
         }
         for start in [1 << 20, ClaudeCodeMonitor.maxTailBytes] {
-            guard let wider = ClaudeCodeMonitor.tail(of: file, startingAt: start),
-                  let parsed = CodexSessionParser.parseDetails(tail: wider, now: now)
+            guard let wider = ClaudeCodeMonitor.tailText(of: file, startingAt: start),
+                  let parsed = CodexSessionParser.parseDetails(
+                      tail: wider.text, now: now, fromStart: wider.fromStart)
             else { continue }
-            return reviewed(parsed, of: file, tail: wider, now: now)
+            return reviewed(parsed, of: file, tail: wider.text, fromStart: wider.fromStart, now: now)
         }
         return nil
     }
@@ -67,7 +89,7 @@ struct CodexMonitor: SessionMonitor {
     /// showing each escalation as "needs your approval" sent a notification
     /// for every one Codex's reviewer approved by itself seconds later.
     private nonisolated static func reviewed(
-        _ parsed: ParsedStatus, of file: URL, tail: String, now: Date
+        _ parsed: ParsedStatus, of file: URL, tail: String, fromStart: Bool, now: Date
     ) -> ParsedStatus {
         guard case .waitingApproval = parsed.status,
               parsed.attentionEventID?.hasPrefix("call:") == true
@@ -78,7 +100,8 @@ struct CodexMonitor: SessionMonitor {
             modified: values?.contentModificationDate ?? .distantPast,
             compute: { latestReviewer(of: file) ?? "" })
         guard let reviewer, !reviewer.isEmpty else { return parsed }
-        return CodexSessionParser.parseDetails(tail: tail, now: now, reviewer: reviewer) ?? parsed
+        return CodexSessionParser.parseDetails(
+            tail: tail, now: now, reviewer: reviewer, fromStart: fromStart) ?? parsed
     }
 
     /// The reviewer named by the newest turn_context, cached per file
@@ -262,8 +285,9 @@ struct CodexMonitor: SessionMonitor {
 /// its place, and `y` would approve that one unseen. So the keys go only
 /// when the rollout, read again at press time, still has exactly the
 /// request the row showed waiting. The parser refuses to name one when
-/// more than one escalation waits, so a match means the prompt on screen
-/// can only be the one shown.
+/// more than one escalation waits, when a call it cannot read waits beside
+/// it, or when the text read does not reach back to the turn's start, so a
+/// match means the prompt on screen can only be the one shown.
 enum CodexAnswerCheck {
     nonisolated static func mayAnswer(shown: ApprovalPrompt, pending: ApprovalPrompt?) -> Bool {
         pending == shown
@@ -287,8 +311,9 @@ enum CodexAnswerCheck {
             found = file
         }
         guard let file = found,
-              let tail = ClaudeCodeMonitor.tail(of: file),
-              case .waitingApproval(let prompt) = CodexMonitor.parsedStatus(of: file, tail: tail, now: now)?.status
+              let read = ClaudeCodeMonitor.tailText(of: file),
+              case .waitingApproval(let prompt) = CodexMonitor.parsedStatus(
+                  of: file, tail: read.text, fromStart: read.fromStart, now: now)?.status
         else { return nil }
         return prompt
     }
