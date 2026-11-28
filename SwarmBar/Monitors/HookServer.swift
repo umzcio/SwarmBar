@@ -401,6 +401,22 @@ final class HookServer: ApprovalResponding {
             if holding, !prompt.offersApprove {
                 cancelPending(sessionID: sessionID)
             }
+            if Self.answersBySelector(tool) {
+                // Kimi draws one prompt at a time and announces them all,
+                // so the row shows a request only while it is the only
+                // one waiting (KimiRequestLedger). A request already
+                // settled shows nothing.
+                guard let shown = KimiRequests.requested(sessionID, .init(
+                    key: KimiRequests.key(body), prompt: prompt,
+                    drawn: KimiDrawnRequest(hookBody: body)))
+                else {
+                    context.release()
+                    return
+                }
+                apply(.waitingApproval(command: shown), sticky: true)
+                context.release()
+                return
+            }
             // Grok records its own prompts in events.jsonl, and sends no
             // hook when one is answered at its terminal, so a pin that
             // never expired kept offering Approve for a prompt long gone.
@@ -418,6 +434,14 @@ final class HookServer: ApprovalResponding {
 
         case "PermissionResult":
             cancelPending(sessionID: sessionID)
+            // A Kimi-family session may still have another request waiting,
+            // which the terminal draws next.
+            if Self.answersBySelector(tool),
+               let shown = KimiRequests.resolved(sessionID, key: KimiRequests.key(body)) {
+                apply(.waitingApproval(command: shown), sticky: true)
+                context.release()
+                return
+            }
             store.clearHookOverride(sessionID: sessionID)
             leaveApproval(sessionID: sessionID)
             context.release()
@@ -432,14 +456,18 @@ final class HookServer: ApprovalResponding {
                 // whether it ended with a question or a completed report.
                 // Release the working override so the next poll can do so.
                 store.clearHookOverride(sessionID: sessionID)
+                // A turn that ended is asking nothing.
+                KimiRequests.forget(sessionID)
             }
             context.release()
 
         case "UserPromptSubmit":
+            KimiRequests.forget(sessionID)
             apply(.working(activity: "Thinking…"), sticky: false)
             context.release()
 
         case "SessionEnd":
+            KimiRequests.forget(sessionID)
             SessionProcessRegistry.forget(sessionID)
             RemoteProcessBinding.forget(sessionID)
             cancelPending(sessionID: sessionID)
@@ -643,6 +671,12 @@ final class HookServer: ApprovalResponding {
         } else {
             context.release()
         }
+    }
+
+    /// The tools whose prompts are answered by pressing a numbered option
+    /// read off the terminal, which therefore keep a KimiRequestLedger.
+    nonisolated static func answersBySelector(_ tool: AgentTool) -> Bool {
+        tool == .kimiCode || tool == .bearCode
     }
 
     /// The one line a "Running …" activity shows while a tool runs. Never
