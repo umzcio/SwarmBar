@@ -969,19 +969,28 @@ final class SessionStore {
     /// number in the same script. False when the screen can't be read or
     /// no matching option is on it, so a misread never sends a keystroke
     /// to an unknown selector.
+    ///
+    /// Every Kimi prompt offers the same options, so the label proves
+    /// nothing about which request is drawn. The row's request must be the
+    /// one request its session's hooks say is waiting, and the panel at the
+    /// bottom of the screen must draw exactly that request
+    /// (KimiAnswerCheck), in this read and again in the one that presses.
     private nonisolated static func answerNumberedPrompt(
         _ session: AgentSession,
         choose: @Sendable (String) -> TuiPromptLayout.Option?
     ) -> Bool {
         let id = session.id, path = session.projectPath, tool = session.tool
-        guard let screen = TerminalFocuser.screenText(sessionID: id, tool: tool, projectPath: path),
-              let option = choose(screen)
+        guard case .waitingApproval(let shown) = session.status,
+              let screen = TerminalFocuser.screenText(sessionID: id, tool: tool, projectPath: path),
+              let option = choose(screen),
+              let block = KimiAnswerCheck.promptBlock(
+                shown: shown, screen: screen, request: KimiRequests.answerable(id))
         else { return false }
         // The prompt moved or the terminal is gone: never press a digit
         // into an unverified selector.
         return TerminalFocuser.answerNumbered(
             sessionID: id, tool: tool, projectPath: path,
-            number: option.number, expectedLabel: option.label) == .sent
+            number: option.number, expectedLabel: option.label, expectedBlock: block) == .sent
     }
 
     /// Reads the selector, works out the distance from the cursor to the
