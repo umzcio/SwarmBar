@@ -2707,6 +2707,10 @@ class HookRelayTests(unittest.TestCase):
             mock.patch.object(helper, "HOLD_POLL_SECONDS", 0.05),
             mock.patch.object(helper, "peer_chain", side_effect=self.fake_peer),
             mock.patch.object(helper, "peer_agent", side_effect=lambda sock: self.agent),
+            # The agent is taken as this home's owner's. HomeAgentTests
+            # covers the check itself.
+            mock.patch.object(helper, "home_agent",
+                              side_effect=lambda agent, uid: self.owned(agent, uid)),
             mock.patch.object(helper, "peer_uid", side_effect=lambda sock: os.getuid(),
                               create=True),
             mock.patch.object(helper, "agent_processes", return_value=[]),
@@ -2724,6 +2728,13 @@ class HookRelayTests(unittest.TestCase):
             client.close()
         for relay in self.relays:
             relay.close()
+
+    def owned(self, agent, uid):
+        self.agent_owner = uid
+        return helper.valid_agent(agent) if self.agent_owned else None
+
+    agent_owned = True
+    agent_owner = None
 
     def fake_peer(self, sock):
         if isinstance(self.peer, Exception):
@@ -3200,6 +3211,19 @@ class HookRelayTests(unittest.TestCase):
         event = sink.wait_for(is_hook("/hook/PermissionRequest"))
         self.assertEqual(event["agent"], self.agent)
         self.assertIs(event["held"], False)
+        # Only as this home's owner's process.
+        self.assertEqual(self.agent_owner, self.hub(relay).uid)
+
+    def test_kimi_permission_drops_an_agent_of_another_user(self):
+        # find_016mzuMYya7ZeBd9XHGFMMit: a process this helper cannot see
+        # running as the home's owner is never named to the Mac.
+        relay, sink = self.relay()
+        self.peer = ["curl", "sh", "kimi-code", "bash", "tmux: server"]
+        self.agent = {"pid": 4242, "name": "kimi-code", "start": "12345"}
+        self.agent_owned = False
+        client = self.post("PermissionRequest", {"session_id": "session_k1"})
+        self.assertEqual(read_response(client, timeout=1)[2], {})
+        self.assertIsNone(sink.wait_for(is_hook("/hook/PermissionRequest"))["agent"])
 
     def test_only_a_kimi_permission_looks_up_its_agent(self):
         relay, sink = self.relay()
@@ -3541,8 +3565,11 @@ class FollowerRelayTests(unittest.TestCase):
 
     def test_agent_is_checked_for_shape(self):
         good = {"pid": 4242, "name": "bearcode", "start": "12345"}
-        self.hub.relay_message(self.hook(agent=good))
+        with mock.patch.object(helper, "home_agent",
+                               side_effect=lambda agent, uid: helper.valid_agent(agent)) as check:
+            self.hub.relay_message(self.hook(agent=good))
         self.assertEqual(self.sent[-1]["agent"], good)
+        self.assertEqual(check.call_args[0][1], self.hub.uid)
         for bad in (None, 7, {"pid": True, "name": "kimi", "start": "1"},
                     {"pid": 1, "name": "kimi", "start": "1"},
                     {"pid": 42, "name": "claude", "start": "1"},
@@ -3552,12 +3579,64 @@ class FollowerRelayTests(unittest.TestCase):
             self.hub.relay_message(self.hook(agent=bad))
             self.assertIsNone(self.sent[-1]["agent"], bad)
 
+    def test_agent_of_another_user_is_dropped(self):
+        # find_016mzuMYya7ZeBd9XHGFMMit: the broker may be the home's own
+        # user, naming another account's Kimi process. Relayed without the
+        # agent, the Mac's row stays terminal-only.
+        theirs = {"pid": 4242, "name": "kimi-code", "start": "12345"}
+        table = "4242 1 %d victim pts/2 kimi-code kimi-code\n" % (self.hub.uid + 1)
+        with mock.patch.object(helper, "run_command", side_effect=FakeRunner(ps=table)), \
+                mock.patch.object(helper, "process_start", return_value="12345"):
+            self.hub.relay_message(self.hook(agent=theirs))
+        self.assertIsNone(self.sent[-1]["agent"])
+        self.assertEqual(self.sent[-1]["body"], {"session_id": "victim"})
+
     def test_only_announced_holds_can_be_resolved(self):
         self.hub.relay_message({"event": "hook_resolved", "rid": "someone-elses"})
         self.assertEqual(self.sent, [])
         self.hub.relay_message({"type": "held", "rid": "r4"})
         self.hub.relay_message({"event": "hook_resolved", "rid": "r4", "home": "/root"})
         self.assertEqual(self.sent, [{"event": "hook_resolved", "rid": "r4"}])
+
+
+class HomeAgentTests(unittest.TestCase):
+    """home_agent: a relayed agent stands only as a process this helper
+    sees running as the home's owner, under that name and start token."""
+
+    AGENT = {"pid": 700, "name": "kimi-code", "start": "12345"}
+
+    def check(self, table, start="12345", uid=1000, agent=None, code=0):
+        runner = FakeRunner(ps=table, ps_code=code)
+        with mock.patch.object(helper, "run_command", side_effect=runner), \
+                mock.patch.object(helper, "process_start", return_value=start), \
+                mock.patch("pwd.getpwuid", side_effect=KeyError("no such uid")):
+            result = helper.home_agent(dict(agent or self.AGENT), uid)
+        return result, runner.calls
+
+    def test_the_owners_own_process_stands(self):
+        result, calls = self.check("  700   600  1000 u pts/1 kimi-code kimi-code\n")
+        self.assertEqual(result, self.AGENT)
+        self.assertEqual(calls[0][0], "ps")
+        self.assertEqual(calls[0][-2:], ["-p", "700"])
+
+    def test_another_users_process_is_dropped(self):
+        self.assertIsNone(self.check("  700   600     0 root pts/1 kimi-code kimi-code\n")[0])
+        self.assertIsNone(self.check("  700   600  1001 v pts/1 kimi-code kimi-code\n")[0])
+
+    def test_anything_unproven_is_dropped(self):
+        row = "  700   600  1000 u pts/1 kimi-code kimi-code\n"
+        # Gone, another program, a new process handed the pid, ps failing.
+        self.assertIsNone(self.check("")[0])
+        self.assertIsNone(self.check(row.replace("kimi-code kimi-code", "bash -bash"))[0])
+        self.assertIsNone(self.check(row, start="99999")[0])
+        self.assertIsNone(self.check(row, start=None)[0])
+        self.assertIsNone(self.check(row, code=1)[0])
+        # A malformed claim or owner never reaches ps.
+        result, calls = self.check(row, agent={"pid": 700, "name": "claude", "start": "1"})
+        self.assertIsNone(result)
+        self.assertEqual(calls, [])
+        self.assertIsNone(self.check(row, uid=None)[0])
+        self.assertIsNone(self.check(row, uid=True)[0])
 
 
 class PeerChainTests(unittest.TestCase):

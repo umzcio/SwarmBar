@@ -3808,6 +3808,37 @@ def valid_agent(agent):
     return {"pid": pid, "name": name, "start": start}
 
 
+def home_agent(agent, uid):
+    """`agent` as valid_agent shapes it, but only while this helper itself
+    sees that pid running as `uid`, the home's owner, as the agent `name`,
+    with the start token `start`. None otherwise, and when any of it cannot
+    be read.
+
+    A follower's broker may be the home's own user, and a pid and start
+    token of anyone's process are readable by everyone on the host. Taken
+    on its word, that user could name another account's, or root's, Kimi
+    process beside a request of their own, and the Mac would aim Approve
+    at that process's pane. The start token is read after the table, so a
+    pid handed to a new process in between does not pass either."""
+    agent = valid_agent(agent)
+    if agent is None or isinstance(uid, bool) or not isinstance(uid, int):
+        return None
+    try:
+        done = run_command(["ps", "-o", "pid=,ppid=,uid=,user=,tty=,comm=,args=",
+                            "-p", str(agent["pid"])], timeout=PEER_PS_TIMEOUT)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode != 0:
+        return None
+    rows = [row for row in parse_ps(done.stdout.decode("utf-8", "replace"))
+            if row["pid"] == agent["pid"]]
+    if len(rows) != 1 or rows[0]["uid"] != uid or agent_name(rows[0]) != agent["name"]:
+        return None
+    if process_start(agent["pid"]) != agent["start"]:
+        return None
+    return agent
+
+
 def peer_walk(sock):
     """[(pid, row)] for the peer of a Unix socket and its ancestors, nearest
     first and at most PEER_DEPTH of them, each row as `ps` printed it
@@ -4811,7 +4842,9 @@ class HookHome(object):
             "path": path,
             "account": account if isinstance(account, str) else None,
             "peer": peer,
-            "agent": valid_agent(message.get("agent")),
+            # Only a process this helper sees running as this home's owner,
+            # never another account's that the broker named.
+            "agent": home_agent(message.get("agent"), self.uid),
             "body": body,
             "held": message.get("held") is True and rid in self.relayed,
         }
@@ -4908,12 +4941,13 @@ class HookHome(object):
         check runs only for a chain that already proves claude. The agent
         process (peer_agent) is looked up only where the nearest agent is a
         Kimi-family one: it is never held, and the Mac answers it by
-        keystrokes only into that process."""
+        keystrokes only into that process, so it must be this home's
+        owner's (home_agent)."""
         peer = peer_chain(sock)
         if not isinstance(peer, list):
             peer = []
         if nearest_agent(peer) in KIMI_AGENTS:
-            return peer, False, peer_agent(sock)
+            return peer, False, home_agent(peer_agent(sock), self.uid)
         if not is_holdable("PermissionRequest", peer):
             return peer, False, None
         return peer, not grok_session(self.home, body.get("session_id")), None

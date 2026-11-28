@@ -166,14 +166,15 @@ struct RemoteAnswerTests {
     /// `started` is the process's start token, as the helper sends it for
     /// the Kimi family; nil leaves the key out, as an older helper does.
     private static func snapshot(
-        pid: Int, pane: String?, comm: String = "kimi", homes: String = "[]", started: String? = "t0"
+        pid: Int, pane: String?, comm: String = "kimi", homes: String = #"[{"path":"/home/u","user":"u"}]"#,
+        started: String? = "t0", user: String = "u"
     ) throws -> RemoteSnapshot {
         let paneField = pane.map { #","pane":\#($0)"# } ?? ""
         let startedField = started.map { #","started":"\#($0)""# } ?? ""
         let json = """
         {"ok":true,"protocol":3,"stream":"s1","hostname":"devbox","system":"Linux","now":1,
          "homes":\(homes),"files":[],"dirs":[],"omitted":[],"warnings":[],
-         "processes":[{"pid":\(pid),"ppid":1,"user":"u","comm":"\(comm)","args":"\(comm)",
+         "processes":[{"pid":\(pid),"ppid":1,"user":"\(user)","comm":"\(comm)","args":"\(comm)",
                        "cwd":"/home/u/proj","tty":"pts/1"\(paneField)\(startedField),"open":[]}],
          "processes_failed":false}
         """
@@ -211,9 +212,12 @@ struct RemoteAnswerTests {
         /// came from this process on this host. A Kimi-family row is
         /// answered only into that process.
         @discardableResult
-        func bind(_ session: AgentSession, pid: Int = 4242, start: String = "t0", name: String = "kimi") -> AgentSession {
+        func bind(
+            _ session: AgentSession, pid: Int = 4242, start: String = "t0", name: String = "kimi",
+            home: String = "/home/u"
+        ) -> AgentSession {
             RemoteProcessBinding.bind(
-                session.id, hostID: host.id,
+                session.id, hostID: host.id, home: home,
                 agent: .init(pid: pid, name: name, start: start), tool: session.tool)
             return session
         }
@@ -334,6 +338,31 @@ struct RemoteAnswerTests {
         #expect(await rig.helper.commands.isEmpty)
     }
 
+    /// find_016mzuMYya7ZeBd9XHGFMMit: on a host watched as every user, one
+    /// account relays a prompt of its own that names another account's
+    /// Kimi process. Its row gets no keys and no reply into that process,
+    /// and the other account's row keeps its binding and its buttons.
+    @Test func aPromptNamingAnotherUsersProcessAimsNothingThere() async throws {
+        let homes = #"[{"path":"/home/a","user":"a"},{"path":"/home/v","user":"v"}]"#
+        let rig = Rig(replies: ["capture": #"{"text":"1. Approve once\n2. Reject"}"#, "keys": #"{"sent":true}"#])
+        rig.land(try Self.snapshot(pid: 4242, pane: Self.pane, homes: homes, user: "v"))
+        let victim = rig.bind(kimi(pid: nil), home: "/home/v")
+        let forged = rig.bind(kimi(pid: 4242), home: "/home/a")
+        rig.store.upsert(victim)
+        rig.store.upsert(forged)
+
+        #expect(RemoteProcessBinding.bound(victim.id) != nil)
+        #expect(rig.supervisor.answerability(for: victim) == .keystrokes)
+        #expect(rig.supervisor.answerability(for: forged) == .terminalOnly)
+        #expect(!rig.supervisor.canReply(forged))
+        #expect(await rig.supervisor.performAnswer(forged, allow: true) == false)
+        #expect(await rig.helper.commands.isEmpty)
+
+        // A home the snapshot does not list has no owner to match.
+        let stray = rig.bind(kimi(pid: nil), home: "/home/gone")
+        #expect(rig.supervisor.answerability(for: stray) == .terminalOnly)
+    }
+
     /// A reply answers no prompt, so an unbound row still takes one
     /// through its directory's process, as on this Mac. A bound row's
     /// reply goes to its own process, and to none once that is gone.
@@ -353,40 +382,51 @@ struct RemoteAnswerTests {
         let host = UUID(), other = UUID()
         let first = UUID(), second = UUID()
         let agent = RemoteProcessBinding.Agent(pid: 4242, name: "kimi-code", start: "t0")
-        func record(_ pid: Int, _ comm: String = "kimi-code", started: String? = "t0") -> RemoteProcessRecord {
+        func record(
+            _ pid: Int, _ comm: String = "kimi-code", started: String? = "t0", user: String = "u"
+        ) -> RemoteProcessRecord {
             RemoteProcessRecord(
-                pid: pid, ppid: 1, user: "u", comm: comm, args: comm, cwd: "/home/u/proj", tty: "pts/1",
+                pid: pid, ppid: 1, user: user, comm: comm, args: comm, cwd: "/home/u/proj", tty: "pts/1",
                 pane: nil, open: [], openFailed: false, screen: nil, started: started)
         }
+        let homes = [RemoteHome(path: "/home/u", user: "u"), RemoteHome(path: "/home/v", user: "v")]
+        func found(_ id: UUID, _ hostID: UUID, _ processes: [RemoteProcessRecord],
+                   _ tool: AgentTool = .kimiCode) -> RemoteProcessRecord? {
+            RemoteProcessBinding.record(for: id, hostID: hostID, tool: tool, in: processes, homes: homes)
+        }
 
-        RemoteProcessBinding.bind(first, hostID: host, agent: agent, tool: .kimiCode)
-        #expect(RemoteProcessBinding.record(for: first, hostID: host, tool: .kimiCode, in: [record(4242)]) != nil)
-        #expect(RemoteProcessBinding.record(for: first, hostID: other, tool: .kimiCode, in: [record(4242)]) == nil)
-        #expect(RemoteProcessBinding.record(for: first, hostID: host, tool: .bearCode, in: [record(4242)]) == nil)
+        RemoteProcessBinding.bind(first, hostID: host, home: "/home/u", agent: agent, tool: .kimiCode)
+        #expect(found(first, host, [record(4242)]) != nil)
+        #expect(found(first, other, [record(4242)]) == nil)
+        #expect(found(first, host, [record(4242)], .bearCode) == nil)
+        // Only while its home's owner runs it, in a home the snapshot lists.
+        #expect(found(first, host, [record(4242, user: "root")]) == nil)
+        #expect(RemoteProcessBinding.record(
+            for: first, hostID: host, tool: .kimiCode, in: [record(4242)], homes: []) == nil)
 
         // The same process raising a prompt for another session (after
         // /new) takes the binding with it.
-        RemoteProcessBinding.bind(second, hostID: host, agent: agent, tool: .kimiCode)
+        RemoteProcessBinding.bind(second, hostID: host, home: "/home/u", agent: agent, tool: .kimiCode)
         #expect(RemoteProcessBinding.bound(first) == nil)
         #expect(RemoteProcessBinding.bound(second)?.agent == agent)
 
         // A prompt that names no process, or another tool's, unbinds.
-        RemoteProcessBinding.bind(second, hostID: host, agent: nil, tool: .kimiCode)
+        RemoteProcessBinding.bind(second, hostID: host, home: "/home/u", agent: nil, tool: .kimiCode)
         #expect(RemoteProcessBinding.bound(second) == nil)
-        RemoteProcessBinding.bind(second, hostID: host, agent: .init(pid: 9, name: "claude", start: "t0"), tool: .kimiCode)
+        RemoteProcessBinding.bind(second, hostID: host, home: "/home/u", agent: .init(pid: 9, name: "claude", start: "t0"), tool: .kimiCode)
         #expect(RemoteProcessBinding.bound(second) == nil)
 
         // Gone only on the host's word: a missing pid or another start
         // time. A table with no start times says nothing.
-        RemoteProcessBinding.bind(first, hostID: host, agent: agent, tool: .kimiCode)
+        RemoteProcessBinding.bind(first, hostID: host, home: "/home/u", agent: agent, tool: .kimiCode)
         RemoteProcessBinding.noteProcesses(hostID: other, [])
         #expect(!RemoteProcessBinding.isGone(first))
         RemoteProcessBinding.noteProcesses(hostID: host, [record(4242, started: nil)])
         #expect(!RemoteProcessBinding.isGone(first))
         RemoteProcessBinding.noteProcesses(hostID: host, [record(4242, started: "t1")])
         #expect(RemoteProcessBinding.isGone(first))
-        #expect(RemoteProcessBinding.record(for: first, hostID: host, tool: .kimiCode, in: [record(4242)]) == nil)
-        RemoteProcessBinding.bind(first, hostID: host, agent: agent, tool: .kimiCode)
+        #expect(found(first, host, [record(4242)]) == nil)
+        RemoteProcessBinding.bind(first, hostID: host, home: "/home/u", agent: agent, tool: .kimiCode)
         RemoteProcessBinding.noteProcesses(hostID: host, [record(7)])
         #expect(RemoteProcessBinding.isGone(first))
         RemoteProcessBinding.forget(first)

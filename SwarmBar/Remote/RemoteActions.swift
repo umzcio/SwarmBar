@@ -401,7 +401,8 @@ extension RemoteMonitorSupervisor: RemoteActing {
     /// directory, which can be another session's, so an approval for one
     /// (`forAnswer`) goes only to the process its own prompt came from
     /// (RemoteProcessBinding), still running with the start time it had
-    /// then. Unbound, it gets no keys at all. A reply, which answers no
+    /// then, and as the owner of the row's home. Unbound, it gets no keys
+    /// at all. A reply, which answers no
     /// prompt, uses that process when there is one and otherwise the
     /// directory's, as on this Mac (TerminalFocuser.tty(forSession:)).
     private func paneTarget(for session: AgentSession, forAnswer: Bool = false) -> PaneTarget? {
@@ -409,8 +410,9 @@ extension RemoteMonitorSupervisor: RemoteActing {
               store.remoteReachability[hostName] == .reachable,
               let connection = connection(forHostName: hostName),
               connection.helperIsCurrent,
-              let processes = connection.lastSnapshot?.processes
+              let snapshot = connection.lastSnapshot
         else { return nil }
+        let processes = snapshot.processes
         let process: RemoteProcessRecord?
         if RemoteProcessBinding.applies(to: session.tool),
            RemoteProcessBinding.bound(session.id) != nil || forAnswer {
@@ -418,7 +420,8 @@ extension RemoteMonitorSupervisor: RemoteActing {
             // the directory's process: that is how a dead row reached a
             // live session's prompt.
             process = RemoteProcessBinding.record(
-                for: session.id, hostID: connection.host.id, tool: session.tool, in: processes)
+                for: session.id, hostID: connection.host.id, tool: session.tool,
+                in: processes, homes: snapshot.homes)
         } else {
             guard let pid = session.pid, !sharesPid(session) else { return nil }
             process = processes.first { $0.pid == Int(pid) }
