@@ -349,12 +349,12 @@ struct RemoteDiscoveryMirrorTests {
     }
 
     private func snapshot(
-        homes: [RemoteHome], processes: [RemoteProcessRecord]
+        homes: [RemoteHome], processes: [RemoteProcessRecord], over: [String]? = nil
     ) -> RemoteSnapshot {
         RemoteSnapshot(
             ok: true, protocolVersion: 3, stream: "s", hostname: "devbox", system: "Linux", now: 0,
             homes: homes, files: [], dirs: [], omitted: [], warnings: [], processes: processes,
-            processesFailed: false)
+            processesFailed: false, processesOver: over)
     }
 
     private func discover(_ snapshot: RemoteSnapshot) -> RemoteDiscovery.Result {
@@ -415,6 +415,38 @@ struct RemoteDiscoveryMirrorTests {
             RemoteIdentity.sessionID(hostID: hostID, home: "/home/u", localID: shared),
             RemoteIdentity.sessionID(hostID: hostID, home: "/root", localID: shared),
         ])
+    }
+
+    /// The helper leaves out a user's processes past their share (any
+    /// user may name a process after an agent) and names the user. Their
+    /// home was not looked at, so its rows keep their last reading rather
+    /// than reading as ended, while every other home syncs as usual.
+    @Test func aHomeWhoseProcessesWereLeftOutKeepsItsLastReading() throws {
+        defer { try? FileManager.default.removeItem(at: mirror.root) }
+        try writeKimiSession()
+        let homes = [RemoteHome(path: "/home/u", user: "u"), RemoteHome(path: "/root", user: "root")]
+        let alive = Rig.record(300, "kimi-code", cwd: "/home/u/proj")
+        let first = discover(snapshot(homes: homes, processes: [alive]))
+        let row = try #require(first.sessions[.kimiCode]?.first)
+        #expect(row.processAlive)
+        let firstCarried = RemoteDiscovery.carryingFrozenHomes(first, previous: [:])
+        #expect(firstCarried.byHome["/home/u"]?[.kimiCode] == [row])
+
+        let cut = discover(snapshot(homes: homes, processes: [], over: ["u"]))
+        #expect(cut.frozenHomes == ["/home/u"])
+        #expect(cut.sessions[.kimiCode]?.isEmpty != false)
+        #expect(cut.unverifiedTools.isEmpty)
+        #expect(cut.warnings.contains { $0.contains("/home/u") })
+        let carried = RemoteDiscovery.carryingFrozenHomes(cut, previous: firstCarried.byHome)
+        #expect(carried.sessions[.kimiCode] == [row])
+        #expect(carried.byHome["/home/u"]?[.kimiCode] == [row])
+        // A frozen home is never vouched for keystrokes.
+        #expect(cut.vouched.isEmpty)
+
+        // Once listed again, the home is read afresh.
+        let back = discover(snapshot(homes: homes, processes: []))
+        let fresh = RemoteDiscovery.carryingFrozenHomes(back, previous: carried.byHome)
+        #expect(fresh.sessions[.kimiCode]?.first?.processAlive == false)
     }
 
     @Test func unreadableCodexLeavesOnlyCodexUnverified() {

@@ -187,11 +187,18 @@ struct RemoteSnapshot: Decodable, Sendable {
     /// is otherwise indistinguishable from "no agents running", and BSD
     /// `ps` rejecting a GNU flag produces exactly that empty list.
     let processesFailed: Bool
+    /// Users whose agent processes the helper left out, over its budget
+    /// (any user may name a process after an agent, as many times as they
+    /// like). Their table was not looked at, so their homes keep their last
+    /// reading rather than reading as no agent running. Nil from an older
+    /// helper.
+    var processesOver: [String]? = nil
 
     enum CodingKeys: String, CodingKey {
         case ok, stream, hostname, system, now, homes, files, dirs, omitted, warnings, processes
         case protocolVersion = "protocol"
         case processesFailed = "processes_failed"
+        case processesOver = "processes_over"
     }
 
     /// Fixed ceilings on what one snapshot may hold. The remote host decides

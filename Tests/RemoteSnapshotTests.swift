@@ -108,6 +108,18 @@ struct RemoteSnapshotTests {
         #expect(snapshot.processes.isEmpty)
     }
 
+    @Test("users whose processes were left out decode, and an older helper names none")
+    func processesOverDecodes() throws {
+        let json = """
+        {"ok":true,"protocol":3,"stream":"s","hostname":"h","system":"Linux","now":0,
+         "homes":[],"files":[],"dirs":[],"omitted":[],"warnings":[],
+         "processes":[],"processes_failed":false,"processes_over":["u"]}
+        """
+        #expect(try RemoteSnapshot.decode(Data(json.utf8)).processesOver == ["u"])
+        let older = json.replacingOccurrences(of: #","processes_over":["u"]"#, with: "")
+        #expect(try RemoteSnapshot.decode(Data(older.utf8)).processesOver == nil)
+    }
+
     @Test("a chunk that is not valid base64 fails the decode rather than writing garbage")
     func badBase64Throws() {
         let json = """
