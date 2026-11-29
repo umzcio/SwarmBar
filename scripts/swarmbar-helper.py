@@ -2641,12 +2641,15 @@ def valid_expect(entries):
     or {"option": {"number": 1 to 9, "label": non-empty str}}, which the
     bottom-most line drawn as that option must carry exactly
     (option_label_at), or {"no_selector": {"typed": str}}, which the screen
-    must not satisfy (shows_selector).
+    must not satisfy (shows_selector), or {"kimi_block": {"lines": [str]}},
+    a Kimi-family prompt panel that must be the last on screen
+    (kimi_block_at_bottom; valid_kimi_block bounds it).
 
     Helpers older than the "once" form require every item to be a string
     and answer "bad keys" to anything else, so a Mac that sends "once" to
     one gets nothing pressed rather than a weaker check. The same holds for
-    "grok_events", "option" and "no_selector" on a helper from before them."""
+    "grok_events", "option", "no_selector" and "kimi_block" on a helper
+    from before them."""
     if not isinstance(entries, list):
         return False
     for entry in entries:
@@ -2658,6 +2661,10 @@ def valid_expect(entries):
             continue
         if isinstance(entry, dict) and set(entry) == {"option"}:
             if not valid_option(entry["option"]):
+                return False
+            continue
+        if isinstance(entry, dict) and set(entry) == {"kimi_block"}:
+            if not valid_kimi_block(entry["kimi_block"]):
                 return False
             continue
         if isinstance(entry, dict) and set(entry) == {"no_selector"}:
@@ -2691,6 +2698,58 @@ def valid_option(option):
     if isinstance(number, bool) or not isinstance(number, int) or not 1 <= number <= 9:
         return False
     return isinstance(label, str) and bool(label)
+
+
+# A Kimi panel is a header, a blank, a body of at most five rows, a blank,
+# its options, a blank and the key hint, so 32 lines is well past any panel
+# the Mac accepts (KimiAnswerCheck.promptBlock), and a line is one row of a
+# pane, which no terminal draws 4096 columns wide.
+KIMI_BLOCK_MAX_LINES = 32
+KIMI_BLOCK_MAX_LINE = 4096
+
+
+def valid_kimi_block(spec):
+    """Whether `spec` is {"lines": [str]}: 2 to KIMI_BLOCK_MAX_LINES lines,
+    each at most KIMI_BLOCK_MAX_LINE characters, none holding CR or LF or
+    ending in a space or tab (the screen is compared right-trimmed, so such
+    a line could never match), and the first and last not empty (the
+    panel's header and its key hint)."""
+    if not isinstance(spec, dict) or set(spec) != {"lines"}:
+        return False
+    lines = spec["lines"]
+    if not isinstance(lines, list) or not 2 <= len(lines) <= KIMI_BLOCK_MAX_LINES:
+        return False
+    for line in lines:
+        if not isinstance(line, str) or len(line) > KIMI_BLOCK_MAX_LINE:
+            return False
+        if "\n" in line or "\r" in line or line != line.rstrip(" \t"):
+            return False
+    return bool(lines[0]) and bool(lines[-1])
+
+
+def kimi_block_at_bottom(screen, lines):
+    """Whether the screen's lines, right-trimmed of spaces and tabs, hold
+    `lines` whole and in a row, and nothing after the last such copy reads
+    as an option (opens "N." with N 1 to 9 once OPTION_EDGES are trimmed).
+
+    Every Kimi prompt draws the same options, so the label at a digit says
+    nothing about which request is asked. The Mac sends the panel it read,
+    header to key hint, for the request its row showed, and the digit goes
+    only while that panel is still the one at the bottom: the prompt can be
+    answered at the terminal and the next request drawn between the Mac's
+    capture and the press. A copy higher up is agent text. The local press
+    makes the same check (TerminalFocuser.optionLineHandlers,
+    blockStillAtBottom), split the same way, leftmost and without overlap."""
+    kept = [line.rstrip(" \t") for line in re.split("\r\n|\r|\n", screen)]
+    shown = "\n" + "\n".join(kept) + "\n"
+    pieces = shown.split("\n" + "\n".join(lines) + "\n")
+    if len(pieces) < 2:
+        return False
+    for line in pieces[-1].split("\n"):
+        text = line.strip(OPTION_EDGES)
+        if len(text) > 1 and text[0] in "123456789" and text[1] == ".":
+            return False
+    return True
 
 
 # What a line of a selector may carry around its "N. Label": cursor markers,
@@ -2809,6 +2868,9 @@ def expectations_hold(screen, expect, expect_more):
                 screen, entry["option"]["number"]) != entry["option"]["label"]:
             return False
         elif "no_selector" in entry and shows_selector(screen, entry["no_selector"]["typed"]):
+            return False
+        elif "kimi_block" in entry and not kimi_block_at_bottom(
+                screen, entry["kimi_block"]["lines"]):
             return False
     # str.count is non-overlapping, as the Mac counts.
     return not any(screen.count(m["text"]) <= m["before"] for m in expect_more)
@@ -3036,6 +3098,12 @@ def handle_tmux(request):
     answer presses only while the bottom-most line drawn as that option
     carries exactly that label (option_label_at), and answers "changed"
     otherwise.
+
+    An `expect` item may also be {"kimi_block": {"lines": [str]}}: a
+    Kimi-family digit is pressed only while that panel, header to key hint,
+    is the last copy on the screen and nothing below it reads as an option
+    (kimi_block_at_bottom), and answers "changed" otherwise. A block outside
+    valid_kimi_block's bounds answers "bad keys".
 
     An `expect` item may also be {"no_selector": {"typed": str}}: a reply's
     Enter is pressed only while the screen shows no selector or permission

@@ -296,8 +296,17 @@ extension RemoteMonitorSupervisor: RemoteActing {
             }
         }
         let choose = allow ? TuiPromptLayout.approveOnceOption(in:) : TuiPromptLayout.rejectOption(in:)
+        // A Kimi-family digit is bound to the request the row showed, as on
+        // this Mac (SessionStore.answerNumberedPrompt): it must be the one
+        // request the session's relayed hooks say is waiting, and the
+        // captured pane must draw it as the panel at its bottom. A pane
+        // drawing another call presses nothing.
+        var kimi: (shown: ApprovalPrompt, request: KimiRequestLedger.Request?)?
+        if case .waitingApproval(let shown) = session.status {
+            kimi = (shown, KimiRequests.answerable(session.id))
+        }
         guard var command = RemoteAnswerPlan.command(
-            route: route, screen: screen, choose: choose, tool: session.tool)
+            route: route, screen: screen, choose: choose, tool: session.tool, kimi: kimi)
         else {
             remoteAnswerLog.notice("answer: no readable prompt for \(session.tool.rawValue, privacy: .public) on \(host, privacy: .public), nothing sent")
             return false

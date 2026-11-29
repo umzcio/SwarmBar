@@ -19,13 +19,20 @@ struct RemoteKeyCommand: Equatable, Sendable {
     /// For Grok: the events.jsonl the row's request was read from, and how
     /// much of it was read (GrokAnswerCheck.remoteBinding).
     var events: RemoteEventsAnchor?
+    /// For the Kimi family: the prompt's panel, header to key hint, as
+    /// KimiAnswerCheck read it off the capture, one right-trimmed line
+    /// each. The helper presses only while it is still the last copy on the
+    /// pane with nothing below that reads as an option, as the local digit
+    /// script's blockStillAtBottom checks it.
+    var kimiBlock: [String]?
 
     /// The request's `expect` list: each `expect` string as itself, each
     /// `expectOnce` one as {"once": text}, each `expectOption` as
-    /// {"option": {"number", "label"}}, and `events` as {"grok_events":
-    /// {"path", "size"}}. A helper from before a form requires every item
-    /// to be one it knows and answers "bad keys", so a mixed install
-    /// presses nothing rather than checking less.
+    /// {"option": {"number", "label"}}, `events` as {"grok_events":
+    /// {"path", "size"}}, and `kimiBlock` as {"kimi_block": {"lines"}}. A
+    /// helper from before a form requires every item to be one it knows and
+    /// answers "bad keys", so a mixed install presses nothing rather than
+    /// checking less.
     var expectJSON: JSONValue {
         .array(expect.map(JSONValue.string)
             + expectOnce.map { .object(["once": .string($0)]) }
@@ -34,6 +41,9 @@ struct RemoteKeyCommand: Equatable, Sendable {
             ])]) }
             + (events.map { [.object(["grok_events": .object([
                 "path": .string($0.path), "size": .int($0.size),
+            ])])] } ?? [])
+            + (kimiBlock.map { [.object(["kimi_block": .object([
+                "lines": .array($0.map(JSONValue.string)),
             ])])] } ?? []))
     }
 }
@@ -61,10 +71,15 @@ struct RemoteEventsAnchor: Equatable, Sendable {
 enum RemoteAnswerPlan {
     /// Nil whenever nothing can be pressed safely, which leaves the row as
     /// it is rather than guessing at a prompt nobody read.
+    ///
+    /// `kimi` is what a numbered selector's digit is bound to: the prompt
+    /// the row showed and the one request its session's hooks say is
+    /// waiting (KimiRequests.answerable). Without it no digit is pressed.
     static func command(
         route: ApprovalRoute, screen: String?,
         choose: (String) -> TuiPromptLayout.Option?,
-        tool: AgentTool? = nil
+        tool: AgentTool? = nil,
+        kimi: (shown: ApprovalPrompt, request: KimiRequestLedger.Request?)? = nil
     ) -> RemoteKeyCommand? {
         switch route {
         case .keys(let keys):
@@ -82,8 +97,20 @@ enum RemoteAnswerPlan {
             // a bare substring was satisfied by the agent's prose or a
             // command echo quoting it, or by a longer label that opens
             // with it.
-            guard let screen, let option = choose(screen) else { return nil }
-            return RemoteKeyCommand(keys: ["\(option.number)"], expect: [], expectOption: [option])
+            //
+            // Every Kimi prompt carries the same options, so the label says
+            // nothing about which request is drawn: two gated calls in one
+            // message leave the pane drawing one while the row shows the
+            // other. The capture must show the row's own request as the
+            // panel at its bottom (KimiAnswerCheck), and the helper finds
+            // that panel again, last on the pane, in the read that presses.
+            guard let screen, let option = choose(screen), let kimi,
+                  let block = KimiAnswerCheck.promptBlock(
+                    shown: kimi.shown, screen: screen, request: kimi.request)
+            else { return nil }
+            return RemoteKeyCommand(
+                keys: ["\(option.number)"], expect: [], expectOption: [option],
+                kimiBlock: block.components(separatedBy: "\n"))
 
         case .navigateSelector:
             // Walked by label from the marked line, only ever the distance
