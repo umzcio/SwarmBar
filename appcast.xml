@@ -3,12 +3,12 @@
     <channel>
         <title>SwarmBar</title>
         <item>
-            <title>0.1.19</title>
-            <pubDate>Sun, 22 Nov 2026 13:55:10 -0700</pubDate>
-            <sparkle:version>20</sparkle:version>
-            <sparkle:shortVersionString>0.1.19</sparkle:shortVersionString>
+            <title>0.1.20</title>
+            <pubDate>Sat, 28 Nov 2026 19:34:39 -0700</pubDate>
+            <sparkle:version>21</sparkle:version>
+            <sparkle:shortVersionString>0.1.20</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-            <enclosure url="https://github.com/umzcio/SwarmBar/releases/download/v0.1.19/SwarmBar-0.1.19.dmg" length="4069428" type="application/octet-stream" sparkle:edSignature="iUxVjGKVmbuoWFNkHSKFW4oxAE2pyFgKzsO5+6MnQvZIAbOhaaFiu6zcVIkoornol7otAB8dU4vnLAdXFjm+Aw=="/>
+            <enclosure url="https://github.com/umzcio/SwarmBar/releases/download/v0.1.20/SwarmBar-0.1.20.dmg" length="4141339" type="application/octet-stream" sparkle:edSignature="ycvnHzgTs7vvlNlvnWtVfBynz0RLRlu1atvxhFS5c95cMBB6ptR6Zmm3PIcBtUq97Ig2z4pBCnwYIBsXlMy5Ag=="/>
         </item>
     </channel>
 </rss>
