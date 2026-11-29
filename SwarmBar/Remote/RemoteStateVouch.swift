@@ -1,0 +1,118 @@
+import Foundation
+
+/// Which remote Codex and Antigravity rows were built from state files the
+/// snapshot that built them actually read.
+///
+/// A file the helper lists in `omitted` ("too large", "ships later", "cannot
+/// read"), or one the mirror refuses as oversized, keeps whatever copy the
+/// mirror already held, because "could not look" is not "nothing there". An
+/// omitted directory keeps its whole subtree. Discovery then re-parses that
+/// old copy and draws the same row, request included, while the session may
+/// have moved on to another one. Codex's `y` and agy's walk name no request,
+/// so an answer aimed by such a row approves whatever is on screen. Only a
+/// row whose state files this snapshot shipped or listed as unchanged may
+/// therefore be answered by keystroke, and the fresh-state wait counts only
+/// such a snapshot (RemoteMonitorSupervisor.performAnswer).
+///
+/// The state files are the ones the request is read from: a Codex session's
+/// rollout, and an Antigravity conversation's database and its WAL.
+enum RemoteStateVouch {
+    /// What one snapshot read, by remote path.
+    struct Index: Sendable {
+        /// Files shipped or listed unchanged, which the mirror also took.
+        var listed: Set<String>
+        /// Paths whose mirror copy, or subtree, is kept as it was: the
+        /// helper's omissions and the records the mirror refused.
+        var omitted: Set<String>
+    }
+
+    nonisolated static func index(_ snapshot: RemoteSnapshot) -> Index {
+        var listed = Set<String>(), omitted = Set(snapshot.omitted.map(\.path))
+        for record in snapshot.files {
+            if RemoteMirror.keepsOldCopy(of: record) {
+                omitted.insert(record.path)
+            } else {
+                listed.insert(record.path)
+            }
+        }
+        return Index(listed: listed, omitted: omitted)
+    }
+
+    /// Whether the row discovery built for `localID` in `home` came from
+    /// state files this snapshot read. Always true for a tool whose answer
+    /// is bound to its request some other way.
+    nonisolated static func vouches(
+        _ index: Index, home: String, tool: AgentTool, localID: UUID
+    ) -> Bool {
+        switch tool {
+        case .codex:
+            let root = directory(home, ".codex/sessions")
+            let suffix = "\(localID.uuidString.lowercased()).jsonl"
+            return vouches(index, root: root) { name in
+                guard name.hasPrefix("rollout-"), name.hasSuffix(".jsonl") else { return nil }
+                return name.lowercased().hasSuffix(suffix) ? .state(primary: true) : .other
+            }
+        case .antigravity:
+            let root = directory(home, ".gemini/antigravity-cli/conversations")
+            return vouches(index, root: root) { name in
+                let conversation: Substring, primary: Bool
+                if name.hasSuffix(".db") {
+                    (conversation, primary) = (name.dropLast(3), true)
+                } else if name.hasSuffix(".db-wal") {
+                    (conversation, primary) = (name.dropLast(7), false)
+                } else {
+                    return nil
+                }
+                return StableID.uuid(for: String(conversation)) == localID
+                    ? .state(primary: primary) : .other
+            }
+        case .claudeCode, .kimiCode, .bearCode, .openCode, .grokBuild:
+            return true
+        }
+    }
+
+    /// What a file name under a tool's state directory is to one session.
+    private enum Role {
+        /// One of its state files; `primary` is the one that must exist.
+        case state(primary: Bool)
+        /// Another session's state file.
+        case other
+    }
+
+    /// `root` ends in "/". `role` reads the last component of a path
+    /// beneath it, and is nil for anything it cannot attribute.
+    private nonisolated static func vouches(
+        _ index: Index, root: String, role: (String) -> Role?
+    ) -> Bool {
+        var primary: [String] = [], state: [String] = []
+        for path in index.listed.union(index.omitted) where path.hasPrefix(root) {
+            let name = path.split(separator: "/").last.map(String.init) ?? ""
+            switch role(name) {
+            case .state(let isPrimary):
+                state.append(path)
+                if isPrimary { primary.append(path) }
+            case .other:
+                continue
+            case nil:
+                // An omitted directory beneath the root keeps a subtree
+                // nobody can attribute, which may hold an old copy of this
+                // very session's file.
+                if index.omitted.contains(path) { return false }
+            }
+        }
+        // Exactly one, as CodexAnswerCheck.livePending requires: two files
+        // claiming one session cannot say which is asking.
+        guard primary.count == 1 else { return false }
+        return state.allSatisfy { path in
+            index.listed.contains(path) && !index.omitted.contains { kept in
+                path == kept || path.hasPrefix(kept.hasSuffix("/") ? kept : kept + "/")
+            }
+        }
+    }
+
+    private nonisolated static func directory(_ home: String, _ relative: String) -> String {
+        var base = home
+        while base.hasSuffix("/") { base.removeLast() }
+        return base + "/" + relative + "/"
+    }
+}

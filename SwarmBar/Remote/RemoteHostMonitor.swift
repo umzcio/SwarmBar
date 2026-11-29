@@ -258,6 +258,12 @@ struct RemoteHostMonitor: SessionMonitor {
         for tool in synced {
             store.sync(tool: tool, host: name, sessions: result.sessions[tool] ?? [])
         }
+        // Only rows this poll synced can be vouched for: a tool it could
+        // not vouch for keeps rows read on an earlier pass.
+        let syncedIDs = Set(synced.flatMap { result.sessions[$0] ?? [] }.map(\.id))
+        if connection.noteVouched(result.vouched.intersection(syncedIDs)) {
+            store.noteRemotePanesChanged()
+        }
         connection.noteSynced(pollNumber, tools: synced)
         store.noteRemoteReachability(host: name, state.setupNeeded.map { .needsSetup($0) } ?? .reachable)
 

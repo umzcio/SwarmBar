@@ -136,6 +136,27 @@ def valid_unicode(value):
     return value
 
 
+# The longest integer JSON from a user's files or sockets may hold. Turning
+# a run of decimal digits into an int takes quadratic time on a python
+# without the digit limit 3.11 added (the stock macOS 3.9 the root helper
+# runs on there), and the GIL is held throughout: one user's few MB of
+# digits stalls every thread of the root helper for minutes, Grok's hook
+# answers among them. 4300 is the limit python itself settled on.
+INT_DIGITS_MAX = 4300
+
+
+def bounded_int(text):
+    if len(text.lstrip("-")) > INT_DIGITS_MAX:
+        raise ValueError("integer too long")
+    return int(text)
+
+
+def loads_untrusted(text):
+    """json.loads for text another user wrote: an integer longer than
+    INT_DIGITS_MAX raises ValueError before it is ever converted."""
+    return json.loads(text, parse_int=bounded_int)
+
+
 def json_line(obj):
     """One line of JSON for the Mac, every string in it valid Unicode."""
     return json.dumps(valid_unicode(obj)) + "\n"
@@ -592,7 +613,7 @@ def has_timestamp(line):
     not ValueError, and is just as malformed: one user's transcript must
     not fail the whole host's snapshot."""
     try:
-        record = json.loads(line.decode("utf-8"))
+        record = loads_untrusted(line.decode("utf-8"))
     except (ValueError, RecursionError):
         return False
     return isinstance(record, dict) and isinstance(record.get("timestamp"), str)
@@ -897,13 +918,15 @@ class HomeWalk(object):
     def list(self, directory):
         """Names in a directory. A directory that is not there is empty;
         one that is there but cannot be read is recorded, never read as
-        empty."""
+        empty. Only as many entries as the walk has left are read, so one
+        directory of any size costs at most the home's budget, and one
+        holding more is recorded as only partly looked at."""
         if self.left <= 0:
             self.unreadable[directory] = "over its home's walk budget, not looked at"
             return []
         try:
             if self.foreign is None:
-                names = os.listdir(directory)
+                names, whole = self.read_names(directory)
             else:
                 parts = self.resolved_parts(directory)
                 if parts is None:
@@ -911,7 +934,7 @@ class HomeWalk(object):
                     return []
                 fd = owned_dir_fd(self.real_home, self.foreign, parts)
                 try:
-                    names = os.listdir(fd)
+                    names, whole = self.read_names(fd)
                 finally:
                     os.close(fd)
         except OSError as error:
@@ -919,7 +942,20 @@ class HomeWalk(object):
                 self.unreadable[directory] = "cannot list: %s" % error.strerror
             return []
         self.left -= len(names) + 1
+        if not whole:
+            self.unreadable[directory] = "over its home's walk budget, only partly looked at"
         return sorted(names)
+
+    def read_names(self, directory):
+        """(names, whole): at most `left` names from a directory, a path or
+        a descriptor, and whether that was all of them."""
+        names = []
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if len(names) >= self.left:
+                    return names, False
+                names.append(entry.name)
+        return names, True
 
     def holds(self, path):
         """Whether `path` exists, tested in another user's home only as
@@ -1080,6 +1116,18 @@ def stat_entry(path, info):
 HOME_BYTES_BUDGET = 20 * 1024 * 1024
 SNAPSHOT_BYTES_BUDGET = 48 * 1024 * 1024
 MAX_FILES_PER_HOME = 4096
+# And the records it lists, per home and in all: each file and each of its
+# chunks, each directory, and each omission or path not looked at. Empty
+# files cost nothing against the byte budgets, and the Mac refuses a
+# snapshot past 200,000 records (homes, warnings, processes and their open
+# files counted too), so one home's few hundred thousand empty files would
+# otherwise fail the whole host's view on every poll. A home over its share
+# is summarised as one omission of the home itself, which keeps its whole
+# mirror as it was: could not look, not nothing there. A file is at most
+# three records, so a full file budget leaves a quarter of the share for
+# directories and omissions.
+MAX_RECORDS_PER_HOME = 16384
+SNAPSHOT_RECORDS_BUDGET = 131072
 
 
 def read_cost(spec, info, prev):
@@ -1104,21 +1152,40 @@ def manifest(now, warnings, shipped_before):
                     os.path.dirname(projects))
                    for projects in claude_roots(warnings)]
     files, dirs, omitted = [], {}, []
+    # Paths not looked at, per home, so each counts against its own home.
     unreadable = {}
     seen = set()
     shipped = {}
     spent, listed, spent_total = collections.Counter(), collections.Counter(), 0
+    records, records_total, summarised = collections.Counter(), 0, []
     openers, foreign, walks = {}, {}, {}
     for home in homes:
         openers[home] = shipped_opener(home)
-        walks[home] = HomeWalk(home, unreadable)
+        walks[home] = HomeWalk(home, unreadable.setdefault(home, {}))
         if cross_user(home) is not None:
             foreign[home] = os.path.realpath(home)
     for home, _ in claude_dirs:
-        walks.setdefault(home, HomeWalk(home, unreadable))
+        walks.setdefault(home, HomeWalk(home, unreadable.setdefault(home, {})))
+
+    def take(home, count):
+        """Whether `home` may list `count` more records. The first refusal
+        summarises the home and stops its walk: nothing more of it is
+        listed this snapshot."""
+        nonlocal records_total
+        if home in summarised:
+            return False
+        if records[home] + count > MAX_RECORDS_PER_HOME \
+                or records_total + count > SNAPSHOT_RECORDS_BUDGET:
+            summarised.append(home)
+            walks[home].left = 0
+            return False
+        records[home] += count
+        records_total += count
+        return True
+
     for spec in SPECS:
         for home, path in expand(spec, homes, claude_dirs, walks):
-            if path in seen:
+            if path in seen or home in summarised:
                 continue
             # Another user's link out of their home is never followed, not
             # even to stat or to learn whether its target exists: what it
@@ -1126,9 +1193,10 @@ def manifest(now, warnings, shipped_before):
             # is there.
             if home in foreign and not inside(os.path.realpath(path), foreign[home]):
                 seen.add(path)
-                omitted.append({"path": path, "reason": "leads outside its home"})
+                if take(home, 1):
+                    omitted.append({"path": path, "reason": "leads outside its home"})
                 continue
-            info = stat_or_note(path, unreadable)
+            info = stat_or_note(path, unreadable[home])
             if info is None:
                 continue
             is_dir = stat_module.S_ISDIR(info.st_mode)
@@ -1142,16 +1210,20 @@ def manifest(now, warnings, shipped_before):
                 continue
             seen.add(path)
             if is_dir:
+                if not take(home, 1):
+                    continue
                 dirs[path] = stat_entry(path, info)
             else:
                 cost = read_cost(spec, info, shipped_before.get(path))
                 if listed[home] >= MAX_FILES_PER_HOME:
-                    omitted.append({"path": path, "reason": "over its home's file budget"})
+                    if take(home, 1):
+                        omitted.append({"path": path, "reason": "over its home's file budget"})
                     continue
                 if cost and (spent[home] + cost > HOME_BYTES_BUDGET
                              or spent_total + cost > SNAPSHOT_BYTES_BUDGET):
-                    omitted.append({"path": path,
-                                    "reason": "over this snapshot's byte budget, ships later"})
+                    if take(home, 1):
+                        omitted.append({"path": path,
+                                        "reason": "over this snapshot's byte budget, ships later"})
                     continue
                 # One file's failure is that file's omission, never the
                 # snapshot's: a user who can plant a file must not be able
@@ -1166,9 +1238,12 @@ def manifest(now, warnings, shipped_before):
                 # recoverable on the next poll. Shipping it empty would wipe
                 # the Mac's copy and delete its row, which is not.
                 if not isinstance(result, tuple):
-                    omitted.append({"path": path, "reason": result})
+                    if take(home, 1):
+                        omitted.append({"path": path, "reason": result})
                     continue
                 reset, chunks, record = result
+                if not take(home, 1 + len(chunks)):
+                    continue
                 taken = sum(len(data) for _, data in chunks)
                 spent[home] += taken
                 spent_total += taken
@@ -1186,11 +1261,22 @@ def manifest(now, warnings, shipped_before):
             for parent in ancestors(home, path):
                 if parent in dirs:
                     continue
-                parent_info = stat_or_note(parent, unreadable)
+                parent_info = stat_or_note(parent, unreadable[home])
                 if parent_info is not None:
+                    if not take(home, 1):
+                        break
                     dirs[parent] = stat_entry(parent, parent_info)
-    omitted.extend({"path": path, "reason": unreadable[path]}
-                   for path in sorted(unreadable))
+    notes = []
+    for home, table in unreadable.items():
+        for path in sorted(table):
+            if not take(home, 1):
+                break
+            notes.append({"path": path, "reason": table[path]})
+    omitted.extend(sorted(notes, key=lambda note: note["path"]))
+    # One record for all the rest of each home over its share, outside the
+    # share: there is one per home, and the homes are root's to make.
+    omitted.extend({"path": home, "reason": "over its home's record budget, the rest not listed"}
+                   for home in summarised)
     return files, [dirs[path] for path in sorted(dirs)], omitted, shipped
 
 
@@ -2551,12 +2637,19 @@ def valid_expect(entries):
     there exactly once (non-overlapping, as str.count counts).
 
     An item may also be {"grok_events": {"path": str, "size": int}}, which
-    is checked against a file rather than the screen (grok_events_quiet).
+    is checked against a file rather than the screen (grok_events_quiet),
+    or {"option": {"number": 1 to 9, "label": non-empty str}}, which the
+    bottom-most line drawn as that option must carry exactly
+    (option_label_at), or {"no_selector": {"typed": str}}, which the screen
+    must not satisfy (shows_selector), or {"kimi_block": {"lines": [str]}},
+    a Kimi-family prompt panel that must be the last on screen
+    (kimi_block_at_bottom; valid_kimi_block bounds it).
 
     Helpers older than the "once" form require every item to be a string
     and answer "bad keys" to anything else, so a Mac that sends "once" to
     one gets nothing pressed rather than a weaker check. The same holds for
-    "grok_events" on a helper from before it."""
+    "grok_events", "option", "no_selector" and "kimi_block" on a helper
+    from before them."""
     if not isinstance(entries, list):
         return False
     for entry in entries:
@@ -2564,6 +2657,20 @@ def valid_expect(entries):
             continue
         if isinstance(entry, dict) and set(entry) == {"grok_events"}:
             if not valid_grok_events(entry["grok_events"]):
+                return False
+            continue
+        if isinstance(entry, dict) and set(entry) == {"option"}:
+            if not valid_option(entry["option"]):
+                return False
+            continue
+        if isinstance(entry, dict) and set(entry) == {"kimi_block"}:
+            if not valid_kimi_block(entry["kimi_block"]):
+                return False
+            continue
+        if isinstance(entry, dict) and set(entry) == {"no_selector"}:
+            spec = entry["no_selector"]
+            if not isinstance(spec, dict) or set(spec) != {"typed"} \
+                    or not isinstance(spec["typed"], str):
                 return False
             continue
         if not isinstance(entry, dict) or set(entry) != {"once"}:
@@ -2583,6 +2690,170 @@ def valid_grok_events(anchor):
     return not isinstance(size, bool) and isinstance(size, int) and size >= 0
 
 
+def valid_option(option):
+    """Whether `option` is {"number": int 1 to 9, "label": non-empty str}."""
+    if not isinstance(option, dict) or set(option) != {"number", "label"}:
+        return False
+    number, label = option["number"], option["label"]
+    if isinstance(number, bool) or not isinstance(number, int) or not 1 <= number <= 9:
+        return False
+    return isinstance(label, str) and bool(label)
+
+
+# A Kimi panel is a header, a blank, a body of at most five rows, a blank,
+# its options, a blank and the key hint, so 32 lines is well past any panel
+# the Mac accepts (KimiAnswerCheck.promptBlock), and a line is one row of a
+# pane, which no terminal draws 4096 columns wide.
+KIMI_BLOCK_MAX_LINES = 32
+KIMI_BLOCK_MAX_LINE = 4096
+
+
+def valid_kimi_block(spec):
+    """Whether `spec` is {"lines": [str]}: 2 to KIMI_BLOCK_MAX_LINES lines,
+    each at most KIMI_BLOCK_MAX_LINE characters, none holding CR or LF or
+    ending in a space or tab (the screen is compared right-trimmed, so such
+    a line could never match), and the first and last not empty (the
+    panel's header and its key hint)."""
+    if not isinstance(spec, dict) or set(spec) != {"lines"}:
+        return False
+    lines = spec["lines"]
+    if not isinstance(lines, list) or not 2 <= len(lines) <= KIMI_BLOCK_MAX_LINES:
+        return False
+    for line in lines:
+        if not isinstance(line, str) or len(line) > KIMI_BLOCK_MAX_LINE:
+            return False
+        if "\n" in line or "\r" in line or line != line.rstrip(" \t"):
+            return False
+    return bool(lines[0]) and bool(lines[-1])
+
+
+def kimi_block_at_bottom(screen, lines):
+    """Whether the screen's lines, right-trimmed of spaces and tabs, hold
+    `lines` whole and in a row, and nothing after the last such copy reads
+    as an option (opens "N." with N 1 to 9 once OPTION_EDGES are trimmed).
+
+    Every Kimi prompt draws the same options, so the label at a digit says
+    nothing about which request is asked. The Mac sends the panel it read,
+    header to key hint, for the request its row showed, and the digit goes
+    only while that panel is still the one at the bottom: the prompt can be
+    answered at the terminal and the next request drawn between the Mac's
+    capture and the press. A copy higher up is agent text. The local press
+    makes the same check (TerminalFocuser.optionLineHandlers,
+    blockStillAtBottom), split the same way, leftmost and without overlap."""
+    kept = [line.rstrip(" \t") for line in re.split("\r\n|\r|\n", screen)]
+    shown = "\n" + "\n".join(kept) + "\n"
+    pieces = shown.split("\n" + "\n".join(lines) + "\n")
+    if len(pieces) < 2:
+        return False
+    for line in pieces[-1].split("\n"):
+        text = line.strip(OPTION_EDGES)
+        if len(text) > 1 and text[0] in "123456789" and text[1] == ".":
+            return False
+    return True
+
+
+# What a line of a selector may carry around its "N. Label": cursor markers,
+# box edges (light, Grok 1.0's heavy, a left eighth block), spaces and tabs.
+# TerminalFocuser.optionLineHandlers trims the same set on this Mac.
+OPTION_EDGES = "\u25b6\u25ba>\u276f\u203a\u279c\u2502\u2503\u258f \t"
+
+
+def option_label_at(screen, number):
+    """The label on the bottom-most line drawn as option `number`, or None
+    when no line is. Each line is trimmed of OPTION_EDGES, and one that
+    then opens with "N." is that option; the label is the rest, trimmed of
+    spaces and tabs. The bottom-most wins because the selector is drawn
+    last, below any prose or command echo that quotes an option.
+
+    The local digit answer reads the screen the same way
+    (TerminalFocuser.optionLineHandlers), and a label found anywhere else
+    proves nothing: the prompt can be answered at the terminal and redrawn
+    with another option at that digit while the old label still shows in
+    the agent's text."""
+    prefix = "%d." % number
+    found = None
+    for line in re.split("\r\n|\r|\n", screen):
+        text = line.strip(OPTION_EDGES)
+        if text.startswith(prefix):
+            found = text[len(prefix):].strip(" \t")
+    return found
+
+
+# A selector's cursor markers, as TuiPromptLayout.cursorMarkers lists them.
+CURSOR_MARKERS = "\u25b6\u25ba>\u276f\u203a\u279c"
+
+
+def trim_edges(text, edges):
+    """`text` without any run of whitespace or `edges` at either end, as
+    Swift's trimmingCharacters(in:) trims a set."""
+    start, end = 0, len(text)
+    while start < end and (text[start].isspace() or text[start] in edges):
+        start += 1
+    while end > start and (text[end - 1].isspace() or text[end - 1] in edges):
+        end -= 1
+    return text[start:end]
+
+
+def radio_option(line):
+    """(number, label, marked) for a Grok 1.0 radio line such as "2 (●) Yes,
+    proceed", or None, read as TuiPromptLayout.radioOption reads it."""
+    if not line or line[0] not in "123456789" or line[1:2] != " ":
+        return None
+    button = line[1:].lstrip(" ")
+    if button.startswith("(\u25cf)"):
+        marked = True
+    elif button.startswith("(\u25cb)"):
+        marked = False
+    else:
+        return None
+    rest = button[3:]
+    if not rest.startswith(" "):
+        return None
+    label = rest.strip().split("  ")[0]
+    return (int(line[0]), label, marked) if label else None
+
+
+def shows_selector(screen, typed=""):
+    """Whether the screen shows a selector or a permission dialog rather
+    than a composer, by TerminalFocuser.showsSelector's rule: a key hint
+    for arrows ("↑/↓ ...") as the last line, or a highlighted option line
+    ("❯ 1. Yes", "> 1. Approve", Grok's "2 (●) Yes, proceed").
+
+    `typed` is the reply just pasted. A composer draws it after its own
+    prompt marker, so a reply opening "1. rebase first" reads as a marked
+    option; a line that is one of the reply's own lines is the composer.
+
+    A reply's Enter is pressed into a selector's cursor otherwise, which
+    confirms whatever option it sits on: over a permission gate, often the
+    approve."""
+    lines = [line.strip() for line in screen.split("\n")]
+    typed_lines = set(line.strip() for line in typed.split("\n") if line.strip())
+    last = next((line for line in reversed(lines) if line), None)
+    if last is not None and last.startswith("\u2191/\u2193") and last not in typed_lines:
+        return True
+    for raw in lines:
+        line = trim_edges(raw, "\u2502\u2503\u258f")
+        radio = radio_option(line)
+        if radio is not None:
+            if radio[2] and line not in typed_lines:
+                return True
+            continue
+        if not line or line[0] not in CURSOR_MARKERS:
+            continue
+        option = trim_edges(line, CURSOR_MARKERS)
+        dot = option.find(".")
+        if dot <= 0:
+            continue
+        digits = option[:dot]
+        if not re.match(r"^[+-]?[0-9]+$", digits) or not 1 <= int(digits) <= 9:
+            continue
+        if not option[dot + 1:].strip():
+            continue
+        if option not in typed_lines:
+            return True
+    return False
+
+
 def expectations_hold(screen, expect, expect_more):
     """Whether the press-time screen still shows what the Mac read.
     "grok_events" items are not about the screen; grok_events_quiet checks
@@ -2592,6 +2863,14 @@ def expectations_hold(screen, expect, expect_more):
             if entry not in screen:
                 return False
         elif "once" in entry and screen.count(entry["once"]) != 1:
+            return False
+        elif "option" in entry and option_label_at(
+                screen, entry["option"]["number"]) != entry["option"]["label"]:
+            return False
+        elif "no_selector" in entry and shows_selector(screen, entry["no_selector"]["typed"]):
+            return False
+        elif "kimi_block" in entry and not kimi_block_at_bottom(
+                screen, entry["kimi_block"]["lines"]):
             return False
     # str.count is non-overlapping, as the Mac counts.
     return not any(screen.count(m["text"]) <= m["before"] for m in expect_more)
@@ -2639,7 +2918,7 @@ def grok_events_quiet(anchor):
         if not raw.strip():
             continue
         try:
-            record = json.loads(raw.decode("utf-8"))
+            record = loads_untrusted(raw.decode("utf-8"))
         except ValueError:
             return False
         kind = record.get("type") if isinstance(record, dict) else None
@@ -2814,6 +3093,22 @@ def handle_tmux(request):
     int}}: a Grok answer presses only while nothing written to that
     session's events.jsonl past `size` opens or closes a prompt
     (grok_events_quiet), and answers "changed" otherwise.
+
+    An `expect` item may also be {"option": {"number": int, "label": str}}: a digit
+    answer presses only while the bottom-most line drawn as that option
+    carries exactly that label (option_label_at), and answers "changed"
+    otherwise.
+
+    An `expect` item may also be {"kimi_block": {"lines": [str]}}: a
+    Kimi-family digit is pressed only while that panel, header to key hint,
+    is the last copy on the screen and nothing below it reads as an option
+    (kimi_block_at_bottom), and answers "changed" otherwise. A block outside
+    valid_kimi_block's bounds answers "bad keys".
+
+    An `expect` item may also be {"no_selector": {"typed": str}}: a reply's
+    Enter is pressed only while the screen shows no selector or permission
+    dialog, apart from the reply's own lines (shows_selector), and answers
+    "changed" otherwise.
 
     keys may also carry `expect_more`, a list of {"text": str, "before":
     int}: each text must occur more times on the press-time screen than
@@ -3472,6 +3767,10 @@ LOCK_RETRY_SECONDS = 2.0
 SERVE_POLL_SECONDS = 0.5
 # The peer and its ancestors, at most this many names.
 PEER_DEPTH = 8
+# A process name is a file name, at most 255 bytes. A longer one is a
+# process's own argv0, which its user chooses, and is left out of the
+# chain: no agent's name is that long, and every name rides each event.
+PEER_NAME_MAX = 255
 # The whole decision to hold, peer lookup and Grok checks together, runs on
 # a thread given this long. Grok counts a hook that takes about 3 seconds as
 # consent, so a decision that is late is a refusal, answered {}.
@@ -3486,6 +3785,17 @@ HOOK_READ_TIMEOUT = 10
 # the owner's broadcasts.
 BROKER_SEND_TIMEOUT = 2
 MAX_BROKER_LINE = 8 * 1024 * 1024
+# What a follower takes from its broker for one hook event, which may be the
+# home's own user rather than another helper, so nothing it relays may be
+# bigger than a home's own socket would take: a rid as the owner makes one
+# (uuid4().hex, with room to spare), an account no longer than http.server
+# lets a header line run, and a whole event line no longer than the most an
+# owner sends for a body at MAX_HOOK_BODY, which python's escaping can grow
+# to six bytes for each one read. The Mac drops its whole channel, every
+# home's holds with it, for one event line past 4 MB.
+RELAYED_RID = re.compile(r"^[0-9A-Za-z_-]{1,64}$")
+HOOK_HEADER_MAX = 65536
+MAX_RELAYED_EVENT = 2 * 1024 * 1024
 # Events for this helper's Mac wait here for the one writer thread. A Mac
 # that stops reading costs dropped events, never a stalled request: a held
 # request whose event is dropped times out to {}.
@@ -3502,6 +3812,12 @@ MAX_HOOK_CONNECTIONS = 64
 MAX_FOLLOWERS = 8
 HOOK_REQUEST_SECONDS = 10
 EMIT_HOME_SHARE = 32
+# Decisions to hold (permission_check) running at once for one home. A
+# decision answered {} at DECIDE_SECONDS cannot be stopped, so its thread
+# runs on, and it counts here until it really ends: past this share a
+# PermissionRequest is answered {} with no decision started, and one home's
+# slow Grok state never piles up threads in the process every home shares.
+MAX_DECIDING = 8
 # sun_path is 104 bytes on Darwin and 108 on Linux, NUL included.
 MAX_SOCKET_PATH = 103
 # None runs each home step in a child exactly when running as root. True runs
@@ -3511,6 +3827,10 @@ STEP_CHILD = True if os.environ.get("SWARMBAR_HELPER_STEP_CHILD") == "1" else No
 # A step child that has not answered by then is killed.
 USER_STEP_SECONDS = 5
 GROK_INDEX_MAX_BYTES = 4 * 1024 * 1024
+# Entries of ~/.grok/sessions looked at before the session counts as Grok
+# unexamined. Grok makes one per working directory; past this the listing
+# is one user's input sized to slow the decision every home waits behind.
+GROK_SESSION_DIRS_MAX = 4096
 
 HOOK_PATH = re.compile(r"^/hook/([A-Za-z0-9_]+)$")
 GROK_SESSION_KEYS = ("id", "session_id", "sessionId", "sessionID")
@@ -3519,6 +3839,16 @@ GROK_SESSION_KEYS = ("id", "session_id", "sessionId", "sessionID")
 # 600 from the start, with no chmod by path afterwards. A step child starts
 # with that umask and needs no lock.
 _UMASK_LOCK = threading.Lock()
+
+
+def peer_names(peer):
+    """A peer chain as events carry it: strings no longer than
+    PEER_NAME_MAX, at most PEER_DEPTH of them. Anything else is left out,
+    which never makes a name an agent's."""
+    if not isinstance(peer, list):
+        return []
+    return [name for name in peer
+            if isinstance(name, str) and len(name) <= PEER_NAME_MAX][:PEER_DEPTH]
 
 
 def nearest_agent(peer):
@@ -3595,21 +3925,36 @@ def grok_session(home, session_id):
         finally:
             os.close(fd)
         try:
-            if names_session(json.loads(data.decode("utf-8")), session_id):
+            if names_session(loads_untrusted(data.decode("utf-8")), session_id):
                 return True
         except (ValueError, RecursionError):
             return True
     sessions = os.path.join(grok, "sessions")
     try:
-        directories = os.listdir(sessions)
+        directories = session_dir_names(sessions)
     except FileNotFoundError:
         return False
     except OSError:
+        return True
+    if directories is None:
         return True
     # lexists, like the Swift fileExists: any entry by that name counts,
     # even a dangling link.
     return any(os.path.lexists(os.path.join(sessions, name, session_id))
                for name in directories)
+
+
+def session_dir_names(directory):
+    """Names in ~/.grok/sessions (a path or a descriptor), or None when
+    there are more than GROK_SESSION_DIRS_MAX: the rest are never read, and
+    the session counts as Grok. Raises OSError as os.scandir does."""
+    names = []
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if len(names) >= GROK_SESSION_DIRS_MAX:
+                return None
+            names.append(entry.name)
+    return names
 
 
 def grok_dir_parts(real_home, uid):
@@ -3685,7 +4030,7 @@ def grok_session_walked(real_home, uid, session_id):
             finally:
                 os.close(fd)
             try:
-                if names_session(json.loads(data.decode("utf-8")), session_id):
+                if names_session(loads_untrusted(data.decode("utf-8")), session_id):
                     return True
             except (ValueError, RecursionError):
                 return True
@@ -3698,8 +4043,10 @@ def grok_session_walked(real_home, uid, session_id):
         try:
             if os.fstat(sessions).st_uid != uid:
                 return True
-            names = os.listdir(sessions)
+            names = session_dir_names(sessions)
         except OSError:
+            return True
+        if names is None:
             return True
         try:
             for name in names:
@@ -3806,6 +4153,37 @@ def valid_agent(agent):
             or not isinstance(start, str) or not start or len(start) > AGENT_START_MAX:
         return None
     return {"pid": pid, "name": name, "start": start}
+
+
+def home_agent(agent, uid):
+    """`agent` as valid_agent shapes it, but only while this helper itself
+    sees that pid running as `uid`, the home's owner, as the agent `name`,
+    with the start token `start`. None otherwise, and when any of it cannot
+    be read.
+
+    A follower's broker may be the home's own user, and a pid and start
+    token of anyone's process are readable by everyone on the host. Taken
+    on its word, that user could name another account's, or root's, Kimi
+    process beside a request of their own, and the Mac would aim Approve
+    at that process's pane. The start token is read after the table, so a
+    pid handed to a new process in between does not pass either."""
+    agent = valid_agent(agent)
+    if agent is None or isinstance(uid, bool) or not isinstance(uid, int):
+        return None
+    try:
+        done = run_command(["ps", "-o", "pid=,ppid=,uid=,user=,tty=,comm=,args=",
+                            "-p", str(agent["pid"])], timeout=PEER_PS_TIMEOUT)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode != 0:
+        return None
+    rows = [row for row in parse_ps(done.stdout.decode("utf-8", "replace"))
+            if row["pid"] == agent["pid"]]
+    if len(rows) != 1 or rows[0]["uid"] != uid or agent_name(rows[0]) != agent["name"]:
+        return None
+    if process_start(agent["pid"]) != agent["start"]:
+        return None
+    return agent
 
 
 def peer_walk(sock):
@@ -4389,7 +4767,7 @@ def read_lines(sock, stopping):
 def parse_line(line):
     """A JSON object, or None for anything else, deeply nested input included."""
     try:
-        message = json.loads(line.decode("utf-8"))
+        message = loads_untrusted(line.decode("utf-8"))
     except (ValueError, RecursionError):
         return None
     return message if isinstance(message, dict) else None
@@ -4618,6 +4996,8 @@ class HookHome(object):
         self.relayed = set()
         self.replayed = set()
         self.error = None
+        # Decisions running for this home, past their deadline or not.
+        self.deciding = 0
 
     def owner(self):
         return self.user, self.uid, self.gid
@@ -4762,10 +5142,14 @@ class HookHome(object):
             self.replayed &= still
             return
         if kind == "held":
-            if isinstance(rid, str):
+            if isinstance(rid, str) and RELAYED_RID.match(rid):
                 if rid in self.relayed:
                     self.replayed.add(rid)
-                self.relayed.add(rid)
+                elif len(self.relayed) < MAX_HOLDS:
+                    # An owner holds at most MAX_HOLDS here at once, so a
+                    # broker announcing more is not one, and its extra
+                    # holds are relayed as plain events.
+                    self.relayed.add(rid)
             return
         event = message.get("event")
         if event == "hook" and rid in self.replayed:
@@ -4796,25 +5180,32 @@ class HookHome(object):
         held only when the broker announced the hold first, as the owner
         does; the rest is checked for shape and taken as data."""
         rid, path, body = message.get("rid"), message.get("path"), message.get("body")
-        if not isinstance(rid, str) or not rid or not isinstance(path, str) \
+        if not isinstance(rid, str) or not RELAYED_RID.match(rid) or not isinstance(path, str) \
                 or not HOOK_PATH.match(path) or not isinstance(body, dict):
             return None
-        peer = message.get("peer")
-        peer = [name for name in peer if isinstance(name, str)][:PEER_DEPTH] \
-            if isinstance(peer, list) else []
         account = message.get("account")
-        return {
+        if isinstance(account, str) and len(account) > HOOK_HEADER_MAX:
+            return None
+        rebuilt = {
             "event": "hook",
             "rid": rid,
             "home": self.home,
             "user": self.user,
             "path": path,
             "account": account if isinstance(account, str) else None,
-            "peer": peer,
-            "agent": valid_agent(message.get("agent")),
+            "peer": peer_names(message.get("peer")),
+            # Only a process this helper sees running as this home's owner,
+            # never another account's that the broker named.
+            "agent": home_agent(message.get("agent"), self.uid),
             "body": body,
             "held": message.get("held") is True and rid in self.relayed,
         }
+        try:
+            if len(json_line(rebuilt)) > MAX_RELAYED_EVENT:
+                return None
+        except (ValueError, TypeError, RecursionError):
+            return None
+        return rebuilt
 
     def forward_reply(self, rid, body):
         conn = self.broker
@@ -4908,15 +5299,38 @@ class HookHome(object):
         check runs only for a chain that already proves claude. The agent
         process (peer_agent) is looked up only where the nearest agent is a
         Kimi-family one: it is never held, and the Mac answers it by
-        keystrokes only into that process."""
-        peer = peer_chain(sock)
-        if not isinstance(peer, list):
-            peer = []
+        keystrokes only into that process, so it must be this home's
+        owner's (home_agent)."""
+        peer = peer_names(peer_chain(sock))
         if nearest_agent(peer) in KIMI_AGENTS:
-            return peer, False, peer_agent(sock)
+            return peer, False, home_agent(peer_agent(sock), self.uid)
         if not is_holdable("PermissionRequest", peer):
             return peer, False, None
         return peer, not grok_session(self.home, body.get("session_id")), None
+
+    def decide(self, sock, body):
+        """permission_check, bounded at DECIDE_SECONDS and by this home's
+        MAX_DECIDING share. A late or refused decision is ([], False, None):
+        answered {} at once, so the agent shows its own prompt."""
+        refused = ([], False, None)
+        with self.lock:
+            if self.deciding >= MAX_DECIDING:
+                return refused
+            self.deciding += 1
+
+        def work():
+            try:
+                return self.permission_check(sock, body)
+            finally:
+                with self.lock:
+                    self.deciding -= 1
+        try:
+            return bounded(work, DECIDE_SECONDS, refused)
+        except RuntimeError:
+            # No thread could be started, so work() never ran.
+            with self.lock:
+                self.deciding -= 1
+            return refused
 
     def handle_post(self, handler):
         match = HOOK_PATH.match(handler.path)
@@ -4934,9 +5348,7 @@ class HookHome(object):
         # decision is a refusal. Every other event is answered without one.
         peer, holdable, agent = [], event == "OpenCodePermission", None
         if event == "PermissionRequest":
-            peer, holdable, agent = bounded(
-                lambda: self.permission_check(handler.connection, payload),
-                DECIDE_SECONDS, ([], False, None))
+            peer, holdable, agent = self.decide(handler.connection, payload)
         account = handler.headers.get("X-Claude-Account", "").strip() or None
         message = {
             "event": "hook",

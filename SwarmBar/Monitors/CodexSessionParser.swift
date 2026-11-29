@@ -15,10 +15,23 @@ import Foundation
 enum CodexSessionParser {
     static let staleAfter: TimeInterval = 30 * 60
 
-    static func parseDetails(tail: String, now: Date = .now, reviewer: String? = nil) -> ParsedStatus? {
-        if let pending = pendingRequest(tail: tail, reviewer: reviewer) {
-            return ParsedStatus(status: .waitingApproval(command: pending.prompt),
-                cwd: nil, attentionEventID: "call:\(pending.id)")
+    /// `fromStart` says `tail` was read from the rollout's real start. A
+    /// suffix (the usual 64 KB tail) can name an approvable prompt only
+    /// when it holds the current turn's start; see `pendingRequest`.
+    static func parseDetails(
+        tail: String, now: Date = .now, reviewer: String? = nil, fromStart: Bool = false
+    ) -> ParsedStatus? {
+        switch pendingRequest(tail: tail, reviewer: reviewer, fromStart: fromStart) {
+        case .waiting(let prompt, let id):
+            return ParsedStatus(status: .waitingApproval(command: prompt),
+                cwd: nil, attentionEventID: "call:\(id)")
+        case .turnNotRead(let id):
+            return ParsedStatus(
+                status: .waitingApproval(command: .unreadable(
+                    "SwarmBar could not read far enough back to tell which command Codex is asking about. Review it in the terminal.")),
+                cwd: nil, attentionEventID: "call:\(id)")
+        case .none:
+            break
         }
         for raw in tail.split(separator: "\n").reversed() {
             guard let data = raw.data(using: .utf8),
@@ -72,15 +85,28 @@ enum CodexSessionParser {
         return nil
     }
 
+    /// `tail` read as a whole rollout, from its start.
     static func parse(tail: String, now: Date = .now) -> SessionStatus? {
-        parseDetails(tail: tail, now: now)?.status
+        parseDetails(tail: tail, now: now, fromStart: true)?.status
     }
 
-    /// The command of the newest escalated call that has no output line
-    /// yet, meaning its permission prompt is on screen. Answered calls end
-    /// the search: everything older is settled.
+    /// The request of the one escalated call still waiting in the current
+    /// turn, meaning its permission prompt is on screen, with `tail` read
+    /// as a whole rollout, from its start.
     static func pendingApproval(tail: String) -> ApprovalPrompt? {
-        pendingRequest(tail: tail)?.prompt
+        guard case .waitingApproval(let prompt) = parseDetails(tail: tail, fromStart: true)?.status
+        else { return nil }
+        return prompt
+    }
+
+    /// Whether `tail` has an escalation waiting but does not reach back to
+    /// the current turn's start, so a longer read could settle which call
+    /// is being asked about.
+    static func needsEarlierText(tail: String, reviewer: String? = nil, fromStart: Bool) -> Bool {
+        if case .turnNotRead = pendingRequest(tail: tail, reviewer: reviewer, fromStart: fromStart) {
+            return true
+        }
+        return false
     }
 
     /// The reviewer the newest turn_context in this text names, if any.
@@ -94,6 +120,32 @@ enum CodexSessionParser {
               let payload = line["payload"] as? [String: Any]
         else { return nil }
         return payload["approvals_reviewer"] as? String
+    }
+
+    private enum PendingState {
+        case none
+        /// The one request waiting, or a statement that there are several.
+        case waiting(ApprovalPrompt, id: String)
+        /// An escalation is waiting, but the text does not reach back to
+        /// the turn's start, so an earlier call of the turn may be waiting
+        /// too. `id` is the newest waiting call.
+        case turnNotRead(id: String)
+    }
+
+    /// What one unanswered call asks for.
+    private enum Request {
+        /// Its arguments were read and do not ask for escalation: a
+        /// sandboxed call runs without a prompt.
+        case nothing
+        /// A prompt, exact or saying it cannot be read.
+        case prompt(ApprovalPrompt)
+        /// Its arguments could not be read and its source does not spell
+        /// out an escalation marker. That is no proof it asks for nothing:
+        /// Codex reads code mode with a JavaScript engine, which can build
+        /// the value at run time, and function arguments with a JSON reader
+        /// that accepts what StrictJSONObject refuses (an escaped or
+        /// repeated key), where the marker can be spelled with escapes.
+        case unknown
     }
 
     /// `reviewer` is what the newest turn_context names when the tail
@@ -111,26 +163,57 @@ enum CodexSessionParser {
     /// waiting, the row says it cannot tell which is on screen. A call left
     /// unanswered by an earlier turn (interrupted) is over, so each
     /// turn_context or task_started starts the count again.
-    private static func pendingRequest(tail: String, reviewer: String? = nil) -> (prompt: ApprovalPrompt, id: String)? {
+    ///
+    /// An unanswered call whose arguments cannot be read, and any record
+    /// that does not parse, counts as possibly waiting too: alone it makes
+    /// no row, since nothing proves a prompt, but beside a readable
+    /// escalation it means the one shown may not be the one on screen.
+    ///
+    /// "Exactly one waits" is a claim about every call of the turn, and
+    /// `tail` is usually a suffix of the rollout. An escalated call whose
+    /// record ends before the suffix starts is simply not in it, and a
+    /// later one would pass for the only one. So a request is named only
+    /// when the text holds the whole turn: it was read from the file's
+    /// start (`fromStart`), or it holds the turn's own turn_context or
+    /// task_started. A raw NUL is never in a rollout, only in a remote
+    /// mirror's holes where the helper shipped nothing, so a line holding
+    /// one undoes that proof until the next turn starts.
+    private static func pendingRequest(tail: String, reviewer: String? = nil, fromStart: Bool) -> PendingState {
         var answered = Set<String>()
         var lines: [[String: Any]] = []
+        var unparsed = 0
+        var wholeTurn = fromStart
         var reviewer = reviewer
+        func turnStarts() {
+            lines.removeAll()
+            unparsed = 0
+            wholeTurn = true
+        }
         for raw in tail.split(separator: "\n") {
+            if raw.utf8.contains(0) {
+                wholeTurn = false
+                unparsed += 1
+                continue
+            }
             if raw.contains("\"turn_context\""), let named = Self.reviewer(inTurnContext: raw) {
                 reviewer = named
-                lines.removeAll()
+                turnStarts()
                 continue
             }
             guard let data = raw.data(using: .utf8),
-                  let line = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                  let payload = line["payload"] as? [String: Any],
+                  let line = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            else {
+                unparsed += 1
+                continue
+            }
+            guard let payload = line["payload"] as? [String: Any],
                   let type = payload["type"] as? String
             else { continue }
             switch line["type"] as? String {
             case "turn_context":
-                lines.removeAll()
+                turnStarts()
             case "event_msg" where type == "task_started":
-                lines.removeAll()
+                turnStarts()
             case "response_item":
                 if type.hasSuffix("_call_output"), let callId = payload["call_id"] as? String {
                     answered.insert(callId)
@@ -141,25 +224,39 @@ enum CodexSessionParser {
                 break
             }
         }
-        guard reviewer != "auto_review" else { return nil }
-        let waiting: [(prompt: ApprovalPrompt, id: String)] = lines.compactMap { call in
-            guard let callId = call["call_id"] as? String, !answered.contains(callId),
-                  let prompt = request(in: call)
-            else { return nil }
-            return (prompt, callId)
+        guard reviewer != "auto_review" else { return .none }
+        var waiting: [(prompt: ApprovalPrompt, id: String)] = []
+        var unknown = unparsed
+        for call in lines {
+            let callId = call["call_id"] as? String
+            if let callId, answered.contains(callId) { continue }
+            switch request(in: call) {
+            case .nothing:
+                continue
+            case .unknown:
+                unknown += 1
+            case .prompt(let prompt):
+                // A call with no id can never be matched to its answer, so
+                // it is never the one request shown.
+                guard let callId else {
+                    unknown += 1
+                    continue
+                }
+                waiting.append((prompt, callId))
+            }
         }
-        guard let newest = waiting.last else { return nil }
-        guard waiting.count == 1 else {
-            return (.unreadable(
+        guard let newest = waiting.last else { return .none }
+        guard wholeTurn else { return .turnNotRead(id: newest.id) }
+        guard waiting.count == 1, unknown == 0 else {
+            return .waiting(.unreadable(
                 "Codex has more than one command waiting, and SwarmBar cannot tell which one it is asking about. Review it in the terminal."),
-                newest.id)
+                id: newest.id)
         }
-        return newest
+        return .waiting(newest.prompt, id: newest.id)
     }
 
-    /// What one unanswered call asks for, or nil when it asks for nothing:
-    /// a sandboxed call runs without a prompt.
-    private static func request(in latest: [String: Any]) -> ApprovalPrompt? {
+    /// What one unanswered call asks for.
+    private static func request(in latest: [String: Any]) -> Request {
         let input = (latest["input"] as? String) ?? (latest["arguments"] as? String) ?? ""
 
         // The call's arguments, read as data. A function_call's arguments
@@ -179,19 +276,19 @@ enum CodexSessionParser {
         guard let arguments else {
             // Unreadable, but it may still be a prompt. Say so rather than
             // either inventing a command or hiding a prompt that is there.
-            guard mentionsEscalation(input) else { return nil }
-            return .unreadable(
-                "SwarmBar cannot read the exact command Codex is asking to run. Review it in the terminal.")
+            guard mentionsEscalation(input) else { return .unknown }
+            return .prompt(.unreadable(
+                "SwarmBar cannot read the exact command Codex is asking to run. Review it in the terminal."))
         }
-        guard isEscalated(arguments) else { return nil }
+        guard isEscalated(arguments) else { return .nothing }
         // Code mode is only ever read as its one exec_command call.
         let tool = isFunctionCall ? latest["name"] as? String : "exec_command"
         guard let tool, let command = command(in: arguments, tool: tool) else {
-            return .unreadable(
-                "SwarmBar cannot read the exact command Codex is asking to run. Review it in the terminal.")
+            return .prompt(.unreadable(
+                "SwarmBar cannot read the exact command Codex is asking to run. Review it in the terminal."))
         }
         let workdir = (arguments["workdir"] as? String).map { "\nworkdir: \($0)" } ?? ""
-        return ApprovalPrompt(command + workdir)
+        return .prompt(ApprovalPrompt(command + workdir))
     }
 
     private static func mentionsEscalation(_ input: String) -> Bool {

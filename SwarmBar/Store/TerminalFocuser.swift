@@ -487,13 +487,20 @@ enum TerminalFocuser {
     /// `expectedLabel`. Read and write happen in one script so the prompt
     /// cannot advance in between: two round trips left a window in which a
     /// digit could land in a different selector.
+    ///
+    /// `expectedBlock` is the prompt's panel as KimiAnswerCheck read it,
+    /// header to key hint: the same read must still show it at the bottom
+    /// of the screen, so the digit lands in the request the row showed and
+    /// not in another drawn since.
     nonisolated static func answerNumbered(
-        sessionID: UUID, tool: AgentTool, projectPath: URL?, number: Int, expectedLabel: String
+        sessionID: UUID, tool: AgentTool, projectPath: URL?, number: Int, expectedLabel: String,
+        expectedBlock: String
     ) -> AnswerOutcome {
-        guard let tty = tty(forSession: sessionID, tool: tool, projectPath: projectPath, forAnswer: true),
+        guard !expectedBlock.isEmpty,
+              let tty = tty(forSession: sessionID, tool: tool, projectPath: projectPath, forAnswer: true),
               isRunning("iTerm2") else { return .noTerminal }
         let script = numberedAnswerScript(number: number)
-        switch runScript(script, arguments: ["/dev/\(tty)", expectedLabel]) {
+        switch runScript(script, arguments: ["/dev/\(tty)", expectedLabel, expectedBlock]) {
         case "SENT":    return .sent
         case "CHANGED": return .promptChanged
         default:        return .noTerminal
@@ -510,18 +517,22 @@ enum TerminalFocuser {
     /// has no quotes to miss. The digit is the only interpolated value, and
     /// it is a number SwarmBar chose.
     ///
-    /// Arguments: 1 is the tty device ("/dev/ttys004"), 2 the label.
+    /// Arguments: 1 is the tty device ("/dev/ttys004"), 2 the label, 3 the
+    /// prompt's panel as it was read (see `answerNumbered`).
     ///
     /// The label is confirmed AT the digit, on the bottom-most line drawn
     /// as that option, and with case. Finding it anywhere on screen proved
     /// nothing: the prompt can be answered at the terminal and redrawn with
     /// the same label at another number, and the label also shows in the
     /// command echo and in the agent's prose, so a stale digit passed.
+    /// Every Kimi prompt carries the same labels, so the panel is confirmed
+    /// too, in the same read, as the last one on screen.
     nonisolated static func numberedAnswerScript(number: Int) -> String {
         """
         on run argv
           set wantedDevice to item 1 of argv
           set wantedLabel to item 2 of argv
+          set wantedBlock to item 3 of argv
           tell application "iTerm2"
             repeat with w in windows
               repeat with t in tabs of w
@@ -530,7 +541,7 @@ enum TerminalFocuser {
                     set screenText to (text of s)
                     set shownLabel to my optionLabelAt(screenText, "\(number).")
                     considering case
-                      set stillThere to (shownLabel is wantedLabel)
+                      set stillThere to (shownLabel is wantedLabel) and my blockStillAtBottom(screenText, wantedBlock)
                     end considering
                     if stillThere then
                       tell s to write text "\(number)" newline NO
@@ -555,7 +566,10 @@ enum TerminalFocuser {
     /// markers, box edges and spaces, and the label being what follows
     /// "N." on the LAST such line, which is the selector's, since it is
     /// drawn at the bottom. `missing value` when no line opens with "N.".
-    /// Shared by the scripts and by the tests that run these handlers on
+    /// `blockStillAtBottom` is the panel check the digit script makes (see
+    /// `answerNumbered`): the lines, right-trimmed as KimiAnswerCheck trims
+    /// them, contain the panel whole, and nothing after its last copy
+    /// opens with "N.". Shared by the scripts and by the tests that run these handlers on
     /// fixture screens, so what is tested is the source that ships.
     nonisolated static let optionLineHandlers = """
         on optionLabelAt(screenText, wantedPrefix)
@@ -574,6 +588,39 @@ enum TerminalFocuser {
           end considering
           return found
         end optionLabelAt
+
+        on blockStillAtBottom(screenText, wantedBlock)
+          if (count of wantedBlock) is 0 then return false
+          considering case
+            set kept to {}
+            repeat with para in paragraphs of screenText
+              set end of kept to my trimTrailing(contents of para)
+            end repeat
+            set savedDelimiters to AppleScript's text item delimiters
+            set AppleScript's text item delimiters to linefeed
+            set shownText to linefeed & (kept as text) & linefeed
+            set AppleScript's text item delimiters to (linefeed & wantedBlock & linefeed)
+            set pieces to text items of shownText
+            set AppleScript's text item delimiters to savedDelimiters
+            if (count of pieces) < 2 then return false
+            repeat with para in paragraphs of (last item of pieces)
+              set lineText to my trimEdges(contents of para, "▶►>❯›➜│┃▏ " & tab)
+              if (count of lineText) > 1 then
+                if "123456789" contains (character 1 of lineText) and (character 2 of lineText) is "." then return false
+              end if
+            end repeat
+          end considering
+          return true
+        end blockStillAtBottom
+
+        on trimTrailing(t)
+          set i to count of t
+          repeat while i > 0 and (" " & tab) contains (character i of t)
+            set i to i - 1
+          end repeat
+          if i is 0 then return ""
+          return text 1 thru i of t
+        end trimTrailing
 
         on trimEdges(t, edges)
           repeat while (count of t) > 0 and edges contains (character 1 of t)

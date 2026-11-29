@@ -54,13 +54,27 @@ struct AnswerScriptTests {
         #expect(script.hasPrefix("on run argv"))
         #expect(script.contains("set wantedDevice to item 1 of argv"))
         #expect(script.contains("set wantedLabel to item 2 of argv"))
+        #expect(script.contains("set wantedBlock to item 3 of argv"))
         #expect(script.contains("write text \"3\" newline NO"))
         // No literal is compared against the screen: the only quoted
-        // strings are the digit, the app name, the fixed replies and the
-        // characters a line is trimmed of.
+        // strings are the digit, the app name, the fixed replies, the
+        // characters a line is trimmed of, and the digits an option line
+        // opens with.
         let literals = script.components(separatedBy: "\"").enumerated()
             .filter { $0.offset % 2 == 1 }.map(\.element)
-        #expect(Set(literals) == ["iTerm2", "3.", "3", "SENT", "CHANGED", "MISS", "▶►>❯›➜│┃▏ ", " ", ""])
+        #expect(Set(literals) == [
+            "iTerm2", "3.", "3", "SENT", "CHANGED", "MISS", "▶►>❯›➜│┃▏ ", " ", "", "123456789", ".",
+        ])
+    }
+
+    /// find_013JXAJA3mdej7hYtQdAphKq: the same read that confirms the label
+    /// confirms the panel at the bottom is the request the row showed.
+    @Test func theDigitScriptConfirmsThePanelInTheSameRead() {
+        let script = TerminalFocuser.numberedAnswerScript(number: 3)
+        let flat = script.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        #expect(flat.contains(
+            "set stillThere to (shownLabel is wantedLabel) and my blockStillAtBottom(screenText, wantedBlock)"))
+        #expect(script.contains("on blockStillAtBottom(screenText, wantedBlock)"))
     }
 
     /// The label must be at the digit about to be pressed, not merely on
@@ -71,7 +85,7 @@ struct AnswerScriptTests {
         #expect(script.contains("set shownLabel to my optionLabelAt(screenText, \"3.\")"))
         let flat = script.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         #expect(flat.contains(
-            "considering case set stillThere to (shownLabel is wantedLabel) end considering if stillThere then"))
+            "considering case set stillThere to (shownLabel is wantedLabel) and my blockStillAtBottom(screenText, wantedBlock) end considering if stillThere then"))
         #expect(script.contains("on optionLabelAt(screenText, wantedPrefix)"))
     }
 

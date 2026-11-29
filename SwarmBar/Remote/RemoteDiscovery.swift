@@ -30,6 +30,11 @@ enum RemoteDiscovery {
         /// process list, or a home the mirror refuses, leaves every tool
         /// unverified.
         var unverifiedTools: Set<AgentTool>
+        /// The Codex and Antigravity rows, by their remote id, whose state
+        /// files this snapshot shipped or listed unchanged
+        /// (RemoteStateVouch). Any other row of theirs was drawn from a
+        /// mirror copy nothing read this time, and takes no keystrokes.
+        var vouched: Set<UUID> = []
     }
 
     /// Which process name proves liveness for a tool through held files
@@ -62,6 +67,8 @@ enum RemoteDiscovery {
             unverified = Set(AgentTool.allCases)
         }
         var found = Dictionary(uniqueKeysWithValues: AgentTool.allCases.map { ($0, [AgentSession]()) })
+        var vouched = Set<UUID>()
+        let read = RemoteStateVouch.index(snapshot)
         let refused = RefusedPaths()
 
         for home in snapshot.homes {
@@ -109,9 +116,12 @@ enum RemoteDiscovery {
                 // Rekeyed per home, because the same local id can sit in
                 // two homes and must still give two rows.
                 found[tool, default: []] += sessions.map {
-                    $0.withID(
-                        RemoteIdentity.sessionID(hostID: hostID, home: home.path, localID: $0.id),
-                        host: hostName)
+                    let id = RemoteIdentity.sessionID(hostID: hostID, home: home.path, localID: $0.id)
+                    if RemoteMonitorSupervisor.needsStateAfterClick(tool),
+                       RemoteStateVouch.vouches(read, home: home.path, tool: tool, localID: $0.id) {
+                        vouched.insert(id)
+                    }
+                    return $0.withID(id, host: hostName)
                 }
             }
         }
@@ -121,7 +131,8 @@ enum RemoteDiscovery {
 
         return Result(
             sessions: found, warnings: warnings,
-            processesFailed: snapshot.processesFailed, unverifiedTools: unverified)
+            processesFailed: snapshot.processesFailed, unverifiedTools: unverified,
+            vouched: vouched)
     }
 
     /// The most rows one tool may contribute from one home. A home's state

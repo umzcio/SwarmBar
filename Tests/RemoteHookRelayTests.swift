@@ -370,7 +370,7 @@ struct RemoteHookRelayTests {
 
         send("PermissionRequest", asking, rid: "k1")
         #expect(store.sessions.first { $0.id == id }?.tool == .kimiCode)
-        #expect(RemoteProcessBinding.bound(id) == .init(hostID: hostID, agent: asking.agent!))
+        #expect(RemoteProcessBinding.bound(id) == .init(hostID: hostID, home: home, agent: asking.agent!))
 
         send("PermissionRequest", origin(mirror: mirror, peer: ["curl", "sh", "kimi-code"]), rid: "k2")
         #expect(RemoteProcessBinding.bound(id) == nil)

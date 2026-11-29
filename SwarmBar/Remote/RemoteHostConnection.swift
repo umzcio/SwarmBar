@@ -47,9 +47,10 @@ final class RemoteHostConnection {
     /// anything was forgotten.
     @discardableResult
     func noteLost() -> Bool {
-        let changed = lastSnapshot != nil || helperIsCurrent
+        let changed = lastSnapshot != nil || helperIsCurrent || !vouchedSessions.isEmpty
         lastSnapshot = nil
         helperIsCurrent = false
+        vouchedSessions = []
         return changed
     }
 
@@ -79,6 +80,21 @@ final class RemoteHostConnection {
     func noteSnapshotRequested() -> Int {
         snapshotsRequested += 1
         return snapshotsRequested
+    }
+
+    /// The Codex and Antigravity rows whose state files the newest poll
+    /// that synced them read, rather than kept from an older mirror copy
+    /// (RemoteStateVouch). Set in the same step as `noteSynced`, so the
+    /// rows a fresh-state wait sees and this set always come from one poll.
+    private(set) var vouchedSessions: Set<UUID> = []
+
+    /// Returns whether the set changed, so the caller can redraw the rows
+    /// whose buttons depend on it.
+    @discardableResult
+    func noteVouched(_ ids: Set<UUID>) -> Bool {
+        guard vouchedSessions != ids else { return false }
+        vouchedSessions = ids
+        return true
     }
 
     func noteSynced(_ poll: Int, tools: some Sequence<AgentTool>) {

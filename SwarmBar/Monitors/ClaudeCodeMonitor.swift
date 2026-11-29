@@ -115,6 +115,17 @@ struct ClaudeCodeMonitor: SessionMonitor {
     /// `start` lets a caller that found nothing readable in the default
     /// window ask for a bigger one; the ceiling is the same either way.
     nonisolated static func tail(of file: URL, startingAt start: Int = tailBytes) -> String? {
+        tailText(of: file, startingAt: start)?.text
+    }
+
+    /// `tail(of:startingAt:)` plus whether the text runs from the file's
+    /// real start. A remote mirror holds a file at its true size with
+    /// zeros wherever the helper shipped nothing, so reading it from
+    /// offset 0 is not reading it from the start. JSON never holds a raw
+    /// NUL, which is how a hole is told from the file.
+    nonisolated static func tailText(
+        of file: URL, startingAt start: Int = tailBytes
+    ) -> (text: String, fromStart: Bool)? {
         guard let handle = try? FileHandle(forReadingFrom: file) else { return nil }
         defer { try? handle.close() }
         guard let size = try? handle.seekToEnd() else { return nil }
@@ -125,7 +136,7 @@ struct ClaudeCodeMonitor: SessionMonitor {
             try? handle.seek(toOffset: offset)
             guard let data = try? handle.readToEnd() else { return nil }
             let text = String(decoding: data, as: UTF8.self)
-            if offset == 0 { return text }
+            if offset == 0 { return (text, !data.contains(0)) }
             // The window's first newline marks the end of the partial first
             // line, unless it is the file's own trailing newline, in which
             // case the whole window is occupied by one oversized record with
@@ -134,7 +145,7 @@ struct ClaudeCodeMonitor: SessionMonitor {
             if let newline = text.firstIndex(of: "\n") {
                 let remainder = text[text.index(after: newline)...]
                 if !remainder.isEmpty {
-                    return String(remainder)
+                    return (String(remainder), false)
                 }
             }
             if window >= UInt64(maxTailBytes) { return nil }
