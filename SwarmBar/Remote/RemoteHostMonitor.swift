@@ -82,6 +82,9 @@ struct RemoteHostMonitor: SessionMonitor {
         /// unreadable transcript does not fix itself) is logged once rather
         /// than every ten seconds.
         var lastWarnings: [String] = []
+        /// Each home's sessions as last read, for a home a later snapshot
+        /// does not look at (RemoteDiscovery.carryingFrozenHomes).
+        var lastByHome: [String: [AgentTool: [AgentSession]]] = [:]
 
         /// Setup can only be asked of a host that answers. When the ping,
         /// the push or the snapshot itself failed, the host reads
@@ -254,13 +257,26 @@ struct RemoteHostMonitor: SessionMonitor {
         // A tool this pass cannot vouch for keeps its previous rows. Its
         // sessions may only be missing because the evidence could not be
         // read, and syncing would turn "could not look" into "nothing there".
+        // A home this pass did not look at keeps its last reading in place
+        // of nothing, and only that home.
+        let carried = RemoteDiscovery.carryingFrozenHomes(result, previous: state.lastByHome)
+        // A tool this pass could not vouch for keeps its earlier reading
+        // there too, so a home frozen later never carries in rows that were
+        // never synced.
+        var lastByHome = carried.byHome
+        for home in Set(lastByHome.keys).union(state.lastByHome.keys) {
+            for tool in result.unverifiedTools {
+                lastByHome[home, default: [:]][tool] = state.lastByHome[home]?[tool]
+            }
+        }
+        state.lastByHome = lastByHome
         let synced = AgentTool.allCases.filter { !result.unverifiedTools.contains($0) }
         for tool in synced {
-            store.sync(tool: tool, host: name, sessions: result.sessions[tool] ?? [])
+            store.sync(tool: tool, host: name, sessions: carried.sessions[tool] ?? [])
         }
         // Only rows this poll synced can be vouched for: a tool it could
         // not vouch for keeps rows read on an earlier pass.
-        let syncedIDs = Set(synced.flatMap { result.sessions[$0] ?? [] }.map(\.id))
+        let syncedIDs = Set(synced.flatMap { carried.sessions[$0] ?? [] }.map(\.id))
         if connection.noteVouched(result.vouched.intersection(syncedIDs)) {
             store.noteRemotePanesChanged()
         }

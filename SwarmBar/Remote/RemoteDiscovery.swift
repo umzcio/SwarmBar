@@ -35,6 +35,31 @@ enum RemoteDiscovery {
         /// (RemoteStateVouch). Any other row of theirs was drawn from a
         /// mirror copy nothing read this time, and takes no keystrokes.
         var vouched: Set<UUID> = []
+        /// Each home's sessions, by tool, as this pass read them, so a home
+        /// a later pass cannot look at can keep them (carryingFrozenHomes).
+        var byHome: [String: [AgentTool: [AgentSession]]] = [:]
+        /// Homes this pass did not look at because the helper left their
+        /// user's processes out over its budget. Callers keep their
+        /// previous rows, through carryingFrozenHomes, and sync the rest.
+        var frozenHomes: Set<String> = []
+    }
+
+    /// `result`'s sessions with each frozen home's previous sessions carried
+    /// in, and the per-home record to keep for the next pass. A frozen home
+    /// was not looked at, so it keeps what it last read, not nothing; every
+    /// other home is what this pass read. Carried rows are never in
+    /// `vouched`, so they take no keystrokes.
+    nonisolated static func carryingFrozenHomes(
+        _ result: Result, previous: [String: [AgentTool: [AgentSession]]]
+    ) -> (sessions: [AgentTool: [AgentSession]], byHome: [String: [AgentTool: [AgentSession]]]) {
+        var sessions = result.sessions
+        var byHome = result.byHome
+        for home in result.frozenHomes.sorted() {
+            guard let kept = previous[home] else { continue }
+            byHome[home] = kept
+            for (tool, rows) in kept { sessions[tool, default: []] += rows }
+        }
+        return (sessions, byHome)
     }
 
     /// Which process name proves liveness for a tool through held files
@@ -68,10 +93,23 @@ enum RemoteDiscovery {
         }
         var found = Dictionary(uniqueKeysWithValues: AgentTool.allCases.map { ($0, [AgentSession]()) })
         var vouched = Set<UUID>()
+        var byHome: [String: [AgentTool: [AgentSession]]] = [:]
+        var frozen = Set<String>()
+        let over = Set(snapshot.processesOver ?? [])
         let read = RemoteStateVouch.index(snapshot)
         let refused = RefusedPaths()
 
         for home in snapshot.homes {
+            // Its user's processes were left out over the helper's budget,
+            // so liveness here was not looked at. Read without them, every
+            // session would end; the home keeps its last reading instead,
+            // and only this home, so one user cannot freeze the others.
+            if over.contains(home.user) {
+                warnings.append("processes of \(home.user) were not listed, so sessions in "
+                    + "\(home.path) keep their last reading")
+                frozen.insert(home.path)
+                continue
+            }
             guard let local = mirror.local(home.path) else {
                 // Its sessions are not missing, only unreadable here, and any
                 // tool could have had some. Syncing would delete them.
@@ -115,7 +153,7 @@ enum RemoteDiscovery {
                 }
                 // Rekeyed per home, because the same local id can sit in
                 // two homes and must still give two rows.
-                found[tool, default: []] += sessions.map {
+                let rekeyed = sessions.map {
                     let id = RemoteIdentity.sessionID(hostID: hostID, home: home.path, localID: $0.id)
                     if RemoteMonitorSupervisor.needsStateAfterClick(tool),
                        RemoteStateVouch.vouches(read, home: home.path, tool: tool, localID: $0.id) {
@@ -123,6 +161,8 @@ enum RemoteDiscovery {
                     }
                     return $0.withID(id, host: hostName)
                 }
+                found[tool, default: []] += rekeyed
+                byHome[home.path, default: [:]][tool, default: []] += rekeyed
             }
         }
         warnings += refused.paths.map {
@@ -132,7 +172,7 @@ enum RemoteDiscovery {
         return Result(
             sessions: found, warnings: warnings,
             processesFailed: snapshot.processesFailed, unverifiedTools: unverified,
-            vouched: vouched)
+            vouched: vouched, byHome: byHome, frozenHomes: frozen)
     }
 
     /// The most rows one tool may contribute from one home. A home's state

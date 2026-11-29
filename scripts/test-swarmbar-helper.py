@@ -802,6 +802,84 @@ class SnapshotBudgetTests(unittest.TestCase):
         # a file is at most three (itself, a head and a tail).
         self.assertGreaterEqual(helper.MAX_RECORDS_PER_HOME, 3 * helper.MAX_FILES_PER_HOME)
 
+    def backups(self, home, count):
+        os.makedirs(home, exist_ok=True)
+        for index in range(count):
+            open(os.path.join(home, ".claude-backup-%05d" % index), "w").close()
+
+    def test_backup_named_roots_warn_only_up_to_a_homes_share(self):
+        # One warning per backup-looking name, which the home's owner may
+        # create by the hundred thousand, and the Mac counts each.
+        self.backups(self.a, 40)
+        other = self.put(os.path.join(self.b, ".grok", "active_sessions.json"), b"{}")
+        with mock.patch.object(helper, "MAX_ROOT_WARNINGS_PER_HOME", 3):
+            snap = helper.snapshot()
+        mine = [w for w in snap["warnings"] if self.a in w]
+        self.assertLessEqual(len(mine), 4)
+        self.assertTrue([w for w in mine if "37 more" in w])
+        self.assertIn(other, [item["path"] for item in snap["files"]])
+
+    def test_warnings_are_bounded_in_total(self):
+        self.backups(self.a, 30)
+        self.backups(self.b, 30)
+        with mock.patch.object(helper, "MAX_WARNINGS", 5):
+            snap = helper.snapshot()
+        self.assertLessEqual(len(snap["warnings"]), 5)
+        self.assertIn("not listed", snap["warnings"][-1])
+
+    def test_a_huge_top_level_is_only_partly_looked_at_for_claude_roots(self):
+        # Listing and sorting a whole home on every snapshot let its owner
+        # grow every snapshot's time and size. Past the share the home is
+        # summarised, which keeps its mirror as it was.
+        self.put(os.path.join(self.a, ".claude", "projects", "p", "s.jsonl"), b"{}\n")
+        for index in range(50):
+            open(os.path.join(self.a, "f%03d" % index), "w").close()
+        other = self.put(os.path.join(self.b, ".grok", "active_sessions.json"), b"{}")
+        listed = []
+        real = os.scandir
+
+        def counting(path):
+            iterator = real(path)
+
+            class Counted(object):
+                def __enter__(self):
+                    iterator.__enter__()
+                    return self
+
+                def __exit__(self, *info):
+                    return iterator.__exit__(*info)
+
+                def __iter__(self):
+                    for entry in iterator:
+                        if path == self_a:
+                            listed.append(entry.name)
+                        yield entry
+            return Counted()
+        self_a = self.a
+        with mock.patch.object(helper, "MAX_ROOT_LISTING", 20), \
+                mock.patch.object(helper.os, "scandir", counting):
+            snap = helper.snapshot()
+        self.assertTrue([o for o in snap["omitted"] if o["path"] == self.a])
+        self.assertFalse([f for f in snap["files"] if f["path"].startswith(self.a + "/")])
+        self.assertIn(other, [item["path"] for item in snap["files"]])
+        self.assertTrue([w for w in snap["warnings"] if self.a in w and "partly" in w])
+        # Only the share of names was read, however many there are.
+        self.assertLessEqual(len(listed), 21)
+
+    def test_snapshot_names_users_whose_processes_were_cut(self):
+        with mock.patch.object(helper, "agent_processes",
+                               side_effect=lambda warnings, over: over.append("u") or []):
+            snap = helper.snapshot()
+        self.assertEqual(snap["processes_over"], ["u"])
+
+    def test_every_category_the_mac_counts_fits_its_limit(self):
+        # RemoteSnapshot.decode counts homes, files, chunks, dirs,
+        # omissions, warnings, processes and open files against 200,000.
+        # Homes are root's to make; allow a generous thousand.
+        worst = (helper.SNAPSHOT_RECORDS_BUDGET + 1000 * 2 + helper.MAX_WARNINGS
+                 + helper.MAX_AGENT_PROCESSES + helper.MAX_OPEN_TOTAL)
+        self.assertLessEqual(worst, 200000)
+
     def test_sparse_files_just_under_the_whole_limit_stay_within_the_budget(self):
         for i in range(12):
             path = os.path.join(self.a, ".claude", "sessions", "s%02d.json" % i)
@@ -1678,6 +1756,67 @@ class ProcessTableTests(unittest.TestCase):
             table, _ = self.run_table(FakeRunner(ps=ps))
         self.assertEqual(table[0]["open"], ["/h/.codex/sessions/r.jsonl"])
         self.assertFalse(table[0].get("open_failed", False))
+
+    def test_agent_processes_of_one_user_are_bounded(self):
+        # Any user can name a process after an agent, as many times as they
+        # like. Past a user's share none of theirs is listed and the user is
+        # named in `over`, so the Mac reads them as not looked at rather
+        # than as no agent running. Other users are untouched.
+        ps = "".join("  %d  1 1000 u pts/1 codex codex\n" % (100 + i) for i in range(10))
+        ps += "  50  1 1001 v pts/2 codex codex\n"
+        over = []
+        with mock.patch.object(helper, "run_command", FakeRunner(ps=ps)), \
+                mock.patch.object(helper, "MAX_AGENT_PROCESSES_PER_USER", 4):
+            table = helper.agent_processes([], over=over)
+        self.assertEqual([p["user"] for p in table], ["v"])
+        self.assertEqual(over, ["u"])
+
+    def test_agent_processes_are_bounded_in_total(self):
+        ps = "".join("  %d  1 %d u%d pts/1 codex codex\n" % (100 + i, 1000 + i, i) for i in range(6))
+        over = []
+        with mock.patch.object(helper, "run_command", FakeRunner(ps=ps)), \
+                mock.patch.object(helper, "MAX_AGENT_PROCESSES", 4):
+            table = helper.agent_processes([], over=over)
+        self.assertEqual(len(table), 4)
+        self.assertEqual(len(over), 2)
+
+    def test_open_files_of_one_process_are_bounded(self):
+        ps = "  10  1 1000 z pts/1 codex codex\n"
+        many = ["/h/.codex/sessions/r%03d.jsonl" % i for i in range(10)]
+        with mock.patch.object(helper.platform, "system", return_value="Linux"), \
+                mock.patch.object(helper, "proc_fd_links", return_value=many), \
+                mock.patch.object(helper, "MAX_OPEN_PER_PROCESS", 3):
+            table, warnings = self.run_table(FakeRunner(ps=ps))
+        self.assertEqual(table[0]["open"], [])
+        self.assertTrue(table[0]["open_failed"])
+        self.assertTrue([w for w in warnings if "10" in w])
+        # The same file held through many descriptors is one entry.
+        same = ["/h/.codex/sessions/r.jsonl"] * 10
+        with mock.patch.object(helper.platform, "system", return_value="Linux"), \
+                mock.patch.object(helper, "proc_fd_links", return_value=same), \
+                mock.patch.object(helper, "MAX_OPEN_PER_PROCESS", 3):
+            table, _ = self.run_table(FakeRunner(ps=ps))
+        self.assertEqual(table[0]["open"], ["/h/.codex/sessions/r.jsonl"])
+        self.assertFalse(table[0].get("open_failed", False))
+
+    def test_open_files_are_bounded_per_user_and_in_total(self):
+        ps = "  10  1 1000 z pts/1 codex codex\n  11  1 1000 z pts/2 codex codex\n" \
+             "  12  1 1001 y pts/3 codex codex\n"
+        links = ["/h/.codex/sessions/r%d.jsonl" % i for i in range(3)]
+        with mock.patch.object(helper.platform, "system", return_value="Linux"), \
+                mock.patch.object(helper, "proc_fd_links", return_value=links), \
+                mock.patch.object(helper, "MAX_OPEN_PER_USER", 4):
+            table, _ = self.run_table(FakeRunner(ps=ps))
+        by = dict((p["pid"], p) for p in table)
+        self.assertEqual(len(by[10]["open"]), 3)
+        self.assertTrue(by[11]["open_failed"])
+        self.assertEqual(len(by[12]["open"]), 3)
+        with mock.patch.object(helper.platform, "system", return_value="Linux"), \
+                mock.patch.object(helper, "proc_fd_links", return_value=links), \
+                mock.patch.object(helper, "MAX_OPEN_TOTAL", 4):
+            table, _ = self.run_table(FakeRunner(ps=ps))
+        self.assertEqual(sum(len(p["open"]) for p in table), 3)
+        self.assertEqual(len([p for p in table if p.get("open_failed")]), 2)
 
     def test_unreadable_fd_dir_is_flagged_not_empty(self):
         ps = "  10  1 1000 z pts/1 codex codex\n"

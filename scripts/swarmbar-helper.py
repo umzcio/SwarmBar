@@ -337,7 +337,21 @@ def cross_user(home):
     return uid if uid != os.geteuid() else None
 
 
-def claude_roots(warnings):
+def top_level(home):
+    """(names, whole): the sorted names at a home's top level, read only up
+    to MAX_ROOT_LISTING, and whether that was all of them. Its owner
+    chooses how many there are, so reading and sorting all of them on every
+    snapshot let one home grow every snapshot's time."""
+    names = []
+    with os.scandir(home) as entries:
+        for entry in entries:
+            if len(names) >= MAX_ROOT_LISTING:
+                return names, False
+            names.append(entry.name)
+    return sorted(names), True
+
+
+def claude_roots(warnings, partial=None):
     """<home>/.claude*/projects, excluding backup directories and second
     names for a root already found.
 
@@ -354,20 +368,41 @@ def claude_roots(warnings):
     taken first, and one that resolves outside its home (only this
     process's own home may have one) is a second name only when nothing
     in its own home already holds that directory.
+
+    A home whose top level holds more than MAX_ROOT_LISTING names is not
+    looked at for roots; it is appended to `partial` when a list is passed.
     """
     found = []
     for home in home_dirs():
         try:
-            entries = sorted(os.listdir(home))
+            entries, whole = top_level(home)
         except OSError:
+            continue
+        if not whole:
+            # A partial listing may leave out a live root, and a root left
+            # out would read as its sessions having ended, so the home goes
+            # into `partial` and the snapshot keeps its mirror as it was.
+            warnings.append("Claude roots in %s only partly looked at: more than %d entries "
+                            "at its top level" % (home, MAX_ROOT_LISTING))
+            if partial is not None:
+                partial.append(home)
             continue
         real_home = os.path.realpath(home)
         foreign = cross_user(home)
+        # The home's owner chooses how many names warn here, and the Mac
+        # counts every warning, so only a share is named and the rest are
+        # counted.
+        noted = [0]
+
+        def note(message):
+            noted[0] += 1
+            if noted[0] <= MAX_ROOT_WARNINGS_PER_HOME:
+                warnings.append(message)
         for entry in entries:
             if not entry.startswith(".claude"):
                 continue
             if is_backup_name(entry):
-                warnings.append("skipped backup-looking root: %s" % os.path.join(home, entry))
+                note("skipped backup-looking root: %s" % os.path.join(home, entry))
                 continue
             projects = os.path.join(home, entry, "projects")
             if not os.path.isdir(projects):
@@ -380,10 +415,12 @@ def claude_roots(warnings):
                 except OSError:
                     continue
                 if not at_home or owner != foreign:
-                    warnings.append("skipped root that leads outside its user's own files: %s"
-                                    % projects)
+                    note("skipped root that leads outside its user's own files: %s" % projects)
                     continue
             found.append((projects, resolved, at_home))
+        if noted[0] > MAX_ROOT_WARNINGS_PER_HOME:
+            warnings.append("skipped %d more backup-looking or outside roots in %s"
+                            % (noted[0] - MAX_ROOT_WARNINGS_PER_HOME, home))
     # Deduped by realpath, but returned as found: a root symlinked elsewhere
     # still has to mirror under the home it was found in, or its files lose
     # their place relative to that home.
@@ -1128,6 +1165,22 @@ MAX_FILES_PER_HOME = 4096
 # directories and omissions.
 MAX_RECORDS_PER_HOME = 16384
 SNAPSHOT_RECORDS_BUDGET = 131072
+# The rest of what the Mac counts is bounded too, since an account sizes
+# each: the names at a home's top level (read for Claude roots), the
+# warnings they raise, agent-named processes (any user may name one so),
+# and the files each holds open. Past a share, warnings are counted rather
+# than named, a user's processes are left out and the user named in
+# processes_over (could not look, not none running), and a process's open
+# files read as open_failed. With homes allowed a generous thousand, the
+# worst case of everything stays inside the Mac's 200,000.
+MAX_ROOT_LISTING = 4096
+MAX_ROOT_WARNINGS_PER_HOME = 16
+MAX_WARNINGS = 1024
+MAX_AGENT_PROCESSES_PER_USER = 256
+MAX_AGENT_PROCESSES = 2048
+MAX_OPEN_PER_PROCESS = 64
+MAX_OPEN_PER_USER = 1024
+MAX_OPEN_TOTAL = 8192
 
 
 def read_cost(spec, info, prev):
@@ -1148,9 +1201,10 @@ def manifest(now, warnings, shipped_before):
     """files, dirs, omitted, and the SHIPPED map to commit if the snapshot
     that asked for them completes. It never touches SHIPPED itself."""
     homes = home_dirs()
+    partial = []
     claude_dirs = [(os.path.dirname(os.path.dirname(projects)),
                     os.path.dirname(projects))
-                   for projects in claude_roots(warnings)]
+                   for projects in claude_roots(warnings, partial)]
     files, dirs, omitted = [], {}, []
     # Paths not looked at, per home, so each counts against its own home.
     unreadable = {}
@@ -1166,6 +1220,13 @@ def manifest(now, warnings, shipped_before):
             foreign[home] = os.path.realpath(home)
     for home, _ in claude_dirs:
         walks.setdefault(home, HomeWalk(home, unreadable.setdefault(home, {})))
+    # A home only partly looked at for Claude roots lists nothing this
+    # snapshot and is summarised as one omission of itself, which keeps
+    # its whole mirror as it was.
+    for home in partial:
+        if home not in summarised:
+            summarised.append(home)
+            walks.setdefault(home, HomeWalk(home, unreadable.setdefault(home, {}))).left = 0
 
     def take(home, count):
         """Whether `home` may list `count` more records. The first refusal
@@ -1924,11 +1985,18 @@ def process_start(pid):
     return text if done.returncode == 0 and text else None
 
 
-def agent_processes(warnings, screens=True):
+def agent_processes(warnings, screens=True, over=None):
     """Live agent processes. `ps -axo` is portable; GNU long flags are not.
 
     `screens` False leaves out the pane captures and the "screen" field,
-    which the probe has no use for and which cost a tmux call per agy."""
+    which the probe has no use for and which cost a tmux call per agy.
+
+    Any user may name a process after an agent, so a user with more than
+    MAX_AGENT_PROCESSES_PER_USER, or whose processes no longer fit in
+    MAX_AGENT_PROCESSES, has none listed and is appended to `over` when a
+    list is passed: their table was not looked at, which must not read as
+    no agent running. Users are fitted smallest first, so one cannot crowd
+    out the rest."""
     try:
         completed = run_command(
             # uid= alongside user=: both GNU and BSD ps take it, and GNU's
@@ -1959,6 +2027,20 @@ def agent_processes(warnings, screens=True):
         if name:
             row["comm"] = name
             agents.append(row)
+    by_user = collections.OrderedDict()
+    for row in agents:
+        by_user.setdefault(row["uid"], []).append(row)
+    fitted, kept = 0, set()
+    for uid, mine in sorted(by_user.items(), key=lambda item: len(item[1])):
+        if len(mine) > MAX_AGENT_PROCESSES_PER_USER or fitted + len(mine) > MAX_AGENT_PROCESSES:
+            warnings.append("agent processes of %s not listed: %d is over the budget"
+                            % (mine[0]["user"], len(mine)))
+            if over is not None:
+                over.append(mine[0]["user"])
+            continue
+        fitted += len(mine)
+        kept.add(uid)
+    agents = [row for row in agents if row["uid"] in kept]
     skipped = []
     panes = tmux_panes(uids=set(row["uid"] for row in agents), skipped=skipped) \
         if agents else {}
@@ -1967,13 +2049,30 @@ def agent_processes(warnings, screens=True):
                         % (len(skipped), ", ".join(skipped[:5])))
     parents = dict((row["pid"], row["ppid"]) for row in rows)
     processes = []
+    # The open files listed, per user and in all. One process may hold any
+    # number of descriptors on matching paths, so past a share its list
+    # reads as open_failed (unknown), never as holding nothing.
+    open_used, open_total = collections.Counter(), 0
     for row in agents:
         pid = row["pid"]
         pane = pane_for(pid, parents, panes, row["uid"])
         entry = dict(row)
         del entry["uid"]
         paths, ok = held_files(row["comm"], pid)
-        if not ok:
+        if ok:
+            # The same file held through several descriptors is one entry.
+            paths = list(collections.OrderedDict.fromkeys(paths))
+            if len(paths) > MAX_OPEN_PER_PROCESS \
+                    or open_used[row["uid"]] + len(paths) > MAX_OPEN_PER_USER \
+                    or open_total + len(paths) > MAX_OPEN_TOTAL:
+                warnings.append("open files of pid %d not listed: %d is over the budget"
+                                % (pid, len(paths)))
+                paths = []
+                entry["open_failed"] = True
+            else:
+                open_used[row["uid"]] += len(paths)
+                open_total += len(paths)
+        else:
             warnings.append("cannot read open files of pid %d" % pid)
             entry["open_failed"] = True
         entry.update({
@@ -2000,7 +2099,13 @@ def snapshot():
     # each path is reported once.
     named = set(item["path"] for item in home_omitted)
     omitted = home_omitted + [item for item in omitted if item["path"] not in named]
-    processes = agent_processes(warnings)
+    over = []
+    processes = agent_processes(warnings, over=over)
+    # Every warning is a record the Mac counts. The sources are each
+    # bounded, and this bounds their sum.
+    if len(warnings) > MAX_WARNINGS:
+        left = len(warnings) - (MAX_WARNINGS - 1)
+        warnings = warnings[:MAX_WARNINGS - 1] + ["%d more warnings not listed" % left]
     payload = {
         "ok": True,
         "protocol": PROTOCOL_VERSION,
@@ -2023,6 +2128,9 @@ def snapshot():
     else:
         payload["processes"] = processes
         payload["processes_failed"] = False
+    # Users whose processes were left out over the budget. Their sessions
+    # are not looked at this snapshot, not ended.
+    payload["processes_over"] = over
     # Last, after everything that can raise. A snapshot that fails never
     # reaches the Mac, so it must not count its chunks as shipped either, or
     # the next one would send growth on top of bytes the mirror never got.
