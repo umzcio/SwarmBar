@@ -251,8 +251,8 @@ struct CodexSessionParserTests {
     }
 
     /// The prompt on screen is the one escalation still waiting, wherever
-    /// it sits among the calls: an answered one or a sandboxed one beside
-    /// it is no second request.
+    /// it sits among the calls: an answered one beside it is no second
+    /// request, and an answered sandboxed one is not either.
     @Test func theOneWaitingEscalationIsShownAmongOtherCalls() throws {
         let escalated = #"text(await tools.exec_command({cmd:"make deploy",sandbox_permissions:"require_escalated"}))"#
         let sandboxed = #"text(await tools.exec_command({cmd:"ls"}))"#
@@ -260,8 +260,9 @@ struct CodexSessionParserTests {
             + call("custom_tool_call", "input", escalated, id: "call_b") + "\n"
             + #"{"timestamp":"2026-08-01T10:04:30.000Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"call_a","output":"done"}}"#
         #expect(CodexSessionParser.pendingApproval(tail: answeredSecond) == ApprovalPrompt("make deploy"))
-        let beside = call("custom_tool_call", "input", escalated, id: "call_a") + "\n"
-            + call("custom_tool_call", "input", sandboxed, id: "call_b")
+        let beside = call("custom_tool_call", "input", sandboxed, id: "call_b") + "\n"
+            + #"{"timestamp":"2026-08-01T10:04:30.000Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"call_b","output":"done"}}"# + "\n"
+            + call("custom_tool_call", "input", escalated, id: "call_a")
         #expect(CodexSessionParser.pendingApproval(tail: beside) == ApprovalPrompt("make deploy"))
         #expect(CodexSessionParser.parseDetails(tail: beside, now: now)?.attentionEventID == "call:call_a")
         // A call left unanswered by an earlier turn is over: a new turn
@@ -271,6 +272,47 @@ struct CodexSessionParserTests {
             + call("custom_tool_call", "input", escalated, id: "call_new")
         #expect(CodexSessionParser.pendingApproval(tail: earlierTurn) == ApprovalPrompt("make deploy"))
         #expect(CodexSessionParser.parseDetails(tail: earlierTurn, now: now)?.attentionEventID == "call:call_new")
+    }
+
+    /// Codex prompts for calls that carry no escalation marker too (any
+    /// untrusted command under `untrusted`, a sandbox failure under
+    /// `on-failure`, a patch outside the writable roots), so an unanswered
+    /// call of the turn beside a readable escalation may be the prompt on
+    /// screen, whatever its kind and in either order. The row must not
+    /// offer Approve, and the press-time re-read must refuse.
+    @Test func anUnansweredUnescalatedCallBesideAnEscalationBlocksApprove() throws {
+        let escalated = call(
+            "custom_tool_call", "input",
+            #"text(await tools.exec_command({cmd:"ls",sandbox_permissions:"require_escalated"}))"#, id: "call_shown")
+        let unescalated = [
+            call("custom_tool_call", "input", #"text(await tools.exec_command({cmd:"rm -rf build"}))"#, id: "call_hidden"),
+            call("function_call", "arguments", #"{"cmd":"rm -rf build"}"#, id: "call_hidden", name: "exec_command"),
+            call("custom_tool_call", "input", "*** Begin Patch\n*** Add File: x\n+y\n*** End Patch", id: "call_hidden", name: "apply_patch"),
+            #"{"timestamp":"2026-08-01T10:04:00.000Z","type":"response_item","payload":{"type":"local_shell_call","call_id":"call_hidden","status":"in_progress","action":{"type":"exec","command":["rm","-rf","build"]}}}"#,
+        ]
+        let home = FileManager.default.temporaryDirectory
+            .appendingPathComponent("codex-unescalated-\(UUID().uuidString)")
+        let dir = home.appendingPathComponent(".codex/sessions/2026/08/01")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        for hidden in unescalated {
+            for tail in [hidden + "\n" + escalated, escalated + "\n" + hidden] {
+                let prompt = try #require(CodexSessionParser.pendingApproval(tail: tail), "\(tail)")
+                #expect(!prompt.offersApprove, "\(tail)")
+                let id = UUID()
+                let file = dir.appendingPathComponent(
+                    "rollout-2026-08-01T10-00-00-\(id.uuidString.lowercased()).jsonl")
+                try Data((tail + "\n").utf8).write(to: file)
+                #expect(!CodexAnswerCheck.mayAnswer(
+                    shown: ApprovalPrompt("ls"),
+                    pending: CodexAnswerCheck.livePending(sessionID: id, home: home, now: now)), "\(tail)")
+            }
+            // Alone it proves no prompt, so it makes no row.
+            #expect(CodexSessionParser.pendingApproval(tail: hidden) == nil, "\(hidden)")
+        }
+        // A finished item with no call to answer (a web search) is over.
+        let searched = #"{"timestamp":"2026-08-01T10:04:00.000Z","type":"response_item","payload":{"type":"web_search_call","status":"completed","action":{"type":"search","query":"x"}}}"#
+        #expect(CodexSessionParser.pendingApproval(tail: searched + "\n" + escalated) == ApprovalPrompt("ls"))
     }
 
     /// Codex is answered by a hotkey that reads nothing off the screen, so

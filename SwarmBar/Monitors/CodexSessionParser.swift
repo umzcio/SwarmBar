@@ -134,8 +134,13 @@ enum CodexSessionParser {
 
     /// What one unanswered call asks for.
     private enum Request {
-        /// Its arguments were read and do not ask for escalation: a
-        /// sandboxed call runs without a prompt.
+        /// Its arguments were read and do not ask for escalation. That
+        /// proves no prompt SwarmBar can show, but not that Codex asks
+        /// nothing: it prompts for unmarked calls too (any untrusted
+        /// command under `untrusted`, a sandbox failure under
+        /// `on-failure`, a patch outside the writable roots, a command its
+        /// exec policy asks about). Alone it makes no row; beside an
+        /// escalation it may be the prompt on screen.
         case nothing
         /// A prompt, exact or saying it cannot be read.
         case prompt(ApprovalPrompt)
@@ -164,10 +169,15 @@ enum CodexSessionParser {
     /// unanswered by an earlier turn (interrupted) is over, so each
     /// turn_context or task_started starts the count again.
     ///
-    /// An unanswered call whose arguments cannot be read, and any record
-    /// that does not parse, counts as possibly waiting too: alone it makes
-    /// no row, since nothing proves a prompt, but beside a readable
-    /// escalation it means the one shown may not be the one on screen.
+    /// Every other unanswered call of the turn counts as possibly waiting
+    /// too, of any kind and whatever its arguments say, as does any record
+    /// that does not parse: alone it makes no row, since nothing proves a
+    /// prompt, but beside a readable escalation it means the one shown may
+    /// not be the one on screen. Codex prompts for calls that carry no
+    /// escalation marker, and a row that counted only marked calls put
+    /// Approve beside a harmless escalation while the `y` answered an
+    /// earlier, unshown call. The one call kind left out is an item that
+    /// says it is finished and has no call to answer (a web search).
     ///
     /// "Exactly one waits" is a claim about every call of the turn, and
     /// `tail` is usually a suffix of the rollout. An escalated call whose
@@ -219,6 +229,14 @@ enum CodexSessionParser {
                     answered.insert(callId)
                 } else if type == "custom_tool_call" || type == "function_call" {
                     lines.append(payload)
+                } else if type.hasSuffix("_call") {
+                    // Another kind of call (local_shell_call, or one a later
+                    // Codex adds), which SwarmBar cannot show. It may be
+                    // the prompt on screen until it is answered, unless it
+                    // has no call to answer and says it is finished.
+                    if payload["call_id"] is String || payload["status"] as? String != "completed" {
+                        lines.append(payload)
+                    }
                 }
             default:
                 break
@@ -230,10 +248,12 @@ enum CodexSessionParser {
         for call in lines {
             let callId = call["call_id"] as? String
             if let callId, answered.contains(callId) { continue }
-            switch request(in: call) {
-            case .nothing:
+            guard ["custom_tool_call", "function_call"].contains(call["type"] as? String) else {
+                unknown += 1
                 continue
-            case .unknown:
+            }
+            switch request(in: call) {
+            case .nothing, .unknown:
                 unknown += 1
             case .prompt(let prompt):
                 // A call with no id can never be matched to its answer, so
