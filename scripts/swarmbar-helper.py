@@ -1181,6 +1181,37 @@ MAX_AGENT_PROCESSES = 2048
 MAX_OPEN_PER_PROCESS = 64
 MAX_OPEN_PER_USER = 1024
 MAX_OPEN_TOTAL = 8192
+# And the bytes all of that takes in the reply line, which the Mac refuses
+# whole past 256 MB. Counting records is not enough: a path is its owner's
+# to name, up to 4096 bytes, and json_line writes each byte that is not
+# UTF-8 as a six-byte escape, so one home's paths alone could make a line
+# of hundreds of megabytes. Each record is charged its strings as they
+# will be encoded plus a fixed allowance for its keys and numbers, against
+# a share per home and a total, beside the record budgets and with the
+# same summary past them. Chunk payloads are the byte budgets' above, and
+# their base64 is a third more. A warning is cut past its own bound, and a
+# user's processes past theirs are left out like those over the count,
+# named in processes_over. Everything together stays well inside the cap.
+MAX_TEXT_BYTES_PER_HOME = 8 * 1024 * 1024
+SNAPSHOT_TEXT_BUDGET = 64 * 1024 * 1024
+RECORD_TEXT_OVERHEAD = 160
+CHUNK_TEXT_OVERHEAD = 48
+MAX_WARNING_BYTES = 4096
+MAX_PROCESS_BYTES_PER_USER = 8 * 1024 * 1024
+MAX_PROCESS_BYTES = 32 * 1024 * 1024
+
+
+def encoded_size(text):
+    """The bytes `text` takes in the reply line, as json_line writes it."""
+    return len(json.dumps(valid_text(text)))
+
+
+def path_text(path, reason=None):
+    """What a dir or omission record naming `path` costs the reply."""
+    cost = RECORD_TEXT_OVERHEAD + encoded_size(path)
+    if reason is not None:
+        cost += encoded_size(reason)
+    return cost
 
 
 def read_cost(spec, info, prev):
@@ -1212,6 +1243,7 @@ def manifest(now, warnings, shipped_before):
     shipped = {}
     spent, listed, spent_total = collections.Counter(), collections.Counter(), 0
     records, records_total, summarised = collections.Counter(), 0, []
+    texts, text_total = collections.Counter(), 0
     openers, foreign, walks = {}, {}, {}
     for home in homes:
         openers[home] = shipped_opener(home)
@@ -1228,21 +1260,30 @@ def manifest(now, warnings, shipped_before):
             summarised.append(home)
             walks.setdefault(home, HomeWalk(home, unreadable.setdefault(home, {}))).left = 0
 
-    def take(home, count):
-        """Whether `home` may list `count` more records. The first refusal
-        summarises the home and stops its walk: nothing more of it is
-        listed this snapshot."""
-        nonlocal records_total
+    def take(home, count, text):
+        """Whether `home` may list `count` more records, taking `text`
+        bytes of the reply line. The first refusal summarises the home and
+        stops its walk: nothing more of it is listed this snapshot."""
+        nonlocal records_total, text_total
         if home in summarised:
             return False
         if records[home] + count > MAX_RECORDS_PER_HOME \
-                or records_total + count > SNAPSHOT_RECORDS_BUDGET:
+                or records_total + count > SNAPSHOT_RECORDS_BUDGET \
+                or texts[home] + text > MAX_TEXT_BYTES_PER_HOME \
+                or text_total + text > SNAPSHOT_TEXT_BUDGET:
             summarised.append(home)
             walks[home].left = 0
             return False
         records[home] += count
         records_total += count
+        texts[home] += text
+        text_total += text
         return True
+
+    def omit(home, path, reason):
+        """Lists one omission of `home`'s, if its share allows."""
+        if take(home, 1, path_text(path, reason)):
+            omitted.append({"path": path, "reason": reason})
 
     for spec in SPECS:
         for home, path in expand(spec, homes, claude_dirs, walks):
@@ -1254,8 +1295,7 @@ def manifest(now, warnings, shipped_before):
             # is there.
             if home in foreign and not inside(os.path.realpath(path), foreign[home]):
                 seen.add(path)
-                if take(home, 1):
-                    omitted.append({"path": path, "reason": "leads outside its home"})
+                omit(home, path, "leads outside its home")
                 continue
             info = stat_or_note(path, unreadable[home])
             if info is None:
@@ -1271,20 +1311,17 @@ def manifest(now, warnings, shipped_before):
                 continue
             seen.add(path)
             if is_dir:
-                if not take(home, 1):
+                if not take(home, 1, path_text(path)):
                     continue
                 dirs[path] = stat_entry(path, info)
             else:
                 cost = read_cost(spec, info, shipped_before.get(path))
                 if listed[home] >= MAX_FILES_PER_HOME:
-                    if take(home, 1):
-                        omitted.append({"path": path, "reason": "over its home's file budget"})
+                    omit(home, path, "over its home's file budget")
                     continue
                 if cost and (spent[home] + cost > HOME_BYTES_BUDGET
                              or spent_total + cost > SNAPSHOT_BYTES_BUDGET):
-                    if take(home, 1):
-                        omitted.append({"path": path,
-                                        "reason": "over this snapshot's byte budget, ships later"})
+                    omit(home, path, "over this snapshot's byte budget, ships later")
                     continue
                 # One file's failure is that file's omission, never the
                 # snapshot's: a user who can plant a file must not be able
@@ -1299,11 +1336,11 @@ def manifest(now, warnings, shipped_before):
                 # recoverable on the next poll. Shipping it empty would wipe
                 # the Mac's copy and delete its row, which is not.
                 if not isinstance(result, tuple):
-                    if take(home, 1):
-                        omitted.append({"path": path, "reason": result})
+                    omit(home, path, result)
                     continue
                 reset, chunks, record = result
-                if not take(home, 1 + len(chunks)):
+                if not take(home, 1 + len(chunks),
+                            path_text(path) + CHUNK_TEXT_OVERHEAD * len(chunks)):
                     continue
                 taken = sum(len(data) for _, data in chunks)
                 spent[home] += taken
@@ -1324,13 +1361,13 @@ def manifest(now, warnings, shipped_before):
                     continue
                 parent_info = stat_or_note(parent, unreadable[home])
                 if parent_info is not None:
-                    if not take(home, 1):
+                    if not take(home, 1, path_text(parent)):
                         break
                     dirs[parent] = stat_entry(parent, parent_info)
     notes = []
     for home, table in unreadable.items():
         for path in sorted(table):
-            if not take(home, 1):
+            if not take(home, 1, path_text(path, table[path])):
                 break
             notes.append({"path": path, "reason": table[path]})
     omitted.extend(sorted(notes, key=lambda note: note["path"]))
@@ -2094,6 +2131,43 @@ def agent_processes(warnings, screens=True, over=None):
     return processes
 
 
+def bounded_warning(text):
+    """`text`, cut when it would take more than MAX_WARNING_BYTES of the
+    reply. A warning may quote a name a home's owner chose."""
+    if encoded_size(text) <= MAX_WARNING_BYTES:
+        return text
+    # No character encodes to more than twelve bytes (a surrogate pair).
+    return valid_text(text)[:(MAX_WARNING_BYTES - 64) // 12] + "... (cut)"
+
+
+def fit_process_text(processes, warnings, over):
+    """`processes` without the users whose records take more than their
+    share of the reply, or no longer fit in the total; each user left out
+    is appended to `over`. A process record carries its args, cwd, open
+    files and pane screen, all its user's to size, so this is the count
+    budget's rule for bytes: their table was not looked at, which must not
+    read as no agent running. Users are fitted smallest first, so one
+    cannot crowd out the rest."""
+    if processes is None:
+        return None
+    by_user = collections.OrderedDict()
+    for entry in processes:
+        by_user.setdefault(entry.get("user"), []).append(entry)
+    sizes = dict((user, sum(len(json_line(entry)) for entry in mine))
+                 for user, mine in by_user.items())
+    fitted, kept = 0, set()
+    for user in sorted(by_user, key=lambda name: sizes[name]):
+        if sizes[user] > MAX_PROCESS_BYTES_PER_USER or fitted + sizes[user] > MAX_PROCESS_BYTES:
+            warnings.append("agent processes of %s not listed: %d bytes is over the budget"
+                            % (user, sizes[user]))
+            if user not in over:
+                over.append(user)
+            continue
+        fitted += sizes[user]
+        kept.add(user)
+    return [entry for entry in processes if entry.get("user") in kept]
+
+
 def snapshot():
     now = time.time()
     warnings = []
@@ -2106,11 +2180,13 @@ def snapshot():
     omitted = home_omitted + [item for item in omitted if item["path"] not in named]
     over = []
     processes = agent_processes(warnings, over=over)
+    processes = fit_process_text(processes, warnings, over)
     # Every warning is a record the Mac counts. The sources are each
-    # bounded, and this bounds their sum.
+    # bounded, and this bounds their sum, and each one's bytes.
     if len(warnings) > MAX_WARNINGS:
         left = len(warnings) - (MAX_WARNINGS - 1)
         warnings = warnings[:MAX_WARNINGS - 1] + ["%d more warnings not listed" % left]
+    warnings = [bounded_warning(warning) for warning in warnings]
     payload = {
         "ok": True,
         "protocol": PROTOCOL_VERSION,
