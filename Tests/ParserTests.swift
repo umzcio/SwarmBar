@@ -359,6 +359,85 @@ struct CodexSessionParserTests {
         #expect(CodexSessionParser.pendingApproval(tail: searched + "\n" + escalated) == ApprovalPrompt("ls"))
     }
 
+    /// find_01FpRrxKydgSYAseXqEQCaMR: a code-mode cell that yields gets an
+    /// output ("Script running with cell ID N") while its program keeps
+    /// running, and a later call in it can still put a prompt on screen.
+    /// That output answered the call, so a harmless escalation after it
+    /// passed for the only request while `y` approved the cell's. A running
+    /// cell now counts as possibly waiting until a `wait` on it reports the
+    /// script finished, across turns, since a cell outlives the turn that
+    /// started it.
+    @Test func aYieldedCodeModeCellBlocksApprove() throws {
+        let shown = call("custom_tool_call", "input",
+            #"text(await tools.exec_command({cmd:"ls",sandbox_permissions:"require_escalated"}))"#, id: "call_shown")
+        let yielded = call("custom_tool_call", "input", "await sleep(1000); text(1)", id: "call_cell")
+        func output(_ id: String, _ text: String, asList: Bool) -> String {
+            let output: Any = asList ? [["type": "input_text", "text": text]] : text
+            let line: [String: Any] = [
+                "timestamp": "2026-08-01T10:04:10.000Z", "type": "response_item",
+                "payload": ["type": id.hasPrefix("call_wait") ? "function_call_output" : "custom_tool_call_output",
+                            "call_id": id, "output": output],
+            ]
+            let data = try! JSONSerialization.data(withJSONObject: line, options: [.sortedKeys])
+            return String(decoding: data, as: UTF8.self)
+        }
+        func wait(_ id: String, cell: String) -> String {
+            call("function_call", "arguments", #"{"cell_id":"\#(cell)","yield_time_ms":1000,"max_tokens":600}"#,
+                 id: id, name: "wait")
+        }
+        let home = FileManager.default.temporaryDirectory
+            .appendingPathComponent("codex-cell-\(UUID().uuidString)")
+        let dir = home.appendingPathComponent(".codex/sessions/2026/08/01")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        func pressable(_ lines: [String]) throws -> Bool {
+            let id = UUID()
+            let file = dir.appendingPathComponent(
+                "rollout-2026-08-01T10-00-00-\(id.uuidString.lowercased()).jsonl")
+            try Data((lines.joined(separator: "\n") + "\n").utf8).write(to: file)
+            return CodexAnswerCheck.mayAnswer(
+                shown: ApprovalPrompt("ls"),
+                pending: CodexAnswerCheck.livePending(sessionID: id, home: home, now: now))
+        }
+
+        for asList in [false, true] {
+            let running = output("call_cell", "Script running with cell ID 7\nWall time 31.0 seconds\nOutput:\n", asList: asList)
+            let blocked: [[String]] = [
+                [yielded, running, shown],
+                // Across a turn boundary: the cell outlives its turn.
+                [yielded, running, turnContext(reviewer: "user"), shown],
+                // A wait that yields again leaves it running.
+                [yielded, running, wait("call_wait1", cell: "7"),
+                 output("call_wait1", "Script running with cell ID 7\nWall time 30.0 seconds", asList: asList), shown],
+                // A wait on another cell settles nothing about this one.
+                [yielded, running, wait("call_wait1", cell: "8"),
+                 output("call_wait1", "Script completed\nWall time 0.0 seconds", asList: asList), shown],
+            ]
+            for lines in blocked {
+                let tail = lines.joined(separator: "\n")
+                let prompt = try #require(CodexSessionParser.pendingApproval(tail: tail), "\(tail)")
+                #expect(!prompt.offersApprove, "\(tail)")
+                #expect(!prompt.text.contains("ls"), "\(tail)")
+                #expect(!(try pressable(lines)), "\(tail)")
+            }
+            // Alone, a running cell proves no prompt, so it makes no row.
+            #expect(CodexSessionParser.pendingApproval(tail: [yielded, running].joined(separator: "\n")) == nil)
+
+            // A wait reporting the script over settles the cell.
+            for finished in ["Script completed", "Script failed", "Script terminated"] {
+                let lines = [yielded, running, wait("call_wait1", cell: "7"),
+                             output("call_wait1", finished + "\nWall time 0.0 seconds\nOutput:\n", asList: asList), shown]
+                #expect(CodexSessionParser.pendingApproval(tail: lines.joined(separator: "\n")) == ApprovalPrompt("ls"),
+                        "\(finished)")
+                #expect(try pressable(lines), "\(finished)")
+            }
+        }
+        // A cell that finished in its own call never ran on.
+        let completed = output("call_cell", "Script completed\nWall time 0.1 seconds\nOutput:\n", asList: true)
+        #expect(CodexSessionParser.pendingApproval(tail: [yielded, completed, shown].joined(separator: "\n"))
+            == ApprovalPrompt("ls"))
+    }
+
     /// Codex is answered by a hotkey that reads nothing off the screen, so
     /// the press re-reads the rollout: a row showing one request while the
     /// rollout now waits on another, or on two, presses nothing.

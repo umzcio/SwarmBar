@@ -188,10 +188,23 @@ enum CodexSessionParser {
     /// task_started. A raw NUL is never in a rollout, only in a remote
     /// mirror's holes where the helper shipped nothing, so a line holding
     /// one undoes that proof until the next turn starts.
+    ///
+    /// An output does not always mean the call is over. A code-mode cell
+    /// that yields is answered "Script running with cell ID N" while its
+    /// program runs on, and a later call inside it can still put a prompt
+    /// on screen with no record of its own. Such a cell counts as possibly
+    /// waiting until a `wait` on it reports the script completed, failed or
+    /// was terminated. A cell outlives the turn that started it (the model
+    /// can wait on it a turn later), so turn boundaries do not reset it.
+    /// One that yielded before the text read began, and was never waited
+    /// on since, is not seen: a rollout can run past a gigabyte, so the
+    /// whole file is never read.
     private static func pendingRequest(tail: String, reviewer: String? = nil, fromStart: Bool) -> PendingState {
         var answered = Set<String>()
         var lines: [[String: Any]] = []
         var unparsed = 0
+        var runningCells = Set<String>()
+        var waitedCells: [String: String] = [:]
         var wholeTurn = fromStart
         var reviewer = reviewer
         func turnStarts() {
@@ -227,7 +240,18 @@ enum CodexSessionParser {
             case "response_item":
                 if type.hasSuffix("_call_output"), let callId = payload["call_id"] as? String {
                     answered.insert(callId)
+                    let text = outputText(payload)
+                    if let cell = runningCell(in: text) {
+                        runningCells.insert(cell)
+                    } else if let cell = waitedCells[callId], reportsScriptOver(text) {
+                        runningCells.remove(cell)
+                    }
                 } else if type == "custom_tool_call" || type == "function_call" {
+                    if type == "function_call", payload["name"] as? String == "wait",
+                       let callId = payload["call_id"] as? String,
+                       let cell = waitedCell(payload) {
+                        waitedCells[callId] = cell
+                    }
                     lines.append(payload)
                 } else if type.hasSuffix("_call") {
                     // Another kind of call (local_shell_call, or one a later
@@ -244,7 +268,7 @@ enum CodexSessionParser {
         }
         guard reviewer != "auto_review" else { return .none }
         var waiting: [(prompt: ApprovalPrompt, id: String)] = []
-        var unknown = unparsed
+        var unknown = unparsed + runningCells.count
         for call in lines {
             let callId = call["call_id"] as? String
             if let callId, answered.contains(callId) { continue }
@@ -273,6 +297,42 @@ enum CodexSessionParser {
                 id: newest.id)
         }
         return .waiting(newest.prompt, id: newest.id)
+    }
+
+    /// An output's text: a string, or the first input_text item of a list.
+    private static func outputText(_ payload: [String: Any]) -> String {
+        if let text = payload["output"] as? String { return text }
+        if let items = payload["output"] as? [[String: Any]], let first = items.first {
+            return first["text"] as? String ?? ""
+        }
+        return ""
+    }
+
+    /// The cell an output says is still running, from Codex's own first
+    /// line, "Script running with cell ID <id>".
+    private static func runningCell(in text: String) -> String? {
+        let marker = "Script running with cell ID "
+        guard text.hasPrefix(marker) else { return nil }
+        let cell = text.dropFirst(marker.count).prefix { !$0.isWhitespace }
+        return cell.isEmpty ? nil : String(cell)
+    }
+
+    /// Whether a `wait` output says the script is over. Anything else,
+    /// including a status this does not know, leaves the cell running.
+    private static func reportsScriptOver(_ text: String) -> Bool {
+        ["Script completed", "Script failed", "Script terminated", "Script error"]
+            .contains { text.hasPrefix($0) }
+    }
+
+    /// The cell a code-mode `wait` call names.
+    private static func waitedCell(_ payload: [String: Any]) -> String? {
+        guard let input = payload["arguments"] as? String,
+              let data = input.data(using: .utf8),
+              let arguments = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else { return nil }
+        if let cell = arguments["cell_id"] as? String { return cell }
+        if let cell = arguments["cell_id"] as? Int { return String(cell) }
+        return nil
     }
 
     /// What one unanswered call asks for.

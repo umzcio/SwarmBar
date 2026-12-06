@@ -286,7 +286,8 @@ struct CodexMonitor: SessionMonitor {
 /// when the rollout, read again at press time, still has exactly the
 /// request the row showed waiting. The parser refuses to name one when
 /// more than one escalation waits, when a call it cannot read waits beside
-/// it, or when the text read does not reach back to the turn's start, so a
+/// it, when a code-mode cell it read yielding has not been reported over,
+/// or when the text read does not reach back to the turn's start, so a
 /// match means the prompt on screen can only be the one shown.
 enum CodexAnswerCheck {
     nonisolated static func mayAnswer(shown: ApprovalPrompt, pending: ApprovalPrompt?) -> Bool {
