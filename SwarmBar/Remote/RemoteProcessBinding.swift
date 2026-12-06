@@ -128,10 +128,14 @@ enum RemoteProcessBinding {
     /// shows: its pid is missing, or now names a process with another start
     /// time or name. Only a table the helper read in full can say that, so
     /// call it only when its ps did not fail. A record without a start time
-    /// says nothing either way.
-    nonisolated static func noteProcesses(hostID: UUID, _ processes: [RemoteProcessRecord]) {
+    /// says nothing either way, and nor does the table about a binding in
+    /// one of `frozenHomes`, whose user's processes the helper left out.
+    nonisolated static func noteProcesses(
+        hostID: UUID, _ processes: [RemoteProcessRecord], frozenHomes: Set<String> = []
+    ) {
         table.withLock { table in
-            for (id, bound) in table where bound.hostID == hostID && !bound.gone {
+            for (id, bound) in table
+            where bound.hostID == hostID && !bound.gone && !frozenHomes.contains(bound.home) {
                 guard let record = processes.first(where: { $0.pid == bound.agent.pid }) else {
                     table[id]?.gone = true
                     continue

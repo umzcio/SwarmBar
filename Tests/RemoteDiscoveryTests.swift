@@ -485,6 +485,44 @@ struct RemoteDiscoveryMirrorTests {
         #expect(carried["/home/a"]?[.claudeCode] == [fresh])
     }
 
+    /// find_01Gz6oyUuJ3p9GwHwEWZRFwC: with nothing read earlier (the
+    /// monitor restarted), a home or tool that was not looked at has no
+    /// last reading to keep. Its rows are then the ones already showing,
+    /// left alone rather than synced away; a reading, once there is one,
+    /// takes over.
+    @Test func aFrozenHomeWithNoReadingLeavesExistingRowsAlone() {
+        let fresh = AgentSession(tool: .claudeCode, projectName: "v", status: .idle, host: "devbox")
+        let showing = AgentSession(tool: .claudeCode, projectName: "u", status: .idle, host: "devbox")
+        let codex = AgentSession(tool: .codex, projectName: "u", status: .idle, host: "devbox")
+        let homes: Set<String> = ["/home/u", "/home/v"]
+        let frozen = RemoteDiscovery.Result(
+            sessions: [.claudeCode: [fresh]], warnings: [], processesFailed: false,
+            unverifiedTools: [], byHome: ["/home/v": [.claudeCode: [fresh]]],
+            frozenHomes: ["/home/u"], listedHomes: homes)
+        let first = RemoteDiscovery.carryingFrozenHomes(
+            frozen, previous: [:], existing: [fresh, showing, codex])
+        #expect(Set((first.sessions[.claudeCode] ?? []).map(\.id)) == [fresh.id, showing.id])
+        #expect(first.sessions[.codex]?.map(\.id) == [codex.id])
+        // What is left alone is not a reading of the home.
+        #expect(first.byHome["/home/u"] == nil)
+
+        // With a reading, the reading is what the home keeps.
+        let read = RemoteDiscovery.carryingFrozenHomes(
+            frozen, previous: ["/home/u": [.claudeCode: [], .codex: []]], existing: [fresh, showing, codex])
+        #expect(read.sessions[.claudeCode]?.map(\.id) == [fresh.id])
+        #expect(read.sessions[.codex]?.isEmpty != false)
+
+        // A tool frozen in one home leaves only that tool's rows alone.
+        let codexOnly = RemoteDiscovery.Result(
+            sessions: [.claudeCode: [fresh]], warnings: [], processesFailed: false,
+            unverifiedTools: [], byHome: ["/home/u": [.claudeCode: []], "/home/v": [.claudeCode: [fresh]]],
+            frozenTools: ["/home/u": [.codex]], listedHomes: homes)
+        let tool = RemoteDiscovery.carryingFrozenHomes(
+            codexOnly, previous: [:], existing: [fresh, showing, codex])
+        #expect(tool.sessions[.claudeCode]?.map(\.id) == [fresh.id])
+        #expect(tool.sessions[.codex]?.map(\.id) == [codex.id])
+    }
+
     /// An unreadable codex process of a home's user leaves that home's
     /// Codex rows as they were, and nothing else: not the host's other
     /// tools, and not other users' homes (find_01SNMDbq4meASJGFnBcyLh1a).

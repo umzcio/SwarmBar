@@ -867,10 +867,18 @@ class SnapshotBudgetTests(unittest.TestCase):
         self.assertLessEqual(len(listed), 21)
 
     def test_snapshot_names_users_whose_processes_were_cut(self):
-        with mock.patch.object(helper, "agent_processes",
-                               side_effect=lambda warnings, over: over.append("u") or []):
+        os.makedirs(self.a)
+        seen = {}
+
+        def cut(warnings, over, owners):
+            seen["owners"] = owners
+            over.append("u")
+            return []
+        with mock.patch.object(helper, "agent_processes", side_effect=cut):
             snap = helper.snapshot()
         self.assertEqual(snap["processes_over"], ["u"])
+        # The owners of the snapshot's homes are fitted first.
+        self.assertEqual(seen["owners"], set([os.stat(self.a).st_uid]))
 
     def test_every_category_the_mac_counts_fits_its_limit(self):
         # RemoteSnapshot.decode counts homes, files, chunks, dirs,
@@ -1579,6 +1587,18 @@ class FakeRunner(object):
         return completed(argv, 1, "")
 
 
+class RealUidTests(unittest.TestCase):
+    def test_real_uids_are_read_from_proc_or_one_ps(self):
+        pid = os.getpid()
+        if os.path.isdir("/proc/%d" % pid):
+            self.assertEqual(helper.real_uids([pid]), {pid: os.getuid()})
+        runner = FakeRunner(ps="  10  1000\n  11 0\n  12 x\nnoise here too\n")
+        with mock.patch.object(helper.platform, "system", return_value="Darwin"), \
+                mock.patch.object(helper, "run_command", runner):
+            self.assertEqual(helper.real_uids([10, 11, 12]), {10: 1000, 11: 0})
+        self.assertEqual(runner.calls, [["ps", "-o", "pid=,ruid=", "-p", "10,11,12"]])
+
+
 class ProcessTableTests(unittest.TestCase):
     def setUp(self):
         patches = [
@@ -1591,6 +1611,8 @@ class ProcessTableTests(unittest.TestCase):
             # No uid in these samples names a real account, so the printed
             # user stands, whoever runs the tests.
             mock.patch("pwd.getpwuid", side_effect=KeyError("no such uid")),
+            # Every sample process was started by the user it runs as.
+            mock.patch.object(helper, "real_uids", return_value={}),
         ]
         for p in patches:
             p.start()
@@ -1779,6 +1801,41 @@ class ProcessTableTests(unittest.TestCase):
             table = helper.agent_processes([], over=over)
         self.assertEqual(len(table), 4)
         self.assertEqual(len(over), 2)
+
+    def test_set_uid_processes_never_evict_the_user_they_run_as(self):
+        # find_01Gz6oyUuJ3p9GwHwEWZRFwC: ps prints the effective user, and
+        # any account can start as many set-uid-root programs named like an
+        # agent as it likes. Charged to root, they pushed root over its
+        # share and every real root agent out of the snapshot.
+        ps = "".join("  %d  1 0 root pts/1 codex codex\n" % (100 + i) for i in range(10))
+        ps += "  50  1 0 root pts/2 claude claude\n"
+        started_by = dict((100 + i, 1000) for i in range(10))
+        started_by[50] = 0
+        over, warnings = [], []
+        with mock.patch.object(helper, "run_command", FakeRunner(ps=ps)), \
+                mock.patch.object(helper, "real_uids", return_value=started_by), \
+                mock.patch.object(helper, "MAX_AGENT_PROCESSES_PER_USER", 4):
+            table = helper.agent_processes(warnings, over=over)
+        self.assertEqual([p["pid"] for p in table], [50])
+        self.assertEqual(over, [])
+        self.assertTrue([w for w in warnings if "10" in w and "another user" in w], warnings)
+
+    def test_uids_owning_no_home_never_crowd_out_home_owners(self):
+        # An account with subordinate uids can run one agent-named process
+        # under each of thousands of them. Home owners are fitted first, so
+        # those cannot use up the total ahead of anyone whose sessions the
+        # snapshot reads, and they are not named in `over`, which is about
+        # homes.
+        ps = "".join("  %d  1 %d s%d pts/1 codex codex\n" % (100 + i, 5000 + i, i) for i in range(6))
+        ps += "".join("  %d  1 1000 u pts/2 codex codex\n" % (200 + i) for i in range(3))
+        over, warnings = [], []
+        with mock.patch.object(helper, "run_command", FakeRunner(ps=ps)), \
+                mock.patch.object(helper, "MAX_AGENT_PROCESSES", 4):
+            table = helper.agent_processes(warnings, over=over, owners={1000})
+        self.assertEqual(sorted(p["pid"] for p in table if p["user"] == "u"), [200, 201, 202])
+        self.assertEqual(len(table), 4)
+        self.assertEqual(over, [])
+        self.assertTrue([w for w in warnings if "own no home" in w], warnings)
 
     def test_open_files_of_one_process_are_bounded(self):
         ps = "  10  1 1000 z pts/1 codex codex\n"

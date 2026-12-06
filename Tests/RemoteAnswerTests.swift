@@ -573,6 +573,21 @@ struct RemoteAnswerTests {
         RemoteProcessBinding.forget(first)
         #expect(!RemoteProcessBinding.isGone(first))
 
+        // find_01Gz6oyUuJ3p9GwHwEWZRFwC: a table that left the home's user
+        // out over the helper's budget never looked at their processes, so
+        // it says nothing about a binding in that home, and the pinned
+        // prompt survives it. Bindings in other homes are still checked.
+        let elsewhere = UUID()
+        RemoteProcessBinding.bind(first, hostID: host, home: "/home/u", agent: agent, tool: .kimiCode)
+        RemoteProcessBinding.bind(
+            elsewhere, hostID: host, home: "/home/v",
+            agent: .init(pid: 5151, name: "kimi-code", start: "t0"), tool: .kimiCode)
+        RemoteProcessBinding.noteProcesses(hostID: host, [record(7)], frozenHomes: ["/home/u"])
+        #expect(!RemoteProcessBinding.isGone(first))
+        #expect(RemoteProcessBinding.isGone(elsewhere))
+        RemoteProcessBinding.forget(first)
+        RemoteProcessBinding.forget(elsewhere)
+
         // The relayed shape, strictly.
         #expect(RemoteProcessBinding.agent(from: ["pid": 4242, "name": "kimi", "start": "t0"])
             == .init(pid: 4242, name: "kimi", start: "t0"))

@@ -1985,7 +1985,40 @@ def process_start(pid):
     return text if done.returncode == 0 and text else None
 
 
-def agent_processes(warnings, screens=True, over=None):
+def real_uids(pids):
+    """{pid: real uid} for those of `pids` it can read. Linux's comes from
+    /proc/<pid>/status, the first number on its Uid line; elsewhere one ps
+    call answers for all of them. A pid missing from the answer is unknown.
+    """
+    found = {}
+    if not pids:
+        return found
+    if platform.system() != "Darwin":
+        for pid in pids:
+            try:
+                with open("/proc/%d/status" % pid, "rb") as handle:
+                    status = handle.read(16384)
+            except OSError:
+                continue
+            for line in status.split(b"\n"):
+                fields = line.split()
+                if fields[:1] == [b"Uid:"] and len(fields) > 1 and fields[1].isdigit():
+                    found[pid] = int(fields[1])
+                    break
+        return found
+    try:
+        done = run_command(["ps", "-o", "pid=,ruid=", "-p", ",".join(str(pid) for pid in pids)],
+                           timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return found
+    for line in done.stdout.decode("utf-8", "replace").splitlines():
+        fields = line.split()
+        if len(fields) == 2 and fields[0].isdigit() and fields[1].isdigit():
+            found[int(fields[0])] = int(fields[1])
+    return found
+
+
+def agent_processes(warnings, screens=True, over=None, owners=None):
     """Live agent processes. `ps -axo` is portable; GNU long flags are not.
 
     `screens` False leaves out the pane captures and the "screen" field,
@@ -1996,7 +2029,20 @@ def agent_processes(warnings, screens=True, over=None):
     MAX_AGENT_PROCESSES, has none listed and is appended to `over` when a
     list is passed: their table was not looked at, which must not read as
     no agent running. Users are fitted smallest first, so one cannot crowd
-    out the rest."""
+    out the rest.
+
+    A process is charged to the uid ps prints, which is the effective one,
+    so a process whose real uid differs (a set-uid program, which anyone
+    may start under an agent's name, as often as they like) is not listed
+    at all: charged to root, it pushed root's own agents out. No agent runs
+    set-uid; sudo and su set both.
+
+    `owners`, when given, is the uids owning the snapshot's homes, the only
+    users whose processes the Mac reads. They are fitted before anyone
+    else, so processes under uids that own no home (an account with
+    subordinate uids may run one under each of thousands) cannot use up
+    the total ahead of them. Those other users are counted in one warning
+    rather than named in `over`, which is about homes."""
     try:
         completed = run_command(
             # uid= alongside user=: both GNU and BSD ps take it, and GNU's
@@ -2027,12 +2073,24 @@ def agent_processes(warnings, screens=True, over=None):
         if name:
             row["comm"] = name
             agents.append(row)
+    started_by = real_uids([row["pid"] for row in agents])
+    borrowed = [row for row in agents if started_by.get(row["pid"], row["uid"]) != row["uid"]]
+    if borrowed:
+        warnings.append("%d agent-named processes not listed: started by another user than "
+                        "the one they run as" % len(borrowed))
+        agents = [row for row in agents if started_by.get(row["pid"], row["uid"]) == row["uid"]]
     by_user = collections.OrderedDict()
     for row in agents:
         by_user.setdefault(row["uid"], []).append(row)
-    fitted, kept = 0, set()
-    for uid, mine in sorted(by_user.items(), key=lambda item: len(item[1])):
+
+    def homeless(uid):
+        return owners is not None and uid not in owners
+    fitted, kept, strangers = 0, set(), 0
+    for uid, mine in sorted(by_user.items(), key=lambda item: (homeless(item[0]), len(item[1]))):
         if len(mine) > MAX_AGENT_PROCESSES_PER_USER or fitted + len(mine) > MAX_AGENT_PROCESSES:
+            if homeless(uid):
+                strangers += 1
+                continue
             warnings.append("agent processes of %s not listed: %d is over the budget"
                             % (mine[0]["user"], len(mine)))
             if over is not None:
@@ -2040,6 +2098,9 @@ def agent_processes(warnings, screens=True, over=None):
             continue
         fitted += len(mine)
         kept.add(uid)
+    if strangers:
+        warnings.append("agent processes of %d users who own no home not listed: over the budget"
+                        % strangers)
     agents = [row for row in agents if row["uid"] in kept]
     skipped = []
     panes = tmux_panes(uids=set(row["uid"] for row in agents), skipped=skipped) \
@@ -2118,7 +2179,10 @@ def snapshot():
     named = set(item["path"] for item in home_omitted)
     omitted = home_omitted + [item for item in omitted if item["path"] not in named]
     over = []
-    processes = agent_processes(warnings, over=over)
+    # The uids owning the homes listed, whose processes are fitted first.
+    owners = set(uid for uid in (home_owner(home["path"])[1] for home in homes)
+                 if uid is not None)
+    processes = agent_processes(warnings, over=over, owners=owners)
     # Every warning is a record the Mac counts. The sources are each
     # bounded, and this bounds their sum.
     if len(warnings) > MAX_WARNINGS:

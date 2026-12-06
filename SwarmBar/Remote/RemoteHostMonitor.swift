@@ -251,15 +251,18 @@ struct RemoteHostMonitor: SessionMonitor {
         if connection.noteApplied(snapshot) { store.noteRemotePanesChanged() }
         // A full process table says which bound Kimi-family processes are
         // gone, before the sync that lets a gone one's pinned prompt go.
+        // A frozen home's user was left out of it, so it says nothing there.
         if !snapshot.processesFailed {
-            RemoteProcessBinding.noteProcesses(hostID: hostID, snapshot.processes)
+            RemoteProcessBinding.noteProcesses(
+                hostID: hostID, snapshot.processes, frozenHomes: result.frozenHomes)
         }
         // A tool this pass cannot vouch for keeps its previous rows. Its
         // sessions may only be missing because the evidence could not be
         // read, and syncing would turn "could not look" into "nothing there".
         // A home this pass did not look at keeps its last reading in place
         // of nothing, and only that home.
-        let carried = RemoteDiscovery.carryingFrozenHomes(result, previous: state.lastByHome)
+        let carried = RemoteDiscovery.carryingFrozenHomes(
+            result, previous: state.lastByHome, existing: store.sessions.filter { $0.host == name })
         state.lastByHome = carried.byHome
         let synced = AgentTool.allCases.filter { !result.unverifiedTools.contains($0) }
         for tool in synced {

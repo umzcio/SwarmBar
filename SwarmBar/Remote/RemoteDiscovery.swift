@@ -66,25 +66,47 @@ enum RemoteDiscovery {
     /// the host decides which those are, and whether every tool is
     /// unverified, so a home it stopped naming is forgotten rather than
     /// kept for as long as the monitor runs.
+    ///
+    /// A home or tool not looked at with no earlier reading to keep (the
+    /// monitor just started) cannot say which rows were its own, so the
+    /// tool's rows in `existing` (the store's, for this host) that nothing
+    /// else accounts for are kept as they are, rather than synced away.
+    /// They are not recorded as the home's reading, and like any carried
+    /// row take no keystrokes.
     nonisolated static func carryingFrozenHomes(
-        _ result: Result, previous: [String: [AgentTool: [AgentSession]]]
+        _ result: Result, previous: [String: [AgentTool: [AgentSession]]],
+        existing: [AgentSession] = []
     ) -> (sessions: [AgentTool: [AgentSession]], byHome: [String: [AgentTool: [AgentSession]]]) {
         var sessions = result.sessions
         var byHome: [String: [AgentTool: [AgentSession]]] = [:]
+        var unknown = Set<AgentTool>()
         for home in result.listedHomes.sorted() {
             var entry: [AgentTool: [AgentSession]]
+            let notRead: Set<AgentTool>
             if result.frozenHomes.contains(home) {
                 entry = previous[home] ?? [:]
-                for (tool, rows) in entry { sessions[tool, default: []] += rows }
+                notRead = Set(AgentTool.allCases)
             } else {
                 entry = result.byHome[home] ?? [:]
-                for tool in result.frozenTools[home] ?? [] {
-                    entry[tool] = previous[home]?[tool]
-                    sessions[tool, default: []] += previous[home]?[tool] ?? []
+                notRead = result.frozenTools[home] ?? []
+            }
+            for tool in notRead {
+                guard let kept = previous[home]?[tool] else {
+                    unknown.insert(tool)
+                    entry[tool] = nil
+                    continue
                 }
+                entry[tool] = kept
+                sessions[tool, default: []] += kept
             }
             for tool in result.unverifiedTools { entry[tool] = previous[home]?[tool] }
             if !entry.isEmpty { byHome[home] = entry }
+        }
+        if !unknown.isEmpty {
+            let present = Set(sessions.values.joined().map(\.id))
+            for row in existing where unknown.contains(row.tool) && !present.contains(row.id) {
+                sessions[row.tool, default: []].append(row)
+            }
         }
         return (sessions, byHome)
     }
