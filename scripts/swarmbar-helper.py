@@ -1357,8 +1357,13 @@ def home_entries(warnings, omitted=None):
         if omitted is not None:
             omitted.append({"path": home, "reason": "refused: %s" % reason})
     for home in home_dirs():
+        # Only whether it opens matters, so one name is read, not all of
+        # them: its owner chooses how many there are, and a whole listing
+        # on every snapshot let one home grow every snapshot's time.
         try:
-            os.listdir(home)
+            with os.scandir(home) as names:
+                for _ in names:
+                    break
         except OSError as error:
             warnings.append("cannot list home %s: %s" % (home, error))
             if omitted is not None:

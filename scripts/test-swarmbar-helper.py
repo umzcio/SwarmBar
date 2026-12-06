@@ -863,8 +863,67 @@ class SnapshotBudgetTests(unittest.TestCase):
         self.assertFalse([f for f in snap["files"] if f["path"].startswith(self.a + "/")])
         self.assertIn(other, [item["path"] for item in snap["files"]])
         self.assertTrue([w for w in snap["warnings"] if self.a in w and "partly" in w])
-        # Only the share of names was read, however many there are.
-        self.assertLessEqual(len(listed), 21)
+        # Only the share of names was read, however many there are, and
+        # one more where home_entries learns that the home opens.
+        self.assertLessEqual(len(listed), 22)
+
+    def test_no_listing_reads_a_whole_home_top_level(self):
+        # Checking that a home can be listed only needs it opened, so no
+        # listing primitive may read more than a bounded share of the names
+        # its owner put there, however many there are.
+        os.makedirs(self.a)
+        os.makedirs(self.b)
+        for index in range(300):
+            open(os.path.join(self.a, "f%03d" % index), "w").close()
+        listed = []
+        real_listdir, real_scandir = os.listdir, os.scandir
+        home = self.a
+
+        def counting_listdir(path="."):
+            names = real_listdir(path)
+            if path == home:
+                listed.extend(names)
+            return names
+
+        def counting_scandir(path="."):
+            iterator = real_scandir(path)
+
+            class Counted(object):
+                def __enter__(self):
+                    iterator.__enter__()
+                    return self
+
+                def __exit__(self, *info):
+                    return iterator.__exit__(*info)
+
+                def __iter__(self):
+                    return self
+
+                def __next__(self):
+                    entry = next(iterator)
+                    if path == home:
+                        listed.append(entry.name)
+                    return entry
+            return Counted()
+        with mock.patch.object(helper, "MAX_ROOT_LISTING", 20), \
+                mock.patch.object(helper.os, "listdir", counting_listdir), \
+                mock.patch.object(helper.os, "scandir", counting_scandir):
+            snap = helper.snapshot()
+        self.assertIn(self.a, [item["path"] for item in snap["homes"]])
+        self.assertLessEqual(len(listed), 2 * 21)
+
+    def test_an_unlistable_home_is_still_an_omission(self):
+        os.makedirs(self.a)
+        real, home = os.scandir, self.a
+
+        def refusing(path="."):
+            if path == home:
+                raise PermissionError(13, "Permission denied")
+            return real(path)
+        with mock.patch.object(helper.os, "scandir", refusing):
+            snap = helper.snapshot()
+        self.assertIn(self.a, [item["path"] for item in snap["omitted"]])
+        self.assertTrue([w for w in snap["warnings"] if "cannot list home %s" % self.a in w])
 
     def test_snapshot_names_users_whose_processes_were_cut(self):
         with mock.patch.object(helper, "agent_processes",
