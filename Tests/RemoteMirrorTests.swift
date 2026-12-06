@@ -641,6 +641,61 @@ struct RemoteMirrorTests {
         #expect(try bytes(local) == Data("{}\n".utf8))
     }
 
+    /// A name Linux allows (86 of U+0390 is 172 bytes) that this Mac spells
+    /// decomposed, 258 characters, past APFS's 255.
+    private static let undecomposable = String(repeating: "\u{390}", count: 86)
+
+    @Test("a name this Mac cannot hold costs only its own records, never the snapshot")
+    func unholdableNameCostsOnlyItsRecords() throws {
+        let mirror = makeMirror()
+        defer { try? mirror.reset() }
+        let longDir = "/home/u/.claude/projects/\(Self.undecomposable)"
+        let underIt = longDir + "/s.jsonl"
+        let longFile = "/home/u/.claude/projects/p/\(Self.undecomposable).jsonl"
+        let deep = "/home/u/.claude/projects/" + String(repeating: "abcdefghi/", count: 100) + "s.jsonl"
+        let other = "/home/v/.claude/projects/p/s.jsonl"
+        let warnings = try mirror.apply(snapshot(
+            homes: ["/home/u", "/home/v"],
+            files: [
+                file(underIt, size: 3, chunks: [(0, "{}\n")]),
+                file(longFile, size: 3, chunks: [(0, "{}\n")]),
+                file(deep, size: 3, chunks: [(0, "{}\n")]),
+                file(other, size: 3, chunks: [(0, "{}\n")]),
+            ],
+            dirs: [RemoteDirRecord(path: longDir, mtime: 1_792_000_000, created: nil)]))
+        #expect(try bytes(try #require(mirror.local(other))) == Data("{}\n".utf8))
+        for path in [longDir, longFile, deep] {
+            #expect(warnings.contains { $0.contains(path) })
+        }
+        // The next snapshot carries on from the same stream.
+        try mirror.apply(snapshot(homes: ["/home/u", "/home/v"], files: [
+            file(other, size: 6, reset: false, chunks: [(3, "[]\n")]),
+            file(longFile, size: 3, chunks: [(0, "{}\n")]),
+        ]))
+        #expect(try bytes(try #require(mirror.local(other))) == Data("{}\n[]\n".utf8))
+    }
+
+    @Test("only a refused name is one record's problem; a full disk still fails the snapshot")
+    func nameRefusalIsTold() {
+        let tooLong = NSError(domain: NSCocoaErrorDomain, code: CocoaError.fileWriteInvalidFileName.rawValue,
+                              userInfo: [NSUnderlyingErrorKey: NSError(domain: NSPOSIXErrorDomain, code: Int(ENAMETOOLONG))])
+        #expect(RemoteMirror.isNameRefusal(tooLong))
+        #expect(RemoteMirror.isNameRefusal(NSError(domain: NSPOSIXErrorDomain, code: Int(EILSEQ))))
+        #expect(RemoteMirror.isNameRefusal(RemoteMirrorError.nameRefused("/home/u/x")))
+        #expect(!RemoteMirror.isNameRefusal(NSError(domain: NSPOSIXErrorDomain, code: Int(ENOSPC))))
+        #expect(!RemoteMirror.isNameRefusal(CocoaError(.fileWriteOutOfSpace)))
+        #expect(!RemoteMirror.isNameRefusal(RemoteMirrorError.cannotCreate("/home/u/x")))
+    }
+
+    @Test("a record this Mac cannot hold is not vouched for, like an omission")
+    func unholdableNameIsNotVouched() {
+        let mirror = makeMirror()
+        let path = "/home/u/.codex/sessions/2026/08/01/rollout-\(Self.undecomposable).jsonl"
+        let index = RemoteStateVouch.index(snapshot(files: [file(path, size: 3, chunks: [])]), mirror: mirror)
+        #expect(index.omitted.contains(path))
+        #expect(!index.listed.contains(path))
+    }
+
     @Test("a file shipped whole is never trimmed, since a cut database is a corrupt one")
     func wholeFileIsNotTrimmed() throws {
         let mirror = makeMirror()

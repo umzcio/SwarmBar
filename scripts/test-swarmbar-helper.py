@@ -863,8 +863,187 @@ class SnapshotBudgetTests(unittest.TestCase):
         self.assertFalse([f for f in snap["files"] if f["path"].startswith(self.a + "/")])
         self.assertIn(other, [item["path"] for item in snap["files"]])
         self.assertTrue([w for w in snap["warnings"] if self.a in w and "partly" in w])
-        # Only the share of names was read, however many there are.
-        self.assertLessEqual(len(listed), 21)
+        # Only the share of names was read, however many there are, and
+        # one more where home_entries learns that the home opens.
+        self.assertLessEqual(len(listed), 22)
+
+    def test_no_listing_reads_a_whole_home_top_level(self):
+        # Checking that a home can be listed only needs it opened, so no
+        # listing primitive may read more than a bounded share of the names
+        # its owner put there, however many there are.
+        os.makedirs(self.a)
+        os.makedirs(self.b)
+        for index in range(300):
+            open(os.path.join(self.a, "f%03d" % index), "w").close()
+        listed = []
+        real_listdir, real_scandir = os.listdir, os.scandir
+        home = self.a
+
+        def counting_listdir(path="."):
+            names = real_listdir(path)
+            if path == home:
+                listed.extend(names)
+            return names
+
+        def counting_scandir(path="."):
+            iterator = real_scandir(path)
+
+            class Counted(object):
+                def __enter__(self):
+                    iterator.__enter__()
+                    return self
+
+                def __exit__(self, *info):
+                    return iterator.__exit__(*info)
+
+                def __iter__(self):
+                    return self
+
+                def __next__(self):
+                    entry = next(iterator)
+                    if path == home:
+                        listed.append(entry.name)
+                    return entry
+            return Counted()
+        with mock.patch.object(helper, "MAX_ROOT_LISTING", 20), \
+                mock.patch.object(helper.os, "listdir", counting_listdir), \
+                mock.patch.object(helper.os, "scandir", counting_scandir):
+            snap = helper.snapshot()
+        self.assertIn(self.a, [item["path"] for item in snap["homes"]])
+        self.assertLessEqual(len(listed), 2 * 21)
+
+    def test_an_unlistable_home_is_still_an_omission(self):
+        os.makedirs(self.a)
+        real, home = os.scandir, self.a
+
+        def refusing(path="."):
+            if path == home:
+                raise PermissionError(13, "Permission denied")
+            return real(path)
+        with mock.patch.object(helper.os, "scandir", refusing):
+            snap = helper.snapshot()
+        self.assertIn(self.a, [item["path"] for item in snap["omitted"]])
+        self.assertTrue([w for w in snap["warnings"] if "cannot list home %s" % self.a in w])
+
+    def escaped_names(self, home, count):
+        """Transcripts under a project name json_line writes as escapes,
+        six bytes for every byte of it, as a non-UTF-8 name would be."""
+        project = "\x01" * 200
+        return [self.put(os.path.join(home, ".claude", "projects", project, "s%04d.jsonl" % i),
+                         b'{"x":1}\n') for i in range(count)]
+
+    def test_one_homes_paths_cannot_overflow_the_reply(self):
+        # Records are counted, but a path is its owner's to name, and its
+        # escapes made a line the Mac refused whole, every user with it.
+        planted = self.escaped_names(self.a, 100)
+        other = self.put(os.path.join(self.b, ".grok", "active_sessions.json"), b"{}")
+        written = sum(helper.encoded_size(path) for path in planted)
+        with mock.patch.object(helper, "MAX_TEXT_BYTES_PER_HOME", 20000):
+            line = helper.json_line(helper.snapshot())
+        self.assertGreater(written, 5 * 20000)
+        # The home's records are its share and its one summary at most.
+        self.assertLess(len(line), 20000 + 8000)
+        snap = json.loads(line)
+        summary = [item for item in snap["omitted"] if item["path"] == self.a]
+        self.assertEqual(len(summary), 1)
+        self.assertIn(other, [item["path"] for item in snap["files"]])
+
+    def test_all_homes_together_cannot_overflow_the_reply(self):
+        self.escaped_names(self.a, 40)
+        self.escaped_names(self.b, 40)
+        with mock.patch.object(helper, "MAX_TEXT_BYTES_PER_HOME", 70000), \
+                mock.patch.object(helper, "SNAPSHOT_TEXT_BUDGET", 90000):
+            line = helper.json_line(helper.snapshot())
+        self.assertLess(len(line), 90000 + 8000)
+        snap = json.loads(line)
+        # Each home keeps what it listed inside the total, and at most the
+        # one that crossed it is summarised.
+        self.assertTrue([item for item in snap["files"] if item["path"].startswith(self.a + "/")])
+        self.assertEqual([item["path"] for item in snap["omitted"]
+                          if item["path"] in (self.a, self.b)], [self.b])
+
+    def test_a_warning_is_cut_to_its_bound(self):
+        long_name = ".claude-backup-" + "\x01" * 200
+        os.makedirs(os.path.join(self.a, long_name))
+        with mock.patch.object(helper, "MAX_WARNING_BYTES", 300):
+            snap = helper.snapshot()
+        mine = [w for w in snap["warnings"] if w.startswith("skipped backup")]
+        self.assertEqual(len(mine), 1)
+        self.assertLessEqual(helper.encoded_size(mine[0]), 300)
+        self.assertTrue(mine[0].endswith("(cut)"))
+
+    def test_a_users_process_records_are_bounded_in_bytes(self):
+        # A process record carries its args, cwd, open files and screen,
+        # each its user's to size. Past a share the user is left out and
+        # named, which the Mac reads as not looked at, not as ended.
+        def table(warnings, over):
+            return [
+                {"pid": 10, "ppid": 1, "user": "big", "tty": "", "comm": "claude",
+                 "args": "claude " + "\x01" * 5000, "cwd": "/h/big", "pane": None, "open": []},
+                {"pid": 11, "ppid": 1, "user": "small", "tty": "", "comm": "claude",
+                 "args": "claude", "cwd": "/h/small", "pane": None, "open": []},
+            ]
+        with mock.patch.object(helper, "agent_processes", side_effect=table), \
+                mock.patch.object(helper, "MAX_PROCESS_BYTES_PER_USER", 4000):
+            snap = helper.snapshot()
+        self.assertEqual([entry["user"] for entry in snap["processes"]], ["small"])
+        self.assertEqual(snap["processes_over"], ["big"])
+        self.assertTrue([w for w in snap["warnings"] if "processes of big" in w])
+        with mock.patch.object(helper, "agent_processes", side_effect=table), \
+                mock.patch.object(helper, "MAX_PROCESS_BYTES", 4000):
+            snap = helper.snapshot()
+        # Smallest first, so the total leaves out the one that crowds it.
+        self.assertEqual([entry["user"] for entry in snap["processes"]], ["small"])
+        self.assertEqual(snap["processes_over"], ["big"])
+
+    def test_the_whole_reply_fits_the_macs_line_cap(self):
+        # The worst case of every part of the line, as json_line writes it:
+        # chunks are base64 of the byte budget, every record's strings and
+        # framing are the text budget, homes are root's to make (allow a
+        # generous thousand, each a home entry, an omission and a summary
+        # of a kilobyte), then warnings and processes at their bounds. A
+        # quarter of the Mac's 256 MB is left over as margin.
+        worst = (helper.SNAPSHOT_BYTES_BUDGET * 4 // 3 + helper.SNAPSHOT_TEXT_BUDGET
+                 + 1000 * 3 * 1024 + helper.MAX_WARNINGS * helper.MAX_WARNING_BYTES
+                 + helper.MAX_PROCESS_BYTES)
+        self.assertLessEqual(worst, 256 * 1024 * 1024 * 3 // 4)
+        # A whole home's records, each at its full count, fit its share
+        # only when they are honest; the share is what bounds the rest.
+        self.assertGreaterEqual(helper.SNAPSHOT_TEXT_BUDGET, 8 * helper.MAX_TEXT_BYTES_PER_HOME)
+
+    def test_a_name_the_mac_cannot_hold_is_omitted_not_listed(self):
+        # 86 of U+0390 is 172 bytes here, and 258 characters once the Mac
+        # spells it decomposed, past APFS's 255 a name. A path past what
+        # the Mac's mirror can hold is the same.
+        long_name = "ΐ" * 86
+        planted = self.put(os.path.join(self.a, ".claude", "projects", long_name, "s.jsonl"),
+                           b'{"x":1}\n')
+        deep = self.put(os.path.join(self.a, ".codex", "sessions", ("d" * 200 + "/") * 4
+                                     + "rollout-x.jsonl"), b'{"x":1}\n')
+        fine = self.put(os.path.join(self.a, ".claude", "projects", "p", "s.jsonl"), b'{"x":1}\n')
+        other = self.put(os.path.join(self.b, ".grok", "active_sessions.json"), b"{}")
+        snap = helper.snapshot()
+        listed = [item["path"] for item in snap["files"]] + [item["path"] for item in snap["dirs"]]
+        self.assertFalse([path for path in listed if long_name in path])
+        omissions = dict((item["path"], item["reason"]) for item in snap["omitted"])
+        self.assertIn("Mac", omissions.get(planted, ""))
+        self.assertIn(fine, listed)
+        self.assertIn(other, listed)
+        self.assertIn("Mac", omissions.get(deep, ""))
+        self.assertFalse([path for path in listed if "d" * 200 in path])
+        self.assertNotIn(self.a, omissions)
+
+    def test_mirror_bounds_count_the_macs_spelling(self):
+        self.assertTrue(helper.mirrorable("/home/u/" + "a" * 255))
+        self.assertFalse(helper.mirrorable("/home/u/" + "a" * 256))
+        self.assertTrue(helper.mirrorable("/home/u/" + "ΐ" * 85))
+        self.assertFalse(helper.mirrorable("/home/u/" + "ΐ" * 86))
+        # A byte that is not UTF-8 is sent as U+FFFD, one character.
+        self.assertTrue(helper.mirrorable("/home/u/" + "\udcff" * 200))
+        # U+2126 decomposes to two bytes, but the Mac keeps its three.
+        self.assertFalse(helper.mirrorable("/" + "Ω" * 200 + "/" + "Ω" * 100))
+        self.assertTrue(helper.mirrorable("/" + "x/" * 383))
+        self.assertFalse(helper.mirrorable("/" + "x/" * 385))
 
     def test_snapshot_names_users_whose_processes_were_cut(self):
         with mock.patch.object(helper, "agent_processes",
