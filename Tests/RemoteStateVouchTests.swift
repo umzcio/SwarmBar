@@ -43,7 +43,72 @@ struct RemoteStateVouchTests {
         #expect(codex(index(files: [file(Self.rollout)]), home: "/home/u/"))
         // Another session's omission says nothing about this one.
         let other = "/home/u/.codex/sessions/2026/08/01/rollout-x-\(UUID().uuidString.lowercased()).jsonl"
-        #expect(codex(index(files: [file(Self.rollout)], omitted: [other])))
+        #expect(RemoteStateVouch.vouches(
+            index(files: [file(Self.rollout)], omitted: [other]), home: "/home/u", tool: .codex,
+            localID: Self.codexLocal, sessionOfRollout: { _ in UUID().uuidString }))
+    }
+
+    /// find_01E3HntA97KXpganDJc2ng9W: a subagent's rollout is part of what
+    /// a Codex row's Approve rests on, since it prompts in the same pane.
+    /// One the snapshot did not read is an old copy that may say it is
+    /// quiet while it asks, so the row is not vouched; nor is it when the
+    /// omitted rollout's session cannot be named.
+    @Test func anOmittedRolloutOfTheSameSessionDoesNotVouch() {
+        let subagent = "/home/u/.codex/sessions/2026/08/01/rollout-2026-08-01T10-01-00-\(UUID().uuidString.lowercased()).jsonl"
+        let read = index(files: [file(Self.rollout)], omitted: [subagent])
+        func vouches(_ session: String?) -> Bool {
+            RemoteStateVouch.vouches(
+                read, home: "/home/u", tool: .codex, localID: Self.codexLocal,
+                sessionOfRollout: { $0 == subagent ? session : nil })
+        }
+        #expect(!vouches(Self.codexLocal.uuidString.lowercased()))
+        #expect(!vouches(Self.codexLocal.uuidString.uppercased()))
+        #expect(!vouches(nil))
+        #expect(!vouches("not a session"))
+        #expect(vouches(UUID().uuidString))
+        // With nothing to name it, an omitted rollout counts.
+        #expect(!codex(read))
+        // A subagent rollout the snapshot did read is fresh, whoever it is.
+        #expect(codex(index(files: [file(Self.rollout), file(subagent)])))
+    }
+
+    /// The same through discovery: the mirror's copy of an omitted subagent
+    /// rollout names the row's session, so the row is not vouched.
+    @Test func discoveryReadsAnOmittedRolloutsSessionFromTheMirror() throws {
+        let mirror = RemoteMirror(root: FileManager.default.temporaryDirectory
+            .appendingPathComponent("remote-vouch-\(UUID().uuidString)"))
+        defer { try? FileManager.default.removeItem(at: mirror.root) }
+        let local = try #require(UUID(uuidString: "0198a6b9-2222-7abc-9def-0123456789ab"))
+        let dir = "/home/u/.codex/sessions/2026/08/01/"
+        let path = dir + "rollout-2026-08-01T10-00-00-\(local.uuidString.lowercased()).jsonl"
+        let childID = "0198a6b9-8888-7abc-9def-0123456789ab"
+        let child = dir + "rollout-2026-08-01T10-01-00-\(childID).jsonl"
+        let text = try fixture("codex-pending-approval")
+        let childText = #"{"timestamp":"2026-08-01T10:00:00.000Z","type":"session_meta","payload":{"id":"\#(childID)","session_id":"\#(local.uuidString.lowercased())","cwd":"/tmp/demo","thread_source":"subagent"}}"#
+            + "\n" + #"{"timestamp":"2026-08-01T10:04:00.000Z","type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Done."}}"# + "\n"
+        let strangerID = "0198a6b9-9999-7abc-9def-0123456789ab"
+        let stranger = dir + "rollout-2026-08-01T10-02-00-\(strangerID).jsonl"
+        let strangerText = childText.replacingOccurrences(of: local.uuidString.lowercased(), with: strangerID)
+        for (remote, body) in [(path, text), (child, childText), (stranger, strangerText)] {
+            let url = try #require(mirror.local(remote))
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try body.write(to: url, atomically: true, encoding: .utf8)
+        }
+        func pass(omitted: [String]) -> RemoteDiscovery.Result {
+            RemoteDiscovery.discover(
+                snapshot: snapshot(
+                    files: [file(path, size: text.utf8.count), file(child, size: childText.utf8.count),
+                            file(stranger, size: strangerText.utf8.count)]
+                        .filter { !omitted.contains($0.path) },
+                    omitted: omitted),
+                mirror: mirror, hostID: hostID, hostName: "devbox", now: .now)
+        }
+        let id = RemoteIdentity.sessionID(hostID: hostID, home: "/home/u", localID: local)
+        #expect(pass(omitted: []).vouched == [id])
+        #expect(pass(omitted: [child]).vouched.isEmpty)
+        // Another session's subagent, named by its mirror copy, does not matter.
+        #expect(pass(omitted: [stranger]).vouched == [id])
     }
 
     @Test func aRolloutOmittedRefusedOrMissingDoesNot() {

@@ -156,7 +156,11 @@ enum RemoteDiscovery {
                 let rekeyed = sessions.map {
                     let id = RemoteIdentity.sessionID(hostID: hostID, home: home.path, localID: $0.id)
                     if RemoteMonitorSupervisor.needsStateAfterClick(tool),
-                       RemoteStateVouch.vouches(read, home: home.path, tool: tool, localID: $0.id) {
+                       RemoteStateVouch.vouches(
+                           read, home: home.path, tool: tool, localID: $0.id,
+                           sessionOfRollout: { path in
+                               mirror.local(path).flatMap(CodexMonitor.sessionID(ofRollout:))
+                           }) {
                         vouched.insert(id)
                     }
                     return $0.withID(id, host: hostName)

@@ -200,78 +200,12 @@ enum CodexSessionParser {
     /// on since, is not seen: a rollout can run past a gigabyte, so the
     /// whole file is never read.
     private static func pendingRequest(tail: String, reviewer: String? = nil, fromStart: Bool) -> PendingState {
-        var answered = Set<String>()
-        var lines: [[String: Any]] = []
-        var unparsed = 0
-        var runningCells = Set<String>()
-        var waitedCells: [String: String] = [:]
-        var wholeTurn = fromStart
-        var reviewer = reviewer
-        func turnStarts() {
-            lines.removeAll()
-            unparsed = 0
-            wholeTurn = true
-        }
-        for raw in tail.split(separator: "\n") {
-            if raw.utf8.contains(0) {
-                wholeTurn = false
-                unparsed += 1
-                continue
-            }
-            if raw.contains("\"turn_context\""), let named = Self.reviewer(inTurnContext: raw) {
-                reviewer = named
-                turnStarts()
-                continue
-            }
-            guard let data = raw.data(using: .utf8),
-                  let line = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-            else {
-                unparsed += 1
-                continue
-            }
-            guard let payload = line["payload"] as? [String: Any],
-                  let type = payload["type"] as? String
-            else { continue }
-            switch line["type"] as? String {
-            case "turn_context":
-                turnStarts()
-            case "event_msg" where type == "task_started":
-                turnStarts()
-            case "response_item":
-                if type.hasSuffix("_call_output"), let callId = payload["call_id"] as? String {
-                    answered.insert(callId)
-                    let text = outputText(payload)
-                    if let cell = runningCell(in: text) {
-                        runningCells.insert(cell)
-                    } else if let cell = waitedCells[callId], reportsScriptOver(text) {
-                        runningCells.remove(cell)
-                    }
-                } else if type == "custom_tool_call" || type == "function_call" {
-                    if type == "function_call", payload["name"] as? String == "wait",
-                       let callId = payload["call_id"] as? String,
-                       let cell = waitedCell(payload) {
-                        waitedCells[callId] = cell
-                    }
-                    lines.append(payload)
-                } else if type.hasSuffix("_call") {
-                    // Another kind of call (local_shell_call, or one a later
-                    // Codex adds), which SwarmBar cannot show. It may be
-                    // the prompt on screen until it is answered, unless it
-                    // has no call to answer and says it is finished.
-                    if payload["call_id"] is String || payload["status"] as? String != "completed" {
-                        lines.append(payload)
-                    }
-                }
-            default:
-                break
-            }
-        }
-        guard reviewer != "auto_review" else { return .none }
+        let scan = scan(tail, reviewer: reviewer, fromStart: fromStart)
+        guard scan.reviewer != "auto_review" else { return .none }
         var waiting: [(prompt: ApprovalPrompt, id: String)] = []
-        var unknown = unparsed + runningCells.count
-        for call in lines {
+        var unknown = scan.unparsed + scan.runningCells.count
+        for call in scan.unanswered {
             let callId = call["call_id"] as? String
-            if let callId, answered.contains(callId) { continue }
             guard ["custom_tool_call", "function_call"].contains(call["type"] as? String) else {
                 unknown += 1
                 continue
@@ -290,13 +224,140 @@ enum CodexSessionParser {
             }
         }
         guard let newest = waiting.last else { return .none }
-        guard wholeTurn else { return .turnNotRead(id: newest.id) }
+        guard scan.wholeTurn else { return .turnNotRead(id: newest.id) }
         guard waiting.count == 1, unknown == 0 else {
             return .waiting(.unreadable(
                 "Codex has more than one command waiting, and SwarmBar cannot tell which one it is asking about. Review it in the terminal."),
                 id: newest.id)
         }
         return .waiting(newest.prompt, id: newest.id)
+    }
+
+    /// Whether another thread of a session, a subagent with its own
+    /// rollout, may have a prompt on screen in the same Codex terminal, or
+    /// nil when `tail` cannot tell because it does not reach back to the
+    /// thread's current turn.
+    ///
+    /// It may when a call of its current turn has no output yet, a line of
+    /// it does not parse, or a code-mode cell it started is still running,
+    /// by the same rules as `pendingRequest`. It may not when that turn has
+    /// ended (nothing of an ended turn is still waiting), or when the
+    /// turn's own turn_context runs it under approval_policy `never` or the
+    /// `auto_review` reviewer, which ask nobody. A running cell counts
+    /// either way.
+    static func mayBeAsking(tail: String, fromStart: Bool) -> Bool? {
+        let scan = scan(tail, reviewer: nil, fromStart: fromStart)
+        if !scan.runningCells.isEmpty { return true }
+        if scan.turnEnded { return false }
+        if scan.turnPolicy == "never" || scan.turnReviewer == "auto_review" { return false }
+        if !scan.unanswered.isEmpty || scan.unparsed > 0 { return true }
+        return scan.wholeTurn ? false : nil
+    }
+
+    /// What one pass over a rollout's text found about its current turn.
+    private struct Scan {
+        /// The current turn's calls with no output yet.
+        var unanswered: [[String: Any]]
+        /// Lines of the current turn that did not parse.
+        var unparsed: Int
+        /// Code-mode cells reported running and not since reported over.
+        var runningCells: Set<String>
+        /// Whether the text holds the current turn from its start.
+        var wholeTurn: Bool
+        /// The newest reviewer, starting from the caller's.
+        var reviewer: String?
+        /// The current turn's approval_policy and reviewer, from its own
+        /// turn_context, or nil when the text does not hold it.
+        var turnPolicy: String?
+        var turnReviewer: String?
+        /// Whether the current turn ended (task_complete or turn_aborted)
+        /// with nothing after it.
+        var turnEnded: Bool
+    }
+
+    private static func scan(_ tail: String, reviewer: String?, fromStart: Bool) -> Scan {
+        var answered = Set<String>()
+        var lines: [[String: Any]] = []
+        var waitedCells: [String: String] = [:]
+        var result = Scan(
+            unanswered: [], unparsed: 0, runningCells: [], wholeTurn: fromStart,
+            reviewer: reviewer, turnPolicy: nil, turnReviewer: nil, turnEnded: false)
+        func turnStarts() {
+            lines.removeAll()
+            result.unparsed = 0
+            result.wholeTurn = true
+            result.turnEnded = false
+        }
+        for raw in tail.split(separator: "\n") {
+            if raw.utf8.contains(0) {
+                result.wholeTurn = false
+                result.unparsed += 1
+                result.turnEnded = false
+                continue
+            }
+            guard let data = raw.data(using: .utf8),
+                  let line = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            else {
+                result.unparsed += 1
+                result.turnEnded = false
+                continue
+            }
+            guard let payload = line["payload"] as? [String: Any] else { continue }
+            if line["type"] as? String == "turn_context" {
+                // Only one naming its reviewer starts a turn, as it always
+                // has here; task_started, written just before it, does too.
+                if let named = payload["approvals_reviewer"] as? String {
+                    result.reviewer = named
+                    turnStarts()
+                }
+                result.turnPolicy = payload["approval_policy"] as? String
+                result.turnReviewer = payload["approvals_reviewer"] as? String
+                continue
+            }
+            guard let type = payload["type"] as? String else { continue }
+            switch line["type"] as? String {
+            case "event_msg" where type == "task_started":
+                turnStarts()
+                result.turnPolicy = nil
+                result.turnReviewer = nil
+            case "event_msg" where type == "task_complete" || type == "turn_aborted":
+                result.turnEnded = true
+            case "response_item":
+                if type.hasSuffix("_call_output"), let callId = payload["call_id"] as? String {
+                    answered.insert(callId)
+                    let text = outputText(payload)
+                    if let cell = runningCell(in: text) {
+                        result.runningCells.insert(cell)
+                    } else if let cell = waitedCells[callId], reportsScriptOver(text) {
+                        result.runningCells.remove(cell)
+                    }
+                } else if type == "custom_tool_call" || type == "function_call" {
+                    if type == "function_call", payload["name"] as? String == "wait",
+                       let callId = payload["call_id"] as? String,
+                       let cell = waitedCell(payload) {
+                        waitedCells[callId] = cell
+                    }
+                    lines.append(payload)
+                    result.turnEnded = false
+                } else if type.hasSuffix("_call") {
+                    // Another kind of call (local_shell_call, or one a later
+                    // Codex adds), which SwarmBar cannot show. It may be
+                    // the prompt on screen until it is answered, unless it
+                    // has no call to answer and says it is finished.
+                    if payload["call_id"] is String || payload["status"] as? String != "completed" {
+                        lines.append(payload)
+                        result.turnEnded = false
+                    }
+                }
+            default:
+                break
+            }
+        }
+        result.unanswered = lines.filter { call in
+            guard let callId = call["call_id"] as? String else { return true }
+            return !answered.contains(callId)
+        }
+        return result
     }
 
     /// An output's text: a string, or the first input_text item of a list.

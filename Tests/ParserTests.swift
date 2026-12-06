@@ -385,12 +385,15 @@ struct CodexSessionParserTests {
             call("function_call", "arguments", #"{"cell_id":"\#(cell)","yield_time_ms":1000,"max_tokens":600}"#,
                  id: id, name: "wait")
         }
-        let home = FileManager.default.temporaryDirectory
+        let homes = FileManager.default.temporaryDirectory
             .appendingPathComponent("codex-cell-\(UUID().uuidString)")
-        let dir = home.appendingPathComponent(".codex/sessions/2026/08/01")
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: home) }
+        defer { try? FileManager.default.removeItem(at: homes) }
+        // One home per rollout: a rollout with no session_meta may be any
+        // session's subagent, so two in one home would block each other.
         func pressable(_ lines: [String]) throws -> Bool {
+            let home = homes.appendingPathComponent(UUID().uuidString)
+            let dir = home.appendingPathComponent(".codex/sessions/2026/08/01")
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             let id = UUID()
             let file = dir.appendingPathComponent(
                 "rollout-2026-08-01T10-00-00-\(id.uuidString.lowercased()).jsonl")
@@ -1618,6 +1621,129 @@ struct CodexSubagentTests {
         let parsed = CodexSessionParser.meta(head: head)
         #expect(parsed.cwd == "/tmp/p")
         #expect(parsed.sessionId == "abc")
+    }
+
+    /// No process facts at all: these tests are about prompts, not liveness.
+    private struct NoProcesses: ProcessFacts {
+        func isAlive(_ pid: Int) -> Bool { false }
+        func directoryCounts(processNames: [String]) -> [String: Int] { [:] }
+        func directoryCounts(processName: String, orCommandPattern: String) -> [String: Int] { [:] }
+        func codexPidsBySessionSuffix(sessionsRoot: String) -> [String: Int] { [:] }
+        func heldFiles(processName: String, inDirectory: String) -> [String: Int] { [:] }
+        func cwd(pid: Int) -> String? { nil }
+        func pid(processNames: [String], cwd: String) -> Int? { nil }
+    }
+
+    private static let session = UUID(uuidString: "0198a6b9-3333-7abc-9def-0123456789ab")!
+    private static let child = "0198a6b9-4444-7abc-9def-0123456789ab"
+
+    private func line(_ type: String, _ payload: String) -> String {
+        #"{"timestamp":"2026-08-01T10:04:00.000Z","type":"\#(type)","payload":\#(payload)}"#
+    }
+
+    private func turn(policy: String = "on-request") -> [String] {
+        [line("event_msg", #"{"type":"task_started","turn_id":"t1"}"#),
+         line("turn_context", #"{"cwd":"/tmp/demo","approval_policy":"\#(policy)","approvals_reviewer":"user"}"#)]
+    }
+
+    /// The parent: a subagent spawned and already answered, then one
+    /// readable escalation, which alone is an exact, approvable request.
+    private var parent: [String] {
+        let id = Self.session.uuidString.lowercased()
+        return [line("session_meta", #"{"id":"\#(id)","session_id":"\#(id)","cwd":"/tmp/demo","thread_source":"user"}"#)]
+            + turn()
+            + [line("response_item", #"{"type":"function_call","name":"spawn_agent","call_id":"call_spawn","arguments":"{\"message\":\"tidy up\",\"task_name\":\"tidy\"}"}"#),
+               line("response_item", #"{"type":"function_call_output","call_id":"call_spawn","output":"{\"agent_id\":\"\#(Self.child)\"}"}"#),
+               line("response_item", #"{"type":"function_call","name":"exec_command","call_id":"call_shown","arguments":"{\"cmd\":\"ls\",\"sandbox_permissions\":\"require_escalated\"}"}"#)]
+    }
+
+    private func subagent(id: String = child, session: String = session.uuidString.lowercased(),
+                          policy: String = "on-request", finished: Bool = false) -> [String] {
+        var lines = [line("session_meta", #"{"id":"\#(id)","session_id":"\#(session)","cwd":"/tmp/demo","thread_source":"subagent","parent_thread_id":"\#(session)"}"#)]
+            + turn(policy: policy)
+            + [line("response_item", #"{"type":"function_call","name":"exec_command","call_id":"call_hidden","arguments":"{\"cmd\":\"rm -rf build\"}"}"#)]
+        if finished {
+            lines += [line("response_item", #"{"type":"function_call_output","call_id":"call_hidden","output":"done"}"#),
+                      line("event_msg", #"{"type":"task_complete","last_agent_message":"Tidied."}"#)]
+        }
+        return lines
+    }
+
+    /// The parent row, as discovery draws it and as the press re-reads it,
+    /// beside the given other rollouts.
+    private func parentRow(beside others: [(name: String, lines: [String])]) throws -> (shown: ApprovalPrompt?, pressable: Bool) {
+        let home = FileManager.default.temporaryDirectory
+            .appendingPathComponent("codex-threads-\(UUID().uuidString)")
+        let dir = home.appendingPathComponent(".codex/sessions/2026/08/01")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        func write(_ name: String, _ lines: [String]) throws {
+            try Data((lines.joined(separator: "\n") + "\n").utf8).write(to: dir.appendingPathComponent(name))
+        }
+        try write("rollout-2026-08-01T10-00-00-\(Self.session.uuidString.lowercased()).jsonl", parent)
+        for other in others { try write(other.name, other.lines) }
+        let context = DiscoveryContext(
+            home: home, processes: NoProcesses(), locate: { URL(fileURLWithPath: $0) }, screen: { _ in nil })
+        let rows = CodexMonitor.discover(now: .now, context: context)
+        #expect(rows.map(\.id) == [Self.session], "subagent rollouts make no rows")
+        var shown: ApprovalPrompt?
+        if case .waitingApproval(let prompt) = rows.first?.status { shown = prompt }
+        let pressable = CodexAnswerCheck.mayAnswer(
+            shown: ApprovalPrompt("ls"),
+            pending: CodexAnswerCheck.livePending(sessionID: Self.session, home: home))
+        return (shown, pressable)
+    }
+
+    private func rollout(_ id: String) -> String {
+        "rollout-2026-08-01T10-01-00-\(id).jsonl"
+    }
+
+    /// find_01E3HntA97KXpganDJc2ng9W: a subagent writes its own rollout and
+    /// can raise its own prompt in the same Codex terminal, while the
+    /// parent's rollout shows one harmless escalation. Reading the parent
+    /// alone put Approve beside it, and `y` answered whichever prompt was
+    /// in front. A thread of the same session (session_meta's session_id
+    /// names the root for every subagent, nested ones included) with a call
+    /// that may be waiting makes the parent's row unreadable, in discovery
+    /// and at press time, even though the spawn itself was long answered.
+    @Test func aSubagentWithACallWaitingBlocksTheParentsApprove() throws {
+        let blocked = try parentRow(beside: [(rollout(Self.child), subagent())])
+        #expect(blocked.shown != nil)
+        #expect(blocked.shown?.offersApprove == false)
+        #expect(blocked.shown?.text.contains("ls") == false)
+        #expect(!blocked.pressable)
+
+        // A grandchild names the same root, so it counts the same way.
+        let grandchild = "0198a6b9-5555-7abc-9def-0123456789ab"
+        let nested = try parentRow(beside: [(rollout(grandchild), subagent(id: grandchild))])
+        #expect(nested.shown?.offersApprove == false)
+        #expect(!nested.pressable)
+
+        // A subagent whose session cannot be read may be one of its threads.
+        let orphan = "0198a6b9-7777-7abc-9def-0123456789ab"
+        let unattributed = try parentRow(beside: [(rollout(orphan),
+            [line("session_meta", #"{"id":"\#(orphan)","cwd":"/tmp/demo","thread_source":"subagent"}"#)]
+            + Array(subagent().dropFirst()))])
+        #expect(unattributed.shown?.offersApprove == false)
+        #expect(!unattributed.pressable)
+    }
+
+    @Test func aSettledOrUnrelatedThreadLeavesTheParentApprovable() throws {
+        // Its turn over, nothing of it can be waiting.
+        let finished = try parentRow(beside: [(rollout(Self.child), subagent(finished: true))])
+        #expect(finished.shown == ApprovalPrompt("ls"))
+        #expect(finished.pressable)
+
+        // A thread whose turn runs under `never` asks nobody.
+        let never = try parentRow(beside: [(rollout(Self.child), subagent(policy: "never"))])
+        #expect(never.shown == ApprovalPrompt("ls"))
+        #expect(never.pressable)
+
+        // Another session's subagent runs in another terminal.
+        let other = "0198a6b9-6666-7abc-9def-0123456789ab"
+        let unrelated = try parentRow(beside: [(rollout(other), subagent(id: other, session: other))])
+        #expect(unrelated.shown == ApprovalPrompt("ls"))
+        #expect(unrelated.pressable)
     }
 }
 
