@@ -24,11 +24,11 @@ enum RemoteDiscovery {
         /// only because the evidence of liveness could not be read, and
         /// syncing them would turn "could not look" into "nothing there".
         ///
-        /// Codex and Antigravity know a session is alive only from the
-        /// files its process holds, so one of their processes with
-        /// unreadable open files leaves that tool unverified. A failed
-        /// process list, or a home the mirror refuses, leaves every tool
-        /// unverified.
+        /// A failed process list, or a home the mirror refuses, leaves
+        /// every tool unverified. (Codex and Antigravity know a session is
+        /// alive only from the files its process holds, so one of their
+        /// processes with unreadable open files leaves that tool unread,
+        /// but only in its own user's homes: see frozenTools.)
         var unverifiedTools: Set<AgentTool>
         /// The Codex and Antigravity rows, by their remote id, whose state
         /// files this snapshot shipped or listed unchanged
@@ -42,6 +42,13 @@ enum RemoteDiscovery {
         /// user's processes out over its budget. Callers keep their
         /// previous rows, through carryingFrozenHomes, and sync the rest.
         var frozenHomes: Set<String> = []
+        /// Per home, the tools this pass did not look at there: Codex or
+        /// Antigravity when a process of the home's user named after it
+        /// holds open files the helper could not list. Those tools keep
+        /// that home's previous rows, through carryingFrozenHomes, and
+        /// every other home and tool syncs, so one account's unreadable
+        /// process freezes only its own rows.
+        var frozenTools: [String: Set<AgentTool>] = [:]
         /// Every home the snapshot listed, read or not. The record kept for
         /// frozen homes holds these and no others (carryingFrozenHomes).
         var listedHomes: Set<String> = []
@@ -71,6 +78,10 @@ enum RemoteDiscovery {
                 for (tool, rows) in entry { sessions[tool, default: []] += rows }
             } else {
                 entry = result.byHome[home] ?? [:]
+                for tool in result.frozenTools[home] ?? [] {
+                    entry[tool] = previous[home]?[tool]
+                    sessions[tool, default: []] += previous[home]?[tool] ?? []
+                }
             }
             for tool in result.unverifiedTools { entry[tool] = previous[home]?[tool] }
             if !entry.isEmpty { byHome[home] = entry }
@@ -79,8 +90,8 @@ enum RemoteDiscovery {
     }
 
     /// Which process name proves liveness for a tool through held files
-    /// alone. A process of that name whose open files are unknown makes
-    /// the tool's whole result unverifiable.
+    /// alone. A process of that name whose open files are unknown leaves
+    /// the tool unread in its own user's homes (Result.frozenTools).
     private nonisolated static let heldFileTools: [String: AgentTool] = [
         "codex": .codex,
         "agy": .antigravity,
@@ -111,6 +122,7 @@ enum RemoteDiscovery {
         var vouched = Set<UUID>()
         var byHome: [String: [AgentTool: [AgentSession]]] = [:]
         var frozen = Set<String>()
+        var frozenTools: [String: Set<AgentTool>] = [:]
         let over = Set(snapshot.processesOver ?? [])
         let read = RemoteStateVouch.index(snapshot)
         let refused = RefusedPaths()
@@ -142,9 +154,15 @@ enum RemoteDiscovery {
             warnings += facts.unreadablePids.map {
                 "open files of pid \($0) unknown, so sessions it holds may read as ended"
             }
+            // Only this home's tool is in doubt: the records are its own
+            // user's, and a process can hold only that user's sessions.
+            // Making the tool unverified for the whole host let any one
+            // account freeze everyone's Codex and Antigravity rows.
+            var unread = Set<AgentTool>()
             for record in records where record.openFailed && !snapshot.processesFailed {
-                if let tool = heldFileTools[record.comm] { unverified.insert(tool) }
+                if let tool = heldFileTools[record.comm] { unread.insert(tool) }
             }
+            if !unread.isEmpty { frozenTools[home.path] = unread }
 
             let context = DiscoveryContext(
                 home: local,
@@ -161,7 +179,7 @@ enum RemoteDiscovery {
                 },
                 screen: { facts.screen(pid: $0) },
                 resolvesPids: true)
-            for (tool, all) in discoverAll(now: now, context: context) {
+            for (tool, all) in discoverAll(now: now, context: context) where !unread.contains(tool) {
                 let sessions = capped(all)
                 if sessions.count < all.count {
                     warnings.append("kept the newest \(sessions.count) of \(all.count) "
@@ -188,7 +206,7 @@ enum RemoteDiscovery {
         return Result(
             sessions: found, warnings: warnings,
             processesFailed: snapshot.processesFailed, unverifiedTools: unverified,
-            vouched: vouched, byHome: byHome, frozenHomes: frozen,
+            vouched: vouched, byHome: byHome, frozenHomes: frozen, frozenTools: frozenTools,
             listedHomes: Set(snapshot.homes.map(\.path)))
     }
 

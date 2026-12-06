@@ -2049,10 +2049,13 @@ def agent_processes(warnings, screens=True, over=None):
                         % (len(skipped), ", ".join(skipped[:5])))
     parents = dict((row["pid"], row["ppid"]) for row in rows)
     processes = []
-    # The open files listed, per user and in all. One process may hold any
-    # number of descriptors on matching paths, so past a share its list
-    # reads as open_failed (unknown), never as holding nothing.
-    open_used, open_total = collections.Counter(), 0
+    # The open files listed, per user. One process may hold any number of
+    # descriptors on matching paths, so past a share its list reads as
+    # open_failed (unknown), never as holding nothing.
+    open_used = collections.Counter()
+    # Each listed process's uid, in step with `processes`, since the uid
+    # itself is never shipped.
+    listed_uids = []
     for row in agents:
         pid = row["pid"]
         pane = pane_for(pid, parents, panes, row["uid"])
@@ -2063,15 +2066,13 @@ def agent_processes(warnings, screens=True, over=None):
             # The same file held through several descriptors is one entry.
             paths = list(collections.OrderedDict.fromkeys(paths))
             if len(paths) > MAX_OPEN_PER_PROCESS \
-                    or open_used[row["uid"]] + len(paths) > MAX_OPEN_PER_USER \
-                    or open_total + len(paths) > MAX_OPEN_TOTAL:
+                    or open_used[row["uid"]] + len(paths) > MAX_OPEN_PER_USER:
                 warnings.append("open files of pid %d not listed: %d is over the budget"
                                 % (pid, len(paths)))
                 paths = []
                 entry["open_failed"] = True
             else:
                 open_used[row["uid"]] += len(paths)
-                open_total += len(paths)
         else:
             warnings.append("cannot read open files of pid %d" % pid)
             entry["open_failed"] = True
@@ -2086,6 +2087,23 @@ def agent_processes(warnings, screens=True, over=None):
             entry["screen"] = pane_screen(dict(pane, uid=row["uid"])) \
                 if pane and row["comm"] == "agy" else None
         processes.append(entry)
+        listed_uids.append(row["uid"])
+    # The snapshot's total is fitted a user at a time, smallest first, as
+    # the processes themselves are. Spent in ps order, it let whichever
+    # user came first leave a later user's process unknown; now a user
+    # past it is the one holding the most, and only that user's processes
+    # read as open_failed.
+    fitted = 0
+    for uid in sorted(open_used, key=lambda uid: open_used[uid]):
+        if fitted + open_used[uid] <= MAX_OPEN_TOTAL:
+            fitted += open_used[uid]
+            continue
+        for entry, owner in zip(processes, listed_uids):
+            if owner == uid and entry["open"]:
+                warnings.append("open files of pid %d not listed: the snapshot's total "
+                                "is spent" % entry["pid"])
+                entry["open"] = []
+                entry["open_failed"] = True
     return processes
 
 

@@ -1818,6 +1818,24 @@ class ProcessTableTests(unittest.TestCase):
         self.assertEqual(sum(len(p["open"]) for p in table), 3)
         self.assertEqual(len([p for p in table if p.get("open_failed")]), 2)
 
+    def test_one_users_open_files_never_fail_another_users_process(self):
+        # find_01SNMDbq4meASJGFnBcyLh1a: the total was spent in ps order, so
+        # a user listed first could use it up and another user's process
+        # read as open_failed. Users are fitted smallest first, so the one
+        # holding the most is the one left unknown.
+        ps = "  10  1 1000 big pts/1 codex codex\n  20  1 1001 small pts/2 codex codex\n"
+        held = {10: ["/h/.codex/sessions/b%d.jsonl" % i for i in range(4)],
+                20: ["/h/.codex/sessions/s%d.jsonl" % i for i in range(2)]}
+        with mock.patch.object(helper.platform, "system", return_value="Linux"), \
+                mock.patch.object(helper, "proc_fd_links", side_effect=lambda pid, *a, **k: held[pid]), \
+                mock.patch.object(helper, "MAX_OPEN_TOTAL", 5):
+            table, _ = self.run_table(FakeRunner(ps=ps))
+        by = dict((p["user"], p) for p in table)
+        self.assertEqual(len(by["small"]["open"]), 2)
+        self.assertFalse(by["small"].get("open_failed", False))
+        self.assertTrue(by["big"]["open_failed"])
+        self.assertEqual(by["big"]["open"], [])
+
     def test_unreadable_fd_dir_is_flagged_not_empty(self):
         ps = "  10  1 1000 z pts/1 codex codex\n"
         with mock.patch.object(helper.platform, "system", return_value="Linux"), \

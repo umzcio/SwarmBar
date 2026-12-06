@@ -349,11 +349,12 @@ struct RemoteDiscoveryMirrorTests {
     }
 
     private func snapshot(
-        homes: [RemoteHome], processes: [RemoteProcessRecord], over: [String]? = nil
+        homes: [RemoteHome], processes: [RemoteProcessRecord], over: [String]? = nil,
+        files: [RemoteFileRecord] = []
     ) -> RemoteSnapshot {
         RemoteSnapshot(
             ok: true, protocolVersion: 3, stream: "s", hostname: "devbox", system: "Linux", now: 0,
-            homes: homes, files: [], dirs: [], omitted: [], warnings: [], processes: processes,
+            homes: homes, files: files, dirs: [], omitted: [], warnings: [], processes: processes,
             processesFailed: false, processesOver: over)
     }
 
@@ -484,19 +485,55 @@ struct RemoteDiscoveryMirrorTests {
         #expect(carried["/home/a"]?[.claudeCode] == [fresh])
     }
 
-    @Test func unreadableCodexLeavesOnlyCodexUnverified() {
+    /// An unreadable codex process of a home's user leaves that home's
+    /// Codex rows as they were, and nothing else: not the host's other
+    /// tools, and not other users' homes (find_01SNMDbq4meASJGFnBcyLh1a).
+    @Test func unreadableCodexFreezesOnlyItsOwnHomesCodex() {
         let result = discover(snapshot(
             homes: [RemoteHome(path: "/home/u", user: "u")],
             processes: [Rig.record(10, "codex", cwd: "/home/u/a", openFailed: true)]))
-        #expect(result.unverifiedTools == [.codex])
+        #expect(result.unverifiedTools.isEmpty)
+        #expect(result.frozenTools == ["/home/u": [.codex]])
         #expect(result.warnings.contains { $0.contains("pid 10") })
     }
 
-    @Test func unreadableAgyLeavesOnlyAntigravityUnverified() {
+    @Test func unreadableAgyFreezesOnlyItsOwnHomesAntigravity() {
         let result = discover(snapshot(
             homes: [RemoteHome(path: "/home/u", user: "u")],
             processes: [Rig.record(11, "agy", cwd: "/home/u/a", openFailed: true)]))
-        #expect(result.unverifiedTools == [.antigravity])
+        #expect(result.unverifiedTools.isEmpty)
+        #expect(result.frozenTools == ["/home/u": [.antigravity]])
+    }
+
+    /// find_01SNMDbq4meASJGFnBcyLh1a: one account keeps a codex process
+    /// whose open files cannot be listed. Another account's Codex row on
+    /// the same host still syncs and is vouched for keystrokes, while the
+    /// first account's home keeps its last Codex reading.
+    @Test func oneUsersUnreadableCodexLeavesOtherUsersCodexSynced() throws {
+        defer { try? FileManager.default.removeItem(at: mirror.root) }
+        let rollout = try fixture("codex-running")
+        let name = "rollout-2026-08-01T10-00-00-0198a6b9-1111-7abc-9def-0123456789ab.jsonl"
+        let path = "/home/v/.codex/sessions/2026/08/01/\(name)"
+        try write(rollout, remote: path)
+        let homes = [RemoteHome(path: "/home/u", user: "u"), RemoteHome(path: "/home/v", user: "v")]
+        let stuck = Rig.record(10, "codex", cwd: "/home/u/a", openFailed: true)
+        let listed = snapshot(homes: homes, processes: [stuck], files: [RemoteFileRecord(
+            path: path, size: rollout.utf8.count, mtime: 0, created: nil, reset: false, chunks: [])])
+
+        let result = discover(listed)
+        #expect(result.unverifiedTools.isEmpty)
+        #expect(result.frozenTools == ["/home/u": [.codex]])
+        let row = try #require(result.sessions[.codex]?.first)
+        #expect(result.sessions[.codex]?.count == 1)
+        #expect(result.vouched.contains(row.id))
+
+        // u's home keeps the Codex rows it last read; v's is read afresh.
+        let earlier = AgentSession(tool: .codex, projectName: "a", status: .idle, host: "devbox")
+        let carried = RemoteDiscovery.carryingFrozenHomes(
+            result, previous: ["/home/u": [.codex: [earlier], .claudeCode: []]])
+        #expect(Set((carried.sessions[.codex] ?? []).map(\.id)) == [row.id, earlier.id])
+        #expect(carried.byHome["/home/u"]?[.codex] == [earlier])
+        #expect(carried.byHome["/home/v"]?[.codex]?.map(\.id) == [row.id])
     }
 
     /// Only Codex and Antigravity read liveness from held files, so no
