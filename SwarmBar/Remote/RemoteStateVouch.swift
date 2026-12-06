@@ -26,10 +26,13 @@ enum RemoteStateVouch {
         var omitted: Set<String>
     }
 
-    nonisolated static func index(_ snapshot: RemoteSnapshot) -> Index {
+    /// With `mirror`, a record whose name it cannot hold counts as omitted
+    /// too: apply skips it, so nothing this snapshot read stands behind it.
+    nonisolated static func index(_ snapshot: RemoteSnapshot, mirror: RemoteMirror? = nil) -> Index {
         var listed = Set<String>(), omitted = Set(snapshot.omitted.map(\.path))
         for record in snapshot.files {
-            if RemoteMirror.keepsOldCopy(of: record) {
+            let unheld = mirror.map { mirror in mirror.local(record.path).map { !mirror.holds($0) } ?? true } ?? false
+            if unheld || RemoteMirror.keepsOldCopy(of: record) {
                 omitted.insert(record.path)
             } else {
                 listed.insert(record.path)
@@ -41,16 +44,36 @@ enum RemoteStateVouch {
     /// Whether the row discovery built for `localID` in `home` came from
     /// state files this snapshot read. Always true for a tool whose answer
     /// is bound to its request some other way.
+    ///
+    /// A Codex row's Approve also rests on the session's other threads,
+    /// the subagents that write their own rollouts and prompt in the same
+    /// pane (CodexMonitor.otherThreadMayBeAsking). An old mirror copy of one
+    /// may say it is quiet while it asks, so a rollout of this session that
+    /// the snapshot did not read leaves the row unvouched. Which session an
+    /// omitted rollout belongs to is read from its mirror copy's head by
+    /// `sessionOfRollout` (remote path in, session_meta's session_id out);
+    /// one it cannot name may be this session's, and counts.
     nonisolated static func vouches(
-        _ index: Index, home: String, tool: AgentTool, localID: UUID
+        _ index: Index, home: String, tool: AgentTool, localID: UUID,
+        sessionOfRollout: (String) -> String? = { _ in nil }
     ) -> Bool {
         switch tool {
         case .codex:
             let root = directory(home, ".codex/sessions")
             let suffix = "\(localID.uuidString.lowercased()).jsonl"
-            return vouches(index, root: root) { name in
-                guard name.hasPrefix("rollout-"), name.hasSuffix(".jsonl") else { return nil }
+            func isRollout(_ name: String) -> Bool {
+                name.hasPrefix("rollout-") && name.hasSuffix(".jsonl")
+            }
+            guard vouches(index, root: root, role: { name in
+                guard isRollout(name) else { return nil }
                 return name.lowercased().hasSuffix(suffix) ? .state(primary: true) : .other
+            }) else { return false }
+            return index.omitted.allSatisfy { path in
+                let name = path.split(separator: "/").last.map(String.init) ?? ""
+                guard path.hasPrefix(root), isRollout(name), !name.lowercased().hasSuffix(suffix)
+                else { return true }
+                guard let session = sessionOfRollout(path).flatMap(UUID.init(uuidString:)) else { return false }
+                return session != localID
             }
         case .antigravity:
             let root = directory(home, ".gemini/antigravity-cli/conversations")

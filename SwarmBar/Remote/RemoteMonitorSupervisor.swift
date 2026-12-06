@@ -62,6 +62,12 @@ final class RemoteMonitorSupervisor {
     @ObservationIgnored var freshState: @MainActor (RemoteHostConnection, AgentTool) async -> Bool = {
         await RemoteMonitorSupervisor.awaitFreshPoll($0, tool: $1)
     }
+    /// The owner of the home a row was read from by the newest poll, or
+    /// nil for a row no poll read (RemoteHostConnection.readOwners). See
+    /// `paneTarget`. A stub in tests, which run no poll.
+    @ObservationIgnored var rowOwner: @MainActor (RemoteHostConnection, UUID) -> String? = {
+        $0.readOwners[$1]
+    }
     /// Sessions with an answer in flight. See `performAnswer`.
     @ObservationIgnored var answering: Set<UUID> = []
     @ObservationIgnored private var running: [UUID: Running] = [:]

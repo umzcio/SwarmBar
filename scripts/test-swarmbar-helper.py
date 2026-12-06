@@ -863,14 +863,201 @@ class SnapshotBudgetTests(unittest.TestCase):
         self.assertFalse([f for f in snap["files"] if f["path"].startswith(self.a + "/")])
         self.assertIn(other, [item["path"] for item in snap["files"]])
         self.assertTrue([w for w in snap["warnings"] if self.a in w and "partly" in w])
-        # Only the share of names was read, however many there are.
-        self.assertLessEqual(len(listed), 21)
+        # Only the share of names was read, however many there are, and
+        # one more where home_entries learns that the home opens.
+        self.assertLessEqual(len(listed), 22)
+
+    def test_no_listing_reads_a_whole_home_top_level(self):
+        # Checking that a home can be listed only needs it opened, so no
+        # listing primitive may read more than a bounded share of the names
+        # its owner put there, however many there are.
+        os.makedirs(self.a)
+        os.makedirs(self.b)
+        for index in range(300):
+            open(os.path.join(self.a, "f%03d" % index), "w").close()
+        listed = []
+        real_listdir, real_scandir = os.listdir, os.scandir
+        home = self.a
+
+        def counting_listdir(path="."):
+            names = real_listdir(path)
+            if path == home:
+                listed.extend(names)
+            return names
+
+        def counting_scandir(path="."):
+            iterator = real_scandir(path)
+
+            class Counted(object):
+                def __enter__(self):
+                    iterator.__enter__()
+                    return self
+
+                def __exit__(self, *info):
+                    return iterator.__exit__(*info)
+
+                def __iter__(self):
+                    return self
+
+                def __next__(self):
+                    entry = next(iterator)
+                    if path == home:
+                        listed.append(entry.name)
+                    return entry
+            return Counted()
+        with mock.patch.object(helper, "MAX_ROOT_LISTING", 20), \
+                mock.patch.object(helper.os, "listdir", counting_listdir), \
+                mock.patch.object(helper.os, "scandir", counting_scandir):
+            snap = helper.snapshot()
+        self.assertIn(self.a, [item["path"] for item in snap["homes"]])
+        self.assertLessEqual(len(listed), 2 * 21)
+
+    def test_an_unlistable_home_is_still_an_omission(self):
+        os.makedirs(self.a)
+        real, home = os.scandir, self.a
+
+        def refusing(path="."):
+            if path == home:
+                raise PermissionError(13, "Permission denied")
+            return real(path)
+        with mock.patch.object(helper.os, "scandir", refusing):
+            snap = helper.snapshot()
+        self.assertIn(self.a, [item["path"] for item in snap["omitted"]])
+        self.assertTrue([w for w in snap["warnings"] if "cannot list home %s" % self.a in w])
+
+    def escaped_names(self, home, count):
+        """Transcripts under a project name json_line writes as escapes,
+        six bytes for every byte of it, as a non-UTF-8 name would be."""
+        project = "\x01" * 200
+        return [self.put(os.path.join(home, ".claude", "projects", project, "s%04d.jsonl" % i),
+                         b'{"x":1}\n') for i in range(count)]
+
+    def test_one_homes_paths_cannot_overflow_the_reply(self):
+        # Records are counted, but a path is its owner's to name, and its
+        # escapes made a line the Mac refused whole, every user with it.
+        planted = self.escaped_names(self.a, 100)
+        other = self.put(os.path.join(self.b, ".grok", "active_sessions.json"), b"{}")
+        written = sum(helper.encoded_size(path) for path in planted)
+        with mock.patch.object(helper, "MAX_TEXT_BYTES_PER_HOME", 20000):
+            line = helper.json_line(helper.snapshot())
+        self.assertGreater(written, 5 * 20000)
+        # The home's records are its share and its one summary at most.
+        self.assertLess(len(line), 20000 + 8000)
+        snap = json.loads(line)
+        summary = [item for item in snap["omitted"] if item["path"] == self.a]
+        self.assertEqual(len(summary), 1)
+        self.assertIn(other, [item["path"] for item in snap["files"]])
+
+    def test_all_homes_together_cannot_overflow_the_reply(self):
+        self.escaped_names(self.a, 40)
+        self.escaped_names(self.b, 40)
+        with mock.patch.object(helper, "MAX_TEXT_BYTES_PER_HOME", 70000), \
+                mock.patch.object(helper, "SNAPSHOT_TEXT_BUDGET", 90000):
+            line = helper.json_line(helper.snapshot())
+        self.assertLess(len(line), 90000 + 8000)
+        snap = json.loads(line)
+        # Each home keeps what it listed inside the total, and at most the
+        # one that crossed it is summarised.
+        self.assertTrue([item for item in snap["files"] if item["path"].startswith(self.a + "/")])
+        self.assertEqual([item["path"] for item in snap["omitted"]
+                          if item["path"] in (self.a, self.b)], [self.b])
+
+    def test_a_warning_is_cut_to_its_bound(self):
+        long_name = ".claude-backup-" + "\x01" * 200
+        os.makedirs(os.path.join(self.a, long_name))
+        with mock.patch.object(helper, "MAX_WARNING_BYTES", 300):
+            snap = helper.snapshot()
+        mine = [w for w in snap["warnings"] if w.startswith("skipped backup")]
+        self.assertEqual(len(mine), 1)
+        self.assertLessEqual(helper.encoded_size(mine[0]), 300)
+        self.assertTrue(mine[0].endswith("(cut)"))
+
+    def test_a_users_process_records_are_bounded_in_bytes(self):
+        # A process record carries its args, cwd, open files and screen,
+        # each its user's to size. Past a share the user is left out and
+        # named, which the Mac reads as not looked at, not as ended.
+        def table(warnings, over, owners=None):
+            return [
+                {"pid": 10, "ppid": 1, "user": "big", "tty": "", "comm": "claude",
+                 "args": "claude " + "\x01" * 5000, "cwd": "/h/big", "pane": None, "open": []},
+                {"pid": 11, "ppid": 1, "user": "small", "tty": "", "comm": "claude",
+                 "args": "claude", "cwd": "/h/small", "pane": None, "open": []},
+            ]
+        with mock.patch.object(helper, "agent_processes", side_effect=table), \
+                mock.patch.object(helper, "MAX_PROCESS_BYTES_PER_USER", 4000):
+            snap = helper.snapshot()
+        self.assertEqual([entry["user"] for entry in snap["processes"]], ["small"])
+        self.assertEqual(snap["processes_over"], ["big"])
+        self.assertTrue([w for w in snap["warnings"] if "processes of big" in w])
+        with mock.patch.object(helper, "agent_processes", side_effect=table), \
+                mock.patch.object(helper, "MAX_PROCESS_BYTES", 4000):
+            snap = helper.snapshot()
+        # Smallest first, so the total leaves out the one that crowds it.
+        self.assertEqual([entry["user"] for entry in snap["processes"]], ["small"])
+        self.assertEqual(snap["processes_over"], ["big"])
+
+    def test_the_whole_reply_fits_the_macs_line_cap(self):
+        # The worst case of every part of the line, as json_line writes it:
+        # chunks are base64 of the byte budget, every record's strings and
+        # framing are the text budget, homes are root's to make (allow a
+        # generous thousand, each a home entry, an omission and a summary
+        # of a kilobyte), then warnings and processes at their bounds. A
+        # quarter of the Mac's 256 MB is left over as margin.
+        worst = (helper.SNAPSHOT_BYTES_BUDGET * 4 // 3 + helper.SNAPSHOT_TEXT_BUDGET
+                 + 1000 * 3 * 1024 + helper.MAX_WARNINGS * helper.MAX_WARNING_BYTES
+                 + helper.MAX_PROCESS_BYTES)
+        self.assertLessEqual(worst, 256 * 1024 * 1024 * 3 // 4)
+        # A whole home's records, each at its full count, fit its share
+        # only when they are honest; the share is what bounds the rest.
+        self.assertGreaterEqual(helper.SNAPSHOT_TEXT_BUDGET, 8 * helper.MAX_TEXT_BYTES_PER_HOME)
+
+    def test_a_name_the_mac_cannot_hold_is_omitted_not_listed(self):
+        # 86 of U+0390 is 172 bytes here, and 258 characters once the Mac
+        # spells it decomposed, past APFS's 255 a name. A path past what
+        # the Mac's mirror can hold is the same.
+        long_name = "ΐ" * 86
+        planted = self.put(os.path.join(self.a, ".claude", "projects", long_name, "s.jsonl"),
+                           b'{"x":1}\n')
+        deep = self.put(os.path.join(self.a, ".codex", "sessions", ("d" * 200 + "/") * 4
+                                     + "rollout-x.jsonl"), b'{"x":1}\n')
+        fine = self.put(os.path.join(self.a, ".claude", "projects", "p", "s.jsonl"), b'{"x":1}\n')
+        other = self.put(os.path.join(self.b, ".grok", "active_sessions.json"), b"{}")
+        snap = helper.snapshot()
+        listed = [item["path"] for item in snap["files"]] + [item["path"] for item in snap["dirs"]]
+        self.assertFalse([path for path in listed if long_name in path])
+        omissions = dict((item["path"], item["reason"]) for item in snap["omitted"])
+        self.assertIn("Mac", omissions.get(planted, ""))
+        self.assertIn(fine, listed)
+        self.assertIn(other, listed)
+        self.assertIn("Mac", omissions.get(deep, ""))
+        self.assertFalse([path for path in listed if "d" * 200 in path])
+        self.assertNotIn(self.a, omissions)
+
+    def test_mirror_bounds_count_the_macs_spelling(self):
+        self.assertTrue(helper.mirrorable("/home/u/" + "a" * 255))
+        self.assertFalse(helper.mirrorable("/home/u/" + "a" * 256))
+        self.assertTrue(helper.mirrorable("/home/u/" + "ΐ" * 85))
+        self.assertFalse(helper.mirrorable("/home/u/" + "ΐ" * 86))
+        # A byte that is not UTF-8 is sent as U+FFFD, one character.
+        self.assertTrue(helper.mirrorable("/home/u/" + "\udcff" * 200))
+        # U+2126 decomposes to two bytes, but the Mac keeps its three.
+        self.assertFalse(helper.mirrorable("/" + "Ω" * 200 + "/" + "Ω" * 100))
+        self.assertTrue(helper.mirrorable("/" + "x/" * 383))
+        self.assertFalse(helper.mirrorable("/" + "x/" * 385))
 
     def test_snapshot_names_users_whose_processes_were_cut(self):
-        with mock.patch.object(helper, "agent_processes",
-                               side_effect=lambda warnings, over: over.append("u") or []):
+        os.makedirs(self.a)
+        seen = {}
+
+        def cut(warnings, over, owners):
+            seen["owners"] = owners
+            over.append("u")
+            return []
+        with mock.patch.object(helper, "agent_processes", side_effect=cut):
             snap = helper.snapshot()
         self.assertEqual(snap["processes_over"], ["u"])
+        # The owners of the snapshot's homes are fitted first.
+        self.assertEqual(seen["owners"], set([os.stat(self.a).st_uid]))
 
     def test_every_category_the_mac_counts_fits_its_limit(self):
         # RemoteSnapshot.decode counts homes, files, chunks, dirs,
@@ -1579,6 +1766,18 @@ class FakeRunner(object):
         return completed(argv, 1, "")
 
 
+class RealUidTests(unittest.TestCase):
+    def test_real_uids_are_read_from_proc_or_one_ps(self):
+        pid = os.getpid()
+        if os.path.isdir("/proc/%d" % pid):
+            self.assertEqual(helper.real_uids([pid]), {pid: os.getuid()})
+        runner = FakeRunner(ps="  10  1000\n  11 0\n  12 x\nnoise here too\n")
+        with mock.patch.object(helper.platform, "system", return_value="Darwin"), \
+                mock.patch.object(helper, "run_command", runner):
+            self.assertEqual(helper.real_uids([10, 11, 12]), {10: 1000, 11: 0})
+        self.assertEqual(runner.calls, [["ps", "-o", "pid=,ruid=", "-p", "10,11,12"]])
+
+
 class ProcessTableTests(unittest.TestCase):
     def setUp(self):
         patches = [
@@ -1591,6 +1790,8 @@ class ProcessTableTests(unittest.TestCase):
             # No uid in these samples names a real account, so the printed
             # user stands, whoever runs the tests.
             mock.patch("pwd.getpwuid", side_effect=KeyError("no such uid")),
+            # Every sample process was started by the user it runs as.
+            mock.patch.object(helper, "real_uids", return_value={}),
         ]
         for p in patches:
             p.start()
@@ -1780,6 +1981,41 @@ class ProcessTableTests(unittest.TestCase):
         self.assertEqual(len(table), 4)
         self.assertEqual(len(over), 2)
 
+    def test_set_uid_processes_never_evict_the_user_they_run_as(self):
+        # find_01Gz6oyUuJ3p9GwHwEWZRFwC: ps prints the effective user, and
+        # any account can start as many set-uid-root programs named like an
+        # agent as it likes. Charged to root, they pushed root over its
+        # share and every real root agent out of the snapshot.
+        ps = "".join("  %d  1 0 root pts/1 codex codex\n" % (100 + i) for i in range(10))
+        ps += "  50  1 0 root pts/2 claude claude\n"
+        started_by = dict((100 + i, 1000) for i in range(10))
+        started_by[50] = 0
+        over, warnings = [], []
+        with mock.patch.object(helper, "run_command", FakeRunner(ps=ps)), \
+                mock.patch.object(helper, "real_uids", return_value=started_by), \
+                mock.patch.object(helper, "MAX_AGENT_PROCESSES_PER_USER", 4):
+            table = helper.agent_processes(warnings, over=over)
+        self.assertEqual([p["pid"] for p in table], [50])
+        self.assertEqual(over, [])
+        self.assertTrue([w for w in warnings if "10" in w and "another user" in w], warnings)
+
+    def test_uids_owning_no_home_never_crowd_out_home_owners(self):
+        # An account with subordinate uids can run one agent-named process
+        # under each of thousands of them. Home owners are fitted first, so
+        # those cannot use up the total ahead of anyone whose sessions the
+        # snapshot reads, and they are not named in `over`, which is about
+        # homes.
+        ps = "".join("  %d  1 %d s%d pts/1 codex codex\n" % (100 + i, 5000 + i, i) for i in range(6))
+        ps += "".join("  %d  1 1000 u pts/2 codex codex\n" % (200 + i) for i in range(3))
+        over, warnings = [], []
+        with mock.patch.object(helper, "run_command", FakeRunner(ps=ps)), \
+                mock.patch.object(helper, "MAX_AGENT_PROCESSES", 4):
+            table = helper.agent_processes(warnings, over=over, owners={1000})
+        self.assertEqual(sorted(p["pid"] for p in table if p["user"] == "u"), [200, 201, 202])
+        self.assertEqual(len(table), 4)
+        self.assertEqual(over, [])
+        self.assertTrue([w for w in warnings if "own no home" in w], warnings)
+
     def test_open_files_of_one_process_are_bounded(self):
         ps = "  10  1 1000 z pts/1 codex codex\n"
         many = ["/h/.codex/sessions/r%03d.jsonl" % i for i in range(10)]
@@ -1817,6 +2053,123 @@ class ProcessTableTests(unittest.TestCase):
             table, _ = self.run_table(FakeRunner(ps=ps))
         self.assertEqual(sum(len(p["open"]) for p in table), 3)
         self.assertEqual(len([p for p in table if p.get("open_failed")]), 2)
+
+    def test_one_users_open_files_never_fail_another_users_process(self):
+        # find_01SNMDbq4meASJGFnBcyLh1a: the total was spent in ps order, so
+        # a user listed first could use it up and another user's process
+        # read as open_failed. Users are fitted smallest first, so the one
+        # holding the most is the one left unknown.
+        ps = "  10  1 1000 big pts/1 codex codex\n  20  1 1001 small pts/2 codex codex\n"
+        held = {10: ["/h/.codex/sessions/b%d.jsonl" % i for i in range(4)],
+                20: ["/h/.codex/sessions/s%d.jsonl" % i for i in range(2)]}
+        with mock.patch.object(helper.platform, "system", return_value="Linux"), \
+                mock.patch.object(helper, "proc_fd_links", side_effect=lambda pid, *a, **k: held[pid]), \
+                mock.patch.object(helper, "MAX_OPEN_TOTAL", 5):
+            table, _ = self.run_table(FakeRunner(ps=ps))
+        by = dict((p["user"], p) for p in table)
+        self.assertEqual(len(by["small"]["open"]), 2)
+        self.assertFalse(by["small"].get("open_failed", False))
+        self.assertTrue(by["big"]["open_failed"])
+        self.assertEqual(by["big"]["open"], [])
+
+    def test_descriptors_are_read_only_up_to_a_cap(self):
+        # find_01JW8Kw8gKu8tbsTnhqtsEgM: a process's owner chooses how many
+        # descriptors it holds, up to its hard limit, and every one was
+        # read on every snapshot before any share applied. Only the cap and
+        # one more are read; that one more is what says it was over.
+        base = tempfile.mkdtemp(prefix="swarmbar-fd-")
+        self.addCleanup(shutil.rmtree, base, True)
+        fd = os.path.join(base, "123", "fd")
+        os.makedirs(fd)
+        for n in range(50):
+            os.symlink("/h/.codex/sessions/r%d.jsonl" % n, os.path.join(fd, str(n)))
+        read = []
+        real = os.readlink
+
+        def counting(path):
+            read.append(path)
+            return real(path)
+        with mock.patch.object(helper, "PROC_FD", os.path.join(base, "%d", "fd")), \
+                mock.patch.object(helper.os, "readlink", counting):
+            self.assertEqual(len(helper.proc_fd_links(123, limit=3)), 4)
+            self.assertEqual(len(read), 4)
+            self.assertEqual(len(helper.proc_fd_links(123)), 50)
+        with mock.patch.object(helper, "PROC_FD", os.path.join(base, "%d", "fd")):
+            self.assertIsNone(helper.proc_fd_links(999))
+
+    def test_descriptors_read_are_bounded_per_user(self):
+        ps = ("  10  1 1000 u pts/1 codex codex\n  11  1 1000 u pts/2 codex codex\n"
+              "  12  1 1000 u pts/3 codex codex\n  20  1 1001 v pts/4 codex codex\n")
+        asked = {}
+
+        def links(pid, limit=None):
+            asked[pid] = limit
+            held = ["/h/.codex/sessions/%d-%d.jsonl" % (pid, n) for n in range(3)]
+            return held if limit is None else held[:limit + 1]
+        with mock.patch.object(helper.platform, "system", return_value="Linux"), \
+                mock.patch.object(helper, "proc_fd_links", side_effect=links), \
+                mock.patch.object(helper, "MAX_FDS_PER_USER", 5):
+            table, warnings = self.run_table(FakeRunner(ps=ps))
+        by = dict((p["pid"], p) for p in table)
+        self.assertEqual(len(by[10]["open"]), 3)
+        # Two of u's share are left, so the second reads three, one over.
+        self.assertEqual(asked[11], 2)
+        self.assertTrue(by[11]["open_failed"])
+        # None left: the third is not read at all, and is unknown.
+        self.assertNotIn(12, asked)
+        self.assertTrue(by[12]["open_failed"])
+        # Another user's share is its own.
+        self.assertEqual(len(by[20]["open"]), 3)
+        self.assertFalse(by[20].get("open_failed", False))
+        self.assertTrue([w for w in warnings if "12" in w])
+
+    def test_lsof_output_is_bounded(self):
+        ps = "  10  1 1000 z ttys1 codex codex\n"
+        seen = {}
+
+        def run(argv, timeout=5, **options):
+            if argv[0] == "lsof":
+                seen["limit"] = options.get("output_limit")
+                raise helper.OutputTooLarge("too much")
+            return FakeRunner(ps=ps)(argv, timeout, **options)
+        with mock.patch.object(helper.platform, "system", return_value="Darwin"):
+            table, _ = self.run_table(run)
+        self.assertTrue(seen["limit"])
+        self.assertTrue(table[0]["open_failed"])
+
+    def test_slow_processes_cost_only_their_own_user(self):
+        # Each agy in a pane costs a capture, and on Darwin each process an
+        # lsof or two, all with a timeout per call but none across calls.
+        # Per-process work draws on a share per user and a total, a round
+        # at a time; a user past either is left out and named in `over`,
+        # and nobody else is touched.
+        ps = "".join("  %d  1 1000 u pts/1 agy agy\n" % (100 + i) for i in range(5))
+        ps += "  200  1 1001 v pts/2 agy agy\n"
+        panes = {"/tmp/tmux-1000/default": "".join("%%%d %d\n" % (i, 100 + i) for i in range(5)),
+                 "/tmp/tmux-1001/default": "%9 200\n"}
+        clock = [1000.0]
+        timeouts = []
+
+        class Slow(FakeRunner):
+            def __call__(self, argv, timeout=5, **options):
+                if "capture-pane" in argv:
+                    timeouts.append(timeout)
+                    clock[0] += 3
+                return FakeRunner.__call__(self, argv, timeout, **options)
+        sockets = [("/tmp/tmux-1000/default", 1000), ("/tmp/tmux-1001/default", 1001)]
+        over, warnings = [], []
+        with mock.patch.object(helper, "tmux_sockets", return_value=sockets), \
+                mock.patch.object(helper.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(helper, "PROCESS_SECONDS_PER_USER", 4), \
+                mock.patch.object(helper, "PROCESS_BUDGET_SECONDS", 20), \
+                mock.patch.object(helper, "run_command", Slow(ps=ps, panes=panes, capture="x\n")):
+            table = helper.agent_processes(warnings, over=over)
+        self.assertEqual([p["pid"] for p in table], [200])
+        self.assertEqual(over, ["u"])
+        # No call may run past what its user has left.
+        self.assertTrue(all(t <= 4 for t in timeouts), timeouts)
+        self.assertLessEqual(len(timeouts), 3)
+        self.assertTrue([w for w in warnings if "u" in w and "time" in w], warnings)
 
     def test_unreadable_fd_dir_is_flagged_not_empty(self):
         ps = "  10  1 1000 z pts/1 codex codex\n"
@@ -2339,6 +2692,27 @@ class TmuxCommandTests(unittest.TestCase):
                                  {"sent": False, "reason": "changed"})
                 self.assertEqual(rec.sent(), [])
 
+    def test_grok_events_of_another_users_home_send_nothing(self):
+        # find_01VwSKitV3e16TMbqcPnNtMP: the keys go to a pid in a pane and
+        # the anchor names a file, and nothing tied the two together. A row
+        # carried with a stale pid could aim at another user's agent while
+        # its anchor, in its own home, stayed quiet. The anchored home must
+        # belong to the user whose server the keys go to.
+        path, size = self.grok_events()
+        someone = os.geteuid() + 1
+        # The file itself is readable either way; only its owner differs.
+        with mock.patch.object(helper, "cross_user", return_value=None):
+            with mock.patch.object(helper, "home_owner",
+                                   return_value=("someone", someone, someone)):
+                rec = TmuxRecorder(screen=self.GROK_SCREEN)
+                self.assertEqual(self.grok_keys(path, size, rec),
+                                 {"sent": False, "reason": "changed"})
+            self.assertEqual(rec.sent(), [])
+            me = os.geteuid()
+            with mock.patch.object(helper, "home_owner", return_value=("me", me, me)):
+                rec = TmuxRecorder(screen=self.GROK_SCREEN)
+                self.assertEqual(self.grok_keys(path, size, rec), {"sent": True})
+
     def test_grok_events_only_for_a_shipped_grok_events_file(self):
         path, size = self.grok_events(shipped=False)
         rec = TmuxRecorder(screen=self.GROK_SCREEN)
@@ -2748,6 +3122,39 @@ class TmuxOwnerTests(unittest.TestCase):
     def test_sockets_carry_their_owner(self):
         self.assertEqual(self.ours(), [(self.sock, self.me)])
 
+    def test_known_users_are_looked_up_not_listed(self):
+        # find_01JW8Kw8gKu8tbsTnhqtsEgM: anyone can fill /tmp, and their
+        # own tmux-* directory, with names, and both were listed and sorted
+        # in full on every snapshot. A user's directory is found by its
+        # name, and only a share of it is read, its default first.
+        mine = os.path.join(self.root, "tmux-%d" % self.me)
+        os.makedirs(mine)
+        default = os.path.join(mine, "default")
+        import socket as socket_module
+        server = socket_module.socket(socket_module.AF_UNIX)
+        self.addCleanup(server.close)
+        server.bind(default)
+        for n in range(40):
+            open(os.path.join(mine, "junk%02d" % n), "w").close()
+            open(os.path.join(self.root, "noise%02d" % n), "w").close()
+        listed = []
+        real = os.scandir
+
+        def scanning(path):
+            listed.append(path)
+            return real(path)
+        skipped = []
+        with mock.patch.object(helper.os, "scandir", scanning), \
+                mock.patch.object(helper.os, "listdir", side_effect=AssertionError("listed")), \
+                mock.patch.object(helper, "TMUX_DIRECTORY_ENTRIES", 4):
+            found = helper.tmux_sockets(uids={self.me}, skipped=skipped)
+        self.assertIn((default, self.me), found)
+        self.assertNotIn(self.root, listed)
+        self.assertNotIn("/tmp", listed)
+        self.assertIn(mine, skipped)
+        # Another uid's directory is not this one's to speak for.
+        self.assertEqual(helper.tmux_sockets(uids={self.me + 1}), [])
+
     def test_plain_files_and_links_are_not_sockets(self):
         open(os.path.join(self.dir, "plain"), "w").close()
         os.symlink(self.sock, os.path.join(self.dir, "alias"))
@@ -2891,7 +3298,7 @@ class TmuxBudgetTests(unittest.TestCase):
             return completed(argv, 0, "%%7 %s\n" % argv[2].rsplit("-", 1)[-1].split("/")[0])
         return run
 
-    def sockets(self):
+    def sockets(self, uids=None, skipped=None):
         planted = [("/tmp/tmux-1000/s%04d" % i, 1000) for i in range(3000)]
         return planted + [("/tmp/tmux-1001/default", 1001), ("/tmp/tmux-1002/default", 1002)]
 
@@ -2962,7 +3369,11 @@ class TmuxBudgetTests(unittest.TestCase):
                 return completed(argv, 0, ps)
             contacted.append(argv[2])
             return completed(argv, 0, "%3 610\n")
-        with mock.patch.object(helper, "tmux_sockets", return_value=sockets), \
+        # The pane's own server is examined where it is; nothing is listed.
+        with mock.patch.object(helper, "tmux_sockets", side_effect=AssertionError("listed")), \
+                mock.patch.object(helper, "tmux_socket",
+                                  side_effect=lambda path, uids: [s for s in sockets
+                                                                  if s[0] == path and s[1] in uids]), \
                 mock.patch.object(helper, "run_command", run):
             self.assertTrue(helper.target_still_there(
                 700, "claude", {"socket": "/tmp/tmux-1000/default", "id": "%3", "uid": 1000}))

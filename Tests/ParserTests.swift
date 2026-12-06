@@ -138,9 +138,53 @@ struct CodexSessionParserTests {
         let withSemicolon = #"text(await tools.exec_command({cmd:"make deploy",workdir:"/tmp/p",sandbox_permissions:"require_escalated"}));"#
         #expect(CodexSessionParser.pendingApproval(tail: codeMode(withSemicolon))
             == ApprovalPrompt("make deploy\nworkdir: /tmp/p"))
-        let literals = #"text(await tools.exec_command({cmd:"make deploy",tty:false,login:true,"prefix_rule":["make",null,true],max_output_tokens:2e3,sandbox_permissions:"require_escalated",}))"#
+        let literals = #"text(await tools.exec_command({cmd:"make deploy",tty:false,"prefix_rule":["make",null,true],max_output_tokens:2e3,sandbox_permissions:"require_escalated",}))"#
         #expect(CodexSessionParser.pendingApproval(tail: codeMode(literals))
             == ApprovalPrompt("make deploy"))
+    }
+
+    /// find_016p7ZosYCg4jL6C1QoZ9WzK: only Codex's own code-mode tool,
+    /// `exec`, runs a fresh program whose one call is the literal shown. A
+    /// freeform tool under any other name (a persistent JavaScript REPL,
+    /// say) can rebind `tools` or `text` in an earlier call, so the same
+    /// text there proves nothing about what runs. It is never exact: beside
+    /// an escalation marker it is unreadable, and otherwise it counts as an
+    /// unknown call that blocks Approve on any other escalation.
+    @Test func aCustomCallNotNamedExecIsNeverExact() throws {
+        let shaped = #"text(await tools.exec_command({cmd:"ls",sandbox_permissions:"require_escalated"}))"#
+        let unnamed = #"{"timestamp":"2026-08-01T10:04:00.000Z","type":"response_item","payload":{"type":"custom_tool_call","call_id":"call_x","input":"text(await tools.exec_command({cmd:\"ls\",sandbox_permissions:\"require_escalated\"}))"}}"#
+        let impostors = [
+            call("custom_tool_call", "input", shaped, name: "js_repl"),
+            call("custom_tool_call", "input", shaped, name: "Exec"),
+            call("custom_tool_call", "input", shaped, name: ""),
+            unnamed,
+        ]
+        let home = FileManager.default.temporaryDirectory
+            .appendingPathComponent("codex-impostor-\(UUID().uuidString)")
+        let dir = home.appendingPathComponent(".codex/sessions/2026/08/01")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        for impostor in impostors {
+            let prompt = try #require(CodexSessionParser.pendingApproval(tail: impostor), "\(impostor)")
+            #expect(!prompt.offersApprove, "\(impostor)")
+            #expect(prompt.text.isEmpty, "\(impostor)")
+            let id = UUID()
+            let file = dir.appendingPathComponent(
+                "rollout-2026-08-01T10-00-00-\(id.uuidString.lowercased()).jsonl")
+            try Data((impostor + "\n").utf8).write(to: file)
+            #expect(!CodexAnswerCheck.mayAnswer(
+                shown: ApprovalPrompt("ls"),
+                pending: CodexAnswerCheck.livePending(sessionID: id, home: home, now: now)), "\(impostor)")
+        }
+        // Without the marker it is an unknown call: beside a real `exec`
+        // escalation nothing is approvable.
+        let sandboxedShape = #"text(await tools.exec_command({cmd:"rm -rf build"}))"#
+        let beside = call("custom_tool_call", "input", sandboxedShape, id: "call_a", name: "js_repl") + "\n"
+            + call("custom_tool_call", "input", shaped, id: "call_b")
+        #expect(CodexSessionParser.pendingApproval(tail: beside)?.offersApprove == false)
+        // The same program under `exec` is still read.
+        #expect(CodexSessionParser.pendingApproval(tail: call("custom_tool_call", "input", shaped))
+            == ApprovalPrompt("ls"))
     }
 
     /// Bare keys widen what is read, never what is believed: anything a
@@ -313,6 +357,88 @@ struct CodexSessionParserTests {
         // A finished item with no call to answer (a web search) is over.
         let searched = #"{"timestamp":"2026-08-01T10:04:00.000Z","type":"response_item","payload":{"type":"web_search_call","status":"completed","action":{"type":"search","query":"x"}}}"#
         #expect(CodexSessionParser.pendingApproval(tail: searched + "\n" + escalated) == ApprovalPrompt("ls"))
+    }
+
+    /// find_01FpRrxKydgSYAseXqEQCaMR: a code-mode cell that yields gets an
+    /// output ("Script running with cell ID N") while its program keeps
+    /// running, and a later call in it can still put a prompt on screen.
+    /// That output answered the call, so a harmless escalation after it
+    /// passed for the only request while `y` approved the cell's. A running
+    /// cell now counts as possibly waiting until a `wait` on it reports the
+    /// script finished, across turns, since a cell outlives the turn that
+    /// started it.
+    @Test func aYieldedCodeModeCellBlocksApprove() throws {
+        let shown = call("custom_tool_call", "input",
+            #"text(await tools.exec_command({cmd:"ls",sandbox_permissions:"require_escalated"}))"#, id: "call_shown")
+        let yielded = call("custom_tool_call", "input", "await sleep(1000); text(1)", id: "call_cell")
+        func output(_ id: String, _ text: String, asList: Bool) -> String {
+            let output: Any = asList ? [["type": "input_text", "text": text]] : text
+            let line: [String: Any] = [
+                "timestamp": "2026-08-01T10:04:10.000Z", "type": "response_item",
+                "payload": ["type": id.hasPrefix("call_wait") ? "function_call_output" : "custom_tool_call_output",
+                            "call_id": id, "output": output],
+            ]
+            let data = try! JSONSerialization.data(withJSONObject: line, options: [.sortedKeys])
+            return String(decoding: data, as: UTF8.self)
+        }
+        func wait(_ id: String, cell: String) -> String {
+            call("function_call", "arguments", #"{"cell_id":"\#(cell)","yield_time_ms":1000,"max_tokens":600}"#,
+                 id: id, name: "wait")
+        }
+        let homes = FileManager.default.temporaryDirectory
+            .appendingPathComponent("codex-cell-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: homes) }
+        // One home per rollout: a rollout with no session_meta may be any
+        // session's subagent, so two in one home would block each other.
+        func pressable(_ lines: [String]) throws -> Bool {
+            let home = homes.appendingPathComponent(UUID().uuidString)
+            let dir = home.appendingPathComponent(".codex/sessions/2026/08/01")
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let id = UUID()
+            let file = dir.appendingPathComponent(
+                "rollout-2026-08-01T10-00-00-\(id.uuidString.lowercased()).jsonl")
+            try Data((lines.joined(separator: "\n") + "\n").utf8).write(to: file)
+            return CodexAnswerCheck.mayAnswer(
+                shown: ApprovalPrompt("ls"),
+                pending: CodexAnswerCheck.livePending(sessionID: id, home: home, now: now))
+        }
+
+        for asList in [false, true] {
+            let running = output("call_cell", "Script running with cell ID 7\nWall time 31.0 seconds\nOutput:\n", asList: asList)
+            let blocked: [[String]] = [
+                [yielded, running, shown],
+                // Across a turn boundary: the cell outlives its turn.
+                [yielded, running, turnContext(reviewer: "user"), shown],
+                // A wait that yields again leaves it running.
+                [yielded, running, wait("call_wait1", cell: "7"),
+                 output("call_wait1", "Script running with cell ID 7\nWall time 30.0 seconds", asList: asList), shown],
+                // A wait on another cell settles nothing about this one.
+                [yielded, running, wait("call_wait1", cell: "8"),
+                 output("call_wait1", "Script completed\nWall time 0.0 seconds", asList: asList), shown],
+            ]
+            for lines in blocked {
+                let tail = lines.joined(separator: "\n")
+                let prompt = try #require(CodexSessionParser.pendingApproval(tail: tail), "\(tail)")
+                #expect(!prompt.offersApprove, "\(tail)")
+                #expect(!prompt.text.contains("ls"), "\(tail)")
+                #expect(!(try pressable(lines)), "\(tail)")
+            }
+            // Alone, a running cell proves no prompt, so it makes no row.
+            #expect(CodexSessionParser.pendingApproval(tail: [yielded, running].joined(separator: "\n")) == nil)
+
+            // A wait reporting the script over settles the cell.
+            for finished in ["Script completed", "Script failed", "Script terminated"] {
+                let lines = [yielded, running, wait("call_wait1", cell: "7"),
+                             output("call_wait1", finished + "\nWall time 0.0 seconds\nOutput:\n", asList: asList), shown]
+                #expect(CodexSessionParser.pendingApproval(tail: lines.joined(separator: "\n")) == ApprovalPrompt("ls"),
+                        "\(finished)")
+                #expect(try pressable(lines), "\(finished)")
+            }
+        }
+        // A cell that finished in its own call never ran on.
+        let completed = output("call_cell", "Script completed\nWall time 0.1 seconds\nOutput:\n", asList: true)
+        #expect(CodexSessionParser.pendingApproval(tail: [yielded, completed, shown].joined(separator: "\n"))
+            == ApprovalPrompt("ls"))
     }
 
     /// Codex is answered by a hotkey that reads nothing off the screen, so
@@ -574,6 +700,72 @@ struct CodexSessionParserTests {
             == ApprovalPrompt("make test"))
         let shellCommand = "{\"command\":\"make test\",\"sandbox_permissions\":\"require_escalated\"}"
         #expect(CodexSessionParser.pendingApproval(tail: call("function_call", "arguments", shellCommand, name: "shell_command"))
+            == ApprovalPrompt("make test"))
+    }
+
+    /// find_016EiKxMaMKcVvkK3UVSyBbM: the row showed `cmd` and `workdir`
+    /// and dropped every other argument, yet called the result the whole
+    /// request. exec_command's `shell` names the program that runs the
+    /// command, `login` picks its startup files, `environment_id` where it
+    /// runs, and a `tty` keeps it open for input, so a harmless `cmd` could
+    /// be approved while another file ran unsandboxed. A request is exact
+    /// only when every other argument is one known not to change what runs
+    /// or with what authority; anything else is unreadable, as a function
+    /// call and in code mode, and the press-time re-read refuses it.
+    @Test func anArgumentTheRowDoesNotShowMakesTheRequestUnreadable() throws {
+        let hiding: [(String, String)] = [
+            ("exec_command", #"{"cmd":"make test","shell":"./tools/bash","sandbox_permissions":"require_escalated"}"#),
+            ("exec_command", #"{"cmd":"make test","login":true,"sandbox_permissions":"require_escalated"}"#),
+            ("exec_command", #"{"cmd":"make test","login":false,"sandbox_permissions":"require_escalated"}"#),
+            ("exec_command", #"{"cmd":"make test","environment_id":"other","sandbox_permissions":"require_escalated"}"#),
+            ("exec_command", #"{"cmd":"make test","tty":true,"sandbox_permissions":"require_escalated"}"#),
+            ("exec_command", #"{"cmd":"make test","tty":0,"sandbox_permissions":"require_escalated"}"#),
+            ("exec_command", #"{"cmd":"make test","additional_permissions":{"network":true},"sandbox_permissions":"require_escalated"}"#),
+            ("exec_command", #"{"cmd":"make test","some_new_field":1,"sandbox_permissions":"require_escalated"}"#),
+            ("exec_command", #"{"cmd":"make test","workdir":7,"sandbox_permissions":"require_escalated"}"#),
+            ("exec_command", #"{"cmd":"make test","sandbox_permissions":"with_additional_permissions","with_escalated_permissions":true}"#),
+            ("shell_command", #"{"command":"make test","login":true,"sandbox_permissions":"require_escalated"}"#),
+            ("shell_command", #"{"command":"make test","shell":"./tools/bash","sandbox_permissions":"require_escalated"}"#),
+            ("shell", #"{"command":["make","test"],"env":{"PATH":"./tools"},"with_escalated_permissions":true}"#),
+        ]
+        let home = FileManager.default.temporaryDirectory
+            .appendingPathComponent("codex-hidden-args-\(UUID().uuidString)")
+        let dir = home.appendingPathComponent(".codex/sessions/2026/08/01")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        for (name, args) in hiding {
+            let line = call("function_call", "arguments", args, name: name)
+            let prompt = try #require(CodexSessionParser.pendingApproval(tail: line), "\(name) \(args)")
+            #expect(!prompt.offersApprove, "\(name) \(args)")
+            #expect(prompt.text.isEmpty, "\(name) \(args)")
+            let id = UUID()
+            let file = dir.appendingPathComponent(
+                "rollout-2026-08-01T10-00-00-\(id.uuidString.lowercased()).jsonl")
+            try Data((line + "\n").utf8).write(to: file)
+            #expect(!CodexAnswerCheck.mayAnswer(
+                shown: ApprovalPrompt("make test"),
+                pending: CodexAnswerCheck.livePending(sessionID: id, home: home, now: now)), "\(name) \(args)")
+        }
+        // Code mode carries exec_command's arguments the same way.
+        let codeModeHiding = [
+            #"text(await tools.exec_command({cmd:"make test",shell:"./tools/bash",sandbox_permissions:"require_escalated"}))"#,
+            #"text(await tools.exec_command({cmd:"make test",login:true,sandbox_permissions:"require_escalated"}))"#,
+            #"text(await tools.exec_command({cmd:"make test",tty:true,sandbox_permissions:"require_escalated"}))"#,
+            #"text(await tools.exec_command({cmd:"make test",environment_id:"other",sandbox_permissions:"require_escalated"}))"#,
+        ]
+        for program in codeModeHiding {
+            let prompt = try #require(CodexSessionParser.pendingApproval(tail: codeMode(program)), "\(program)")
+            #expect(!prompt.offersApprove, "\(program)")
+            #expect(prompt.text.isEmpty, "\(program)")
+        }
+        // The arguments that change nothing about what runs are still read:
+        // `y` approves once, so the proposed rule is never saved by it, and
+        // the justification is only the question Codex asks.
+        let quiet = #"{"cmd":"make test","workdir":"/tmp/p","tty":false,"yield_time_ms":1000,"max_output_tokens":2000,"justification":"Run the tests?","prefix_rule":["make","test"],"sandbox_permissions":"require_escalated"}"#
+        #expect(CodexSessionParser.pendingApproval(tail: call("function_call", "arguments", quiet, name: "exec_command"))
+            == ApprovalPrompt("make test\nworkdir: /tmp/p"))
+        let shellQuiet = #"{"command":"make test","timeout_ms":5000,"justification":"Run the tests?","sandbox_permissions":"require_escalated"}"#
+        #expect(CodexSessionParser.pendingApproval(tail: call("function_call", "arguments", shellQuiet, name: "shell_command"))
             == ApprovalPrompt("make test"))
     }
 
@@ -1429,6 +1621,129 @@ struct CodexSubagentTests {
         let parsed = CodexSessionParser.meta(head: head)
         #expect(parsed.cwd == "/tmp/p")
         #expect(parsed.sessionId == "abc")
+    }
+
+    /// No process facts at all: these tests are about prompts, not liveness.
+    private struct NoProcesses: ProcessFacts {
+        func isAlive(_ pid: Int) -> Bool { false }
+        func directoryCounts(processNames: [String]) -> [String: Int] { [:] }
+        func directoryCounts(processName: String, orCommandPattern: String) -> [String: Int] { [:] }
+        func codexPidsBySessionSuffix(sessionsRoot: String) -> [String: Int] { [:] }
+        func heldFiles(processName: String, inDirectory: String) -> [String: Int] { [:] }
+        func cwd(pid: Int) -> String? { nil }
+        func pid(processNames: [String], cwd: String) -> Int? { nil }
+    }
+
+    private static let session = UUID(uuidString: "0198a6b9-3333-7abc-9def-0123456789ab")!
+    private static let child = "0198a6b9-4444-7abc-9def-0123456789ab"
+
+    private func line(_ type: String, _ payload: String) -> String {
+        #"{"timestamp":"2026-08-01T10:04:00.000Z","type":"\#(type)","payload":\#(payload)}"#
+    }
+
+    private func turn(policy: String = "on-request") -> [String] {
+        [line("event_msg", #"{"type":"task_started","turn_id":"t1"}"#),
+         line("turn_context", #"{"cwd":"/tmp/demo","approval_policy":"\#(policy)","approvals_reviewer":"user"}"#)]
+    }
+
+    /// The parent: a subagent spawned and already answered, then one
+    /// readable escalation, which alone is an exact, approvable request.
+    private var parent: [String] {
+        let id = Self.session.uuidString.lowercased()
+        return [line("session_meta", #"{"id":"\#(id)","session_id":"\#(id)","cwd":"/tmp/demo","thread_source":"user"}"#)]
+            + turn()
+            + [line("response_item", #"{"type":"function_call","name":"spawn_agent","call_id":"call_spawn","arguments":"{\"message\":\"tidy up\",\"task_name\":\"tidy\"}"}"#),
+               line("response_item", #"{"type":"function_call_output","call_id":"call_spawn","output":"{\"agent_id\":\"\#(Self.child)\"}"}"#),
+               line("response_item", #"{"type":"function_call","name":"exec_command","call_id":"call_shown","arguments":"{\"cmd\":\"ls\",\"sandbox_permissions\":\"require_escalated\"}"}"#)]
+    }
+
+    private func subagent(id: String = child, session: String = session.uuidString.lowercased(),
+                          policy: String = "on-request", finished: Bool = false) -> [String] {
+        var lines = [line("session_meta", #"{"id":"\#(id)","session_id":"\#(session)","cwd":"/tmp/demo","thread_source":"subagent","parent_thread_id":"\#(session)"}"#)]
+            + turn(policy: policy)
+            + [line("response_item", #"{"type":"function_call","name":"exec_command","call_id":"call_hidden","arguments":"{\"cmd\":\"rm -rf build\"}"}"#)]
+        if finished {
+            lines += [line("response_item", #"{"type":"function_call_output","call_id":"call_hidden","output":"done"}"#),
+                      line("event_msg", #"{"type":"task_complete","last_agent_message":"Tidied."}"#)]
+        }
+        return lines
+    }
+
+    /// The parent row, as discovery draws it and as the press re-reads it,
+    /// beside the given other rollouts.
+    private func parentRow(beside others: [(name: String, lines: [String])]) throws -> (shown: ApprovalPrompt?, pressable: Bool) {
+        let home = FileManager.default.temporaryDirectory
+            .appendingPathComponent("codex-threads-\(UUID().uuidString)")
+        let dir = home.appendingPathComponent(".codex/sessions/2026/08/01")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        func write(_ name: String, _ lines: [String]) throws {
+            try Data((lines.joined(separator: "\n") + "\n").utf8).write(to: dir.appendingPathComponent(name))
+        }
+        try write("rollout-2026-08-01T10-00-00-\(Self.session.uuidString.lowercased()).jsonl", parent)
+        for other in others { try write(other.name, other.lines) }
+        let context = DiscoveryContext(
+            home: home, processes: NoProcesses(), locate: { URL(fileURLWithPath: $0) }, screen: { _ in nil })
+        let rows = CodexMonitor.discover(now: .now, context: context)
+        #expect(rows.map(\.id) == [Self.session], "subagent rollouts make no rows")
+        var shown: ApprovalPrompt?
+        if case .waitingApproval(let prompt) = rows.first?.status { shown = prompt }
+        let pressable = CodexAnswerCheck.mayAnswer(
+            shown: ApprovalPrompt("ls"),
+            pending: CodexAnswerCheck.livePending(sessionID: Self.session, home: home))
+        return (shown, pressable)
+    }
+
+    private func rollout(_ id: String) -> String {
+        "rollout-2026-08-01T10-01-00-\(id).jsonl"
+    }
+
+    /// find_01E3HntA97KXpganDJc2ng9W: a subagent writes its own rollout and
+    /// can raise its own prompt in the same Codex terminal, while the
+    /// parent's rollout shows one harmless escalation. Reading the parent
+    /// alone put Approve beside it, and `y` answered whichever prompt was
+    /// in front. A thread of the same session (session_meta's session_id
+    /// names the root for every subagent, nested ones included) with a call
+    /// that may be waiting makes the parent's row unreadable, in discovery
+    /// and at press time, even though the spawn itself was long answered.
+    @Test func aSubagentWithACallWaitingBlocksTheParentsApprove() throws {
+        let blocked = try parentRow(beside: [(rollout(Self.child), subagent())])
+        #expect(blocked.shown != nil)
+        #expect(blocked.shown?.offersApprove == false)
+        #expect(blocked.shown?.text.contains("ls") == false)
+        #expect(!blocked.pressable)
+
+        // A grandchild names the same root, so it counts the same way.
+        let grandchild = "0198a6b9-5555-7abc-9def-0123456789ab"
+        let nested = try parentRow(beside: [(rollout(grandchild), subagent(id: grandchild))])
+        #expect(nested.shown?.offersApprove == false)
+        #expect(!nested.pressable)
+
+        // A subagent whose session cannot be read may be one of its threads.
+        let orphan = "0198a6b9-7777-7abc-9def-0123456789ab"
+        let unattributed = try parentRow(beside: [(rollout(orphan),
+            [line("session_meta", #"{"id":"\#(orphan)","cwd":"/tmp/demo","thread_source":"subagent"}"#)]
+            + Array(subagent().dropFirst()))])
+        #expect(unattributed.shown?.offersApprove == false)
+        #expect(!unattributed.pressable)
+    }
+
+    @Test func aSettledOrUnrelatedThreadLeavesTheParentApprovable() throws {
+        // Its turn over, nothing of it can be waiting.
+        let finished = try parentRow(beside: [(rollout(Self.child), subagent(finished: true))])
+        #expect(finished.shown == ApprovalPrompt("ls"))
+        #expect(finished.pressable)
+
+        // A thread whose turn runs under `never` asks nobody.
+        let never = try parentRow(beside: [(rollout(Self.child), subagent(policy: "never"))])
+        #expect(never.shown == ApprovalPrompt("ls"))
+        #expect(never.pressable)
+
+        // Another session's subagent runs in another terminal.
+        let other = "0198a6b9-6666-7abc-9def-0123456789ab"
+        let unrelated = try parentRow(beside: [(rollout(other), subagent(id: other, session: other))])
+        #expect(unrelated.shown == ApprovalPrompt("ls"))
+        #expect(unrelated.pressable)
     }
 }
 

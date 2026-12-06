@@ -168,6 +168,8 @@ struct CodexMonitor: SessionMonitor {
         var sessions: [AgentSession] = []
         var seenPaths = Set<String>()
         let livePids = context.processes.codexPidsBySessionSuffix(sessionsRoot: root.path)
+        var found: [(file: URL, values: URLResourceValues, mtime: Date, meta: CachedMeta, parsed: ParsedStatus?)] = []
+        var threads: [ThreadRollout] = []
         for case let file as URL in enumerator {
             guard file.pathExtension == "jsonl",
                   file.lastPathComponent.hasPrefix("rollout-"),
@@ -179,26 +181,28 @@ struct CodexMonitor: SessionMonitor {
             let size = values.fileSize ?? 0
             seenPaths.insert(file.path)
 
-            guard let cachedTail = tailCache.value(
-                    for: file, size: size, modified: mtime,
-                    compute: { ClaudeCodeMonitor.tail(of: file) }),
-                  let parsed = parsedStatus(of: file, tail: cachedTail, now: now)
-            else { continue }
-
-            let meta = headCache.value(
+            let cachedTail = tailCache.value(
                 for: file, size: size, modified: mtime,
-                compute: {
-                    let head = headText(of: file)
-                    let raw = CodexSessionParser.meta(head: head)
-                    return CachedMeta(
-                        cwd: raw.cwd, sessionId: raw.sessionId,
-                        isSubagent: CodexSessionParser.isSubagent(head: head))
-                }
-            ) ?? CachedMeta(cwd: nil, sessionId: nil, isSubagent: false)
+                compute: { ClaudeCodeMonitor.tail(of: file) })
+            let meta = cachedMeta(of: file, size: size, modified: mtime)
+            threads.append(ThreadRollout(file: file, sessionId: meta.sessionId, tail: { cachedTail }))
+            found.append((file, values, mtime, meta,
+                          cachedTail.flatMap { parsedStatus(of: file, tail: $0, now: now) }))
+        }
+        for (file, values, mtime, meta, parsed) in found {
+            guard var parsed else { continue }
             // A spawned subagent gets its own rollout beside its parent's,
             // so one Codex run would otherwise fill the popover with rows
-            // that share the project's name and can never need the user.
+            // that share the project's name. Its prompts are answered in
+            // the parent's terminal, which is why the parent's Approve
+            // counts them (otherThreadMayBeAsking).
             guard !meta.isSubagent else { continue }
+            if case .waitingApproval(let prompt) = parsed.status, prompt.offersApprove,
+               otherThreadMayBeAsking(file: file, sessionId: meta.sessionId, among: threads) {
+                parsed = ParsedStatus(
+                    status: .waitingApproval(command: .unreadable(otherThreadReason)),
+                    cwd: parsed.cwd, attentionEventID: parsed.attentionEventID)
+            }
             let id = meta.sessionId.flatMap(UUID.init(uuidString:))
                 ?? fallbackId(for: file.lastPathComponent)
             let projectPath = meta.cwd.map { URL(fileURLWithPath: $0) }
@@ -226,6 +230,78 @@ struct CodexMonitor: SessionMonitor {
         headCache.retain(paths: seenPaths, under: scanned)
         reviewerCache.retain(paths: seenPaths, under: scanned)
         return sessions.sorted { $0.startedAt > $1.startedAt }
+    }
+
+    /// A rollout's session_meta, read once per file version.
+    private nonisolated static func cachedMeta(of file: URL, size: Int, modified: Date) -> CachedMeta {
+        headCache.value(
+            for: file, size: size, modified: modified,
+            compute: {
+                let head = headText(of: file)
+                let raw = CodexSessionParser.meta(head: head)
+                return CachedMeta(
+                    cwd: raw.cwd, sessionId: raw.sessionId,
+                    isSubagent: CodexSessionParser.isSubagent(head: head))
+            }
+        ) ?? CachedMeta(cwd: nil, sessionId: nil, isSubagent: false)
+    }
+
+    /// The session a rollout's session_meta names: its own id for a thread
+    /// a person started, and the root session's for every subagent under
+    /// it, however deeply nested. Nil when the head cannot be read.
+    nonisolated static func sessionID(ofRollout file: URL) -> String? {
+        let values = try? file.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+        return cachedMeta(
+            of: file, size: values?.fileSize ?? 0,
+            modified: values?.contentModificationDate ?? .distantPast).sessionId
+    }
+
+    /// One rollout that may be another thread of a session.
+    struct ThreadRollout {
+        let file: URL
+        /// The session its session_meta names, nil when unreadable.
+        let sessionId: String?
+        /// Its tail, read only if the thread turns out to matter.
+        let tail: () -> String?
+    }
+
+    nonisolated static let otherThreadReason =
+        "A Codex subagent in this session may be asking too, and SwarmBar cannot tell which request is on screen. Review it in the terminal."
+
+    /// Whether a thread of the session `file` belongs to, other than
+    /// `file` itself, may have a prompt on screen.
+    ///
+    /// Codex gives every subagent its own rollout, and its prompts appear
+    /// in the terminal of the session that spawned it, where the `y` meant
+    /// for the parent's request answers whichever prompt is in front. So
+    /// the parent's one waiting escalation is the one on screen only when
+    /// no thread of the same session may be asking. A thread belongs to the
+    /// session its session_meta names (the root's id, for subagents nested
+    /// at any depth), and a rollout whose session cannot be read may belong
+    /// to any. Attribution never rests on the spawn call, which is
+    /// answered as soon as the subagent starts and can sit turns back.
+    ///
+    /// Only rollouts within the discovery window are weighed, as they are
+    /// for rows: one untouched for that long is taken to be asking nothing.
+    nonisolated static func otherThreadMayBeAsking(
+        file: URL, sessionId: String?, among threads: [ThreadRollout]
+    ) -> Bool {
+        let mine = sessionId?.lowercased()
+        return threads.contains { thread in
+            guard thread.file.standardizedFileURL.path != file.standardizedFileURL.path else { return false }
+            if let mine, let theirs = thread.sessionId?.lowercased(), theirs != mine { return false }
+            return threadMayBeAsking(thread.file, tail: thread.tail())
+        }
+    }
+
+    /// Whether one thread may be asking, from its tail and, when that does
+    /// not reach its current turn, from the widest tail read anywhere.
+    private nonisolated static func threadMayBeAsking(_ file: URL, tail: String?) -> Bool {
+        guard let tail else { return true }
+        if let verdict = CodexSessionParser.mayBeAsking(tail: tail, fromStart: false) { return verdict }
+        guard let wider = ClaudeCodeMonitor.tailText(of: file, startingAt: ClaudeCodeMonitor.maxTailBytes)
+        else { return true }
+        return CodexSessionParser.mayBeAsking(tail: wider.text, fromStart: wider.fromStart) ?? true
     }
 
     /// realpath(3): every symlink resolved, /private prefix kept, which is
@@ -286,7 +362,8 @@ struct CodexMonitor: SessionMonitor {
 /// when the rollout, read again at press time, still has exactly the
 /// request the row showed waiting. The parser refuses to name one when
 /// more than one escalation waits, when a call it cannot read waits beside
-/// it, or when the text read does not reach back to the turn's start, so a
+/// it, when a code-mode cell it read yielding has not been reported over,
+/// or when the text read does not reach back to the turn's start, so a
 /// match means the prompt on screen can only be the one shown.
 enum CodexAnswerCheck {
     nonisolated static func mayAnswer(shown: ApprovalPrompt, pending: ApprovalPrompt?) -> Bool {
@@ -296,16 +373,30 @@ enum CodexAnswerCheck {
     /// The request the session's rollout has waiting now, read fresh rather
     /// than from the discovery cache, or nil when it has none or the
     /// rollout cannot be found.
+    ///
+    /// The session's other threads are read again too: a subagent asking in
+    /// the same terminal leaves the parent's request unreadable here, as in
+    /// discovery (CodexMonitor.otherThreadMayBeAsking).
     nonisolated static func livePending(
         sessionID: UUID, home: URL = FileManager.default.homeDirectoryForCurrentUser, now: Date = .now
     ) -> ApprovalPrompt? {
         let fm = FileManager.default
         let root = home.appendingPathComponent(".codex/sessions")
         let suffix = "\(sessionID.uuidString.lowercased()).jsonl"
-        guard let enumerator = fm.enumerator(at: root, includingPropertiesForKeys: nil) else { return nil }
+        guard let enumerator = fm.enumerator(
+            at: root, includingPropertiesForKeys: [.contentModificationDateKey]) else { return nil }
         var found: URL?
+        var others: [URL] = []
         for case let file as URL in enumerator
-        where file.lastPathComponent.hasPrefix("rollout-") && file.lastPathComponent.lowercased().hasSuffix(suffix) {
+        where file.lastPathComponent.hasPrefix("rollout-") && file.pathExtension == "jsonl" {
+            guard file.lastPathComponent.lowercased().hasSuffix(suffix) else {
+                let mtime = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?
+                    .contentModificationDate
+                if let mtime, now.timeIntervalSince(mtime) < CodexMonitor.discoveryWindow {
+                    others.append(file)
+                }
+                continue
+            }
             // Two rollouts claiming one session cannot say which is asking.
             guard found == nil else { return nil }
             found = file
@@ -315,6 +406,17 @@ enum CodexAnswerCheck {
               case .waitingApproval(let prompt) = CodexMonitor.parsedStatus(
                   of: file, tail: read.text, fromStart: read.fromStart, now: now)?.status
         else { return nil }
+        guard prompt.offersApprove else { return prompt }
+        // Fresh tails, never the discovery cache's.
+        let threads = others.map { other in
+            CodexMonitor.ThreadRollout(
+                file: other, sessionId: CodexMonitor.sessionID(ofRollout: other),
+                tail: { ClaudeCodeMonitor.tail(of: other) })
+        }
+        if CodexMonitor.otherThreadMayBeAsking(
+            file: file, sessionId: sessionID.uuidString, among: threads) {
+            return .unreadable(CodexMonitor.otherThreadReason)
+        }
         return prompt
     }
 }
