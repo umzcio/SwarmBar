@@ -285,14 +285,27 @@ enum CodexSessionParser {
         // takes a literal object is read: anywhere else the command that
         // runs can differ from any literal in the source (a comment, an
         // earlier call, a variable), so no literal is shown as if it were.
+        //
+        // Code mode is the custom tool named exactly `exec`, whose every
+        // call runs a fresh program against Codex's own `tools`. Another
+        // freeform tool can keep state between calls (a JavaScript REPL
+        // that rebound `tools` or `text` a call earlier), so the same text
+        // there says nothing about what runs, and it is never read.
         let isFunctionCall = latest["type"] as? String == "function_call"
-        let arguments = isFunctionCall
-            ? StrictJSONObject.parse(in: input, from: input.startIndex)
+        let isCodeMode = latest["type"] as? String == "custom_tool_call"
+            && latest["name"] as? String == "exec"
+        let arguments: [String: Any]?
+        if isFunctionCall {
+            arguments = StrictJSONObject.parse(in: input, from: input.startIndex)
                 .flatMap { parsed in
                     input.unicodeScalars[parsed.end...].allSatisfy(\.properties.isWhitespace)
                         ? parsed.object : nil
                 }
-            : codeModeArguments(input)
+        } else if isCodeMode {
+            arguments = codeModeArguments(input)
+        } else {
+            arguments = nil
+        }
         guard let arguments else {
             // Unreadable, but it may still be a prompt. Say so rather than
             // either inventing a command or hiding a prompt that is there.

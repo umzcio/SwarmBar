@@ -143,6 +143,50 @@ struct CodexSessionParserTests {
             == ApprovalPrompt("make deploy"))
     }
 
+    /// find_016p7ZosYCg4jL6C1QoZ9WzK: only Codex's own code-mode tool,
+    /// `exec`, runs a fresh program whose one call is the literal shown. A
+    /// freeform tool under any other name (a persistent JavaScript REPL,
+    /// say) can rebind `tools` or `text` in an earlier call, so the same
+    /// text there proves nothing about what runs. It is never exact: beside
+    /// an escalation marker it is unreadable, and otherwise it counts as an
+    /// unknown call that blocks Approve on any other escalation.
+    @Test func aCustomCallNotNamedExecIsNeverExact() throws {
+        let shaped = #"text(await tools.exec_command({cmd:"ls",sandbox_permissions:"require_escalated"}))"#
+        let unnamed = #"{"timestamp":"2026-08-01T10:04:00.000Z","type":"response_item","payload":{"type":"custom_tool_call","call_id":"call_x","input":"text(await tools.exec_command({cmd:\"ls\",sandbox_permissions:\"require_escalated\"}))"}}"#
+        let impostors = [
+            call("custom_tool_call", "input", shaped, name: "js_repl"),
+            call("custom_tool_call", "input", shaped, name: "Exec"),
+            call("custom_tool_call", "input", shaped, name: ""),
+            unnamed,
+        ]
+        let home = FileManager.default.temporaryDirectory
+            .appendingPathComponent("codex-impostor-\(UUID().uuidString)")
+        let dir = home.appendingPathComponent(".codex/sessions/2026/08/01")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        for impostor in impostors {
+            let prompt = try #require(CodexSessionParser.pendingApproval(tail: impostor), "\(impostor)")
+            #expect(!prompt.offersApprove, "\(impostor)")
+            #expect(prompt.text.isEmpty, "\(impostor)")
+            let id = UUID()
+            let file = dir.appendingPathComponent(
+                "rollout-2026-08-01T10-00-00-\(id.uuidString.lowercased()).jsonl")
+            try Data((impostor + "\n").utf8).write(to: file)
+            #expect(!CodexAnswerCheck.mayAnswer(
+                shown: ApprovalPrompt("ls"),
+                pending: CodexAnswerCheck.livePending(sessionID: id, home: home, now: now)), "\(impostor)")
+        }
+        // Without the marker it is an unknown call: beside a real `exec`
+        // escalation nothing is approvable.
+        let sandboxedShape = #"text(await tools.exec_command({cmd:"rm -rf build"}))"#
+        let beside = call("custom_tool_call", "input", sandboxedShape, id: "call_a", name: "js_repl") + "\n"
+            + call("custom_tool_call", "input", shaped, id: "call_b")
+        #expect(CodexSessionParser.pendingApproval(tail: beside)?.offersApprove == false)
+        // The same program under `exec` is still read.
+        #expect(CodexSessionParser.pendingApproval(tail: call("custom_tool_call", "input", shaped))
+            == ApprovalPrompt("ls"))
+    }
+
     /// Bare keys widen what is read, never what is believed: anything a
     /// JavaScript engine could read differently from the JSON shown stays
     /// unreadable.
