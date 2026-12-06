@@ -1011,6 +1011,40 @@ class SnapshotBudgetTests(unittest.TestCase):
         # only when they are honest; the share is what bounds the rest.
         self.assertGreaterEqual(helper.SNAPSHOT_TEXT_BUDGET, 8 * helper.MAX_TEXT_BYTES_PER_HOME)
 
+    def test_a_name_the_mac_cannot_hold_is_omitted_not_listed(self):
+        # 86 of U+0390 is 172 bytes here, and 258 characters once the Mac
+        # spells it decomposed, past APFS's 255 a name. A path past what
+        # the Mac's mirror can hold is the same.
+        long_name = "ΐ" * 86
+        planted = self.put(os.path.join(self.a, ".claude", "projects", long_name, "s.jsonl"),
+                           b'{"x":1}\n')
+        deep = self.put(os.path.join(self.a, ".codex", "sessions", ("d" * 200 + "/") * 4
+                                     + "rollout-x.jsonl"), b'{"x":1}\n')
+        fine = self.put(os.path.join(self.a, ".claude", "projects", "p", "s.jsonl"), b'{"x":1}\n')
+        other = self.put(os.path.join(self.b, ".grok", "active_sessions.json"), b"{}")
+        snap = helper.snapshot()
+        listed = [item["path"] for item in snap["files"]] + [item["path"] for item in snap["dirs"]]
+        self.assertFalse([path for path in listed if long_name in path])
+        omissions = dict((item["path"], item["reason"]) for item in snap["omitted"])
+        self.assertIn("Mac", omissions.get(planted, ""))
+        self.assertIn(fine, listed)
+        self.assertIn(other, listed)
+        self.assertIn("Mac", omissions.get(deep, ""))
+        self.assertFalse([path for path in listed if "d" * 200 in path])
+        self.assertNotIn(self.a, omissions)
+
+    def test_mirror_bounds_count_the_macs_spelling(self):
+        self.assertTrue(helper.mirrorable("/home/u/" + "a" * 255))
+        self.assertFalse(helper.mirrorable("/home/u/" + "a" * 256))
+        self.assertTrue(helper.mirrorable("/home/u/" + "ΐ" * 85))
+        self.assertFalse(helper.mirrorable("/home/u/" + "ΐ" * 86))
+        # A byte that is not UTF-8 is sent as U+FFFD, one character.
+        self.assertTrue(helper.mirrorable("/home/u/" + "\udcff" * 200))
+        # U+2126 decomposes to two bytes, but the Mac keeps its three.
+        self.assertFalse(helper.mirrorable("/" + "Ω" * 200 + "/" + "Ω" * 100))
+        self.assertTrue(helper.mirrorable("/" + "x/" * 383))
+        self.assertFalse(helper.mirrorable("/" + "x/" * 385))
+
     def test_snapshot_names_users_whose_processes_were_cut(self):
         with mock.patch.object(helper, "agent_processes",
                                side_effect=lambda warnings, over: over.append("u") or []):

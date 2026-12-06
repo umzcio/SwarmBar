@@ -96,7 +96,7 @@ enum RemoteDiscovery {
         var byHome: [String: [AgentTool: [AgentSession]]] = [:]
         var frozen = Set<String>()
         let over = Set(snapshot.processesOver ?? [])
-        let read = RemoteStateVouch.index(snapshot)
+        let read = RemoteStateVouch.index(snapshot, mirror: mirror)
         let refused = RefusedPaths()
 
         for home in snapshot.homes {

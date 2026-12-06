@@ -5,12 +5,14 @@ enum RemoteMirrorError: Error, CustomStringConvertible {
     case cannotCreate(String)
     case outsideMirror(String)
     case overBudget(String)
+    case nameRefused(String)
 
     var description: String {
         switch self {
         case .cannotCreate(let path): "cannot create mirror file \(path)"
         case .outsideMirror(let path): "refused a path outside the mirror: \(path)"
         case .overBudget(let detail): "refused a snapshot: \(detail)"
+        case .nameRefused(let path): "this Mac's file system refuses the name \(path)"
         }
     }
 }
@@ -138,6 +140,35 @@ struct RemoteMirror: Sendable {
         return Self.isBeneath(pathRepresentation, rootRepresentation)
     }
 
+    /// Whether this Mac's file system can hold an entry at `url`, which
+    /// already maps inside the mirror. The remote host names every path, and
+    /// a name Linux allows can be one APFS refuses once Foundation spells it
+    /// decomposed: APFS takes 255 characters a name, counted in that
+    /// spelling (measured: 255 ASCII or 85 of U+0390, three apiece, land,
+    /// and one more fails), and the kernel 1024 bytes a path. Counted in
+    /// UTF-16 units, which are never fewer than the characters.
+    func holds(_ url: URL) -> Bool {
+        guard let representation = url.withUnsafeFileSystemRepresentation(Self.bytes),
+              representation.count < Int(PATH_MAX)
+        else { return false }
+        return !representation.split(separator: Self.slash).contains { name in
+            String(decoding: name, as: UTF8.self).utf16.count > Int(NAME_MAX)
+        }
+    }
+
+    /// Whether `error` is the file system refusing a name, which is that
+    /// one record's problem, rather than the mirror being unusable.
+    static func isNameRefusal(_ error: Error) -> Bool {
+        if case RemoteMirrorError.nameRefused = error { return true }
+        let error = error as NSError
+        if error.domain == NSCocoaErrorDomain, error.code == CocoaError.fileWriteInvalidFileName.rawValue {
+            return true
+        }
+        let posix = error.domain == NSPOSIXErrorDomain ? error : error.userInfo[NSUnderlyingErrorKey] as? NSError
+        guard let posix, posix.domain == NSPOSIXErrorDomain else { return false }
+        return posix.code == Int(ENAMETOOLONG) || posix.code == Int(EILSEQ)
+    }
+
     private static let slash = UInt8(ascii: "/")
 
     private static func isDotComponent(_ component: ArraySlice<UInt8>) -> Bool {
@@ -229,12 +260,22 @@ struct RemoteMirror: Sendable {
         }
         var warnings: [String] = []
         var oversized: [String] = []
+        // A name this Mac cannot hold is that record's omission alone. The
+        // name is its home's owner's to choose, and failing the snapshot
+        // would let one account blind every home on the host.
+        func held(_ path: String, _ url: URL) -> Bool {
+            if holds(url) { return true }
+            warnings.append("skipped \(path): \(Self.unheldReason)")
+            oversized.append(url.path)
+            return false
+        }
         let files = snapshot.files.compactMap { record -> (RemoteFileRecord, URL)? in
             guard let url = mapped(record.path) else { return nil }
             guard inHome(url) else {
                 warnings.append("skipped \(record.path): not in any home the snapshot lists")
                 return nil
             }
+            guard held(record.path, url) else { return nil }
             if let reason = Self.oversizeReason(record) {
                 // An omission: the mirror keeps whatever it held for this
                 // path, and no file of the named size is ever made.
@@ -244,8 +285,9 @@ struct RemoteMirror: Sendable {
             }
             return (record, url)
         }
-        let dirs = snapshot.dirs.compactMap { record in
-            mapped(record.path).flatMap { inHome($0) ? (record, $0) : nil }
+        let dirs = snapshot.dirs.compactMap { record -> (RemoteDirRecord, URL)? in
+            guard let url = mapped(record.path), inHome(url), held(record.path, url) else { return nil }
+            return (record, url)
         }
         let omitted = Set(snapshot.omitted.compactMap { mapped($0.path) }.filter(inHome).map(\.path)
             + oversized)
@@ -275,15 +317,28 @@ struct RemoteMirror: Sendable {
             throw RemoteMirrorError.overBudget(reason)
         }
 
-        for (_, url) in dirs {
-            try createDirectory(url)
+        // A name the file system still refuses, past what holds() can
+        // foresee, is skipped the same way. Anything else, a full disk or
+        // an unwritable root, means the mirror itself is unusable.
+        var refused = Set<String>()
+        for (record, url) in dirs {
+            do {
+                try createDirectory(url)
+            } catch where Self.isNameRefusal(error) {
+                warnings.append("skipped \(record.path): \(Self.unheldReason)")
+                refused.insert(url.path)
+            }
         }
         for (record, url) in files {
-            warnings += try write(record, to: url)
+            do {
+                warnings += try write(record, to: url)
+            } catch where Self.isNameRefusal(error) {
+                warnings.append("skipped \(record.path): \(Self.unheldReason)")
+            }
         }
         // Last, because creating and removing entries above moves a
         // directory's mtime.
-        for (record, url) in dirs {
+        for (record, url) in dirs where !refused.contains(url.path) {
             let attributes = Self.times(
                 modified: PlausibleDate.epoch(record.mtime),
                 created: record.created.flatMap { PlausibleDate.epoch($0) })
@@ -483,6 +538,9 @@ struct RemoteMirror: Sendable {
         }
         if !present {
             guard fm.createFile(atPath: url.path, contents: nil) else {
+                if errno == ENAMETOOLONG || errno == EILSEQ {
+                    throw RemoteMirrorError.nameRefused(record.path)
+                }
                 throw RemoteMirrorError.cannotCreate(record.path)
             }
         }
@@ -551,6 +609,8 @@ struct RemoteMirror: Sendable {
         if let created { attributes[.creationDate] = created }
         return attributes
     }
+
+    static let unheldReason = "its name is longer than this Mac's file system allows"
 
     /// Why a record would make a mirror file past `maxFileBytes`, or nil
     /// when it would not. A chunk ending past the limit is skipped in

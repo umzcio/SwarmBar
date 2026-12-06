@@ -82,6 +82,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import unicodedata
 import uuid
 import zlib
 
@@ -1206,6 +1207,45 @@ def encoded_size(text):
     return len(json.dumps(valid_text(text)))
 
 
+# The longest name and path the Mac's mirror is known to hold. Foundation
+# spells a name decomposed, and APFS takes 255 characters of that spelling,
+# so a name Linux allows (255 bytes) can be one the Mac refuses: 86 of
+# U+0390 are 172 bytes here and 258 characters there. The kernel takes 1024
+# bytes a path, and the mirror's own root on the Mac uses some of it. A
+# path past either is omitted, charged to its own home, rather than sent
+# for the Mac to fail on.
+MAX_MIRROR_NAME_UNITS = 255
+MAX_MIRROR_PATH_BYTES = 768
+
+
+def mac_name_units(name):
+    """An upper bound on the characters the Mac counts in `name`, a valid
+    string: its full canonical decomposition, in UTF-16 units. The Mac
+    leaves some characters whole, and none decomposes further than NFD."""
+    if name.isascii():
+        return len(name)
+    return len(unicodedata.normalize("NFD", name).encode("utf-16-le")) // 2
+
+
+def mac_path_bytes(path):
+    """An upper bound on the bytes the Mac spells `path`, a valid string,
+    in. Per character, since the Mac leaves some whole that NFD shortens
+    (U+2126 is three bytes, its decomposition two)."""
+    if path.isascii():
+        return len(path)
+    return sum(max(len(character.encode("utf-8")),
+                   len(unicodedata.normalize("NFD", character).encode("utf-8")))
+               for character in path)
+
+
+def mirrorable(path):
+    """Whether the Mac's mirror can hold `path`, in the form it is sent."""
+    text = valid_text(path)
+    if mac_path_bytes(text) > MAX_MIRROR_PATH_BYTES:
+        return False
+    return all(mac_name_units(name) <= MAX_MIRROR_NAME_UNITS for name in text.split("/"))
+
+
 def path_text(path, reason=None):
     """What a dir or omission record naming `path` costs the reply."""
     cost = RECORD_TEXT_OVERHEAD + encoded_size(path)
@@ -1310,6 +1350,12 @@ def manifest(now, warnings, shipped_before):
             if spec.gate is not None and not spec.gate(path, walks[home]):
                 continue
             seen.add(path)
+            # A name the Mac cannot hold would fail there, so it costs its
+            # own home one omission here. Its ancestors are its prefixes,
+            # so every one listed below passes too.
+            if not mirrorable(path):
+                omit(home, path, "its name is longer than the Mac's mirror can hold")
+                continue
             if is_dir:
                 if not take(home, 1, path_text(path)):
                     continue
