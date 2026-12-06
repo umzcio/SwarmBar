@@ -235,6 +235,25 @@ struct RemoteSnapshotTests {
         }
     }
 
+    /// find_015LjWyuGXrVarejvA6pkmsV: processes_over is the host's to size
+    /// like every other array, and it stays in memory until the next
+    /// snapshot, so it counts against the same limit.
+    @Test("a snapshot whose processes_over alone is over the limit is refused")
+    func tooManyUsersOverIsRefused() {
+        let users = (0..<5).map { #""u\#($0)""# }
+        let json = """
+        {"ok":true,"protocol":3,"stream":"s","hostname":"h","system":"Linux","now":0,
+         "homes":[],"files":[],"dirs":[],"omitted":[],"warnings":[],"processes":[],
+         "processes_failed":false,"processes_over":[\(users.joined(separator: ","))]}
+        """
+        do {
+            _ = try RemoteSnapshot.decode(Data(json.utf8), limits: Self.tiny)
+            Issue.record("five users over must not pass a limit of four records")
+        } catch {
+            #expect(isTooLarge(error))
+        }
+    }
+
     @Test("a snapshot whose chunks hold more bytes than the limit is refused")
     func tooManyChunkBytesIsRefused() {
         // "YWJjZGVmZ2hp" is nine bytes, one over the limit of eight.

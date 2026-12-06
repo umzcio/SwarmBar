@@ -1182,6 +1182,22 @@ MAX_AGENT_PROCESSES = 2048
 MAX_OPEN_PER_PROCESS = 64
 MAX_OPEN_PER_USER = 1024
 MAX_OPEN_TOTAL = 8192
+# What looking at an agent process costs is its owner's to choose as well:
+# every descriptor of a codex or agy is read, up to the process's hard
+# limit, and each process costs subprocesses (an lsof or two on Darwin, a
+# tmux capture per agy in a pane), each with a timeout but none across
+# them. So descriptors are capped per process, per user and in all before
+# they are read, a process past a cap reading as open_failed, and all of a
+# snapshot's per-process work draws on a time share per user and a total,
+# a round at a time as tmux_panes does. A user past either has none of
+# their processes listed and is named in processes_over.
+MAX_FDS_PER_PROCESS = 4096
+MAX_FDS_PER_USER = 32768
+MAX_FDS_TOTAL = 262144
+LSOF_OUTPUT_MAX = 8 * 1024 * 1024
+PROCESS_CALL_SECONDS = 5
+PROCESS_SECONDS_PER_USER = 4
+PROCESS_BUDGET_SECONDS = 8
 # And the bytes all of that takes in the reply line, which the Mac refuses
 # whole past 256 MB. Counting records is not enough: a path is its owner's
 # to name, up to 4096 bytes, and json_line writes each byte that is not
@@ -1633,7 +1649,7 @@ def kill_marked(marker):
             pass
 
 
-def process_cwd(pid):
+def process_cwd(pid, timeout=5):
     """Portable enough for both fleets. /proc is Linux only."""
     if platform.system() != "Darwin":
         try:
@@ -1642,7 +1658,8 @@ def process_cwd(pid):
             return ""
     try:
         out = run_command(
-            ["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"],
+            ["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"], timeout=timeout,
+            output_limit=LSOF_OUTPUT_MAX,
         ).stdout.decode("utf-8", "replace")
     except (OSError, subprocess.SubprocessError):
         return ""
@@ -1733,7 +1750,51 @@ def agent_name(row):
     return None
 
 
-def tmux_sockets():
+def bounded_names(directory, limit):
+    """(names, whole): up to `limit` names in `directory`, sorted, and
+    whether that was all of them. Raises OSError as listdir does."""
+    names = []
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if len(names) >= limit:
+                return sorted(names), False
+            names.append(entry.name)
+    return sorted(names), True
+
+
+# Anyone may fill /tmp with names, and their own tmux-* directory, and
+# both were listed and sorted in full on every snapshot. A user's
+# directory is found by its name (tmux names it for the uid that runs the
+# server), and only TMUX_DIRECTORY_ENTRIES of its names are read, its
+# "default" always. /tmp itself is listed only when no users are named,
+# and then only up to TMP_LISTING_MAX names.
+TMUX_DIRECTORY_ENTRIES = 64
+TMP_LISTING_MAX = 65536
+
+
+def tmux_socket(path, uids=None):
+    """[(path, owner uid)] for the one socket at `path` when tmux_sockets
+    would report it, else []: a tmux-* directory directly under /tmp or
+    TMUX_TMPDIR, it and the socket real and owned by one uid, in `uids`
+    when given. Nothing is listed."""
+    directory, name = os.path.split(path)
+    parent, entry = os.path.split(directory)
+    roots = ["/tmp"] + ([os.environ["TMUX_TMPDIR"]] if os.environ.get("TMUX_TMPDIR") else [])
+    if not name or not entry.startswith("tmux-") \
+            or os.path.realpath(parent) not in [os.path.realpath(root) for root in roots]:
+        return []
+    try:
+        dir_info = os.lstat(directory)
+        info = os.lstat(path)
+    except OSError:
+        return []
+    if not stat_module.S_ISDIR(dir_info.st_mode) or not stat_module.S_ISSOCK(info.st_mode) \
+            or info.st_uid != dir_info.st_uid or (uids is not None and info.st_uid not in uids):
+        return []
+    return [(path, info.st_uid)]
+
+
+def tmux_sockets(uids=None, skipped=None):
     """[(path, owner uid)] for every tmux server socket in a tmux-* directory
     under /tmp or TMUX_TMPDIR.
 
@@ -1742,7 +1803,11 @@ def tmux_sockets():
     same uid, as tmux itself lays them out. Which uid owns a socket decides
     who a client of it runs as and which processes its panes may claim, so
     a socket another user planted in someone else's directory, or a link to
-    one, is left out rather than trusted."""
+    one, is left out rather than trusted.
+
+    `uids`, when given, looks up only tmux-<uid> for each, owned by that
+    uid. A directory holding more names than were read is appended to
+    `skipped`, so its other servers read as not looked at."""
     roots = ["/tmp"]
     custom = os.environ.get("TMUX_TMPDIR")
     if custom:
@@ -1750,21 +1815,30 @@ def tmux_sockets():
     found = []
     seen = set()
     for root in roots:
-        try:
-            directories = sorted(os.listdir(root))
-        except OSError:
-            continue
-        for name in directories:
-            if not name.startswith("tmux-"):
+        if uids is not None:
+            directories = [("tmux-%d" % uid, uid) for uid in sorted(uids)]
+        else:
+            try:
+                names, _ = bounded_names(root, TMP_LISTING_MAX)
+            except OSError:
                 continue
+            directories = [(name, None) for name in names if name.startswith("tmux-")]
+        for name, expected in directories:
             directory = os.path.join(root, name)
             try:
                 dir_info = os.lstat(directory)
                 if not stat_module.S_ISDIR(dir_info.st_mode):
                     continue
-                entries = sorted(os.listdir(directory))
+                if expected is not None and dir_info.st_uid != expected:
+                    continue
+                entries, whole = bounded_names(directory, TMUX_DIRECTORY_ENTRIES)
             except OSError:
                 continue
+            if not whole:
+                if skipped is not None:
+                    skipped.append(directory)
+                if "default" not in entries:
+                    entries.insert(0, "default")
             for entry in entries:
                 path = os.path.join(directory, entry)
                 if path in seen:
@@ -1931,7 +2005,10 @@ def tmux_panes(uids=None, only=None, skipped=None):
     """
     wanted = os.path.realpath(only) if only is not None else None
     by_uid = collections.OrderedDict()
-    for socket_path, uid in tmux_sockets():
+    # The one server asked about is examined where it is, not found by
+    # listing.
+    sockets = tmux_socket(only, uids) if only is not None else tmux_sockets(uids, skipped)
+    for socket_path, uid in sockets:
         if uids is not None and uid not in uids:
             continue
         if wanted is not None and os.path.realpath(socket_path) != wanted:
@@ -1987,27 +2064,37 @@ def pane_for(pid, parents, panes, uid):
     return None
 
 
-def proc_fd_links(pid):
-    """Link targets of a pid's fds, or None when the directory is unreadable."""
+PROC_FD = "/proc/%d/fd"
+
+
+def proc_fd_links(pid, limit=None):
+    """Link targets of a pid's fds, or None when the directory is unreadable.
+
+    With `limit`, at most limit + 1 descriptors are read, one entry each (""
+    for one whose link could not be read), so a list longer than `limit`
+    says the process holds more than that and was not read in full."""
     links = []
-    base = "/proc/%d/fd" % pid
+    base = PROC_FD % pid
     try:
-        names = os.listdir(base)
+        with os.scandir(base) as names:
+            for entry in names:
+                if limit is not None and len(links) > limit:
+                    break
+                try:
+                    links.append(os.readlink(os.path.join(base, entry.name)))
+                except OSError:
+                    if limit is not None:
+                        links.append("")
     except OSError:
         return None
-    for name in names:
-        try:
-            links.append(os.readlink(os.path.join(base, name)))
-        except OSError:
-            continue
     return links
 
 
-def held_files(comm, pid):
-    """(paths, ok) for files a codex or agy process holds open.
-
-    ok is False when the read itself failed, so a failure never reads as
-    "holds nothing".
+def held_files(comm, pid, limit=None, timeout=5):
+    """(paths, status, read) for files a codex or agy process holds open:
+    status "read", "failed" when the read itself failed, so a failure never
+    reads as "holds nothing", or "over" when the process holds more than
+    `limit` descriptors; `read` is how many descriptors were read.
     """
     if comm == "codex":
         def wanted(path):
@@ -2016,25 +2103,30 @@ def held_files(comm, pid):
         def wanted(path):
             return path.endswith(".lock") and "/presence/" in path
     else:
-        return [], True
+        return [], "read", 0
     if platform.system() == "Darwin":
         try:
-            out = run_command(["lsof", "-n", "-P", "-a", "-p", str(pid), "-Fn"])
+            out = run_command(["lsof", "-n", "-P", "-a", "-p", str(pid), "-Fn"],
+                              timeout=timeout, output_limit=LSOF_OUTPUT_MAX)
+        except OutputTooLarge:
+            return [], "over", 0
         except (OSError, subprocess.SubprocessError):
-            return [], False
+            return [], "failed", 0
         if out.returncode != 0 and not out.stdout.strip():
-            return [], False
+            return [], "failed", 0
         text = out.stdout.decode("utf-8", "replace")
         links = [line[1:] for line in text.splitlines() if line.startswith("n")]
     else:
-        links = proc_fd_links(pid)
+        links = proc_fd_links(pid, limit)
         if links is None:
-            return [], False
-    return [path for path in links if wanted(path)], True
+            return [], "failed", 0
+    if limit is not None and len(links) > limit:
+        return [], "over", len(links)
+    return [path for path in links if wanted(path)], "read", len(links)
 
 
-def pane_screen(pane):
-    text = pane_text(pane)
+def pane_screen(pane, timeout=5):
+    text = pane_text(pane, timeout)
     if text is None:
         return None
     return "\n".join(text.splitlines()[-SCREEN_LINES:])
@@ -2073,7 +2165,40 @@ def process_start(pid):
     return text if done.returncode == 0 and text else None
 
 
-def agent_processes(warnings, screens=True, over=None):
+def real_uids(pids):
+    """{pid: real uid} for those of `pids` it can read. Linux's comes from
+    /proc/<pid>/status, the first number on its Uid line; elsewhere one ps
+    call answers for all of them. A pid missing from the answer is unknown.
+    """
+    found = {}
+    if not pids:
+        return found
+    if platform.system() != "Darwin":
+        for pid in pids:
+            try:
+                with open("/proc/%d/status" % pid, "rb") as handle:
+                    status = handle.read(16384)
+            except OSError:
+                continue
+            for line in status.split(b"\n"):
+                fields = line.split()
+                if fields[:1] == [b"Uid:"] and len(fields) > 1 and fields[1].isdigit():
+                    found[pid] = int(fields[1])
+                    break
+        return found
+    try:
+        done = run_command(["ps", "-o", "pid=,ruid=", "-p", ",".join(str(pid) for pid in pids)],
+                           timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return found
+    for line in done.stdout.decode("utf-8", "replace").splitlines():
+        fields = line.split()
+        if len(fields) == 2 and fields[0].isdigit() and fields[1].isdigit():
+            found[int(fields[0])] = int(fields[1])
+    return found
+
+
+def agent_processes(warnings, screens=True, over=None, owners=None):
     """Live agent processes. `ps -axo` is portable; GNU long flags are not.
 
     `screens` False leaves out the pane captures and the "screen" field,
@@ -2084,7 +2209,20 @@ def agent_processes(warnings, screens=True, over=None):
     MAX_AGENT_PROCESSES, has none listed and is appended to `over` when a
     list is passed: their table was not looked at, which must not read as
     no agent running. Users are fitted smallest first, so one cannot crowd
-    out the rest."""
+    out the rest.
+
+    A process is charged to the uid ps prints, which is the effective one,
+    so a process whose real uid differs (a set-uid program, which anyone
+    may start under an agent's name, as often as they like) is not listed
+    at all: charged to root, it pushed root's own agents out. No agent runs
+    set-uid; sudo and su set both.
+
+    `owners`, when given, is the uids owning the snapshot's homes, the only
+    users whose processes the Mac reads. They are fitted before anyone
+    else, so processes under uids that own no home (an account with
+    subordinate uids may run one under each of thousands) cannot use up
+    the total ahead of them. Those other users are counted in one warning
+    rather than named in `over`, which is about homes."""
     try:
         completed = run_command(
             # uid= alongside user=: both GNU and BSD ps take it, and GNU's
@@ -2115,20 +2253,33 @@ def agent_processes(warnings, screens=True, over=None):
         if name:
             row["comm"] = name
             agents.append(row)
+    started_by = real_uids([row["pid"] for row in agents])
+    borrowed = [row for row in agents if started_by.get(row["pid"], row["uid"]) != row["uid"]]
+    if borrowed:
+        warnings.append("%d agent-named processes not listed: started by another user than "
+                        "the one they run as" % len(borrowed))
+        agents = [row for row in agents if started_by.get(row["pid"], row["uid"]) == row["uid"]]
     by_user = collections.OrderedDict()
     for row in agents:
         by_user.setdefault(row["uid"], []).append(row)
-    fitted, kept = 0, set()
-    for uid, mine in sorted(by_user.items(), key=lambda item: len(item[1])):
+
+    def homeless(uid):
+        return owners is not None and uid not in owners
+    fitted, kept, strangers = 0, [], 0
+    for uid, mine in sorted(by_user.items(), key=lambda item: (homeless(item[0]), len(item[1]))):
         if len(mine) > MAX_AGENT_PROCESSES_PER_USER or fitted + len(mine) > MAX_AGENT_PROCESSES:
+            if homeless(uid):
+                strangers += 1
+                continue
             warnings.append("agent processes of %s not listed: %d is over the budget"
                             % (mine[0]["user"], len(mine)))
             if over is not None:
                 over.append(mine[0]["user"])
             continue
         fitted += len(mine)
-        kept.add(uid)
-    agents = [row for row in agents if row["uid"] in kept]
+        kept.append(uid)
+    listed_users = set(kept)
+    agents = [row for row in agents if row["uid"] in listed_users]
     skipped = []
     panes = tmux_panes(uids=set(row["uid"] for row in agents), skipped=skipped) \
         if agents else {}
@@ -2136,44 +2287,122 @@ def agent_processes(warnings, screens=True, over=None):
         warnings.append("%d tmux servers not contacted (over the per-user or time budget): %s"
                         % (len(skipped), ", ".join(skipped[:5])))
     parents = dict((row["pid"], row["ppid"]) for row in rows)
-    processes = []
-    # The open files listed, per user and in all. One process may hold any
-    # number of descriptors on matching paths, so past a share its list
-    # reads as open_failed (unknown), never as holding nothing.
-    open_used, open_total = collections.Counter(), 0
-    for row in agents:
-        pid = row["pid"]
-        pane = pane_for(pid, parents, panes, row["uid"])
+    # The open files listed and the descriptors read, per user and in all.
+    # One process may hold any number of descriptors on matching paths, so
+    # past a share its list reads as open_failed (unknown), never as
+    # holding nothing.
+    open_used, fds_used, fds_total = collections.Counter(), collections.Counter(), [0]
+    spent = collections.Counter()
+    deadline = time.monotonic() + PROCESS_BUDGET_SECONDS
+
+    def left(uid):
+        return min(PROCESS_SECONDS_PER_USER - spent[uid], deadline - time.monotonic())
+
+    def look_at(row):
+        uid, pid = row["uid"], row["pid"]
+
+        def call_timeout():
+            return min(PROCESS_CALL_SECONDS, left(uid))
+        pane = pane_for(pid, parents, panes, uid)
         entry = dict(row)
         del entry["uid"]
-        paths, ok = held_files(row["comm"], pid)
-        if ok:
+        limit = min(MAX_FDS_PER_PROCESS, MAX_FDS_PER_USER - fds_used[uid],
+                    MAX_FDS_TOTAL - fds_total[0])
+        if limit <= 0 and row["comm"] in ("codex", "agy"):
+            paths, status, read = [], "spent", 0
+        else:
+            paths, status, read = held_files(row["comm"], pid, limit=max(limit, 0),
+                                             timeout=max(call_timeout(), 0.01))
+        fds_used[uid] += read
+        fds_total[0] += read
+        if status == "read":
             # The same file held through several descriptors is one entry.
             paths = list(collections.OrderedDict.fromkeys(paths))
             if len(paths) > MAX_OPEN_PER_PROCESS \
-                    or open_used[row["uid"]] + len(paths) > MAX_OPEN_PER_USER \
-                    or open_total + len(paths) > MAX_OPEN_TOTAL:
+                    or open_used[uid] + len(paths) > MAX_OPEN_PER_USER:
                 warnings.append("open files of pid %d not listed: %d is over the budget"
                                 % (pid, len(paths)))
                 paths = []
                 entry["open_failed"] = True
             else:
-                open_used[row["uid"]] += len(paths)
-                open_total += len(paths)
+                open_used[uid] += len(paths)
+        elif status in ("over", "spent"):
+            warnings.append("open files of pid %d not read: over the descriptor budget" % pid)
+            entry["open_failed"] = True
         else:
             warnings.append("cannot read open files of pid %d" % pid)
             entry["open_failed"] = True
+        timeout = call_timeout()
         entry.update({
-            "cwd": process_cwd(pid),
+            "cwd": process_cwd(pid, timeout=timeout) if timeout > 0 else "",
             "pane": pane,
             "open": paths,
         })
         if row["comm"] in KIMI_AGENTS:
             entry["started"] = process_start(pid)
         if screens:
-            entry["screen"] = pane_screen(dict(pane, uid=row["uid"])) \
-                if pane and row["comm"] == "agy" else None
-        processes.append(entry)
+            timeout = call_timeout()
+            entry["screen"] = pane_screen(dict(pane, uid=uid), timeout=timeout) \
+                if pane and row["comm"] == "agy" and timeout > 0 else None
+        return entry
+
+    # A round at a time, each user's next process before anyone's after
+    # that, in the order users were fitted (home owners first), so one
+    # user's slow processes spend their own share and cannot use up the
+    # total before another user's are reached.
+    queues = collections.OrderedDict((uid, []) for uid in kept)
+    for position, row in enumerate(agents):
+        queues[row["uid"]].append((position, row))
+    looked, late = {}, []
+    for index in range(max([len(queue) for queue in queues.values()] or [0])):
+        for uid, queue in queues.items():
+            if index >= len(queue) or uid in late:
+                continue
+            if left(uid) <= 0:
+                late.append(uid)
+                continue
+            started = time.monotonic()
+            position, row = queue[index]
+            looked[position] = look_at(row)
+            spent[uid] += time.monotonic() - started
+            # A call cut short by the budget read as unknown, which must
+            # not be shipped as an answer.
+            if left(uid) <= 0:
+                late.append(uid)
+    for uid in late:
+        if homeless(uid):
+            strangers += 1
+            continue
+        warnings.append("agent processes of %s not listed: out of time to look at them"
+                        % queues[uid][0][1]["user"])
+        if over is not None:
+            over.append(queues[uid][0][1]["user"])
+    if strangers:
+        warnings.append("agent processes of %d users who own no home not listed: over the budget"
+                        % strangers)
+    processes, listed_uids = [], []
+    for position in sorted(looked):
+        uid = agents[position]["uid"]
+        if uid not in late:
+            processes.append(looked[position])
+            listed_uids.append(uid)
+    # The snapshot's total is fitted a user at a time, smallest first, as
+    # the processes themselves are. Spent in ps order, it let whichever
+    # user came first leave a later user's process unknown; now a user
+    # past it is the one holding the most, and only that user's processes
+    # read as open_failed.
+    fitted = 0
+    for uid in sorted([uid for uid in open_used if uid not in late],
+                      key=lambda uid: open_used[uid]):
+        if fitted + open_used[uid] <= MAX_OPEN_TOTAL:
+            fitted += open_used[uid]
+            continue
+        for entry, owner in zip(processes, listed_uids):
+            if owner == uid and entry["open"]:
+                warnings.append("open files of pid %d not listed: the snapshot's total "
+                                "is spent" % entry["pid"])
+                entry["open"] = []
+                entry["open_failed"] = True
     return processes
 
 
@@ -2225,7 +2454,10 @@ def snapshot():
     named = set(item["path"] for item in home_omitted)
     omitted = home_omitted + [item for item in omitted if item["path"] not in named]
     over = []
-    processes = agent_processes(warnings, over=over)
+    # The uids owning the homes listed, whose processes are fitted first.
+    owners = set(uid for uid in (home_owner(home["path"])[1] for home in homes)
+                 if uid is not None)
+    processes = agent_processes(warnings, over=over, owners=owners)
     processes = fit_process_text(processes, warnings, over)
     # Every warning is a record the Mac counts. The sources are each
     # bounded, and this bounds their sum, and each one's bytes.
@@ -3111,7 +3343,7 @@ def expectations_hold(screen, expect, expect_more):
     return not any(screen.count(m["text"]) <= m["before"] for m in expect_more)
 
 
-def grok_events_quiet(anchor):
+def grok_events_quiet(anchor, uid):
     """Whether nothing written to a Grok session's events.jsonl since the
     Mac read it records a permission prompt opening or closing, or a phase
     change.
@@ -3123,16 +3355,20 @@ def grok_events_quiet(anchor):
     its row showed, and anything of the kind past that size sends nothing.
 
     Only a path this process shipped as a Grok session's events.jsonl is
-    read, through the same opener as the snapshot reads. Anything that
-    cannot be vouched for reads as changed: a file that shrank, more growth
-    than one tail, a record still being written, a line that does not
-    parse or has no type.
+    read, through the same opener as the snapshot reads, and only in a home
+    owned by `uid`, the user whose server the keys go to (the press-time
+    target check holds the pid to that same user). The keys name a pid and
+    pane and the anchor a file, so without it a row carried with a stale
+    pid could aim at another user's agent while its own file stayed quiet.
+    Anything that cannot be vouched for reads as changed: a file that
+    shrank, more growth than one tail, a record still being written, a
+    line that does not parse or has no type.
     """
     path, size = anchor["path"], anchor["size"]
     if path not in SHIPPED:
         return False
     home = next((h for h in home_dirs() if inside(path, h)), None)
-    if home is None:
+    if home is None or home_owner(home)[1] != uid:
         return False
     parts = path[len(home.rstrip("/")) + 1:].split("/")
     if len(parts) != 5 or parts[:2] != [".grok", "sessions"] or parts[4] != "events.jsonl" \
@@ -3223,18 +3459,18 @@ def valid_pane(pane):
     return {"socket": real, "id": pane_id, "uid": dir_info.st_uid}
 
 
-def tmux_run(pane, args, input=None):
+def tmux_run(pane, args, input=None, timeout=5):
     """One tmux call against the pane's own server, as the server's owner.
     Returns the completed process, or None when tmux could not or must not
     run at all."""
-    return tmux_command(pane["socket"], pane["uid"], args, input=input)
+    return tmux_command(pane["socket"], pane["uid"], args, input=input, timeout=timeout)
 
 
-def pane_text(pane):
+def pane_text(pane, timeout=5):
     """The VISIBLE screen of a pane, or None when it cannot be read. This is
     the only pane read in the helper: no -S, so scrollback never counts. A
     label that lingers in history must not confirm a prompt that has moved."""
-    done = tmux_run(pane, ["capture-pane", "-p", "-t", pane["id"]])
+    done = tmux_run(pane, ["capture-pane", "-p", "-t", pane["id"]], timeout=timeout)
     if done is None or done.returncode != 0:
         return None
     return done.stdout.decode("utf-8", "replace")
@@ -3326,7 +3562,8 @@ def handle_tmux(request):
 
     An `expect` item may also be {"grok_events": {"path": str, "size":
     int}}: a Grok answer presses only while nothing written to that
-    session's events.jsonl past `size` opens or closes a prompt
+    session's events.jsonl past `size` opens or closes a prompt, and only
+    when that session's home belongs to the pane's server owner
     (grok_events_quiet), and answers "changed" otherwise.
 
     An `expect` item may also be {"option": {"number": int, "label": str}}: a digit
@@ -3428,7 +3665,7 @@ def handle_tmux(request):
             return {"sent": False, "reason": "changed"}
         # Read after the screen, so the last thing checked before the keys
         # is Grok's own record of which prompt is open.
-        if not all(grok_events_quiet(entry["grok_events"]) for entry in expect
+        if not all(grok_events_quiet(entry["grok_events"], pane["uid"]) for entry in expect
                    if isinstance(entry, dict) and "grok_events" in entry):
             return {"sent": False, "reason": "changed"}
     for index, key in enumerate(keys):

@@ -349,11 +349,12 @@ struct RemoteDiscoveryMirrorTests {
     }
 
     private func snapshot(
-        homes: [RemoteHome], processes: [RemoteProcessRecord], over: [String]? = nil
+        homes: [RemoteHome], processes: [RemoteProcessRecord], over: [String]? = nil,
+        files: [RemoteFileRecord] = []
     ) -> RemoteSnapshot {
         RemoteSnapshot(
             ok: true, protocolVersion: 3, stream: "s", hostname: "devbox", system: "Linux", now: 0,
-            homes: homes, files: [], dirs: [], omitted: [], warnings: [], processes: processes,
+            homes: homes, files: files, dirs: [], omitted: [], warnings: [], processes: processes,
             processesFailed: false, processesOver: over)
     }
 
@@ -431,6 +432,8 @@ struct RemoteDiscoveryMirrorTests {
         #expect(row.processAlive)
         let firstCarried = RemoteDiscovery.carryingFrozenHomes(first, previous: [:])
         #expect(firstCarried.byHome["/home/u"]?[.kimiCode] == [row])
+        // Read this pass, from u's home.
+        #expect(firstCarried.read[row.id] == "u")
 
         let cut = discover(snapshot(homes: homes, processes: [], over: ["u"]))
         #expect(cut.frozenHomes == ["/home/u"])
@@ -440,6 +443,9 @@ struct RemoteDiscoveryMirrorTests {
         let carried = RemoteDiscovery.carryingFrozenHomes(cut, previous: firstCarried.byHome)
         #expect(carried.sessions[.kimiCode] == [row])
         #expect(carried.byHome["/home/u"]?[.kimiCode] == [row])
+        // Carried is not read: it takes no keys and no reply
+        // (find_01VwSKitV3e16TMbqcPnNtMP).
+        #expect(carried.read[row.id] == nil)
         // A frozen home is never vouched for keystrokes.
         #expect(cut.vouched.isEmpty)
 
@@ -449,19 +455,128 @@ struct RemoteDiscoveryMirrorTests {
         #expect(fresh.sessions[.kimiCode]?.first?.processAlive == false)
     }
 
-    @Test func unreadableCodexLeavesOnlyCodexUnverified() {
+    /// find_015LjWyuGXrVarejvA6pkmsV: a host decides which homes each
+    /// snapshot lists and, through processes_failed, whether every tool is
+    /// unverified. The record kept for frozen homes holds only homes the
+    /// newest snapshot lists, however many earlier ones named.
+    @Test func theKeptRecordHoldsOnlyTheNewestSnapshotsHomes() {
+        let row = AgentSession(tool: .codex, projectName: "p", status: .idle, host: "devbox")
+        var kept: [String: [AgentTool: [AgentSession]]] = ["/home/old": [.codex: [row]]]
+        for round in 0..<5 {
+            let homes = (0..<3).map { "/home/r\(round)-\($0)" }
+            let result = RemoteDiscovery.Result(
+                sessions: [:], warnings: [], processesFailed: true,
+                unverifiedTools: Set(AgentTool.allCases), listedHomes: Set(homes))
+            kept = RemoteDiscovery.carryingFrozenHomes(result, previous: kept).byHome
+            #expect(kept.count <= homes.count)
+            #expect(Set(kept.keys).isSubset(of: Set(homes)))
+        }
+        #expect(kept.isEmpty)
+
+        // A home still listed keeps what it had for a tool the pass could
+        // not vouch for, and a home read afresh takes the new reading.
+        let fresh = AgentSession(tool: .claudeCode, projectName: "p", status: .idle, host: "devbox")
+        let previous: [String: [AgentTool: [AgentSession]]] = [
+            "/home/a": [.codex: [row], .claudeCode: []],
+            "/home/gone": [.codex: [row]],
+        ]
+        let result = RemoteDiscovery.Result(
+            sessions: [.claudeCode: [fresh]], warnings: [], processesFailed: false,
+            unverifiedTools: [.codex],
+            byHome: ["/home/a": [.claudeCode: [fresh], .codex: []]], listedHomes: ["/home/a"])
+        let carried = RemoteDiscovery.carryingFrozenHomes(result, previous: previous).byHome
+        #expect(Array(carried.keys) == ["/home/a"])
+        #expect(carried["/home/a"]?[.codex] == [row])
+        #expect(carried["/home/a"]?[.claudeCode] == [fresh])
+    }
+
+    /// find_01Gz6oyUuJ3p9GwHwEWZRFwC: with nothing read earlier (the
+    /// monitor restarted), a home or tool that was not looked at has no
+    /// last reading to keep. Its rows are then the ones already showing,
+    /// left alone rather than synced away; a reading, once there is one,
+    /// takes over.
+    @Test func aFrozenHomeWithNoReadingLeavesExistingRowsAlone() {
+        let fresh = AgentSession(tool: .claudeCode, projectName: "v", status: .idle, host: "devbox")
+        let showing = AgentSession(tool: .claudeCode, projectName: "u", status: .idle, host: "devbox")
+        let codex = AgentSession(tool: .codex, projectName: "u", status: .idle, host: "devbox")
+        let homes: Set<String> = ["/home/u", "/home/v"]
+        let frozen = RemoteDiscovery.Result(
+            sessions: [.claudeCode: [fresh]], warnings: [], processesFailed: false,
+            unverifiedTools: [], byHome: ["/home/v": [.claudeCode: [fresh]]],
+            frozenHomes: ["/home/u"], listedHomes: homes)
+        let first = RemoteDiscovery.carryingFrozenHomes(
+            frozen, previous: [:], existing: [fresh, showing, codex])
+        #expect(Set((first.sessions[.claudeCode] ?? []).map(\.id)) == [fresh.id, showing.id])
+        #expect(first.sessions[.codex]?.map(\.id) == [codex.id])
+        // What is left alone is not a reading of the home.
+        #expect(first.byHome["/home/u"] == nil)
+
+        // With a reading, the reading is what the home keeps.
+        let read = RemoteDiscovery.carryingFrozenHomes(
+            frozen, previous: ["/home/u": [.claudeCode: [], .codex: []]], existing: [fresh, showing, codex])
+        #expect(read.sessions[.claudeCode]?.map(\.id) == [fresh.id])
+        #expect(read.sessions[.codex]?.isEmpty != false)
+
+        // A tool frozen in one home leaves only that tool's rows alone.
+        let codexOnly = RemoteDiscovery.Result(
+            sessions: [.claudeCode: [fresh]], warnings: [], processesFailed: false,
+            unverifiedTools: [], byHome: ["/home/u": [.claudeCode: []], "/home/v": [.claudeCode: [fresh]]],
+            frozenTools: ["/home/u": [.codex]], listedHomes: homes)
+        let tool = RemoteDiscovery.carryingFrozenHomes(
+            codexOnly, previous: [:], existing: [fresh, showing, codex])
+        #expect(tool.sessions[.claudeCode]?.map(\.id) == [fresh.id])
+        #expect(tool.sessions[.codex]?.map(\.id) == [codex.id])
+    }
+
+    /// An unreadable codex process of a home's user leaves that home's
+    /// Codex rows as they were, and nothing else: not the host's other
+    /// tools, and not other users' homes (find_01SNMDbq4meASJGFnBcyLh1a).
+    @Test func unreadableCodexFreezesOnlyItsOwnHomesCodex() {
         let result = discover(snapshot(
             homes: [RemoteHome(path: "/home/u", user: "u")],
             processes: [Rig.record(10, "codex", cwd: "/home/u/a", openFailed: true)]))
-        #expect(result.unverifiedTools == [.codex])
+        #expect(result.unverifiedTools.isEmpty)
+        #expect(result.frozenTools == ["/home/u": [.codex]])
         #expect(result.warnings.contains { $0.contains("pid 10") })
     }
 
-    @Test func unreadableAgyLeavesOnlyAntigravityUnverified() {
+    @Test func unreadableAgyFreezesOnlyItsOwnHomesAntigravity() {
         let result = discover(snapshot(
             homes: [RemoteHome(path: "/home/u", user: "u")],
             processes: [Rig.record(11, "agy", cwd: "/home/u/a", openFailed: true)]))
-        #expect(result.unverifiedTools == [.antigravity])
+        #expect(result.unverifiedTools.isEmpty)
+        #expect(result.frozenTools == ["/home/u": [.antigravity]])
+    }
+
+    /// find_01SNMDbq4meASJGFnBcyLh1a: one account keeps a codex process
+    /// whose open files cannot be listed. Another account's Codex row on
+    /// the same host still syncs and is vouched for keystrokes, while the
+    /// first account's home keeps its last Codex reading.
+    @Test func oneUsersUnreadableCodexLeavesOtherUsersCodexSynced() throws {
+        defer { try? FileManager.default.removeItem(at: mirror.root) }
+        let rollout = try fixture("codex-running")
+        let name = "rollout-2026-08-01T10-00-00-0198a6b9-1111-7abc-9def-0123456789ab.jsonl"
+        let path = "/home/v/.codex/sessions/2026/08/01/\(name)"
+        try write(rollout, remote: path)
+        let homes = [RemoteHome(path: "/home/u", user: "u"), RemoteHome(path: "/home/v", user: "v")]
+        let stuck = Rig.record(10, "codex", cwd: "/home/u/a", openFailed: true)
+        let listed = snapshot(homes: homes, processes: [stuck], files: [RemoteFileRecord(
+            path: path, size: rollout.utf8.count, mtime: 0, created: nil, reset: false, chunks: [])])
+
+        let result = discover(listed)
+        #expect(result.unverifiedTools.isEmpty)
+        #expect(result.frozenTools == ["/home/u": [.codex]])
+        let row = try #require(result.sessions[.codex]?.first)
+        #expect(result.sessions[.codex]?.count == 1)
+        #expect(result.vouched.contains(row.id))
+
+        // u's home keeps the Codex rows it last read; v's is read afresh.
+        let earlier = AgentSession(tool: .codex, projectName: "a", status: .idle, host: "devbox")
+        let carried = RemoteDiscovery.carryingFrozenHomes(
+            result, previous: ["/home/u": [.codex: [earlier], .claudeCode: []]])
+        #expect(Set((carried.sessions[.codex] ?? []).map(\.id)) == [row.id, earlier.id])
+        #expect(carried.byHome["/home/u"]?[.codex] == [earlier])
+        #expect(carried.byHome["/home/v"]?[.codex]?.map(\.id) == [row.id])
     }
 
     /// Only Codex and Antigravity read liveness from held files, so no

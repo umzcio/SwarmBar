@@ -48,9 +48,11 @@ final class RemoteHostConnection {
     @discardableResult
     func noteLost() -> Bool {
         let changed = lastSnapshot != nil || helperIsCurrent || !vouchedSessions.isEmpty
+            || !readOwners.isEmpty
         lastSnapshot = nil
         helperIsCurrent = false
         vouchedSessions = []
+        readOwners = [:]
         return changed
     }
 
@@ -94,6 +96,23 @@ final class RemoteHostConnection {
     func noteVouched(_ ids: Set<UUID>) -> Bool {
         guard vouchedSessions != ids else { return false }
         vouchedSessions = ids
+        return true
+    }
+
+    /// The rows the newest poll read and synced, by id, each with the
+    /// owner of the home it was read from. A row carried from a home the
+    /// poll did not look at, or kept for a tool it could not vouch for,
+    /// holds a pid checked against an older process table, which may since
+    /// name another user's agent, so it is not here and takes no keys or
+    /// reply. Set in the same step as the sync.
+    private(set) var readOwners: [UUID: String] = [:]
+
+    /// Returns whether the map changed, so the caller can redraw the rows
+    /// whose buttons depend on it.
+    @discardableResult
+    func noteRead(_ owners: [UUID: String]) -> Bool {
+        guard readOwners != owners else { return false }
+        readOwners = owners
         return true
     }
 

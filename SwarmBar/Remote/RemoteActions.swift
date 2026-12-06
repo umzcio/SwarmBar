@@ -440,12 +440,19 @@ extension RemoteMonitorSupervisor: RemoteActing {
     /// at all. A reply, which answers no
     /// prompt, uses that process when there is one and otherwise the
     /// directory's, as on this Mac (TerminalFocuser.tty(forSession:)).
+    ///
+    /// Every row, of every tool, must have been read by the newest poll
+    /// (`rowOwner`), and its process must be run by the owner of the home
+    /// it was read from. A row carried from a home that poll did not look
+    /// at keeps a pid checked against an older process table, and the pid
+    /// may since have gone to another user's agent sitting at a prompt.
     private func paneTarget(for session: AgentSession, forAnswer: Bool = false) -> PaneTarget? {
         guard let hostName = session.host,
               store.remoteReachability[hostName] == .reachable,
               let connection = connection(forHostName: hostName),
               connection.helperIsCurrent,
-              let snapshot = connection.lastSnapshot
+              let snapshot = connection.lastSnapshot,
+              let owner = rowOwner(connection, session.id)
         else { return nil }
         let processes = snapshot.processes
         let process: RemoteProcessRecord?
@@ -459,9 +466,9 @@ extension RemoteMonitorSupervisor: RemoteActing {
                 in: processes, homes: snapshot.homes)
         } else {
             guard let pid = session.pid, !sharesPid(session) else { return nil }
-            process = processes.first { $0.pid == Int(pid) }
+            process = processes.first { $0.pid == Int(pid) && $0.user == owner }
         }
-        guard let process, let pane = process.pane else { return nil }
+        guard let process, process.user == owner, let pane = process.pane else { return nil }
         return (process, pane, connection)
     }
 
