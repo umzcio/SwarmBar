@@ -1893,6 +1893,105 @@ class ProcessTableTests(unittest.TestCase):
         self.assertTrue(by["big"]["open_failed"])
         self.assertEqual(by["big"]["open"], [])
 
+    def test_descriptors_are_read_only_up_to_a_cap(self):
+        # find_01JW8Kw8gKu8tbsTnhqtsEgM: a process's owner chooses how many
+        # descriptors it holds, up to its hard limit, and every one was
+        # read on every snapshot before any share applied. Only the cap and
+        # one more are read; that one more is what says it was over.
+        base = tempfile.mkdtemp(prefix="swarmbar-fd-")
+        self.addCleanup(shutil.rmtree, base, True)
+        fd = os.path.join(base, "123", "fd")
+        os.makedirs(fd)
+        for n in range(50):
+            os.symlink("/h/.codex/sessions/r%d.jsonl" % n, os.path.join(fd, str(n)))
+        read = []
+        real = os.readlink
+
+        def counting(path):
+            read.append(path)
+            return real(path)
+        with mock.patch.object(helper, "PROC_FD", os.path.join(base, "%d", "fd")), \
+                mock.patch.object(helper.os, "readlink", counting):
+            self.assertEqual(len(helper.proc_fd_links(123, limit=3)), 4)
+            self.assertEqual(len(read), 4)
+            self.assertEqual(len(helper.proc_fd_links(123)), 50)
+        with mock.patch.object(helper, "PROC_FD", os.path.join(base, "%d", "fd")):
+            self.assertIsNone(helper.proc_fd_links(999))
+
+    def test_descriptors_read_are_bounded_per_user(self):
+        ps = ("  10  1 1000 u pts/1 codex codex\n  11  1 1000 u pts/2 codex codex\n"
+              "  12  1 1000 u pts/3 codex codex\n  20  1 1001 v pts/4 codex codex\n")
+        asked = {}
+
+        def links(pid, limit=None):
+            asked[pid] = limit
+            held = ["/h/.codex/sessions/%d-%d.jsonl" % (pid, n) for n in range(3)]
+            return held if limit is None else held[:limit + 1]
+        with mock.patch.object(helper.platform, "system", return_value="Linux"), \
+                mock.patch.object(helper, "proc_fd_links", side_effect=links), \
+                mock.patch.object(helper, "MAX_FDS_PER_USER", 5):
+            table, warnings = self.run_table(FakeRunner(ps=ps))
+        by = dict((p["pid"], p) for p in table)
+        self.assertEqual(len(by[10]["open"]), 3)
+        # Two of u's share are left, so the second reads three, one over.
+        self.assertEqual(asked[11], 2)
+        self.assertTrue(by[11]["open_failed"])
+        # None left: the third is not read at all, and is unknown.
+        self.assertNotIn(12, asked)
+        self.assertTrue(by[12]["open_failed"])
+        # Another user's share is its own.
+        self.assertEqual(len(by[20]["open"]), 3)
+        self.assertFalse(by[20].get("open_failed", False))
+        self.assertTrue([w for w in warnings if "12" in w])
+
+    def test_lsof_output_is_bounded(self):
+        ps = "  10  1 1000 z ttys1 codex codex\n"
+        seen = {}
+
+        def run(argv, timeout=5, **options):
+            if argv[0] == "lsof":
+                seen["limit"] = options.get("output_limit")
+                raise helper.OutputTooLarge("too much")
+            return FakeRunner(ps=ps)(argv, timeout, **options)
+        with mock.patch.object(helper.platform, "system", return_value="Darwin"):
+            table, _ = self.run_table(run)
+        self.assertTrue(seen["limit"])
+        self.assertTrue(table[0]["open_failed"])
+
+    def test_slow_processes_cost_only_their_own_user(self):
+        # Each agy in a pane costs a capture, and on Darwin each process an
+        # lsof or two, all with a timeout per call but none across calls.
+        # Per-process work draws on a share per user and a total, a round
+        # at a time; a user past either is left out and named in `over`,
+        # and nobody else is touched.
+        ps = "".join("  %d  1 1000 u pts/1 agy agy\n" % (100 + i) for i in range(5))
+        ps += "  200  1 1001 v pts/2 agy agy\n"
+        panes = {"/tmp/tmux-1000/default": "".join("%%%d %d\n" % (i, 100 + i) for i in range(5)),
+                 "/tmp/tmux-1001/default": "%9 200\n"}
+        clock = [1000.0]
+        timeouts = []
+
+        class Slow(FakeRunner):
+            def __call__(self, argv, timeout=5, **options):
+                if "capture-pane" in argv:
+                    timeouts.append(timeout)
+                    clock[0] += 3
+                return FakeRunner.__call__(self, argv, timeout, **options)
+        sockets = [("/tmp/tmux-1000/default", 1000), ("/tmp/tmux-1001/default", 1001)]
+        over, warnings = [], []
+        with mock.patch.object(helper, "tmux_sockets", return_value=sockets), \
+                mock.patch.object(helper.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(helper, "PROCESS_SECONDS_PER_USER", 4), \
+                mock.patch.object(helper, "PROCESS_BUDGET_SECONDS", 20), \
+                mock.patch.object(helper, "run_command", Slow(ps=ps, panes=panes, capture="x\n")):
+            table = helper.agent_processes(warnings, over=over)
+        self.assertEqual([p["pid"] for p in table], [200])
+        self.assertEqual(over, ["u"])
+        # No call may run past what its user has left.
+        self.assertTrue(all(t <= 4 for t in timeouts), timeouts)
+        self.assertLessEqual(len(timeouts), 3)
+        self.assertTrue([w for w in warnings if "u" in w and "time" in w], warnings)
+
     def test_unreadable_fd_dir_is_flagged_not_empty(self):
         ps = "  10  1 1000 z pts/1 codex codex\n"
         with mock.patch.object(helper.platform, "system", return_value="Linux"), \
@@ -2823,6 +2922,39 @@ class TmuxOwnerTests(unittest.TestCase):
     def test_sockets_carry_their_owner(self):
         self.assertEqual(self.ours(), [(self.sock, self.me)])
 
+    def test_known_users_are_looked_up_not_listed(self):
+        # find_01JW8Kw8gKu8tbsTnhqtsEgM: anyone can fill /tmp, and their
+        # own tmux-* directory, with names, and both were listed and sorted
+        # in full on every snapshot. A user's directory is found by its
+        # name, and only a share of it is read, its default first.
+        mine = os.path.join(self.root, "tmux-%d" % self.me)
+        os.makedirs(mine)
+        default = os.path.join(mine, "default")
+        import socket as socket_module
+        server = socket_module.socket(socket_module.AF_UNIX)
+        self.addCleanup(server.close)
+        server.bind(default)
+        for n in range(40):
+            open(os.path.join(mine, "junk%02d" % n), "w").close()
+            open(os.path.join(self.root, "noise%02d" % n), "w").close()
+        listed = []
+        real = os.scandir
+
+        def scanning(path):
+            listed.append(path)
+            return real(path)
+        skipped = []
+        with mock.patch.object(helper.os, "scandir", scanning), \
+                mock.patch.object(helper.os, "listdir", side_effect=AssertionError("listed")), \
+                mock.patch.object(helper, "TMUX_DIRECTORY_ENTRIES", 4):
+            found = helper.tmux_sockets(uids={self.me}, skipped=skipped)
+        self.assertIn((default, self.me), found)
+        self.assertNotIn(self.root, listed)
+        self.assertNotIn("/tmp", listed)
+        self.assertIn(mine, skipped)
+        # Another uid's directory is not this one's to speak for.
+        self.assertEqual(helper.tmux_sockets(uids={self.me + 1}), [])
+
     def test_plain_files_and_links_are_not_sockets(self):
         open(os.path.join(self.dir, "plain"), "w").close()
         os.symlink(self.sock, os.path.join(self.dir, "alias"))
@@ -2966,7 +3098,7 @@ class TmuxBudgetTests(unittest.TestCase):
             return completed(argv, 0, "%%7 %s\n" % argv[2].rsplit("-", 1)[-1].split("/")[0])
         return run
 
-    def sockets(self):
+    def sockets(self, uids=None, skipped=None):
         planted = [("/tmp/tmux-1000/s%04d" % i, 1000) for i in range(3000)]
         return planted + [("/tmp/tmux-1001/default", 1001), ("/tmp/tmux-1002/default", 1002)]
 
@@ -3037,7 +3169,11 @@ class TmuxBudgetTests(unittest.TestCase):
                 return completed(argv, 0, ps)
             contacted.append(argv[2])
             return completed(argv, 0, "%3 610\n")
-        with mock.patch.object(helper, "tmux_sockets", return_value=sockets), \
+        # The pane's own server is examined where it is; nothing is listed.
+        with mock.patch.object(helper, "tmux_sockets", side_effect=AssertionError("listed")), \
+                mock.patch.object(helper, "tmux_socket",
+                                  side_effect=lambda path, uids: [s for s in sockets
+                                                                  if s[0] == path and s[1] in uids]), \
                 mock.patch.object(helper, "run_command", run):
             self.assertTrue(helper.target_still_there(
                 700, "claude", {"socket": "/tmp/tmux-1000/default", "id": "%3", "uid": 1000}))
