@@ -316,12 +316,58 @@ enum CodexSessionParser {
         guard isEscalated(arguments) else { return .nothing }
         // Code mode is only ever read as its one exec_command call.
         let tool = isFunctionCall ? latest["name"] as? String : "exec_command"
-        guard let tool, let command = command(in: arguments, tool: tool) else {
+        guard let tool, let command = command(in: arguments, tool: tool),
+              showsEverything(arguments, tool: tool)
+        else {
             return .prompt(.unreadable(
                 "SwarmBar cannot read the exact command Codex is asking to run. Review it in the terminal."))
         }
         let workdir = (arguments["workdir"] as? String).map { "\nworkdir: \($0)" } ?? ""
         return .prompt(ApprovalPrompt(command + workdir))
+    }
+
+    /// Whether the row, which shows the command and `workdir`, accounts for
+    /// every argument of the call. Each other argument must be one known
+    /// not to change what runs, where, or with what authority, with a value
+    /// that keeps it so.
+    ///
+    /// The row used to drop whatever it did not show and still call the
+    /// request exact. exec_command's `shell` names the program the command
+    /// is handed to, `login` which startup files it reads first,
+    /// `environment_id` where it runs, and `tty: true` keeps it open for
+    /// later input, so a harmless `cmd` could be approved while something
+    /// else ran unsandboxed. An argument a later Codex adds is unknown here
+    /// and treated the same way.
+    ///
+    /// `prefix_rule` only fills Codex's "don't ask again" choice, which the
+    /// `y` hotkey (approve once) never picks, and `justification` is only
+    /// the question Codex asks, so neither changes what is approved.
+    private static func showsEverything(_ arguments: [String: Any], tool: String) -> Bool {
+        let anyValue: (Any) -> Bool = { _ in true }
+        func isJSONBool(_ value: Any) -> Bool {
+            guard let number = value as? NSNumber else { return false }
+            return CFGetTypeID(number) == CFBooleanGetTypeID()
+        }
+        var allowed: [String: (Any) -> Bool] = [
+            "workdir": { $0 is String },
+            "sandbox_permissions": { $0 as? String == "require_escalated" },
+            "with_escalated_permissions": isJSONBool,
+            "justification": anyValue,
+            "prefix_rule": anyValue,
+        ]
+        switch tool {
+        case "exec_command":
+            allowed["cmd"] = anyValue
+            allowed["yield_time_ms"] = anyValue
+            allowed["max_output_tokens"] = anyValue
+            allowed["tty"] = { isJSONBool($0) && ($0 as? Bool) == false }
+        case "shell_command", "shell":
+            allowed["command"] = anyValue
+            allowed["timeout_ms"] = anyValue
+        default:
+            return false
+        }
+        return arguments.allSatisfy { key, value in allowed[key]?(value) ?? false }
     }
 
     private static func mentionsEscalation(_ input: String) -> Bool {

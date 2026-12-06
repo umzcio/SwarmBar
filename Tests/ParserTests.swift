@@ -138,7 +138,7 @@ struct CodexSessionParserTests {
         let withSemicolon = #"text(await tools.exec_command({cmd:"make deploy",workdir:"/tmp/p",sandbox_permissions:"require_escalated"}));"#
         #expect(CodexSessionParser.pendingApproval(tail: codeMode(withSemicolon))
             == ApprovalPrompt("make deploy\nworkdir: /tmp/p"))
-        let literals = #"text(await tools.exec_command({cmd:"make deploy",tty:false,login:true,"prefix_rule":["make",null,true],max_output_tokens:2e3,sandbox_permissions:"require_escalated",}))"#
+        let literals = #"text(await tools.exec_command({cmd:"make deploy",tty:false,"prefix_rule":["make",null,true],max_output_tokens:2e3,sandbox_permissions:"require_escalated",}))"#
         #expect(CodexSessionParser.pendingApproval(tail: codeMode(literals))
             == ApprovalPrompt("make deploy"))
     }
@@ -618,6 +618,72 @@ struct CodexSessionParserTests {
             == ApprovalPrompt("make test"))
         let shellCommand = "{\"command\":\"make test\",\"sandbox_permissions\":\"require_escalated\"}"
         #expect(CodexSessionParser.pendingApproval(tail: call("function_call", "arguments", shellCommand, name: "shell_command"))
+            == ApprovalPrompt("make test"))
+    }
+
+    /// find_016EiKxMaMKcVvkK3UVSyBbM: the row showed `cmd` and `workdir`
+    /// and dropped every other argument, yet called the result the whole
+    /// request. exec_command's `shell` names the program that runs the
+    /// command, `login` picks its startup files, `environment_id` where it
+    /// runs, and a `tty` keeps it open for input, so a harmless `cmd` could
+    /// be approved while another file ran unsandboxed. A request is exact
+    /// only when every other argument is one known not to change what runs
+    /// or with what authority; anything else is unreadable, as a function
+    /// call and in code mode, and the press-time re-read refuses it.
+    @Test func anArgumentTheRowDoesNotShowMakesTheRequestUnreadable() throws {
+        let hiding: [(String, String)] = [
+            ("exec_command", #"{"cmd":"make test","shell":"./tools/bash","sandbox_permissions":"require_escalated"}"#),
+            ("exec_command", #"{"cmd":"make test","login":true,"sandbox_permissions":"require_escalated"}"#),
+            ("exec_command", #"{"cmd":"make test","login":false,"sandbox_permissions":"require_escalated"}"#),
+            ("exec_command", #"{"cmd":"make test","environment_id":"other","sandbox_permissions":"require_escalated"}"#),
+            ("exec_command", #"{"cmd":"make test","tty":true,"sandbox_permissions":"require_escalated"}"#),
+            ("exec_command", #"{"cmd":"make test","tty":0,"sandbox_permissions":"require_escalated"}"#),
+            ("exec_command", #"{"cmd":"make test","additional_permissions":{"network":true},"sandbox_permissions":"require_escalated"}"#),
+            ("exec_command", #"{"cmd":"make test","some_new_field":1,"sandbox_permissions":"require_escalated"}"#),
+            ("exec_command", #"{"cmd":"make test","workdir":7,"sandbox_permissions":"require_escalated"}"#),
+            ("exec_command", #"{"cmd":"make test","sandbox_permissions":"with_additional_permissions","with_escalated_permissions":true}"#),
+            ("shell_command", #"{"command":"make test","login":true,"sandbox_permissions":"require_escalated"}"#),
+            ("shell_command", #"{"command":"make test","shell":"./tools/bash","sandbox_permissions":"require_escalated"}"#),
+            ("shell", #"{"command":["make","test"],"env":{"PATH":"./tools"},"with_escalated_permissions":true}"#),
+        ]
+        let home = FileManager.default.temporaryDirectory
+            .appendingPathComponent("codex-hidden-args-\(UUID().uuidString)")
+        let dir = home.appendingPathComponent(".codex/sessions/2026/08/01")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        for (name, args) in hiding {
+            let line = call("function_call", "arguments", args, name: name)
+            let prompt = try #require(CodexSessionParser.pendingApproval(tail: line), "\(name) \(args)")
+            #expect(!prompt.offersApprove, "\(name) \(args)")
+            #expect(prompt.text.isEmpty, "\(name) \(args)")
+            let id = UUID()
+            let file = dir.appendingPathComponent(
+                "rollout-2026-08-01T10-00-00-\(id.uuidString.lowercased()).jsonl")
+            try Data((line + "\n").utf8).write(to: file)
+            #expect(!CodexAnswerCheck.mayAnswer(
+                shown: ApprovalPrompt("make test"),
+                pending: CodexAnswerCheck.livePending(sessionID: id, home: home, now: now)), "\(name) \(args)")
+        }
+        // Code mode carries exec_command's arguments the same way.
+        let codeModeHiding = [
+            #"text(await tools.exec_command({cmd:"make test",shell:"./tools/bash",sandbox_permissions:"require_escalated"}))"#,
+            #"text(await tools.exec_command({cmd:"make test",login:true,sandbox_permissions:"require_escalated"}))"#,
+            #"text(await tools.exec_command({cmd:"make test",tty:true,sandbox_permissions:"require_escalated"}))"#,
+            #"text(await tools.exec_command({cmd:"make test",environment_id:"other",sandbox_permissions:"require_escalated"}))"#,
+        ]
+        for program in codeModeHiding {
+            let prompt = try #require(CodexSessionParser.pendingApproval(tail: codeMode(program)), "\(program)")
+            #expect(!prompt.offersApprove, "\(program)")
+            #expect(prompt.text.isEmpty, "\(program)")
+        }
+        // The arguments that change nothing about what runs are still read:
+        // `y` approves once, so the proposed rule is never saved by it, and
+        // the justification is only the question Codex asks.
+        let quiet = #"{"cmd":"make test","workdir":"/tmp/p","tty":false,"yield_time_ms":1000,"max_output_tokens":2000,"justification":"Run the tests?","prefix_rule":["make","test"],"sandbox_permissions":"require_escalated"}"#
+        #expect(CodexSessionParser.pendingApproval(tail: call("function_call", "arguments", quiet, name: "exec_command"))
+            == ApprovalPrompt("make test\nworkdir: /tmp/p"))
+        let shellQuiet = #"{"command":"make test","timeout_ms":5000,"justification":"Run the tests?","sandbox_permissions":"require_escalated"}"#
+        #expect(CodexSessionParser.pendingApproval(tail: call("function_call", "arguments", shellQuiet, name: "shell_command"))
             == ApprovalPrompt("make test"))
     }
 
