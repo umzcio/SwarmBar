@@ -49,6 +49,11 @@ enum RemoteDiscovery {
         /// every other home and tool syncs, so one account's unreadable
         /// process freezes only its own rows.
         var frozenTools: [String: Set<AgentTool>] = [:]
+        /// The owner of the home each row this pass read came from, by the
+        /// row's remote id: the user the snapshot's `homes` names for it.
+        /// Only such a row may take keys or a reply, and only into a
+        /// process that user runs (RemoteMonitorSupervisor.paneTarget).
+        var owners: [UUID: String] = [:]
         /// Every home the snapshot listed, read or not. The record kept for
         /// frozen homes holds these and no others (carryingFrozenHomes).
         var listedHomes: Set<String> = []
@@ -73,13 +78,22 @@ enum RemoteDiscovery {
     /// else accounts for are kept as they are, rather than synced away.
     /// They are not recorded as the home's reading, and like any carried
     /// row take no keystrokes.
+    ///
+    /// `read` is the owner of each row this pass read and its tools sync,
+    /// by id (Result.owners): never a carried row, nor a row of a tool the
+    /// pass could not vouch for, which keeps the one read before.
     nonisolated static func carryingFrozenHomes(
         _ result: Result, previous: [String: [AgentTool: [AgentSession]]],
         existing: [AgentSession] = []
-    ) -> (sessions: [AgentTool: [AgentSession]], byHome: [String: [AgentTool: [AgentSession]]]) {
+    ) -> (sessions: [AgentTool: [AgentSession]], byHome: [String: [AgentTool: [AgentSession]]],
+          read: [UUID: String]) {
         var sessions = result.sessions
         var byHome: [String: [AgentTool: [AgentSession]]] = [:]
         var unknown = Set<AgentTool>()
+        var read: [UUID: String] = [:]
+        for (tool, rows) in result.sessions where !result.unverifiedTools.contains(tool) {
+            for row in rows { read[row.id] = result.owners[row.id] }
+        }
         for home in result.listedHomes.sorted() {
             var entry: [AgentTool: [AgentSession]]
             let notRead: Set<AgentTool>
@@ -108,7 +122,7 @@ enum RemoteDiscovery {
                 sessions[row.tool, default: []].append(row)
             }
         }
-        return (sessions, byHome)
+        return (sessions, byHome, read)
     }
 
     /// Which process name proves liveness for a tool through held files
@@ -145,6 +159,7 @@ enum RemoteDiscovery {
         var byHome: [String: [AgentTool: [AgentSession]]] = [:]
         var frozen = Set<String>()
         var frozenTools: [String: Set<AgentTool>] = [:]
+        var owners: [UUID: String] = [:]
         let over = Set(snapshot.processesOver ?? [])
         let read = RemoteStateVouch.index(snapshot)
         let refused = RefusedPaths()
@@ -215,6 +230,7 @@ enum RemoteDiscovery {
                        RemoteStateVouch.vouches(read, home: home.path, tool: tool, localID: $0.id) {
                         vouched.insert(id)
                     }
+                    owners[id] = home.user
                     return $0.withID(id, host: hostName)
                 }
                 found[tool, default: []] += rekeyed
@@ -229,7 +245,7 @@ enum RemoteDiscovery {
             sessions: found, warnings: warnings,
             processesFailed: snapshot.processesFailed, unverifiedTools: unverified,
             vouched: vouched, byHome: byHome, frozenHomes: frozen, frozenTools: frozenTools,
-            listedHomes: Set(snapshot.homes.map(\.path)))
+            owners: owners, listedHomes: Set(snapshot.homes.map(\.path)))
     }
 
     /// The most rows one tool may contribute from one home. A home's state

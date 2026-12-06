@@ -432,6 +432,8 @@ struct RemoteDiscoveryMirrorTests {
         #expect(row.processAlive)
         let firstCarried = RemoteDiscovery.carryingFrozenHomes(first, previous: [:])
         #expect(firstCarried.byHome["/home/u"]?[.kimiCode] == [row])
+        // Read this pass, from u's home.
+        #expect(firstCarried.read[row.id] == "u")
 
         let cut = discover(snapshot(homes: homes, processes: [], over: ["u"]))
         #expect(cut.frozenHomes == ["/home/u"])
@@ -441,6 +443,9 @@ struct RemoteDiscoveryMirrorTests {
         let carried = RemoteDiscovery.carryingFrozenHomes(cut, previous: firstCarried.byHome)
         #expect(carried.sessions[.kimiCode] == [row])
         #expect(carried.byHome["/home/u"]?[.kimiCode] == [row])
+        // Carried is not read: it takes no keys and no reply
+        // (find_01VwSKitV3e16TMbqcPnNtMP).
+        #expect(carried.read[row.id] == nil)
         // A frozen home is never vouched for keystrokes.
         #expect(cut.vouched.isEmpty)
 

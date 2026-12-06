@@ -297,10 +297,15 @@ struct RemoteAnswerTests {
             return session
         }
 
+        /// `everyRowRead` stands each row in for one the newest poll read
+        /// from a home of user u, as no poll runs here; a row given its own
+        /// owner through the connection's noteRead keeps that one. False
+        /// leaves the production rule: only rows a poll read.
         init(
             approvalsOff: Set<AgentTool> = [], replies: [String: String] = [:],
             sequences: [String: [String]] = [:],
-            delay: Duration? = nil, remoteHold: Duration = .seconds(350)
+            delay: Duration? = nil, remoteHold: Duration = .seconds(350),
+            everyRowRead: Bool = true
         ) {
             let store = SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
             store.approveSettleInterval = 0
@@ -330,6 +335,9 @@ struct RemoteAnswerTests {
             // No poll runs here, so the rows already in the store stand for
             // state read after the click unless a test says otherwise.
             supervisor.freshState = { _, _ in true }
+            if everyRowRead {
+                supervisor.rowOwner = { connection, id in connection.readOwners[id] ?? "u" }
+            }
             store.remoteActions = supervisor
             let host = RemoteHost(alias: "devbox", approvalsOff: approvalsOff)
             registry.upsert(host)
@@ -491,6 +499,7 @@ struct RemoteAnswerTests {
         let forged = rig.bind(kimi(pid: 4242), home: "/home/a")
         rig.store.upsert(victim)
         rig.store.upsert(forged)
+        rig.connection?.noteRead([victim.id: "v", forged.id: "a"])
 
         #expect(RemoteProcessBinding.bound(victim.id) != nil)
         #expect(rig.supervisor.answerability(for: victim) == .keystrokes)
@@ -848,6 +857,49 @@ struct RemoteAnswerTests {
 
     /// A Grok session at a permission prompt for `pending` in the host's
     /// mirror, and a row for it showing `shown` (by default the same).
+    /// find_01VwSKitV3e16TMbqcPnNtMP: a row carried from a frozen home
+    /// keeps the pid it was read with, which may since name another user's
+    /// agent in a pane. Only a row the newest poll read takes keys or a
+    /// reply, and only into a process its own home's owner runs.
+    @Test func aRowNoPollReadTakesNoKeysOrReplyByItsOldPid() async throws {
+        let rig = Rig(replies: [
+            "capture": #"{"text":"Allow?\n1 (○) Yes, always\n2 (●) Yes, proceed\n3 (○) No, reject"}"#,
+            "keys": #"{"sent":true}"#,
+        ], everyRowRead: false)
+        let connection = try #require(rig.connection)
+        // The pid now names v's grok, in v's pane.
+        let homes = #"[{"path":"/home/u","user":"u"},{"path":"/home/v","user":"v"}]"#
+        rig.land(try Self.snapshot(pid: 4242, pane: Self.pane, comm: "grok", homes: homes, user: "v"))
+        let carried = try grokRow(rig, pending: "rm -rf build")
+        rig.store.upsert(carried.row)
+        let claude = AgentSession(
+            tool: .claudeCode, projectName: "proj", projectPath: URL(fileURLWithPath: "/home/u/proj"),
+            status: .idle, pid: 4242, host: "devbox")
+        rig.store.upsert(claude)
+
+        // Carried, so read by no poll: nothing.
+        #expect(rig.supervisor.answerability(for: carried.row) == .terminalOnly)
+        #expect(!rig.supervisor.canReply(carried.row))
+        #expect(!rig.supervisor.canReply(claude))
+        #expect(await rig.supervisor.performAnswer(carried.row, allow: true) == false)
+        #expect(await rig.helper.commands.isEmpty)
+
+        // Read from u's home, its pid is v's process: still nothing.
+        connection.noteRead([carried.row.id: "u", claude.id: "u"])
+        #expect(rig.supervisor.answerability(for: carried.row) == .terminalOnly)
+        #expect(!rig.supervisor.canReply(claude))
+
+        // u's own process at that pid is what the row may reach.
+        rig.land(try Self.snapshot(pid: 4242, pane: Self.pane, comm: "grok", homes: homes, user: "u"))
+        #expect(rig.supervisor.answerability(for: carried.row) == .keystrokes)
+        #expect(rig.supervisor.canReply(claude))
+
+        // A gap forgets what was read.
+        connection.noteLost()
+        rig.land(try Self.snapshot(pid: 4242, pane: Self.pane, comm: "grok", homes: homes, user: "u"))
+        #expect(!rig.supervisor.canReply(claude))
+    }
+
     private func grokRow(
         _ rig: Rig, pending: String, shown: ApprovalPrompt? = nil
     ) throws -> (row: AgentSession, hostPath: String, size: Int) {

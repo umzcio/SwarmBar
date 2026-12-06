@@ -2513,6 +2513,27 @@ class TmuxCommandTests(unittest.TestCase):
                                  {"sent": False, "reason": "changed"})
                 self.assertEqual(rec.sent(), [])
 
+    def test_grok_events_of_another_users_home_send_nothing(self):
+        # find_01VwSKitV3e16TMbqcPnNtMP: the keys go to a pid in a pane and
+        # the anchor names a file, and nothing tied the two together. A row
+        # carried with a stale pid could aim at another user's agent while
+        # its anchor, in its own home, stayed quiet. The anchored home must
+        # belong to the user whose server the keys go to.
+        path, size = self.grok_events()
+        someone = os.geteuid() + 1
+        # The file itself is readable either way; only its owner differs.
+        with mock.patch.object(helper, "cross_user", return_value=None):
+            with mock.patch.object(helper, "home_owner",
+                                   return_value=("someone", someone, someone)):
+                rec = TmuxRecorder(screen=self.GROK_SCREEN)
+                self.assertEqual(self.grok_keys(path, size, rec),
+                                 {"sent": False, "reason": "changed"})
+            self.assertEqual(rec.sent(), [])
+            me = os.geteuid()
+            with mock.patch.object(helper, "home_owner", return_value=("me", me, me)):
+                rec = TmuxRecorder(screen=self.GROK_SCREEN)
+                self.assertEqual(self.grok_keys(path, size, rec), {"sent": True})
+
     def test_grok_events_only_for_a_shipped_grok_events_file(self):
         path, size = self.grok_events(shipped=False)
         rec = TmuxRecorder(screen=self.GROK_SCREEN)

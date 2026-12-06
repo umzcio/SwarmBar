@@ -274,6 +274,7 @@ struct RemoteHostMonitor: SessionMonitor {
         if connection.noteVouched(result.vouched.intersection(syncedIDs)) {
             store.noteRemotePanesChanged()
         }
+        if connection.noteRead(carried.read) { store.noteRemotePanesChanged() }
         connection.noteSynced(pollNumber, tools: synced)
         store.noteRemoteReachability(host: name, state.setupNeeded.map { .needsSetup($0) } ?? .reachable)
 

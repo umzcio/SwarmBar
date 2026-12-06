@@ -3216,7 +3216,7 @@ def expectations_hold(screen, expect, expect_more):
     return not any(screen.count(m["text"]) <= m["before"] for m in expect_more)
 
 
-def grok_events_quiet(anchor):
+def grok_events_quiet(anchor, uid):
     """Whether nothing written to a Grok session's events.jsonl since the
     Mac read it records a permission prompt opening or closing, or a phase
     change.
@@ -3228,16 +3228,20 @@ def grok_events_quiet(anchor):
     its row showed, and anything of the kind past that size sends nothing.
 
     Only a path this process shipped as a Grok session's events.jsonl is
-    read, through the same opener as the snapshot reads. Anything that
-    cannot be vouched for reads as changed: a file that shrank, more growth
-    than one tail, a record still being written, a line that does not
-    parse or has no type.
+    read, through the same opener as the snapshot reads, and only in a home
+    owned by `uid`, the user whose server the keys go to (the press-time
+    target check holds the pid to that same user). The keys name a pid and
+    pane and the anchor a file, so without it a row carried with a stale
+    pid could aim at another user's agent while its own file stayed quiet.
+    Anything that cannot be vouched for reads as changed: a file that
+    shrank, more growth than one tail, a record still being written, a
+    line that does not parse or has no type.
     """
     path, size = anchor["path"], anchor["size"]
     if path not in SHIPPED:
         return False
     home = next((h for h in home_dirs() if inside(path, h)), None)
-    if home is None:
+    if home is None or home_owner(home)[1] != uid:
         return False
     parts = path[len(home.rstrip("/")) + 1:].split("/")
     if len(parts) != 5 or parts[:2] != [".grok", "sessions"] or parts[4] != "events.jsonl" \
@@ -3431,7 +3435,8 @@ def handle_tmux(request):
 
     An `expect` item may also be {"grok_events": {"path": str, "size":
     int}}: a Grok answer presses only while nothing written to that
-    session's events.jsonl past `size` opens or closes a prompt
+    session's events.jsonl past `size` opens or closes a prompt, and only
+    when that session's home belongs to the pane's server owner
     (grok_events_quiet), and answers "changed" otherwise.
 
     An `expect` item may also be {"option": {"number": int, "label": str}}: a digit
@@ -3533,7 +3538,7 @@ def handle_tmux(request):
             return {"sent": False, "reason": "changed"}
         # Read after the screen, so the last thing checked before the keys
         # is Grok's own record of which prompt is open.
-        if not all(grok_events_quiet(entry["grok_events"]) for entry in expect
+        if not all(grok_events_quiet(entry["grok_events"], pane["uid"]) for entry in expect
                    if isinstance(entry, dict) and "grok_events" in entry):
             return {"sent": False, "reason": "changed"}
     for index, key in enumerate(keys):
