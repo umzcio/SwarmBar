@@ -42,6 +42,9 @@ enum RemoteDiscovery {
         /// user's processes out over its budget. Callers keep their
         /// previous rows, through carryingFrozenHomes, and sync the rest.
         var frozenHomes: Set<String> = []
+        /// Every home the snapshot listed, read or not. The record kept for
+        /// frozen homes holds these and no others (carryingFrozenHomes).
+        var listedHomes: Set<String> = []
     }
 
     /// `result`'s sessions with each frozen home's previous sessions carried
@@ -49,15 +52,28 @@ enum RemoteDiscovery {
     /// was not looked at, so it keeps what it last read, not nothing; every
     /// other home is what this pass read. Carried rows are never in
     /// `vouched`, so they take no keystrokes.
+    ///
+    /// A tool this pass could not vouch for keeps its earlier reading in
+    /// the record too, so a home frozen later never carries in rows that
+    /// were never synced. The record holds only homes this snapshot lists:
+    /// the host decides which those are, and whether every tool is
+    /// unverified, so a home it stopped naming is forgotten rather than
+    /// kept for as long as the monitor runs.
     nonisolated static func carryingFrozenHomes(
         _ result: Result, previous: [String: [AgentTool: [AgentSession]]]
     ) -> (sessions: [AgentTool: [AgentSession]], byHome: [String: [AgentTool: [AgentSession]]]) {
         var sessions = result.sessions
-        var byHome = result.byHome
-        for home in result.frozenHomes.sorted() {
-            guard let kept = previous[home] else { continue }
-            byHome[home] = kept
-            for (tool, rows) in kept { sessions[tool, default: []] += rows }
+        var byHome: [String: [AgentTool: [AgentSession]]] = [:]
+        for home in result.listedHomes.sorted() {
+            var entry: [AgentTool: [AgentSession]]
+            if result.frozenHomes.contains(home) {
+                entry = previous[home] ?? [:]
+                for (tool, rows) in entry { sessions[tool, default: []] += rows }
+            } else {
+                entry = result.byHome[home] ?? [:]
+            }
+            for tool in result.unverifiedTools { entry[tool] = previous[home]?[tool] }
+            if !entry.isEmpty { byHome[home] = entry }
         }
         return (sessions, byHome)
     }
@@ -172,7 +188,8 @@ enum RemoteDiscovery {
         return Result(
             sessions: found, warnings: warnings,
             processesFailed: snapshot.processesFailed, unverifiedTools: unverified,
-            vouched: vouched, byHome: byHome, frozenHomes: frozen)
+            vouched: vouched, byHome: byHome, frozenHomes: frozen,
+            listedHomes: Set(snapshot.homes.map(\.path)))
     }
 
     /// The most rows one tool may contribute from one home. A home's state

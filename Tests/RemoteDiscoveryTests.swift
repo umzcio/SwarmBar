@@ -449,6 +449,41 @@ struct RemoteDiscoveryMirrorTests {
         #expect(fresh.sessions[.kimiCode]?.first?.processAlive == false)
     }
 
+    /// find_015LjWyuGXrVarejvA6pkmsV: a host decides which homes each
+    /// snapshot lists and, through processes_failed, whether every tool is
+    /// unverified. The record kept for frozen homes holds only homes the
+    /// newest snapshot lists, however many earlier ones named.
+    @Test func theKeptRecordHoldsOnlyTheNewestSnapshotsHomes() {
+        let row = AgentSession(tool: .codex, projectName: "p", status: .idle, host: "devbox")
+        var kept: [String: [AgentTool: [AgentSession]]] = ["/home/old": [.codex: [row]]]
+        for round in 0..<5 {
+            let homes = (0..<3).map { "/home/r\(round)-\($0)" }
+            let result = RemoteDiscovery.Result(
+                sessions: [:], warnings: [], processesFailed: true,
+                unverifiedTools: Set(AgentTool.allCases), listedHomes: Set(homes))
+            kept = RemoteDiscovery.carryingFrozenHomes(result, previous: kept).byHome
+            #expect(kept.count <= homes.count)
+            #expect(Set(kept.keys).isSubset(of: Set(homes)))
+        }
+        #expect(kept.isEmpty)
+
+        // A home still listed keeps what it had for a tool the pass could
+        // not vouch for, and a home read afresh takes the new reading.
+        let fresh = AgentSession(tool: .claudeCode, projectName: "p", status: .idle, host: "devbox")
+        let previous: [String: [AgentTool: [AgentSession]]] = [
+            "/home/a": [.codex: [row], .claudeCode: []],
+            "/home/gone": [.codex: [row]],
+        ]
+        let result = RemoteDiscovery.Result(
+            sessions: [.claudeCode: [fresh]], warnings: [], processesFailed: false,
+            unverifiedTools: [.codex],
+            byHome: ["/home/a": [.claudeCode: [fresh], .codex: []]], listedHomes: ["/home/a"])
+        let carried = RemoteDiscovery.carryingFrozenHomes(result, previous: previous).byHome
+        #expect(Array(carried.keys) == ["/home/a"])
+        #expect(carried["/home/a"]?[.codex] == [row])
+        #expect(carried["/home/a"]?[.claudeCode] == [fresh])
+    }
+
     @Test func unreadableCodexLeavesOnlyCodexUnverified() {
         let result = discover(snapshot(
             homes: [RemoteHome(path: "/home/u", user: "u")],

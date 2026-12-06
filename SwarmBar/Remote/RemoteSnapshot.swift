@@ -208,7 +208,8 @@ struct RemoteSnapshot: Decodable, Sendable {
         /// The whole reply line, checked before anything decodes it.
         let lineBytes: Int
         /// Every listed thing: homes, files, chunks, dirs, omissions,
-        /// warnings, processes and their open files.
+        /// warnings, processes and their open files, and the users whose
+        /// processes were left out.
         let records: Int
         /// Every chunk's decoded bytes, summed.
         let chunkBytes: Int
@@ -234,6 +235,7 @@ struct RemoteSnapshot: Decodable, Sendable {
             + snapshot.omitted.count + snapshot.warnings.count + snapshot.processes.count
             + snapshot.files.reduce(0) { $0 + $1.chunks.count }
             + snapshot.processes.reduce(0) { $0 + $1.open.count }
+            + (snapshot.processesOver?.count ?? 0)
         guard records <= limits.records else {
             throw RemoteSnapshotError.tooLarge("\(records) records is over the \(limits.records) limit")
         }

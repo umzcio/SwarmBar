@@ -260,16 +260,7 @@ struct RemoteHostMonitor: SessionMonitor {
         // A home this pass did not look at keeps its last reading in place
         // of nothing, and only that home.
         let carried = RemoteDiscovery.carryingFrozenHomes(result, previous: state.lastByHome)
-        // A tool this pass could not vouch for keeps its earlier reading
-        // there too, so a home frozen later never carries in rows that were
-        // never synced.
-        var lastByHome = carried.byHome
-        for home in Set(lastByHome.keys).union(state.lastByHome.keys) {
-            for tool in result.unverifiedTools {
-                lastByHome[home, default: [:]][tool] = state.lastByHome[home]?[tool]
-            }
-        }
-        state.lastByHome = lastByHome
+        state.lastByHome = carried.byHome
         let synced = AgentTool.allCases.filter { !result.unverifiedTools.contains($0) }
         for tool in synced {
             store.sync(tool: tool, host: name, sessions: carried.sessions[tool] ?? [])
