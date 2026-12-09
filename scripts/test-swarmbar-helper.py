@@ -5017,6 +5017,45 @@ class ProbeTests(unittest.TestCase):
         theirs = [c for c in result["configs"][other] if c["tool"] == "kimi"]
         self.assertEqual([c["sha256"] for c in theirs], [None])
 
+    def test_one_home_has_only_a_share_of_the_probe(self):
+        # find_01VLYsPExUrMqVScn8agsUMG: every .claude* profile in a home
+        # was listed, and each one's settings and backup text returned,
+        # with no limit on how many or how much. Hardlinked into thousands
+        # of profiles, one maximum-size file made the root probe's reply
+        # bigger than the Mac reads, and setup failed for every user.
+        other = os.path.join(self.root, "home", "v")
+        os.makedirs(other)
+        big = os.path.join(other, "big.json")
+        with open(big, "w") as handle:
+            handle.write('{"a": "' + "x" * (helper.CONFIG_TEXT_MAX - 16) + '"}')
+        for n in range(2000):
+            profile = os.path.join(other, ".claude-%04d" % n)
+            os.makedirs(os.path.join(profile, "projects"))
+            os.link(big, os.path.join(profile, "settings.json"))
+            os.link(big, os.path.join(profile, "settings.json" + helper.BACKUP_SUFFIX))
+        for n in range(100):
+            self.put(".claude/w%d" % n, "")
+        self.put(".claude/projects/-home-u-work/s1.jsonl", '{"type":"user"}\n')
+        self.put(".claude/settings.json", '{"hooks": {}}\n')
+        started = time.monotonic()
+        with mock.patch.dict(os.environ, {"SWARMBAR_HELPER_HOMES": other + ":" + self.home}):
+            result = self.probe()
+        self.assertLess(time.monotonic() - started, 20)
+        self.assertTrue(result["ok"], result)
+        self.assertLess(len(json.dumps(result)), helper.PROBE_TEXT_TOTAL + 1024 * 1024)
+        self.assertLessEqual(len(result["configs"][other]), helper.MAX_PROBE_PROFILES_PER_HOME)
+        self.assertLessEqual(len(result["claude_dirs"][other]), helper.MAX_PROBE_PROFILES_PER_HOME)
+        # Partly looked at, never nothing there: the profiles past the
+        # share are named in a warning, and those listed keep their hash.
+        self.assertTrue(result["configs"][other])
+        self.assertTrue(all(c["sha256"] for c in result["configs"][other]))
+        self.assertTrue([w for w in result["warnings"] if other in w and "partly" in w])
+        self.assertLessEqual(len(result["warnings"]), helper.MAX_WARNINGS)
+        # Every other home's entries are intact.
+        mine = [c for c in result["configs"][self.home] if c["tool"] == "claude"]
+        self.assertEqual([c["text"] for c in mine], ['{"hooks": {}}\n'])
+        self.assertTrue(mine[0]["sha256"])
+
     def test_huge_files_in_one_home_never_fail_the_probe(self):
         # A user's 1 TiB sparse helper copy and config. Read whole, either
         # would fail the root probe for every home on the host.

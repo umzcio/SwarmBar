@@ -2607,16 +2607,64 @@ USER_HELPER = ".swarmbar/swarmbar-helper"
 SUDO_SECONDS = 5
 
 
+# A home's owner chooses how many .claude* profiles it holds and how big
+# each config and backup is, and the probe runs as root over every home in
+# one reply the Mac reads up to 32 MB of. So each home has a share: its top
+# level is read only up to MAX_ROOT_LISTING names (top_level), only the
+# first MAX_PROBE_PROFILES_PER_HOME profiles are looked at, its config texts
+# take at most PROBE_TEXT_PER_HOME of the reply as encoded, and at most
+# MAX_PROBE_WARNINGS_PER_HOME of its warnings are named. Homes are fitted
+# into PROBE_TEXT_TOTAL smallest first. A config past a share keeps its
+# path and hash but not its text, which the plan reads as one it cannot
+# edit; a home past its profile share is named as only partly looked at,
+# and its Claude setup reads as could not tell.
+MAX_PROBE_PROFILES_PER_HOME = 32
+PROBE_TEXT_PER_HOME = 4 * 1024 * 1024
+PROBE_TEXT_TOTAL = 16 * 1024 * 1024
+MAX_PROBE_WARNINGS_PER_HOME = 16
+
+
 def claude_config_dirs(home):
     """<home>/.claude* directories, backups left out by name, the same way
-    claude_roots leaves them out of discovery."""
+    claude_roots leaves them out of discovery. Only a share of them
+    (claude_profiles)."""
+    return claude_profiles(home)[0]
+
+
+def claude_profiles(home):
+    """(dirs, whole): the first MAX_PROBE_PROFILES_PER_HOME of a home's
+    .claude* directories, from at most MAX_ROOT_LISTING names at its top
+    level, and whether that was all of them."""
     try:
-        entries = sorted(os.listdir(home))
+        entries, whole = top_level(home)
     except OSError:
-        return []
-    return [os.path.join(home, entry) for entry in entries
-            if entry.startswith(".claude") and not is_backup_name(entry)
-            and os.path.isdir(os.path.join(home, entry))]
+        return [], True
+    found = []
+    for entry in entries:
+        if entry.startswith(".claude") and not is_backup_name(entry) \
+                and os.path.isdir(os.path.join(home, entry)):
+            if len(found) >= MAX_PROBE_PROFILES_PER_HOME:
+                return found, False
+            found.append(os.path.join(home, entry))
+    return found, whole
+
+
+def fit_config_text(entries, budget):
+    """(bytes kept, entries cut): drops the text and backup_text of each
+    of a home's config entries past `budget` bytes of the reply, keeping
+    its path and hash."""
+    used, cut = 0, 0
+    for entry in entries:
+        texts = [entry.get(key) for key in ("text", "backup_text")]
+        size = sum(encoded_size(text) for text in texts if text is not None)
+        if used + size <= budget:
+            used += size
+            continue
+        cut += 1
+        entry["text"] = None
+        if "backup_text" in entry:
+            entry["backup_text"] = None
+    return used, cut
 
 
 # The most the probe reads of any one file. Configs, bridges and the helper
@@ -3076,23 +3124,54 @@ def probe():
     except (ImportError, KeyError):
         user = ""
     installed, unknown, configs, bridges, claude_dirs, tools = {}, {}, {}, {}, {}, {}
+    sizes = {}
     for path in list(paths):
         # Every name read here is the home owner's to choose, so whatever
         # the look raises costs that home, left out of the reply with a
         # warning (not looked at, so nothing is planned there), never
         # every other home's view.
+        noted = []
         try:
-            installed[path], unknown[path] = home_installed(path, warnings)
-            configs[path] = home_configs(path, warnings)
-            bridges[path] = home_bridges(path, warnings)
-            claude_dirs[path] = home_claude_dirs(path, warnings)
+            installed[path], unknown[path] = home_installed(path, noted)
+            configs[path] = home_configs(path, noted)
+            bridges[path] = home_bridges(path, noted)
+            claude_dirs[path] = home_claude_dirs(path, noted)
             tools[path] = home_tools(path)
+            if not claude_profiles(path)[1]:
+                # The profiles not looked at may lack the hooks the ones
+                # listed have, so installed is not known.
+                noted.insert(0, "Claude profiles in %s only partly looked at: more than %d"
+                             % (path, MAX_PROBE_PROFILES_PER_HOME))
+                if "claude" in installed[path]:
+                    installed[path].remove("claude")
+                    unknown[path] = [tool for tool in TOOL_ORDER
+                                     if tool in unknown[path] or tool == "claude"]
+            sizes[path], cut = fit_config_text(configs[path], PROBE_TEXT_PER_HOME)
+            if cut:
+                noted.insert(0, "texts of %d configs in %s not sent: over the home's share"
+                             % (cut, path))
         except Exception as error:
-            warnings.append("home %s not looked at: %s" % (path, type(error).__name__))
-            for table in (installed, unknown, configs, bridges, claude_dirs, tools):
+            noted = ["home %s not looked at: %s" % (path, type(error).__name__)]
+            for table in (installed, unknown, configs, bridges, claude_dirs, tools, sizes):
                 table.pop(path, None)
             paths.remove(path)
             homes = [home for home in homes if home["path"] != path]
+        warnings.extend(noted[:MAX_PROBE_WARNINGS_PER_HOME])
+        if len(noted) > MAX_PROBE_WARNINGS_PER_HOME:
+            warnings.append("%d more warnings about %s not listed"
+                            % (len(noted) - MAX_PROBE_WARNINGS_PER_HOME, path))
+    # Smallest first, so one home's texts cannot crowd out the rest.
+    total = 0
+    for path in sorted(sizes, key=lambda path: sizes[path]):
+        if total + sizes[path] <= PROBE_TEXT_TOTAL:
+            total += sizes[path]
+            continue
+        fit_config_text(configs[path], 0)
+        warnings.append("config texts in %s not sent: over the probe's total" % path)
+    if len(warnings) > MAX_WARNINGS:
+        left = len(warnings) - (MAX_WARNINGS - 1)
+        warnings = warnings[:MAX_WARNINGS - 1] + ["%d more warnings not listed" % left]
+    warnings = [bounded_warning(warning) for warning in warnings]
     return {
         "ok": True,
         "protocol": PROTOCOL_VERSION,
