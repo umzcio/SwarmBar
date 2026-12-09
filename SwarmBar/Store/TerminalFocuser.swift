@@ -27,8 +27,10 @@ enum TerminalFocuser {
         // project directory in a new window instead.
         //
         // `open -a` on a regular file hands the file to the terminal to
-        // RUN, so only ever pass a real directory. Project paths can come
-        // from a hook payload, which is not trusted input.
+        // RUN, and the project path can be swapped for one after any check
+        // made here. Project paths come from transcripts and hook payloads,
+        // which are not trusted input, so the terminal is handed SwarmBar's
+        // own launcher, never the path (see `launcherScript`).
         // Ghostty: by tty where it reports one (1.4+), otherwise by the
         // session's working directory.
         if ghosttyRunning() {
@@ -51,11 +53,17 @@ enum TerminalFocuser {
         // neither iTerm2 nor Ghostty is installed: falling back to it sent
         // people somewhere they do not work.
         switch preferredTerminal(iTermRunning: isRunning("iTerm2"), ghosttyInstalled: ghosttyInstalled()) {
-        case .iTerm:    _ = run("/usr/bin/open", ["-a", "iTerm", path])
+        case .iTerm:
+            guard let launcher = writeLauncher(directory: path) else { return }
+            _ = run("/usr/bin/open", ["-a", "iTerm", launcher.path])
         case .ghostty:
+            // Ghostty takes the path as the new shell's working directory,
+            // which chdir sets, so a file there opens nothing.
             _ = runScript(ghosttyNewWindowScript(path: path))
             bringForward(bundleID: ghosttyBundleID)
-        case .terminal: _ = run("/usr/bin/open", ["-a", "Terminal", path])
+        case .terminal:
+            guard let launcher = writeLauncher(directory: path) else { return }
+            _ = run("/usr/bin/open", ["-a", "Terminal", launcher.path])
         }
     }
 
@@ -218,6 +226,75 @@ enum TerminalFocuser {
                 guard parts.count == 2, !parts[1].isEmpty else { return nil }
                 return GhosttyTerminal(id: "", directory: parts[1], tty: parts[0].isEmpty ? nil : parts[0])
             }
+    }
+
+    // MARK: - Opening a project directory
+
+    /// Where the launchers below are written: owner-only, inside SwarmBar's
+    /// own Application Support folder, which no agent's sandbox can write.
+    nonisolated static var launcherDirectory: URL {
+        HookToken.directory.appendingPathComponent("open")
+    }
+
+    /// A shell script that opens the user's shell in `directory`, which is
+    /// what `open -a <terminal>` is given instead of the directory itself.
+    ///
+    /// Handing the terminal the project path left a gap: SwarmBar checked
+    /// that it was a directory, and `open` and then the terminal resolved
+    /// it again, and a terminal handed a regular file RUNS it. A process
+    /// able to rename entries there (an agent confined to its workspace,
+    /// with the recorded directory inside it) could swap an executable in
+    /// between the check and the open, and the terminal ran it as the user.
+    /// No check made here can bind what another process resolves later, and
+    /// `open` standardizes the path it is given, so no spelling of it can
+    /// either. Now the terminal runs this script, from a folder only the
+    /// user's own unconfined processes can write, and the script's `cd` is
+    /// the only thing that ever resolves the project path: a file there
+    /// fails it, the script exits, and nothing else runs.
+    ///
+    /// /bin/sh reads it whatever the user's shell is, and the path is one
+    /// single-quoted word, so nothing in it is ever read as shell.
+    nonisolated static func launcherScript(directory: String) -> String {
+        """
+        #!/bin/sh
+        # Written by SwarmBar to open a shell in a project directory.
+        cd -- \(shellQuoted(directory)) || exit 1
+        exec "${SHELL:-/bin/zsh}" -l
+
+        """
+    }
+
+    /// Writes a fresh launcher for `directory` into `folder` and returns it,
+    /// or nil when the folder is not SwarmBar's own. Launchers older than a
+    /// few minutes are removed first; the terminal reads one within
+    /// seconds of the open.
+    nonisolated static func writeLauncher(directory: String, in folder: URL = launcherDirectory) -> URL? {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: folder, withIntermediateDirectories: true,
+                                attributes: [.posixPermissions: 0o700])
+        var info = stat()
+        guard lstat(folder.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
+              info.st_uid == getuid(), info.st_mode & 0o077 == 0
+        else { return nil }
+        let stale = Date.now.addingTimeInterval(-600)
+        for old in (try? fm.contentsOfDirectory(
+            at: folder, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        where old.pathExtension == "command" {
+            let modified = (try? old.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            if let modified, modified < stale { try? fm.removeItem(at: old) }
+        }
+        let launcher = folder.appendingPathComponent("open-\(UUID().uuidString).command")
+        let fd = open(launcher.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o700)
+        guard fd >= 0 else { return nil }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        do {
+            try handle.write(contentsOf: Data(launcherScript(directory: directory).utf8))
+            try handle.close()
+        } catch {
+            try? fm.removeItem(at: launcher)
+            return nil
+        }
+        return launcher
     }
 
     nonisolated static func isDirectory(_ path: String) -> Bool {

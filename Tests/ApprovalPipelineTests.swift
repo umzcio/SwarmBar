@@ -2,6 +2,94 @@ import Foundation
 import Testing
 @testable import SwarmBar
 
+/// find_014h6iYqdRr4RPMSX2UNLPEE: opening a project in a new terminal
+/// checked that its path was a directory, then handed the path to
+/// `open -a`, which resolved it again, and a terminal handed a file runs
+/// it. A process that could rename entries there could swap in an
+/// executable between the two. The terminal is now handed SwarmBar's own
+/// launcher, whose `cd` is the only thing that resolves the project path.
+@MainActor
+struct DirectoryHandoffTests {
+    /// Runs a launcher as a terminal would, with a SHELL that records where
+    /// it started; nil when that shell never ran.
+    private func launch(_ launcher: URL, recorder: URL, record: URL) throws -> (status: Int32, startedIn: String?) {
+        try? FileManager.default.removeItem(at: record)
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = [launcher.path]
+        process.environment = ["SHELL": recorder.path, "PATH": "/usr/bin:/bin"]
+        process.currentDirectoryURL = recorder.deletingLastPathComponent()
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        process.waitUntilExit()
+        let started = try? String(contentsOf: record, encoding: .utf8)
+        return (process.terminationStatus, started?.trimmingCharacters(in: .newlines))
+    }
+
+    @Test func onlyTheLaunchersCdEverResolvesTheProjectPath() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("handoff-\(UUID().uuidString)")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let record = root.appendingPathComponent("started-in")
+        let recorder = root.appendingPathComponent("recorder")
+        try "#!/bin/sh\npwd -P > \(shellQuoted(record.path))\n".write(to: recorder, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: recorder.path)
+        let folder = root.appendingPathComponent("open")
+        let project = root.appendingPathComponent("proj")
+        try fm.createDirectory(at: project, withIntermediateDirectories: true)
+        let real = try #require(CodexMonitor.realPath(project.path))
+
+        let launcher = try #require(TerminalFocuser.writeLauncher(directory: project.path, in: folder))
+        #expect(launcher.deletingLastPathComponent().path == folder.path)
+        let folderMode = try #require(fm.attributesOfItem(atPath: folder.path)[.posixPermissions] as? Int)
+        #expect(folderMode & 0o077 == 0)
+        #expect(try String(contentsOf: launcher, encoding: .utf8)
+            == TerminalFocuser.launcherScript(directory: project.path))
+        let opened = try launch(launcher, recorder: recorder, record: record)
+        #expect(opened.status == 0)
+        #expect(opened.startedIn == real)
+
+        // Swapped for an executable after every check SwarmBar made: the
+        // launcher's cd fails, and neither the file nor the shell runs.
+        let ran = root.appendingPathComponent("ran")
+        try fm.removeItem(at: project)
+        try "#!/bin/sh\ntouch \(shellQuoted(ran.path))\n".write(to: project, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: project.path)
+        let swapped = try launch(launcher, recorder: recorder, record: record)
+        #expect(swapped.status != 0)
+        #expect(swapped.startedIn == nil)
+        #expect(!fm.fileExists(atPath: ran.path))
+
+        // A name built to read as shell is only ever a directory name.
+        let hostile = root.appendingPathComponent("a'b $(touch pwned) \"q\" `touch pwned`\nnext; touch pwned")
+        try fm.createDirectory(at: hostile, withIntermediateDirectories: true)
+        let odd = try #require(TerminalFocuser.writeLauncher(directory: hostile.path, in: folder))
+        let oddRun = try launch(odd, recorder: recorder, record: record)
+        #expect(oddRun.status == 0)
+        #expect(oddRun.startedIn == CodexMonitor.realPath(hostile.path))
+        #expect(!fm.fileExists(atPath: root.appendingPathComponent("pwned").path))
+    }
+
+    /// The launcher folder must be SwarmBar's own and private.
+    @Test func noLauncherIsWrittenIntoAFolderOthersCanWrite() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("handoff-\(UUID().uuidString)")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let shared = root.appendingPathComponent("open")
+        try fm.createDirectory(at: shared, withIntermediateDirectories: true)
+        try fm.setAttributes([.posixPermissions: 0o777], ofItemAtPath: shared.path)
+        #expect(TerminalFocuser.writeLauncher(directory: root.path, in: shared) == nil)
+        let elsewhere = root.appendingPathComponent("elsewhere")
+        try fm.createDirectory(at: elsewhere, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let link = root.appendingPathComponent("link")
+        try fm.createSymbolicLink(at: link, withDestinationURL: elsewhere)
+        #expect(TerminalFocuser.writeLauncher(directory: root.path, in: link) == nil)
+    }
+}
+
 @MainActor
 struct TuiAnswerTests {
     @Test func codexUsesLabeledHotkeys() {
