@@ -1,22 +1,34 @@
 import Foundation
 
+/// Every string a row or a notification shows passes through
+/// `DisplayText` here, where a session is built and wherever one changes,
+/// so no source (a monitor, a hook, a relayed remote event) can hand the
+/// popover unbounded or unneutralised text. Exact approval requests are
+/// the exception: they are what Approve answers and are compared at press
+/// time, so they stay whole under `ApprovalPrompt`'s own cap.
 struct AgentSession: Identifiable, Equatable, Sendable {
     let id: UUID
     let tool: AgentTool
     let projectName: String       // e.g. repo dir basename
     let projectPath: URL?         // for "Open in Terminal"
-    var status: SessionStatus
+    var status: SessionStatus {
+        didSet { status = status.forDisplay }
+    }
     var startedAt: Date
     var lastActivityAt: Date      // resumed sessions can be weeks old; rows
                                   // show this for waiting/idle states
     var pid: pid_t?               // liveness checks
-    var accountLabel: String?     // e.g. GMAIL / TEAM / CIO, from hook env
+    var accountLabel: String? {   // e.g. GMAIL / TEAM / CIO, from hook env
+        didSet { accountLabel = DisplayText.line(accountLabel) }
+    }
     /// The tool's own name for this session, when it has one. Kimi and
     /// BearCode put `sessionTitle` on every hook payload. Several rows
     /// often share a project name, so this is what tells them apart.
     /// Shown as the row's tooltip rather than replacing the project name,
     /// which is the label the prototype specifies.
-    var title: String?
+    var title: String? {
+        didSet { title = DisplayText.line(title) }
+    }
     /// Whether the tool's process still runs. A live session that just
     /// finished a turn belongs in Active, not buried in Recent history.
     var processAlive: Bool
@@ -67,14 +79,14 @@ struct AgentSession: Identifiable, Equatable, Sendable {
     ) {
         self.id = id
         self.tool = tool
-        self.projectName = projectName
+        self.projectName = DisplayText.line(projectName)
         self.projectPath = projectPath
-        self.status = status
+        self.status = status.forDisplay
         self.startedAt = startedAt
         self.lastActivityAt = lastActivityAt ?? startedAt
         self.pid = pid
-        self.accountLabel = accountLabel
-        self.title = title
+        self.accountLabel = DisplayText.line(accountLabel)
+        self.title = DisplayText.line(title)
         self.processAlive = processAlive
         self.host = host
         self.attentionEventID = attentionEventID

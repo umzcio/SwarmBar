@@ -58,8 +58,12 @@ struct ApprovalPrompt: Equatable, Sendable, ExpressibleByStringLiteral {
         self.fidelity = fidelity
     }
 
+    /// Both strings are row text, never the request, so they are bounded
+    /// and made visible like any other (`DisplayText`).
     static func unreadable(_ reason: String, context: String = "") -> ApprovalPrompt {
-        ApprovalPrompt(text: context, fidelity: .unreadable(reason: reason))
+        ApprovalPrompt(
+            text: DisplayText.line(context),
+            fidelity: .unreadable(reason: DisplayText.line(reason)))
     }
 
     var isExact: Bool { fidelity == .exact }

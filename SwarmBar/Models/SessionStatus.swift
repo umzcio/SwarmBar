@@ -45,6 +45,20 @@ enum SessionStatus: Equatable, Sendable {
         }
     }
 
+    /// The status with its text made safe for a row and a banner
+    /// (`DisplayText`). An exact approval request is left whole, since it
+    /// is what Approve answers; an unreadable one was made safe where it
+    /// was built.
+    var forDisplay: SessionStatus {
+        switch self {
+        case .working(let activity): .working(activity: DisplayText.line(activity))
+        case .runningTool(let activity): .runningTool(activity: DisplayText.line(activity))
+        case .waitingInput(let prompt): .waitingInput(prompt: DisplayText.line(prompt))
+        case .done(let summary): .done(summary: DisplayText.line(summary))
+        case .waitingApproval, .idle: self
+        }
+    }
+
     var pulses: Bool { isActive }
     var blinks: Bool { needsAttention }
 
