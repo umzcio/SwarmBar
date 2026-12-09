@@ -410,6 +410,32 @@ struct RemoteDiscoveryMirrorTests {
         #expect(seen.pid == 300)
     }
 
+    /// find_01BavP8BeTkYG8rvykxoMueh: a Grok session that died at its
+    /// prompt leaves its pid in active_sessions.json. Another agent that
+    /// later holds the number, or a newer grok, must not lend the row a pid.
+    @Test func aGrokRecordNamingAnotherProcesssPidGivesNoPid() throws {
+        defer { try? FileManager.default.removeItem(at: mirror.root) }
+        let id = "3a9b7c1d-2e4f-4a6b-8c0d-1e2f3a4b5c6d"
+        let iso = ISO8601DateFormatter().string(from: .now)
+        let opened = Date.now.addingTimeInterval(-120)
+        try write(
+            "{\"info\":{\"id\":\"\(id)\",\"cwd\":\"/home/u/proj\"},\"created_at\":\"\(iso)\",\"updated_at\":\"\(iso)\"}",
+            remote: "/home/u/.grok/sessions/%2Fhome%2Fu%2Fproj/\(id)/summary.json")
+        try write(
+            "[{\"session_id\":\"\(id)\",\"pid\":70,\"opened_at\":\(Int(opened.timeIntervalSince1970))}]",
+            remote: "/home/u/.grok/active_sessions.json")
+        let homes = [RemoteHome(path: "/home/u", user: "u")]
+        func pid(_ comm: String, startedAt: Date) -> pid_t? {
+            var record = Rig.record(70, comm, cwd: "/home/u/proj")
+            record.startedAt = startedAt.timeIntervalSince1970
+            return discover(snapshot(homes: homes, processes: [record])).sessions[.grokBuild]?.first?.pid
+        }
+        #expect(pid("codex", startedAt: opened.addingTimeInterval(-60)) == nil)
+        #expect(pid("claude", startedAt: opened.addingTimeInterval(-60)) == nil)
+        #expect(pid("grok", startedAt: opened.addingTimeInterval(60)) == nil)
+        #expect(pid("grok", startedAt: opened.addingTimeInterval(-60)) == 70)
+    }
+
     /// A home copied to a second user carries its transcripts, and their
     /// ids, along with it. Each copy is its own session and gets its own row.
     @Test func sameLocalIDInTwoHomesGivesTwoRows() throws {
@@ -741,6 +767,39 @@ struct RemoteProcessFactsTests {
 
     private func local(_ remote: String) -> String {
         mirror.local(remote)!.path
+    }
+
+    /// find_01BavP8BeTkYG8rvykxoMueh: a pid read from a Grok or Claude
+    /// record is that tool's process only when the table names it after the
+    /// tool and, where the helper ships a start time, it started no later
+    /// than the record that names it. The table is already the home
+    /// owner's alone (RemoteDiscovery), so that is name, owner and start.
+    @Test func aRecordedPidIsTheToolsOnlyByNameAndStart() {
+        let recorded = Date(timeIntervalSince1970: 1_800_000_000)
+        var own = Rig.record(60, "grok", cwd: "/home/u/a")
+        own.startedAt = recorded.timeIntervalSince1970 - 100
+        var newer = Rig.record(61, "grok", cwd: "/home/u/a")
+        newer.startedAt = recorded.timeIntervalSince1970 + 600
+        var codex = Rig.record(62, "codex", cwd: "/home/u/a")
+        codex.startedAt = recorded.timeIntervalSince1970 - 100
+        let unstarted = Rig.record(63, "grok", cwd: "/home/u/a")
+        let table = facts([own, newer, codex, unstarted])
+        let names = ProcessIdentity.grokNames
+        #expect(table.isAgent(60, names: names, recordedAt: recorded))
+        // Started after the record: a later process handed the number.
+        #expect(!table.isAgent(61, names: names, recordedAt: recorded))
+        // Another agent at that number, however early it started.
+        #expect(!table.isAgent(62, names: names, recordedAt: recorded))
+        #expect(!table.isAgent(62, names: names, recordedAt: nil))
+        #expect(!table.isAgent(99, names: names, recordedAt: recorded))
+        // A start time with no record time to hold it to proves nothing.
+        #expect(!table.isAgent(60, names: names, recordedAt: nil))
+        // An older helper ships no start time, so the name is all there is
+        // to check. Such a row keeps its pid, but takes no keys or reply
+        // (RemoteMonitorSupervisor.paneTarget).
+        #expect(table.isAgent(63, names: names, recordedAt: recorded))
+        #expect(table.isNamedAgent(60, names: names))
+        #expect(!table.isNamedAgent(62, names: names))
     }
 
     @Test func livenessIsMembershipInTheTable() {
