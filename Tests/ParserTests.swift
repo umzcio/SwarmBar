@@ -1920,6 +1920,59 @@ struct CodexSubagentTests {
         #expect(settled.pressable)
     }
 
+    /// find_011ez7S3CuiYcXnVZrzi8zHL: every waiting row re-weighed every
+    /// rollout that might be its thread, so a home's owner who wrote
+    /// thousands of rollouts made a pass cost rows times threads, and the
+    /// host's other users waited on it. A pass now weighs each thread at
+    /// most once, and past a ceiling the rest count as possibly asking,
+    /// which takes Approve away rather than costing more.
+    @Test func eachThreadIsWeighedOncePerPassUpToACeiling() throws {
+        final class Calls: @unchecked Sendable { var count: [String: Int] = [:] }
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("codex-many-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let quiet = [line("event_msg", #"{"type":"task_started","turn_id":"t1"}"#),
+                     line("event_msg", #"{"type":"task_complete","last_agent_message":"Done."}"#)]
+            .joined(separator: "\n") + "\n"
+
+        func pass(rows: Int, unattributed: Int) throws -> (asking: [Bool], calls: Calls) {
+            let calls = Calls()
+            var threads: [CodexMonitor.ThreadRollout] = []
+            var rowFiles: [(URL, String)] = []
+            func add(_ name: String, session: String?) throws -> URL {
+                let file = dir.appendingPathComponent(name)
+                try Data(quiet.utf8).write(to: file)
+                threads.append(CodexMonitor.ThreadRollout(file: file, sessionId: session, tail: {
+                    calls.count[name, default: 0] += 1
+                    return quiet
+                }))
+                return file
+            }
+            for index in 0..<rows {
+                let session = UUID().uuidString.lowercased()
+                rowFiles.append((try add("row-\(index)-\(UUID().uuidString).jsonl", session: session), session))
+            }
+            for index in 0..<unattributed {
+                _ = try add("orphan-\(index)-\(UUID().uuidString).jsonl", session: nil)
+            }
+            let set = CodexMonitor.ThreadSet(threads)
+            let asking = rowFiles.map { file, session in
+                CodexMonitor.otherThreadMayBeAsking(file: file, sessionId: session, among: set)
+            }
+            return (asking, calls)
+        }
+
+        let within = try pass(rows: 300, unattributed: 200)
+        #expect(within.asking.allSatisfy { !$0 })
+        #expect(within.calls.count.values.allSatisfy { $0 == 1 })
+        #expect(within.calls.count.count == 200, "a row's own session holds no other thread")
+
+        let past = try pass(rows: 50, unattributed: CodexMonitor.maxThreadVerdicts + 50)
+        #expect(past.asking.allSatisfy { $0 })
+        #expect(past.calls.count.values.reduce(0, +) <= CodexMonitor.maxThreadVerdicts)
+    }
+
     @Test func aSettledOrUnrelatedThreadLeavesTheParentApprovable() throws {
         // Its turn over, nothing of it can be waiting.
         let finished = try parentRow(beside: [(rollout(Self.child), subagent(finished: true))])
