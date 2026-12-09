@@ -6,6 +6,7 @@ enum RemoteMirrorError: Error, CustomStringConvertible {
     case outsideMirror(String)
     case overBudget(String)
     case nameRefused(String)
+    case conflict(String)
 
     var description: String {
         switch self {
@@ -13,6 +14,7 @@ enum RemoteMirrorError: Error, CustomStringConvertible {
         case .outsideMirror(let path): "refused a path outside the mirror: \(path)"
         case .overBudget(let detail): "refused a snapshot: \(detail)"
         case .nameRefused(let path): "this Mac's file system refuses the name \(path)"
+        case .conflict(let path): "another entry stands where \(path) belongs"
         }
     }
 }
@@ -173,6 +175,44 @@ struct RemoteMirror: Sendable {
         }
     }
 
+    /// The remote paths of file records that this Mac could not keep apart
+    /// from another record of `snapshot`. APFS folds case and canonical
+    /// spelling by default, so `/h/A` and `/h/a` are one entry here while
+    /// the host holds two, and a file standing where another record needs
+    /// a directory (the same path string, or one differing only that way)
+    /// can never be written beside it. Writing it anyway would delete that
+    /// directory with whatever another record put in it, or fail the
+    /// snapshot, which one account's file names must never do to a host.
+    ///
+    /// A file collides when another record of any kind (file, directory,
+    /// omission or home) has the same folded path, or lies beneath it.
+    /// Both of two clashing files collide, since neither can be told to be
+    /// the one the host meant. Folded always, even on a volume that does
+    /// not fold, which costs only a home's own pairs of names that differ
+    /// in case alone. Apply treats these files as omissions, and so does
+    /// RemoteStateVouch.
+    func collidingFiles(in snapshot: RemoteSnapshot) -> Set<String> {
+        func key(_ path: String) -> [UInt8]? {
+            guard let url = local(path) else { return nil }
+            return Array(url.path.folding(options: [.caseInsensitive], locale: nil)
+                .decomposedStringWithCanonicalMapping.utf8)
+        }
+        let files = snapshot.files.compactMap { record in key(record.path).map { (record.path, $0) } }
+        let others = (snapshot.dirs.map(\.path) + snapshot.omitted.map(\.path) + snapshot.homes.map(\.path))
+            .compactMap(key)
+        let all = Kept(keys: files.map(\.1) + others)
+        return Set(files.filter { all.count($0.1) > 1 || all.hasBeneath($0.1) }.map(\.0))
+    }
+
+    static let collisionReason = "another record names the same entry on this Mac's file system"
+
+    /// Whether `error` is an entry of the wrong kind standing where a record
+    /// belongs, past what `collidingFiles` foresees: that record's problem.
+    static func isConflict(_ error: Error) -> Bool {
+        if case RemoteMirrorError.conflict = error { return true }
+        return false
+    }
+
     /// Whether `error` is the file system refusing a name, which is that
     /// one record's problem, rather than the mirror being unusable.
     static func isNameRefusal(_ error: Error) -> Bool {
@@ -296,6 +336,7 @@ struct RemoteMirror: Sendable {
             oversized.append(url.path)
             return false
         }
+        let colliding = collidingFiles(in: snapshot)
         let files = snapshot.files.compactMap { record -> (RemoteFileRecord, URL)? in
             guard let url = mapped(record.path) else { return nil }
             guard inHome(url) else {
@@ -303,6 +344,12 @@ struct RemoteMirror: Sendable {
                 return nil
             }
             guard held(record.path, url) else { return nil }
+            if colliding.contains(record.path) {
+                // An omission too: whatever stands at this path stays.
+                warnings.append("skipped \(record.path): \(Self.collisionReason)")
+                oversized.append(url.path)
+                return nil
+            }
             if let reason = Self.oversizeReason(record) {
                 // An omission: the mirror keeps whatever it held for this
                 // path, and no file of the named size is ever made.
@@ -349,14 +396,18 @@ struct RemoteMirror: Sendable {
         }
 
         // A name the file system still refuses, past what holds() can
-        // foresee, is skipped the same way. Anything else, a full disk or
-        // an unwritable root, means the mirror itself is unusable.
+        // foresee, is skipped the same way, and so is an entry of the wrong
+        // kind past what collidingFiles foresees. Anything else, a full
+        // disk or an unwritable root, means the mirror itself is unusable.
         var refused = Set<String>()
         for (record, url) in dirs {
             do {
                 try createDirectory(url)
             } catch where Self.isNameRefusal(error) {
                 warnings.append("skipped \(record.path): \(Self.unheldReason)")
+                refused.insert(url.path)
+            } catch where Self.isConflict(error) {
+                warnings.append("skipped \(record.path): \(Self.collisionReason)")
                 refused.insert(url.path)
             }
         }
@@ -365,11 +416,16 @@ struct RemoteMirror: Sendable {
                 warnings += try write(record, to: url)
             } catch where Self.isNameRefusal(error) {
                 warnings.append("skipped \(record.path): \(Self.unheldReason)")
+            } catch where Self.isConflict(error) {
+                warnings.append("skipped \(record.path): \(Self.collisionReason)")
             }
         }
         // Last, because creating and removing entries above moves a
-        // directory's mtime.
+        // directory's mtime. Only on what is still a directory, since a
+        // file whose name folds onto one may have taken its place.
         for (record, url) in dirs where !refused.contains(url.path) {
+            var info = stat()
+            guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { continue }
             let attributes = Self.times(
                 modified: PlausibleDate.epoch(record.mtime),
                 created: record.created.flatMap { PlausibleDate.epoch($0) })
@@ -471,7 +527,11 @@ struct RemoteMirror: Sendable {
         private let keys: [[UInt8]]
 
         init(_ paths: [String]) {
-            keys = paths.map(Self.key).sorted { $0.lexicographicallyPrecedes($1) }
+            self.init(keys: paths.map(Self.key))
+        }
+
+        init(keys: [[UInt8]]) {
+            self.keys = keys.sorted { $0.lexicographicallyPrecedes($1) }
         }
 
         static func key(_ path: String) -> [UInt8] {
@@ -481,7 +541,17 @@ struct RemoteMirror: Sendable {
         /// True for a path listed or for any directory above one.
         func contains(_ path: String) -> Bool {
             let key = Self.key(path)
-            if let found = first(atLeast: key), keys[found] == key { return true }
+            return count(key) > 0 || hasBeneath(key)
+        }
+
+        /// How many times `key` itself is listed, counted only as far as 2.
+        func count(_ key: [UInt8]) -> Int {
+            guard let found = first(atLeast: key), keys[found] == key else { return 0 }
+            return found + 1 < keys.count && keys[found + 1] == key ? 2 : 1
+        }
+
+        /// Whether any key lies beneath `key`.
+        func hasBeneath(_ key: [UInt8]) -> Bool {
             let prefix = key + [RemoteMirror.slash]
             guard let found = first(atLeast: prefix) else { return false }
             return keys[found].starts(with: prefix)
@@ -546,7 +616,11 @@ struct RemoteMirror: Sendable {
         guard Array(url.path.utf8) == Array(root.path.utf8) || contains(url) else {
             throw RemoteMirrorError.outsideMirror(url.path)
         }
-        try clearLinks(to: url.path, including: true)
+        // A file standing on the way, which a name folding onto another
+        // record's can leave there, is that record's conflict alone.
+        guard try clearLinks(to: url.path, including: true) else {
+            throw RemoteMirrorError.conflict(url.path)
+        }
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
     }
 
@@ -591,7 +665,15 @@ struct RemoteMirror: Sendable {
 
         var info = stat()
         var present = lstat(url.path, &info) == 0
-        if present && info.st_mode & S_IFMT != S_IFREG {
+        if present && info.st_mode & S_IFMT == S_IFDIR {
+            // The sweep has already emptied a directory this snapshot no
+            // longer lists beneath here, so an honest change from directory
+            // to file still lands. One that is not empty is another
+            // record's, reached through a name that folds onto this one,
+            // and is never deleted for this file's sake.
+            guard rmdir(url.path) == 0 else { throw RemoteMirrorError.conflict(record.path) }
+            present = false
+        } else if present && info.st_mode & S_IFMT != S_IFREG {
             // Writing through a symlink would land outside the mirror.
             try fm.removeItem(atPath: url.path)
             present = false

@@ -871,4 +871,96 @@ struct RemoteMirrorTests {
         #expect(try bytes(try #require(mirror.local(decomposed))) == Data("{}\n".utf8))
         #expect(!exists(stranger))
     }
+
+    // MARK: Records that name the same entry here
+
+    /// Runs one snapshot holding `files` and `dirs` in /home/u beside an
+    /// ordinary file in /home/v, then a second on the same stream, and
+    /// returns the first's warnings and the vouch index.
+    private func applyBesideAnotherHome(
+        _ mirror: RemoteMirror, files: [RemoteFileRecord], dirs: [String] = []
+    ) throws -> (warnings: [String], index: RemoteStateVouch.Index) {
+        let other = "/home/v/.claude/projects/p/s.jsonl"
+        let dirRecords = dirs.map { RemoteDirRecord(path: $0, mtime: 1_792_000_000, created: nil) }
+        let first = snapshot(
+            homes: ["/home/u", "/home/v"],
+            files: files + [file(other, size: 3, chunks: [(0, "{}\n")])],
+            dirs: dirRecords)
+        let warnings = try mirror.apply(first)
+        #expect(try bytes(try #require(mirror.local(other))) == Data("{}\n".utf8))
+        // The stream carries on: the next snapshot appends to what landed.
+        try mirror.apply(snapshot(homes: ["/home/u", "/home/v"], files: files + [
+            file(other, size: 6, reset: false, chunks: [(3, "[]\n")])
+        ], dirs: dirRecords))
+        #expect(try bytes(try #require(mirror.local(other))) == Data("{}\n[]\n".utf8))
+        return (warnings, RemoteStateVouch.index(first, mirror: mirror))
+    }
+
+    @Test("a file and a directory that differ only in case cost only the file")
+    func fileAndDirDifferingInCase() throws {
+        let mirror = makeMirror()
+        defer { try? mirror.reset() }
+        let base = "/home/u/.codex/sessions/2026/08/01"
+        let clash = base + "/A"
+        let child = base + "/a/rollout-x.jsonl"
+        let result = try applyBesideAnotherHome(mirror, files: [
+            file(clash, size: 3, chunks: [(0, "{}\n")]),
+            file(child, size: 3, chunks: [(0, "[]\n")]),
+        ], dirs: [base + "/a"])
+        #expect(result.warnings.contains { $0.contains(clash) })
+        #expect(try bytes(try #require(mirror.local(child))) == Data("[]\n".utf8))
+        #expect(result.index.omitted.contains(clash))
+        #expect(!result.index.listed.contains(clash))
+    }
+
+    @Test("a file and a directory under the same path string cost only the file")
+    func fileAndDirWithOnePath() throws {
+        let mirror = makeMirror()
+        defer { try? mirror.reset() }
+        let clash = "/home/u/.codex/sessions/p"
+        let child = clash + "/c.jsonl"
+        let result = try applyBesideAnotherHome(mirror, files: [
+            file(clash, size: 3, chunks: [(0, "{}\n")]),
+            file(child, size: 3, chunks: [(0, "[]\n")]),
+        ], dirs: [clash])
+        #expect(result.warnings.contains { $0.contains(clash) })
+        #expect(try bytes(try #require(mirror.local(child))) == Data("[]\n".utf8))
+        #expect(result.index.omitted.contains(clash))
+    }
+
+    @Test("two files that differ only in case are both skipped, never written over each other")
+    func filesDifferingInCase() throws {
+        let mirror = makeMirror()
+        defer { try? mirror.reset() }
+        let upper = "/home/u/.codex/sessions/X.jsonl"
+        let lower = "/home/u/.codex/sessions/x.jsonl"
+        let result = try applyBesideAnotherHome(mirror, files: [
+            file(upper, size: 3, chunks: [(0, "{}\n")]),
+            file(lower, size: 3, chunks: [(0, "[]\n")]),
+        ])
+        for path in [upper, lower] {
+            #expect(result.warnings.contains { $0.contains(path) })
+            #expect(result.index.omitted.contains(path))
+            #expect(!result.index.listed.contains(path))
+        }
+    }
+
+    @Test("a directory the sweep could not empty, standing where a file goes, costs only that file")
+    func unemptiedDirectoryAtFilePath() throws {
+        let mirror = makeMirror()
+        defer { try? mirror.reset() }
+        let path = "/home/u/.codex/sessions/z"
+        try mirror.apply(snapshot(files: [file(path + "/c", size: 3, chunks: [(0, "{}\n")])]))
+        let directory = try #require(mirror.local(path))
+        // Unlistable, so the sweep leaves what is inside it.
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: directory.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path) }
+        let other = "/home/u/.codex/sessions/o.jsonl"
+        let warnings = try mirror.apply(snapshot(files: [
+            file(path, size: 3, chunks: [(0, "[]\n")]),
+            file(other, size: 3, chunks: [(0, "{}\n")]),
+        ]))
+        #expect(warnings.contains { $0.contains(path) })
+        #expect(try bytes(try #require(mirror.local(other))) == Data("{}\n".utf8))
+    }
 }
