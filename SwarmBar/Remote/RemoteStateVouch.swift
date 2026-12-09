@@ -28,11 +28,14 @@ enum RemoteStateVouch {
 
     /// With `mirror`, a record whose name it cannot hold counts as omitted
     /// too: apply skips it, so nothing this snapshot read stands behind it.
+    /// So does one whose name this Mac folds onto another record's
+    /// (RemoteMirror.collidingFiles).
     nonisolated static func index(_ snapshot: RemoteSnapshot, mirror: RemoteMirror? = nil) -> Index {
         var listed = Set<String>(), omitted = Set(snapshot.omitted.map(\.path))
+        let colliding = mirror?.collidingFiles(in: snapshot) ?? []
         for record in snapshot.files {
             let unheld = mirror.map { mirror in mirror.local(record.path).map { !mirror.holds($0) } ?? true } ?? false
-            if unheld || RemoteMirror.keepsOldCopy(of: record) {
+            if unheld || colliding.contains(record.path) || RemoteMirror.keepsOldCopy(of: record) {
                 omitted.insert(record.path)
             } else {
                 listed.insert(record.path)

@@ -6,6 +6,7 @@ enum RemoteMirrorError: Error, CustomStringConvertible {
     case outsideMirror(String)
     case overBudget(String)
     case nameRefused(String)
+    case conflict(String)
 
     var description: String {
         switch self {
@@ -13,6 +14,7 @@ enum RemoteMirrorError: Error, CustomStringConvertible {
         case .outsideMirror(let path): "refused a path outside the mirror: \(path)"
         case .overBudget(let detail): "refused a snapshot: \(detail)"
         case .nameRefused(let path): "this Mac's file system refuses the name \(path)"
+        case .conflict(let path): "another entry stands where \(path) belongs"
         }
     }
 }
@@ -54,12 +56,27 @@ struct RemoteMirror: Sendable {
     /// head and a 4 MB tail together. A record carrying more is from no
     /// helper SwarmBar ships, and is an omission like an oversized one.
     static let maxRecordBytes = 16 * 1024 * 1024
+    /// The most components a mirror path may have beneath `root`. Every
+    /// honest path is a dozen or so deep. Without a bound each path costs
+    /// work per component (the links cleared on the way to it, the sweep's
+    /// ancestors), and PATH_MAX alone still allows five hundred.
+    static let maxDepth = 64
+    /// The longest remote path `local` will look at. Canonical
+    /// decomposition shrinks UTF-8 by at most a factor of three (U+1FEF is
+    /// three bytes and decomposes to a one-byte grave accent), so nothing
+    /// longer could pass `holds`, and refusing it before splitting keeps
+    /// one path's cost bounded however long the host makes it.
+    static let maxRemotePathBytes = 4 * Int(PATH_MAX)
 
     let budget: Budget
+    /// Off only in tests, to stand in for a volume that refuses
+    /// F_PUNCHHOLE.
+    let punchesHoles: Bool
 
-    init(root: URL, budget: Budget = .standard) {
+    init(root: URL, budget: Budget = .standard, punchesHoles: Bool = true) {
         self.root = root.standardizedFileURL
         self.budget = budget
+        self.punchesHoles = punchesHoles
     }
 
     /// Where a host's mirror lives. Only computed here, never created: the
@@ -115,6 +132,7 @@ struct RemoteMirror: Sendable {
     /// `A\u{0600}/..` as one harmless component while the kernel, which
     /// splits on the byte, reads `A\u{0600}` and then `..`.
     func local(_ remotePath: String) -> URL? {
+        guard remotePath.utf8.count <= Self.maxRemotePathBytes else { return nil }
         let bytes = Array(remotePath.utf8)
         guard bytes.first == Self.slash, !bytes.contains(0) else { return nil }
         let components = bytes.split(separator: Self.slash)
@@ -146,14 +164,57 @@ struct RemoteMirror: Sendable {
     /// decomposed: APFS takes 255 characters a name, counted in that
     /// spelling (measured: 255 ASCII or 85 of U+0390, three apiece, land,
     /// and one more fails), and the kernel 1024 bytes a path. Counted in
-    /// UTF-16 units, which are never fewer than the characters.
+    /// UTF-16 units, which are never fewer than the characters. Nor may it
+    /// lie more than `maxDepth` components beneath the root.
     func holds(_ url: URL) -> Bool {
         guard let representation = url.withUnsafeFileSystemRepresentation(Self.bytes),
-              representation.count < Int(PATH_MAX)
+              representation.count < Int(PATH_MAX),
+              let rootRepresentation = root.withUnsafeFileSystemRepresentation(Self.bytes)
         else { return false }
-        return !representation.split(separator: Self.slash).contains { name in
+        let names = representation.split(separator: Self.slash)
+        guard names.count - rootRepresentation.split(separator: Self.slash).count <= Self.maxDepth
+        else { return false }
+        return !names.contains { name in
             String(decoding: name, as: UTF8.self).utf16.count > Int(NAME_MAX)
         }
+    }
+
+    /// The remote paths of file records that this Mac could not keep apart
+    /// from another record of `snapshot`. APFS folds case and canonical
+    /// spelling by default, so `/h/A` and `/h/a` are one entry here while
+    /// the host holds two, and a file standing where another record needs
+    /// a directory (the same path string, or one differing only that way)
+    /// can never be written beside it. Writing it anyway would delete that
+    /// directory with whatever another record put in it, or fail the
+    /// snapshot, which one account's file names must never do to a host.
+    ///
+    /// A file collides when another record of any kind (file, directory,
+    /// omission or home) has the same folded path, or lies beneath it.
+    /// Both of two clashing files collide, since neither can be told to be
+    /// the one the host meant. Folded always, even on a volume that does
+    /// not fold, which costs only a home's own pairs of names that differ
+    /// in case alone. Apply treats these files as omissions, and so does
+    /// RemoteStateVouch.
+    func collidingFiles(in snapshot: RemoteSnapshot) -> Set<String> {
+        func key(_ path: String) -> [UInt8]? {
+            guard let url = local(path) else { return nil }
+            return Array(url.path.folding(options: [.caseInsensitive], locale: nil)
+                .decomposedStringWithCanonicalMapping.utf8)
+        }
+        let files = snapshot.files.compactMap { record in key(record.path).map { (record.path, $0) } }
+        let others = (snapshot.dirs.map(\.path) + snapshot.omitted.map(\.path) + snapshot.homes.map(\.path))
+            .compactMap(key)
+        let all = Kept(keys: files.map(\.1) + others)
+        return Set(files.filter { all.count($0.1) > 1 || all.hasBeneath($0.1) }.map(\.0))
+    }
+
+    static let collisionReason = "another record names the same entry on this Mac's file system"
+
+    /// Whether `error` is an entry of the wrong kind standing where a record
+    /// belongs, past what `collidingFiles` foresees: that record's problem.
+    static func isConflict(_ error: Error) -> Bool {
+        if case RemoteMirrorError.conflict = error { return true }
+        return false
     }
 
     /// Whether `error` is the file system refusing a name, which is that
@@ -249,17 +310,27 @@ struct RemoteMirror: Sendable {
             guard let url = local(path), url.path != root.path else { return nil }
             return url
         }
+        var warnings: [String] = []
+        var oversized: [String] = []
         // Every record must lie in one of the homes this snapshot lists.
         // The helper only ever ships from those, and the sweep below keeps
         // only what this snapshot accounts for, so a path anywhere else
-        // would be written once and then outlive every later snapshot.
-        let homes = snapshot.homes.compactMap { mapped($0.path) }.map { Array($0.path.utf8) }
+        // would be written once and then outlive every later snapshot. A
+        // home is held to the same bounds as a record, since everything
+        // below keeps its path and its ancestors.
+        let homeURLs = snapshot.homes.compactMap { home -> URL? in
+            guard let url = mapped(home.path) else { return nil }
+            guard holds(url) else {
+                warnings.append("skipped home \(home.path): \(Self.unheldReason)")
+                return nil
+            }
+            return url
+        }
+        let homes = homeURLs.map { Array($0.path.utf8) }
         func inHome(_ url: URL) -> Bool {
             let bytes = Array(url.path.utf8)
             return homes.contains { bytes == $0 || Self.isBeneath(bytes, $0) }
         }
-        var warnings: [String] = []
-        var oversized: [String] = []
         // A name this Mac cannot hold is that record's omission alone. The
         // name is its home's owner's to choose, and failing the snapshot
         // would let one account blind every home on the host.
@@ -269,6 +340,7 @@ struct RemoteMirror: Sendable {
             oversized.append(url.path)
             return false
         }
+        let colliding = collidingFiles(in: snapshot)
         let files = snapshot.files.compactMap { record -> (RemoteFileRecord, URL)? in
             guard let url = mapped(record.path) else { return nil }
             guard inHome(url) else {
@@ -276,6 +348,12 @@ struct RemoteMirror: Sendable {
                 return nil
             }
             guard held(record.path, url) else { return nil }
+            if colliding.contains(record.path) {
+                // An omission too: whatever stands at this path stays.
+                warnings.append("skipped \(record.path): \(Self.collisionReason)")
+                oversized.append(url.path)
+                return nil
+            }
             if let reason = Self.oversizeReason(record) {
                 // An omission: the mirror keeps whatever it held for this
                 // path, and no file of the named size is ever made.
@@ -289,16 +367,20 @@ struct RemoteMirror: Sendable {
             guard let url = mapped(record.path), inHome(url), held(record.path, url) else { return nil }
             return (record, url)
         }
-        let omitted = Set(snapshot.omitted.compactMap { mapped($0.path) }.filter(inHome).map(\.path)
-            + oversized)
+        // An omission this Mac could never hold keeps nothing, since
+        // nothing can be at its path; it is refused like a record.
+        let omissions = snapshot.omitted.compactMap { omission -> URL? in
+            guard let url = mapped(omission.path), inHome(url) else { return nil }
+            guard holds(url) else {
+                warnings.append("skipped \(omission.path): \(Self.unheldReason)")
+                return nil
+            }
+            return url
+        }
+        let omitted = Set(omissions.map(\.path) + oversized)
         let filePaths = Set(files.map(\.1.path))
 
-        var keep = Set<String>()
-        for path in files.map(\.1.path) + dirs.map(\.1.path) + omitted
-            + snapshot.homes.compactMap({ mapped($0.path)?.path }) {
-            keep.insert(path)
-            for ancestor in ancestors(of: path) { keep.insert(ancestor) }
-        }
+        let keep = Kept(files.map(\.1.path) + dirs.map(\.1.path) + omitted + homeURLs.map(\.path))
 
         // Sweep first, from the root, so whatever this snapshot does not
         // account for goes wherever it sits, a home no longer listed
@@ -316,10 +398,29 @@ struct RemoteMirror: Sendable {
         if let reason = budget.refusal(bytes: before.bytes + cost.bytes, entries: before.entries + cost.entries) {
             throw RemoteMirrorError.overBudget(reason)
         }
+        // And what writing it costs on the way. A gap the file system
+        // zero-fills is punched once its file is written, so it never shows
+        // in the mirror's size, but it is still allocated and freed, and
+        // the host chooses every gap. An honest snapshot fills a few hundred
+        // megabytes at most, since the helper's byte budgets bound the
+        // files it ships fresh.
+        let fill = files.reduce(0) { total, item in
+            let (record, url) = item
+            var info = stat()
+            let end = !record.reset && lstat(url.path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG
+                ? Int(info.st_size) : 0
+            return total + Self.estimatedFill(record, from: end)
+        }
+        if fill > budget.allocatedBytes {
+            throw RemoteMirrorError.overBudget(
+                "writing it would zero-fill \(fill) bytes of gaps, over the mirror's "
+                + "\(budget.allocatedBytes) byte budget")
+        }
 
         // A name the file system still refuses, past what holds() can
-        // foresee, is skipped the same way. Anything else, a full disk or
-        // an unwritable root, means the mirror itself is unusable.
+        // foresee, is skipped the same way, and so is an entry of the wrong
+        // kind past what collidingFiles foresees. Anything else, a full
+        // disk or an unwritable root, means the mirror itself is unusable.
         var refused = Set<String>()
         for (record, url) in dirs {
             do {
@@ -327,18 +428,40 @@ struct RemoteMirror: Sendable {
             } catch where Self.isNameRefusal(error) {
                 warnings.append("skipped \(record.path): \(Self.unheldReason)")
                 refused.insert(url.path)
+            } catch where Self.isConflict(error) {
+                warnings.append("skipped \(record.path): \(Self.collisionReason)")
+                refused.insert(url.path)
             }
+        }
+        // What the writes have really added, file by file. The estimate
+        // assumes every gap is punched, and on a volume that refuses
+        // F_PUNCHHOLE each gap stays, so writing stops as soon as the real
+        // figure passes the budget rather than once the disk is full.
+        var grown = 0
+        func allocated(_ url: URL) -> Int {
+            var info = stat()
+            return lstat(url.path, &info) == 0 ? Int(info.st_blocks) * 512 : 0
         }
         for (record, url) in files {
             do {
+                let start = allocated(url)
+                defer { grown += allocated(url) - start }
                 warnings += try write(record, to: url)
             } catch where Self.isNameRefusal(error) {
                 warnings.append("skipped \(record.path): \(Self.unheldReason)")
+            } catch where Self.isConflict(error) {
+                warnings.append("skipped \(record.path): \(Self.collisionReason)")
+            }
+            if let reason = budget.refusal(bytes: before.bytes + grown, entries: 0) {
+                throw RemoteMirrorError.overBudget(reason)
             }
         }
         // Last, because creating and removing entries above moves a
-        // directory's mtime.
+        // directory's mtime. Only on what is still a directory, since a
+        // file whose name folds onto one may have taken its place.
         for (record, url) in dirs where !refused.contains(url.path) {
+            var info = stat()
+            guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { continue }
             let attributes = Self.times(
                 modified: PlausibleDate.epoch(record.mtime),
                 created: record.created.flatMap { PlausibleDate.epoch($0) })
@@ -403,6 +526,26 @@ struct RemoteMirror: Sendable {
         return (bytes, files.count + dirs)
     }
 
+    /// How far past the last allocated block a write may land and still
+    /// have APFS allocate the whole gap before it, measured on this Mac.
+    static let zeroFillReach = 16 * 1024 * 1024
+
+    /// The most the file system may zero-fill writing `record` over a file
+    /// that ends at `end`: each gap before a chunk, up to `zeroFillReach`.
+    /// Walked as `write` walks it, in offset order, skipping what it skips.
+    /// A trim can fill once more per file, so the true figure is at most
+    /// about twice this.
+    static func estimatedFill(_ record: RemoteFileRecord, from end: Int) -> Int {
+        var end = end, fill = 0
+        for chunk in record.chunks.sorted(by: { $0.offset < $1.offset }) {
+            guard chunk.data.count <= maxFileBytes, chunk.offset <= maxFileBytes - chunk.data.count
+            else { continue }
+            if chunk.offset > end { fill += min(chunk.offset - end, zeroFillReach) }
+            end = max(end, chunk.offset + chunk.data.count)
+        }
+        return fill
+    }
+
     /// What the mirror holds now: allocated bytes and entries, read with
     /// lstat so nothing outside it is ever counted.
     func usage() -> (bytes: Int, entries: Int) {
@@ -422,20 +565,63 @@ struct RemoteMirror: Sendable {
         return (bytes, entries)
     }
 
-    /// Every directory between `path` and `root`, both excluded. Cut at
-    /// the byte slash, like `local`, so a component that opens with a
-    /// combining mark still counts as one.
-    private func ancestors(of path: String) -> [String] {
-        let base = Array(root.path.utf8)
-        guard let rest = Self.beneath(Array(path.utf8), base) else { return [] }
-        var found: [String] = []
-        var current = base
-        for component in rest.split(separator: Self.slash).dropLast() {
-            current.append(Self.slash)
-            current.append(contentsOf: component)
-            found.append(String(decoding: current, as: UTF8.self))
+    /// The paths a snapshot accounts for, and every directory on the way
+    /// to one. Kept as the paths themselves, sorted, rather than as a set
+    /// of every ancestor: a set costs each path its depth times its length,
+    /// which a host sending many deep paths turns into gigabytes, while
+    /// this costs the paths' own bytes and finds an ancestor by binary
+    /// search.
+    ///
+    /// Compared as canonically decomposed UTF-8, which is equal exactly
+    /// when two Strings are (String equality is canonical equivalence), so
+    /// a name the snapshot spells precomposed still matches the decomposed
+    /// spelling Foundation stored it under. A slash never decomposes or
+    /// reorders, so the key of an ancestor is a prefix of the key of
+    /// anything beneath it, cut at a slash, even when the next component
+    /// opens with a combining mark.
+    private struct Kept {
+        private let keys: [[UInt8]]
+
+        init(_ paths: [String]) {
+            self.init(keys: paths.map(Self.key))
         }
-        return found
+
+        init(keys: [[UInt8]]) {
+            self.keys = keys.sorted { $0.lexicographicallyPrecedes($1) }
+        }
+
+        static func key(_ path: String) -> [UInt8] {
+            Array(path.decomposedStringWithCanonicalMapping.utf8)
+        }
+
+        /// True for a path listed or for any directory above one.
+        func contains(_ path: String) -> Bool {
+            let key = Self.key(path)
+            return count(key) > 0 || hasBeneath(key)
+        }
+
+        /// How many times `key` itself is listed, counted only as far as 2.
+        func count(_ key: [UInt8]) -> Int {
+            guard let found = first(atLeast: key), keys[found] == key else { return 0 }
+            return found + 1 < keys.count && keys[found + 1] == key ? 2 : 1
+        }
+
+        /// Whether any key lies beneath `key`.
+        func hasBeneath(_ key: [UInt8]) -> Bool {
+            let prefix = key + [RemoteMirror.slash]
+            guard let found = first(atLeast: prefix) else { return false }
+            return keys[found].starts(with: prefix)
+        }
+
+        /// The index of the first key not ordered before `key`.
+        private func first(atLeast key: [UInt8]) -> Int? {
+            var low = 0, high = keys.count
+            while low < high {
+                let middle = (low + high) / 2
+                if keys[middle].lexicographicallyPrecedes(key) { low = middle + 1 } else { high = middle }
+            }
+            return low < keys.count ? low : nil
+        }
     }
 
     /// Removes everything under `directory` that the snapshot no longer
@@ -447,7 +633,7 @@ struct RemoteMirror: Sendable {
     /// neither a directory nor a file this snapshot ships or omits is a file
     /// standing where a directory belongs, and goes too.
     private func sweep(
-        _ directory: String, keep: Set<String>, omitted: Set<String>, files: Set<String>
+        _ directory: String, keep: Kept, omitted: Set<String>, files: Set<String>
     ) throws {
         guard directory == root.path || Self.isBeneath(Array(directory.utf8), Array(root.path.utf8)) else {
             throw RemoteMirrorError.outsideMirror(directory)
@@ -486,7 +672,11 @@ struct RemoteMirror: Sendable {
         guard Array(url.path.utf8) == Array(root.path.utf8) || contains(url) else {
             throw RemoteMirrorError.outsideMirror(url.path)
         }
-        try clearLinks(to: url.path, including: true)
+        // A file standing on the way, which a name folding onto another
+        // record's can leave there, is that record's conflict alone.
+        guard try clearLinks(to: url.path, including: true) else {
+            throw RemoteMirrorError.conflict(url.path)
+        }
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
     }
 
@@ -531,7 +721,15 @@ struct RemoteMirror: Sendable {
 
         var info = stat()
         var present = lstat(url.path, &info) == 0
-        if present && info.st_mode & S_IFMT != S_IFREG {
+        if present && info.st_mode & S_IFMT == S_IFDIR {
+            // The sweep has already emptied a directory this snapshot no
+            // longer lists beneath here, so an honest change from directory
+            // to file still lands. One that is not empty is another
+            // record's, reached through a name that folds onto this one,
+            // and is never deleted for this file's sake.
+            guard rmdir(url.path) == 0 else { throw RemoteMirrorError.conflict(record.path) }
+            present = false
+        } else if present && info.st_mode & S_IFMT != S_IFREG {
             // Writing through a symlink would land outside the mirror.
             try fm.removeItem(atPath: url.path)
             present = false
@@ -610,7 +808,7 @@ struct RemoteMirror: Sendable {
         return attributes
     }
 
-    static let unheldReason = "its name is longer than this Mac's file system allows"
+    static let unheldReason = "its name is longer, or its path deeper, than this Mac's mirror allows"
 
     /// Why a record would make a mirror file past `maxFileBytes`, or nil
     /// when it would not. A chunk ending past the limit is skipped in
@@ -622,6 +820,13 @@ struct RemoteMirror: Sendable {
         let carried = record.chunks.reduce(0) { $0 + $1.data.count }
         if carried > maxRecordBytes {
             return "its chunks carry \(carried) bytes, over the \(maxRecordBytes) byte limit for one record"
+        }
+        // The helper ships one chunk (whole, tail or growth) or a head at
+        // offset zero and a tail. Any other layout is from no helper
+        // SwarmBar ships, and every gap in it costs this Mac a zero-fill.
+        let chunks = record.chunks
+        if chunks.count > 2 || (chunks.count == 2 && !chunks.contains { $0.offset == 0 }) {
+            return "its \(chunks.count) chunks are laid out as no SwarmBar helper ships them"
         }
         return nil
     }
@@ -687,6 +892,7 @@ struct RemoteMirror: Sendable {
     /// allocated zeros. Best effort: a volume that refuses it still holds
     /// the right bytes, only more of them, and the trim then fires sooner.
     private func punchHole(_ handle: FileHandle, from: UInt64, to: UInt64) {
+        guard punchesHoles else { return }
         var info = stat()
         guard fstat(handle.fileDescriptor, &info) == 0 else { return }
         let block = UInt64(max(info.st_blksize, 512))
