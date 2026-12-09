@@ -326,6 +326,26 @@ import Testing
         ProbeRunner.RunResult(status: 0, stdout: Data(line.utf8), stderr: Data(), timedOut: false)
     }
 
+    @Test func probeReplyOverItsRecordCeilingIsAHostProblem() throws {
+        // find_018b9whYS6yNkUYXuNYFBgUL: a reply was decoded and planned
+        // with no limit on its records, so a host listing a hundred thousand
+        // Claude dirs in a few megabytes reached the planner.
+        let dirs = (0..<100_000).map { #"{"path": "/home/u/.claude-\#($0)", "settings": "missing"}"# }
+        let line = Self.probeJSON(sudo: true).replacingOccurrences(
+            of: #""warnings": []}"#,
+            with: #""claude_dirs": {"/home/u": [\#(dirs.joined(separator: ","))]}, "warnings": []}"#)
+        guard case .failed(let problem) = ProbeRunner.interpret(Self.ok(line), alias: "devbox") else {
+            Issue.record("a reply past the ceiling was answered")
+            return
+        }
+        #expect(problem != .timedOut)
+        // An honest reply still answers.
+        guard case .answered = ProbeRunner.interpret(Self.ok(Self.probeJSON(sudo: true)), alias: "devbox") else {
+            Issue.record("an honest reply was refused")
+            return
+        }
+    }
+
     @Test func runnerArgumentsEndOptionsBeforeTheAlias() {
         #expect(ProbeRunner.userArguments(alias: "devbox")
             == ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", "devbox", "python3", "-B", "-", "probe"])

@@ -53,6 +53,13 @@ enum SetupCommand {
     static func command(
         plan: SetupPlan, system: String, version: String, helperSHA256: String
     ) -> Result<String, Unavailable> {
+        // Deflate could not bring contents past this back under the limit,
+        // so they are not encoded, packed and thrown away.
+        let contents = plan.changes.reduce(0) { total, change in
+            guard case .write(let text, _) = change.action else { return total }
+            return total + text.utf8.count
+        }
+        guard contents <= maxBlobBytes * 64 else { return .failure(.tooLarge(bytes: contents)) }
         let operations = operations(plan: plan, helperSHA256: helperSHA256)
         guard !operations.isEmpty else { return .failure(.nothingToRun) }
         let blob = blob(operations)
@@ -121,6 +128,8 @@ enum SetupCommand {
     /// and a terminal's paste are both unreliable well before a config's
     /// real size limit.
     static let maxPasteBytes = 24 * 1024
+    /// And past this much in all, the writes after it are not pasted.
+    static let maxPasteTotal = 256 * 1024
     /// The files of a plan run under sudo belong to other users, so an
     /// agent working as the login user would fail on them, or worse, make
     /// them its own. The agent is never given a password: sudo either works
@@ -275,6 +284,8 @@ enum SetupCommand {
         }
 
         var omitted: [Int] = []
+        var left: Set<Int> = []
+        var pasted = 0
         var tooLarge: Set<Int> = []
         var finalChecks: [String] = []
         var madeFolder = false
@@ -285,21 +296,27 @@ enum SetupCommand {
             // line below carry the path.
             guard isSpeakable(change, plan) else {
                 omitted.append(index)
+                left.insert(index)
                 out.append("\(number). " + (change.home == nil ? ownerUnknown : chosenElsewhere(change)))
                 continue
             }
             let path = shellQuoted(change.path)
             var step = ["\(number). \(change.description).", "File: \(path)"]
-            if case .write(let text, _) = change.action,
-               Data(text.utf8).base64EncodedString().utf8.count > maxPasteBytes {
-                omitted.append(index)
-                tooLarge.insert(index)
-                step.append(tooLargeToPaste)
-                out.append(step.joined(separator: "\n"))
-                continue
+            if case .write(let text, _) = change.action {
+                // Its encoded size, known without encoding it.
+                let size = (text.utf8.count + 2) / 3 * 4
+                if size > maxPasteBytes || pasted + size > maxPasteTotal {
+                    omitted.append(index)
+                    left.insert(index)
+                    tooLarge.insert(index)
+                    step.append(tooLargeToPaste)
+                    out.append(step.joined(separator: "\n"))
+                    continue
+                }
             }
-            if let waiting = change.dependsOn.first(where: omitted.contains) {
+            if let waiting = change.dependsOn.first(where: left.contains) {
                 omitted.append(index)
+                left.insert(index)
                 let needed = plan.changes[waiting]
                 step.append(!isSpeakable(needed, plan)
                     ? "Skip this one: it needs a file this prompt leaves out."
@@ -312,12 +329,14 @@ enum SetupCommand {
             let runAs = runAs(change, plan)
             if case .unknown = runAs {
                 omitted.append(index)
+                left.insert(index)
                 step.append(ownerUnknown)
                 out.append(step.joined(separator: "\n"))
                 continue
             }
             if case .elsewhere = runAs {
                 omitted.append(index)
+                left.insert(index)
                 step.append(notLoginHome)
                 out.append(step.joined(separator: "\n"))
                 continue
@@ -330,6 +349,7 @@ enum SetupCommand {
                 }
                 let after = HelperInstaller.sha256(Data(text.utf8))
                 let encoded = Data(text.utf8).base64EncodedString()
+                pasted += encoded.utf8.count
                 let folder = (change.path as NSString).deletingLastPathComponent
                 let temp = "t=$(mktemp \(shellQuoted(folder + "/.swarmbar.XXXXXX")))"
                 let new = change.expectSHA256 == SetupPlanner.absent

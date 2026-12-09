@@ -136,6 +136,40 @@ struct ProbeResult: Decodable, Sendable, Equatable {
         }
     }
 
+    /// Fixed ceilings on what one probe reply may list, as
+    /// RemoteSnapshot.Limits has for a snapshot. The host decides every
+    /// record, and the planner makes changes from them on the main actor,
+    /// so past these the reply is refused before anything is assessed or
+    /// planned. Far above an honest host: the helper lists at most 32
+    /// Claude profiles a home and bounds its warnings.
+    struct Limits: Sendable {
+        /// Every listed thing: homes, processes and their open files,
+        /// warnings, helpers, and each home's tools, configs, bridges and
+        /// Claude dirs.
+        let records: Int
+        /// Every config's text and backup text, summed.
+        let textBytes: Int
+
+        static let standard = Limits(records: 50_000, textBytes: 24 * 1024 * 1024)
+    }
+
+    /// What is over `limits`, or nil when the reply is within them.
+    func excess(_ limits: Limits = .standard) -> String? {
+        func entries<T>(_ table: [String: [T]]?) -> Int {
+            (table ?? [:]).reduce(0) { $0 + 1 + $1.value.count }
+        }
+        let records = homes.count + processes.count + processes.reduce(0) { $0 + $1.open.count }
+            + warnings.count + helper.count + (realHomes?.count ?? 0)
+            + entries(tools) + entries(installed) + entries(installedUnknown) + entries(configs)
+            + entries(bridges) + entries(claudeDirs)
+        guard records <= limits.records else { return "\(records) records is over the \(limits.records) limit" }
+        let text = configs.values.joined().reduce(0) {
+            $0 + ($1.text?.utf8.count ?? 0) + ($1.backupText?.utf8.count ?? 0)
+        }
+        guard text <= limits.textBytes else { return "\(text) bytes of config text is over the limit" }
+        return nil
+    }
+
     /// The probe's own failure report: `{"ok": false, "error": ...}`. Read
     /// before the full decode, which would only say a field was missing.
     struct Envelope: Decodable {

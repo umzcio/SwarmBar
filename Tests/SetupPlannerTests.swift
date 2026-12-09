@@ -236,6 +236,57 @@ import Testing
         #expect(plan.isPartial)
     }
 
+    /// Every-user root view of `count` homes, each with Claude, OpenCode and
+    /// a profile to give settings, so three changes a home.
+    static func manyHomes(_ count: Int) -> ProbeResult {
+        let paths = (0..<count).map { "/home/u\($0)" }
+        return probe(
+            user: "root", homes: Dictionary(uniqueKeysWithValues: paths.map { ($0, "u" + $0.dropFirst(7)) }),
+            tools: Dictionary(uniqueKeysWithValues: paths.map { ($0, ["claude", "opencode"]) }),
+            claudeDirs: Dictionary(uniqueKeysWithValues: paths.map { ($0, missing("\($0)/.claude")) }))
+    }
+
+    @Test func planHasABoundedNumberOfChanges() throws {
+        // find_018b9whYS6yNkUYXuNYFBgUL: one change per home per tool and per
+        // missing profile, with no cap, from a reply a few megabytes long.
+        #expect(throws: SetupPlanner.PlanError.self) {
+            try Self.plan(Self.manyHomes(SetupPlanner.maxChanges / 3 + 1))
+        }
+        // Undo removes two bridge files a home.
+        #expect(throws: SetupPlanner.PlanError.self) {
+            try SetupPlanner.undoPlan(probe: Self.manyHomes(SetupPlanner.maxChanges / 2 + 1), watchAs: .everyUser)
+        }
+    }
+
+    @Test func planningTheLargestPlanIsQuick() throws {
+        // Planning and both artifacts run on the main actor, and scanned
+        // the whole change list once for every change.
+        let probe = Self.manyHomes(SetupPlanner.maxChanges / 6)
+        let started = ContinuousClock.now
+        let plan = try Self.plan(probe)
+        _ = SetupCommand.prompt(plan: plan, hostName: "devbox")
+        _ = SetupCommand.command(plan: plan, system: "Linux", version: "0.2.0", helperSHA256: "abc")
+        #expect(ContinuousClock.now - started < .seconds(2))
+        // Each config still waits on the bridge file it names, and on no other.
+        let configs = plan.changes.enumerated().filter { $0.element.path.hasSuffix("settings.json") }
+        #expect(!configs.isEmpty)
+        for (index, change) in configs {
+            let home = change.home!.path
+            #expect(change.dependsOn.map { plan.changes[$0].path } == [SetupPlanner.claudeScript(home: home)])
+            #expect(change.dependsOn.allSatisfy { $0 < index })
+        }
+    }
+
+    @Test func promptPastesOnlyATotalOfEncodedText() throws {
+        // maxPasteBytes held each write, with no total across them.
+        let plan = try Self.plan(Self.manyHomes(200))
+        let prompt = SetupCommand.prompt(plan: plan, hostName: "devbox")
+        let pasted = prompt.text.split(separator: "\n").filter { $0.count > 200 && !$0.contains(" ") }
+            .reduce(0) { $0 + $1.utf8.count }
+        #expect(pasted <= SetupCommand.maxPasteTotal)
+        #expect(!prompt.omitted.isEmpty)
+    }
+
     @Test func rootsViewNeverPlansTheRuleFromRootsOwnSudo() throws {
         // find_014Pt1W83LrNxA39rzqW4KMR: a root view exists only once sudo or
         // the rule already works for the login, so root's own `sudo -n true`
