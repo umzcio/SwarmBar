@@ -196,9 +196,10 @@ enum CodexSessionParser {
     /// waiting until a `wait` on it reports the script completed, failed or
     /// was terminated. A cell outlives the turn that started it (the model
     /// can wait on it a turn later), so turn boundaries do not reset it.
-    /// One that yielded before the text read began, and was never waited
-    /// on since, is not seen: a rollout can run past a gigabyte, so the
-    /// whole file is never read.
+    /// One that yielded before the text read began is not seen here, so a
+    /// request named from a suffix is exact only for its turn: CodexMonitor
+    /// holds it to CodexCellLedger, which reads the whole file for cells,
+    /// before the row offers Approve.
     private static func pendingRequest(tail: String, reviewer: String? = nil, fromStart: Bool) -> PendingState {
         let scan = scan(tail, reviewer: reviewer, fromStart: fromStart)
         guard scan.reviewer != "auto_review" else { return .none }
@@ -275,10 +276,45 @@ enum CodexSessionParser {
         var turnEnded: Bool
     }
 
+    /// Code-mode cells reported running and not since reported over, read
+    /// record by record in file order. One rule for the tail `scan` reads
+    /// and for the whole-file pass of CodexCellLedger, so the two cannot
+    /// disagree about which cells are running.
+    struct CodeModeCells: Sendable {
+        private(set) var running: Set<String> = []
+        /// Each `wait` call's id and the cell it names, until its output.
+        private(set) var waits: [String: String] = [:]
+
+        /// How many ids are held, so a caller can bound it.
+        var tracked: Int { running.count + waits.count }
+
+        /// Applies one response_item payload. A yield output starts a cell;
+        /// a `wait` names the cell its output reports on, and that output
+        /// ends the cell only when it says the script is over. Anything
+        /// else, including a status this does not know, leaves it running.
+        mutating func apply(_ payload: [String: Any]) {
+            guard let type = payload["type"] as? String,
+                  let callId = payload["call_id"] as? String
+            else { return }
+            if type.hasSuffix("_call_output") {
+                let text = CodexSessionParser.outputText(payload)
+                let waited = waits.removeValue(forKey: callId)
+                if let cell = CodexSessionParser.runningCell(in: text) {
+                    running.insert(cell)
+                } else if let waited, CodexSessionParser.reportsScriptOver(text) {
+                    running.remove(waited)
+                }
+            } else if type == "function_call", payload["name"] as? String == "wait",
+                      let cell = CodexSessionParser.waitedCell(payload) {
+                waits[callId] = cell
+            }
+        }
+    }
+
     private static func scan(_ tail: String, reviewer: String?, fromStart: Bool) -> Scan {
         var answered = Set<String>()
         var lines: [[String: Any]] = []
-        var waitedCells: [String: String] = [:]
+        var cells = CodeModeCells()
         var result = Scan(
             unanswered: [], unparsed: 0, runningCells: [], wholeTurn: fromStart,
             reviewer: reviewer, turnPolicy: nil, turnReviewer: nil, turnEnded: false)
@@ -323,20 +359,10 @@ enum CodexSessionParser {
             case "event_msg" where type == "task_complete" || type == "turn_aborted":
                 result.turnEnded = true
             case "response_item":
+                cells.apply(payload)
                 if type.hasSuffix("_call_output"), let callId = payload["call_id"] as? String {
                     answered.insert(callId)
-                    let text = outputText(payload)
-                    if let cell = runningCell(in: text) {
-                        result.runningCells.insert(cell)
-                    } else if let cell = waitedCells[callId], reportsScriptOver(text) {
-                        result.runningCells.remove(cell)
-                    }
                 } else if type == "custom_tool_call" || type == "function_call" {
-                    if type == "function_call", payload["name"] as? String == "wait",
-                       let callId = payload["call_id"] as? String,
-                       let cell = waitedCell(payload) {
-                        waitedCells[callId] = cell
-                    }
                     lines.append(payload)
                     result.turnEnded = false
                 } else if type.hasSuffix("_call") {
@@ -353,6 +379,7 @@ enum CodexSessionParser {
                 break
             }
         }
+        result.runningCells = cells.running
         result.unanswered = lines.filter { call in
             guard let callId = call["call_id"] as? String else { return true }
             return !answered.contains(callId)

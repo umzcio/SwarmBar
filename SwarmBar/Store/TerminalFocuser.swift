@@ -27,8 +27,10 @@ enum TerminalFocuser {
         // project directory in a new window instead.
         //
         // `open -a` on a regular file hands the file to the terminal to
-        // RUN, so only ever pass a real directory. Project paths can come
-        // from a hook payload, which is not trusted input.
+        // RUN, and the project path can be swapped for one after any check
+        // made here. Project paths come from transcripts and hook payloads,
+        // which are not trusted input, so the terminal is handed SwarmBar's
+        // own launcher, never the path (see `launcherScript`).
         // Ghostty: by tty where it reports one (1.4+), otherwise by the
         // session's working directory.
         if ghosttyRunning() {
@@ -51,11 +53,17 @@ enum TerminalFocuser {
         // neither iTerm2 nor Ghostty is installed: falling back to it sent
         // people somewhere they do not work.
         switch preferredTerminal(iTermRunning: isRunning("iTerm2"), ghosttyInstalled: ghosttyInstalled()) {
-        case .iTerm:    _ = run("/usr/bin/open", ["-a", "iTerm", path])
+        case .iTerm:
+            guard let launcher = writeLauncher(directory: path) else { return }
+            _ = run("/usr/bin/open", ["-a", "iTerm", launcher.path])
         case .ghostty:
+            // Ghostty takes the path as the new shell's working directory,
+            // which chdir sets, so a file there opens nothing.
             _ = runScript(ghosttyNewWindowScript(path: path))
             bringForward(bundleID: ghosttyBundleID)
-        case .terminal: _ = run("/usr/bin/open", ["-a", "Terminal", path])
+        case .terminal:
+            guard let launcher = writeLauncher(directory: path) else { return }
+            _ = run("/usr/bin/open", ["-a", "Terminal", launcher.path])
         }
     }
 
@@ -218,6 +226,75 @@ enum TerminalFocuser {
                 guard parts.count == 2, !parts[1].isEmpty else { return nil }
                 return GhosttyTerminal(id: "", directory: parts[1], tty: parts[0].isEmpty ? nil : parts[0])
             }
+    }
+
+    // MARK: - Opening a project directory
+
+    /// Where the launchers below are written: owner-only, inside SwarmBar's
+    /// own Application Support folder, which no agent's sandbox can write.
+    nonisolated static var launcherDirectory: URL {
+        HookToken.directory.appendingPathComponent("open")
+    }
+
+    /// A shell script that opens the user's shell in `directory`, which is
+    /// what `open -a <terminal>` is given instead of the directory itself.
+    ///
+    /// Handing the terminal the project path left a gap: SwarmBar checked
+    /// that it was a directory, and `open` and then the terminal resolved
+    /// it again, and a terminal handed a regular file RUNS it. A process
+    /// able to rename entries there (an agent confined to its workspace,
+    /// with the recorded directory inside it) could swap an executable in
+    /// between the check and the open, and the terminal ran it as the user.
+    /// No check made here can bind what another process resolves later, and
+    /// `open` standardizes the path it is given, so no spelling of it can
+    /// either. Now the terminal runs this script, from a folder only the
+    /// user's own unconfined processes can write, and the script's `cd` is
+    /// the only thing that ever resolves the project path: a file there
+    /// fails it, the script exits, and nothing else runs.
+    ///
+    /// /bin/sh reads it whatever the user's shell is, and the path is one
+    /// single-quoted word, so nothing in it is ever read as shell.
+    nonisolated static func launcherScript(directory: String) -> String {
+        """
+        #!/bin/sh
+        # Written by SwarmBar to open a shell in a project directory.
+        cd -- \(shellQuoted(directory)) || exit 1
+        exec "${SHELL:-/bin/zsh}" -l
+
+        """
+    }
+
+    /// Writes a fresh launcher for `directory` into `folder` and returns it,
+    /// or nil when the folder is not SwarmBar's own. Launchers older than a
+    /// few minutes are removed first; the terminal reads one within
+    /// seconds of the open.
+    nonisolated static func writeLauncher(directory: String, in folder: URL = launcherDirectory) -> URL? {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: folder, withIntermediateDirectories: true,
+                                attributes: [.posixPermissions: 0o700])
+        var info = stat()
+        guard lstat(folder.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
+              info.st_uid == getuid(), info.st_mode & 0o077 == 0
+        else { return nil }
+        let stale = Date.now.addingTimeInterval(-600)
+        for old in (try? fm.contentsOfDirectory(
+            at: folder, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        where old.pathExtension == "command" {
+            let modified = (try? old.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            if let modified, modified < stale { try? fm.removeItem(at: old) }
+        }
+        let launcher = folder.appendingPathComponent("open-\(UUID().uuidString).command")
+        let fd = open(launcher.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o700)
+        guard fd >= 0 else { return nil }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        do {
+            try handle.write(contentsOf: Data(launcherScript(directory: directory).utf8))
+            try handle.close()
+        } catch {
+            try? fm.removeItem(at: launcher)
+            return nil
+        }
+        return launcher
     }
 
     nonisolated static func isDirectory(_ path: String) -> Bool {
@@ -950,16 +1027,47 @@ enum TerminalFocuser {
         let root = fm.homeDirectoryForCurrentUser.appendingPathComponent(".codex/sessions")
         let suffix = "\(id.uuidString.lowercased()).jsonl"
         guard let enumerator = fm.enumerator(at: root, includingPropertiesForKeys: nil) else { return nil }
+        var outputs: [String] = []
         for case let file as URL in enumerator
         where file.lastPathComponent.lowercased().hasSuffix(suffix) {
-            guard let output = run("/usr/sbin/lsof", ["-n", "-P", "-F", "p", file.path])
-            else { continue }
-            for line in output.split(separator: "\n") where line.hasPrefix("p") {
-                if let pid = Int(line.dropFirst()), let alive = pid_t(processID: pid),
-                   kill(alive, 0) == 0 { return pid }
-            }
+            outputs.append(run("/usr/sbin/lsof", ["-n", "-P", "-F", "p", file.path]) ?? "")
         }
-        return nil
+        return codexHolder(
+            inLsofOutputs: outputs, ownPid: Int(getpid()),
+            isCodex: { ProcessIdentity.isNamedProcess($0, names: codexNames) },
+            isAlive: { pid in pid_t(processID: pid).map { kill($0, 0) == 0 } ?? false })
+    }
+
+    nonisolated static let codexNames: Set<String> = ["codex"]
+
+    /// The pure half of `codexPid`: `outputs` holds `lsof -F p` over each
+    /// rollout file that names the session.
+    ///
+    /// This used to return the first live pid lsof printed, whatever
+    /// process it was. The rollout sits in the user's own home, so any
+    /// process of the user could hold it open, and one with a lower pid
+    /// than Codex's took the row: Approve's `y`, Deny's ESC and a reply all
+    /// went to that process's terminal, perhaps another agent's prompt.
+    ///
+    /// Now the row has a terminal only when exactly one live process holds
+    /// the rollout, not counting SwarmBar's own reads of it, and that
+    /// process is Codex run by this user (ProcessIdentity.isNamed). Two
+    /// holders, a holder that is not Codex, or two rollouts claiming the
+    /// session resolve to nothing, and every caller then focuses rather
+    /// than types. No start time is asked for, as it is for a pid read from
+    /// a record: lsof shows who holds the file now, so a pid outliving its
+    /// process does not arise, and a resumed session's Codex starts after
+    /// its rollout was created.
+    nonisolated static func codexHolder(
+        inLsofOutputs outputs: [String], ownPid: Int, isCodex: (Int) -> Bool, isAlive: (Int) -> Bool
+    ) -> Int? {
+        guard outputs.count == 1, let output = outputs.first else { return nil }
+        let holders = Set(output.split(separator: "\n")
+            .filter { $0.hasPrefix("p") }
+            .compactMap { Int($0.dropFirst()) })
+            .filter { $0 != ownPid && isAlive($0) }
+        guard holders.count == 1, let pid = holders.first, isCodex(pid) else { return nil }
+        return pid
     }
 
     /// The session's live Claude Code pid, from the same records and the
@@ -1141,21 +1249,68 @@ enum TerminalFocuser {
         return process.terminationStatus == 0
     }
 
+    /// What `runScript` hands osascript: its arguments, and its standard input.
+    struct ScriptInvocation: Equatable {
+        let arguments: [String]
+        let input: String
+    }
+
+    /// The script and its data both go in on standard input, and osascript
+    /// is given only "-" to say so.
+    ///
+    /// They used to be osascript's arguments: the script with `-e`, the
+    /// data after it. Any account on the Mac can list another's process
+    /// arguments while it runs, and these held the reply being pasted (in
+    /// the paste script's source) and the text read off the terminal (the
+    /// prompt panel, with the command under approval, as data). A pipe is
+    /// held by the two processes alone.
+    ///
+    /// The data still never becomes source. Each value is written as
+    /// `character id {…}`, the list of its scalars' numbers, so nothing in
+    /// it can end a literal or be read as a word: the only tokens are
+    /// digits and commas SwarmBar wrote. The script itself, unchanged, is
+    /// wrapped in a script object whose run handler gets the values as its
+    /// `argv`, exactly as osascript's arguments arrived before.
+    nonisolated static func scriptInvocation(_ script: String, arguments: [String]) -> ScriptInvocation {
+        guard !arguments.isEmpty else { return ScriptInvocation(arguments: ["-"], input: script) }
+        let values = arguments.map { value -> String in
+            let scalars = value.unicodeScalars.map { String($0.value) }
+            return scalars.isEmpty ? "\"\"" : "(character id {\(scalars.joined(separator: ", "))})"
+        }
+        let wrapped = """
+            script swarmbarScript
+            \(script)
+            end script
+            return run script swarmbarScript with parameters {\(values.joined(separator: ", "))}
+            """
+        return ScriptInvocation(arguments: ["-"], input: wrapped)
+    }
+
     /// `arguments` reach the script's `on run argv` handler as data, never
     /// as source, which is how anything read off a terminal gets in.
-    private nonisolated static func runScript(_ script: String, arguments: [String] = []) -> String? {
-        run("/usr/bin/osascript", ["-e", script] + arguments)?
+    nonisolated static func runScript(_ script: String, arguments: [String] = []) -> String? {
+        let invocation = scriptInvocation(script, arguments: arguments)
+        return run("/usr/bin/osascript", invocation.arguments, input: invocation.input)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private nonisolated static func run(_ tool: String, _ arguments: [String]) -> String? {
+    private nonisolated static func run(_ tool: String, _ arguments: [String], input: String? = nil) -> String? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: tool)
         process.arguments = arguments
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = Pipe()
+        let stdin = input.map { _ in Pipe() }
+        if let stdin { process.standardInput = stdin }
         do { try process.run() } catch { return nil }
+        if let stdin, let input {
+            // osascript reads all of its input before it runs anything, so
+            // writing it whole here cannot wait on the output below. A child
+            // that died first fails the write (SIGPIPE is ignored app-wide).
+            try? stdin.fileHandleForWriting.write(contentsOf: Data(input.utf8))
+            try? stdin.fileHandleForWriting.close()
+        }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         return String(decoding: data, as: UTF8.self)

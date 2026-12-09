@@ -234,6 +234,20 @@ struct RemoteDiscoveryTests {
         }
     }
 
+    /// find_01L2yVWxi9SbaLkSZJz9Fqap: every row carries the home it was
+    /// read from and that home's owner, as the snapshot's `homes` names
+    /// them, so the popover can say whose session it is.
+    @Test("every row carries its home and that home's owner", .enabled(if: pythonAvailable))
+    func everyRowCarriesItsHomeAndOwner() async throws {
+        let rig = try await Rig.make()
+        defer { rig.remove() }
+        let result = RemoteDiscovery.sessions(
+            snapshot: rig.snapshot, mirror: rig.mirror, hostID: hostID, hostName: "devbox", now: .now)
+        let rows = result.values.flatMap { $0 }
+        #expect(rows.count == AgentTool.allCases.count)
+        #expect(rows.allSatisfy { $0.remoteHome == rig.home && $0.remoteOwner == "u" })
+    }
+
     @Test("session ids are scoped to the host", .enabled(if: pythonAvailable))
     func idsAreHostScoped() async throws {
         let rig = try await Rig.make()
@@ -396,6 +410,32 @@ struct RemoteDiscoveryMirrorTests {
         #expect(seen.pid == 300)
     }
 
+    /// find_01BavP8BeTkYG8rvykxoMueh: a Grok session that died at its
+    /// prompt leaves its pid in active_sessions.json. Another agent that
+    /// later holds the number, or a newer grok, must not lend the row a pid.
+    @Test func aGrokRecordNamingAnotherProcesssPidGivesNoPid() throws {
+        defer { try? FileManager.default.removeItem(at: mirror.root) }
+        let id = "3a9b7c1d-2e4f-4a6b-8c0d-1e2f3a4b5c6d"
+        let iso = ISO8601DateFormatter().string(from: .now)
+        let opened = Date.now.addingTimeInterval(-120)
+        try write(
+            "{\"info\":{\"id\":\"\(id)\",\"cwd\":\"/home/u/proj\"},\"created_at\":\"\(iso)\",\"updated_at\":\"\(iso)\"}",
+            remote: "/home/u/.grok/sessions/%2Fhome%2Fu%2Fproj/\(id)/summary.json")
+        try write(
+            "[{\"session_id\":\"\(id)\",\"pid\":70,\"opened_at\":\(Int(opened.timeIntervalSince1970))}]",
+            remote: "/home/u/.grok/active_sessions.json")
+        let homes = [RemoteHome(path: "/home/u", user: "u")]
+        func pid(_ comm: String, startedAt: Date) -> pid_t? {
+            var record = Rig.record(70, comm, cwd: "/home/u/proj")
+            record.startedAt = startedAt.timeIntervalSince1970
+            return discover(snapshot(homes: homes, processes: [record])).sessions[.grokBuild]?.first?.pid
+        }
+        #expect(pid("codex", startedAt: opened.addingTimeInterval(-60)) == nil)
+        #expect(pid("claude", startedAt: opened.addingTimeInterval(-60)) == nil)
+        #expect(pid("grok", startedAt: opened.addingTimeInterval(60)) == nil)
+        #expect(pid("grok", startedAt: opened.addingTimeInterval(-60)) == 70)
+    }
+
     /// A home copied to a second user carries its transcripts, and their
     /// ids, along with it. Each copy is its own session and gets its own row.
     @Test func sameLocalIDInTwoHomesGivesTwoRows() throws {
@@ -496,16 +536,25 @@ struct RemoteDiscoveryMirrorTests {
     /// left alone rather than synced away; a reading, once there is one,
     /// takes over.
     @Test func aFrozenHomeWithNoReadingLeavesExistingRowsAlone() {
-        let fresh = AgentSession(tool: .claudeCode, projectName: "v", status: .idle, host: "devbox")
-        let showing = AgentSession(tool: .claudeCode, projectName: "u", status: .idle, host: "devbox")
-        let codex = AgentSession(tool: .codex, projectName: "u", status: .idle, host: "devbox")
+        let fresh = AgentSession(
+            tool: .claudeCode, projectName: "v", status: .idle, host: "devbox", remoteHome: "/home/v")
+        let showing = AgentSession(
+            tool: .claudeCode, projectName: "u", status: .idle, host: "devbox", remoteHome: "/home/u")
+        let codex = AgentSession(
+            tool: .codex, projectName: "u", status: .idle, host: "devbox", remoteHome: "/home/u")
+        // v's home was read and no longer has this one: it goes, whatever
+        // u's home is doing (find_01X2C8mr95LaCLC6ZJrr1Qvu).
+        let ended = AgentSession(
+            tool: .claudeCode, projectName: "v", status: .idle, host: "devbox", remoteHome: "/home/v")
+        // A row that says no home cannot be shown to be u's.
+        let unattributed = AgentSession(tool: .claudeCode, projectName: "?", status: .idle, host: "devbox")
         let homes: Set<String> = ["/home/u", "/home/v"]
         let frozen = RemoteDiscovery.Result(
             sessions: [.claudeCode: [fresh]], warnings: [], processesFailed: false,
             unverifiedTools: [], byHome: ["/home/v": [.claudeCode: [fresh]]],
             frozenHomes: ["/home/u"], listedHomes: homes)
         let first = RemoteDiscovery.carryingFrozenHomes(
-            frozen, previous: [:], existing: [fresh, showing, codex])
+            frozen, previous: [:], existing: [fresh, showing, codex, ended, unattributed])
         #expect(Set((first.sessions[.claudeCode] ?? []).map(\.id)) == [fresh.id, showing.id])
         #expect(first.sessions[.codex]?.map(\.id) == [codex.id])
         // What is left alone is not a reading of the home.
@@ -526,6 +575,53 @@ struct RemoteDiscoveryMirrorTests {
             codexOnly, previous: [:], existing: [fresh, showing, codex])
         #expect(tool.sessions[.claudeCode]?.map(\.id) == [fresh.id])
         #expect(tool.sessions[.codex]?.map(\.id) == [codex.id])
+    }
+
+    /// find_01X2C8mr95LaCLC6ZJrr1Qvu: one home stays frozen with no
+    /// earlier reading while another, read every pass, presents fresh
+    /// session ids each time. The read home's ended rows must leave the
+    /// store on the pass that no longer finds them, so the host's row
+    /// count does not grow however many passes the freeze lasts, and what
+    /// the frozen home keeps stays within one pass's cap.
+    @MainActor
+    @Test func aFrozenHomeWithNoReadingKeepsOnlyItsOwnRowsAcrossPasses() {
+        let store = SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+        let homes: Set<String> = ["/home/u", "/home/v"]
+        // Rows of u's home already on screen, more than one pass may
+        // contribute, so the cap shows.
+        let limit = RemoteDiscovery.maxSessionsPerToolAndHome
+        let mine = (0..<(limit + 3)).map { index in
+            AgentSession(
+                id: StableID.uuid(for: "u\(index)"), tool: .claudeCode, projectName: "u", status: .idle,
+                lastActivityAt: Date.now.addingTimeInterval(TimeInterval(-index)),
+                host: "devbox", remoteHome: "/home/u", remoteOwner: "u")
+        }
+        store.sync(tool: .claudeCode, host: "devbox", sessions: mine)
+        var lastByHome: [String: [AgentTool: [AgentSession]]] = [:]
+        var previousPass: Set<UUID> = []
+        for pass in 0..<6 {
+            let theirs = (0..<4).map { index in
+                AgentSession(
+                    id: StableID.uuid(for: "v\(pass)-\(index)"), tool: .claudeCode, projectName: "v",
+                    status: .idle, host: "devbox", remoteHome: "/home/v", remoteOwner: "v")
+            }
+            let result = RemoteDiscovery.Result(
+                sessions: [.claudeCode: theirs], warnings: [], processesFailed: false,
+                unverifiedTools: [], byHome: ["/home/v": [.claudeCode: theirs]],
+                frozenHomes: ["/home/u"], listedHomes: homes)
+            let carried = RemoteDiscovery.carryingFrozenHomes(
+                result, previous: lastByHome, existing: store.sessions.filter { $0.host == "devbox" })
+            lastByHome = carried.byHome
+            for tool in AgentTool.allCases {
+                store.sync(tool: tool, host: "devbox", sessions: carried.sessions[tool] ?? [])
+            }
+            let ids = Set(store.sessions.map(\.id))
+            #expect(ids.isDisjoint(with: previousPass), "pass \(pass) kept v's ended rows")
+            #expect(Set(theirs.map(\.id)).isSubset(of: ids))
+            #expect(store.sessions.filter { $0.remoteHome == "/home/u" }.count <= limit)
+            #expect(store.sessions.count <= limit + theirs.count)
+            previousPass = Set(theirs.map(\.id))
+        }
     }
 
     /// An unreadable codex process of a home's user leaves that home's
@@ -671,6 +767,39 @@ struct RemoteProcessFactsTests {
 
     private func local(_ remote: String) -> String {
         mirror.local(remote)!.path
+    }
+
+    /// find_01BavP8BeTkYG8rvykxoMueh: a pid read from a Grok or Claude
+    /// record is that tool's process only when the table names it after the
+    /// tool and, where the helper ships a start time, it started no later
+    /// than the record that names it. The table is already the home
+    /// owner's alone (RemoteDiscovery), so that is name, owner and start.
+    @Test func aRecordedPidIsTheToolsOnlyByNameAndStart() {
+        let recorded = Date(timeIntervalSince1970: 1_800_000_000)
+        var own = Rig.record(60, "grok", cwd: "/home/u/a")
+        own.startedAt = recorded.timeIntervalSince1970 - 100
+        var newer = Rig.record(61, "grok", cwd: "/home/u/a")
+        newer.startedAt = recorded.timeIntervalSince1970 + 600
+        var codex = Rig.record(62, "codex", cwd: "/home/u/a")
+        codex.startedAt = recorded.timeIntervalSince1970 - 100
+        let unstarted = Rig.record(63, "grok", cwd: "/home/u/a")
+        let table = facts([own, newer, codex, unstarted])
+        let names = ProcessIdentity.grokNames
+        #expect(table.isAgent(60, names: names, recordedAt: recorded))
+        // Started after the record: a later process handed the number.
+        #expect(!table.isAgent(61, names: names, recordedAt: recorded))
+        // Another agent at that number, however early it started.
+        #expect(!table.isAgent(62, names: names, recordedAt: recorded))
+        #expect(!table.isAgent(62, names: names, recordedAt: nil))
+        #expect(!table.isAgent(99, names: names, recordedAt: recorded))
+        // A start time with no record time to hold it to proves nothing.
+        #expect(!table.isAgent(60, names: names, recordedAt: nil))
+        // An older helper ships no start time, so the name is all there is
+        // to check. Such a row keeps its pid, but takes no keys or reply
+        // (RemoteMonitorSupervisor.paneTarget).
+        #expect(table.isAgent(63, names: names, recordedAt: recorded))
+        #expect(table.isNamedAgent(60, names: names))
+        #expect(!table.isNamedAgent(62, names: names))
     }
 
     @Test func livenessIsMembershipInTheTable() {

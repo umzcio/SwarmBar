@@ -41,6 +41,10 @@ struct RemoteHookOrigin: Sendable {
     /// PermissionRequest, which is the only process that session's keys
     /// may go to. Nil for every other event, and from an older helper.
     var agent: RemoteProcessBinding.Agent? = nil
+    /// The account that owns `home`, as the newest snapshot's `homes` names
+    /// it, so a row the hook creates says whose it is from the start. Nil
+    /// before any snapshot, and for a home that snapshot did not list.
+    var owner: String? = nil
 }
 
 /// Sends a decision back for a request the helper is holding. The channel
@@ -79,6 +83,9 @@ final class RemoteHookRelay {
     /// Told when the helper process exits, so what the Mac learned from it
     /// (which pane each agent sits in) is dropped with the holds.
     private let onHelperExited: @MainActor () -> Void
+    /// The owner of a home by its path on the host, from the newest
+    /// snapshot. Never from the event, which the host writes.
+    private let ownerOf: @MainActor (String) -> String?
     /// The newest helper process known to have exited. Its events, and any
     /// older one's, can still be draining from the old reader, and a hold
     /// they describe died with it.
@@ -99,6 +106,9 @@ final class RemoteHookRelay {
             onHelperExited: { [weak connection] in
                 connection?.noteLost()
                 onHelperExited?()
+            },
+            ownerOf: { [weak connection] home in
+                connection?.lastSnapshot?.homes.first { $0.path == home }?.user
             })
     }
 
@@ -106,7 +116,8 @@ final class RemoteHookRelay {
         hostID: UUID, hostName: String, mirror: RemoteMirror,
         events: AsyncStream<HelperEvent>, replier: any RemoteHookReplying,
         hookServer: HookServer, approvalsOff: @escaping @MainActor () -> Set<AgentTool>,
-        onHelperExited: @escaping @MainActor () -> Void = {}
+        onHelperExited: @escaping @MainActor () -> Void = {},
+        ownerOf: @escaping @MainActor (String) -> String? = { _ in nil }
     ) {
         self.hostID = hostID
         self.hostName = hostName
@@ -116,6 +127,7 @@ final class RemoteHookRelay {
         self.hookServer = hookServer
         self.approvalsOff = approvalsOff
         self.onHelperExited = onHelperExited
+        self.ownerOf = ownerOf
     }
 
     /// Runs until the task is cancelled or the channel ends. Either way no
@@ -208,7 +220,8 @@ final class RemoteHookRelay {
             peer: object["peer"] as? [String] ?? [],
             approvalsOff: approvalsOff(),
             attribution: attribution,
-            agent: RemoteProcessBinding.agent(from: object["agent"]))
+            agent: RemoteProcessBinding.agent(from: object["agent"]),
+            owner: ownerOf(home))
         hookServer.handleRemote(
             event: HookServer.eventName(fromPath: path),
             body: object["body"] as? [String: Any] ?? [:],

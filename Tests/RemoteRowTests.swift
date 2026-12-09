@@ -64,4 +64,29 @@ struct RemoteRowTests {
         ) ?? RemoteRowLabel.badge(for: s)
         #expect(announcement == "devbox")
     }
+
+    /// find_01L2yVWxi9SbaLkSZJz9Fqap: on a host watched as every user, any
+    /// account can write state that reads like the user's own session. The
+    /// row names the account whose home it was read from, so two rows with
+    /// the same tool, project and path from two homes look different, and
+    /// so does every banner and the reply composer.
+    @Test("a remote row names the account whose home it was read from")
+    func remoteRowNamesItsOwner() {
+        var mine = session(host: "devbox")
+        mine.remoteHome = "/home/u"
+        mine.remoteOwner = "u"
+        var theirs = session(host: "devbox")
+        theirs.remoteHome = "/home/other"
+        theirs.remoteOwner = "other"
+        #expect(RemoteRowLabel.badge(for: mine) == "u@devbox")
+        #expect(RemoteRowLabel.badge(for: theirs) == "other@devbox")
+        #expect(RemoteRowLabel.badge(for: mine) != RemoteRowLabel.badge(for: theirs))
+
+        #expect(RemoteRowLabel.subject(of: theirs) == "AIF on other@devbox")
+        #expect(RemoteRowLabel.subject(of: session(host: "devbox")) == "AIF on devbox")
+        #expect(RemoteRowLabel.subject(of: session(host: nil)) == "AIF")
+
+        #expect(RemoteRowLabel.replyHeading(for: theirs) == "Reply to Claude Code on other@devbox")
+        #expect(RemoteRowLabel.replyHeading(for: session(host: nil)) == "Reply to Claude Code")
+    }
 }

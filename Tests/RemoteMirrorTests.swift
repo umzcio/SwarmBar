@@ -780,9 +780,9 @@ struct RemoteMirrorTests {
         let omission = RemoteOmission(path: "/home/u/fill", reason: "synthetic")
         var refused = false
         for poll in 0..<64 {
-            // Many tiny chunks, each costing at least a block on disk.
-            let chunks = (0..<4).map { ($0 * 8192, "x") }
-            let record = file("/home/u/fill/\(poll).bin", size: 4 * 8192, chunks: chunks)
+            // A head and a tail, each costing at least a block on disk.
+            let chunks = [(0, "x"), (8192, "x")]
+            let record = file("/home/u/fill/\(poll).bin", size: 2 * 8192, chunks: chunks)
             do {
                 try mirror.apply(snapshot(files: [record], omitted: [omission]))
             } catch RemoteMirrorError.overBudget {
@@ -805,5 +805,237 @@ struct RemoteMirrorTests {
         let dirs = (0..<40).map { RemoteDirRecord(path: "/home/u/d\($0)", mtime: 1_792_000_000, created: nil) }
         #expect(throws: RemoteMirrorError.self) { try mirror.apply(snapshot(files: [], dirs: dirs)) }
         #expect(mirror.usage().entries <= budget.entries)
+    }
+
+    // MARK: What one path may cost
+
+    @Test("a home or an omission of hundreds of thousands of components is refused in bounded time")
+    func hugeHomeOrOmissionIsRefused() throws {
+        let mirror = makeMirror()
+        defer { try? mirror.reset() }
+        let long = String(repeating: "/a", count: 200_000)
+        // Checked before apply, so a build without the bound fails here
+        // rather than building every prefix of the path.
+        try #require(mirror.local("/home/u" + long) == nil)
+        let other = "/home/v/.claude/projects/p/s.jsonl"
+        let start = ContinuousClock.now
+        try mirror.apply(snapshot(
+            homes: ["/home/u", "/home/v", "/home/w" + long],
+            files: [file(other, size: 3, chunks: [(0, "{}\n")])],
+            omitted: [RemoteOmission(path: "/home/u" + long, reason: "synthetic")]))
+        #expect(ContinuousClock.now - start < .seconds(10))
+        #expect(try bytes(try #require(mirror.local(other))) == Data("{}\n".utf8))
+        #expect(!exists(try #require(mirror.local("/home/w"))))
+        #expect(!exists(try #require(mirror.local("/home/u/a"))))
+    }
+
+    @Test("a path deeper than the mirror allows is refused, as a file, dir, omission or home")
+    func overDeepPathsAreRefused() throws {
+        let mirror = makeMirror()
+        defer { try? mirror.reset() }
+        // "home" and "u" are two levels, so this is exactly maxDepth deep.
+        let deepest = "/home/u" + String(repeating: "/d", count: RemoteMirror.maxDepth - 2)
+        #expect(mirror.holds(try #require(mirror.local(deepest))))
+        let tooDeep = deepest + "/s.jsonl"
+        #expect(!mirror.holds(try #require(mirror.local(tooDeep))))
+
+        let other = "/home/v/.claude/projects/p/s.jsonl"
+        let deepHome = "/home" + String(repeating: "/h", count: RemoteMirror.maxDepth)
+        let warnings = try mirror.apply(snapshot(
+            homes: ["/home/u", "/home/v", deepHome],
+            files: [file(tooDeep, size: 3, chunks: [(0, "{}\n")]), file(other, size: 3, chunks: [(0, "{}\n")])],
+            dirs: [RemoteDirRecord(path: deepest + "/x", mtime: 1_792_000_000, created: nil)],
+            omitted: [RemoteOmission(path: deepest + "/o", reason: "synthetic")]))
+        #expect(try bytes(try #require(mirror.local(other))) == Data("{}\n".utf8))
+        #expect(!exists(try #require(mirror.local(tooDeep))))
+        #expect(!exists(try #require(mirror.local(deepest + "/x"))))
+        for path in [tooDeep, deepest + "/x", deepest + "/o", deepHome] {
+            #expect(warnings.contains { $0.contains(path) }, "no warning for \(path)")
+        }
+        let index = RemoteStateVouch.index(snapshot(files: [file(tooDeep, size: 3, chunks: [])]), mirror: mirror)
+        #expect(index.omitted.contains(tooDeep))
+        #expect(!index.listed.contains(tooDeep))
+    }
+
+    @Test("the sweep keeps an ancestor spelled precomposed in one snapshot and decomposed in the next")
+    func sweepKeepsCanonicallyEqualAncestors() throws {
+        let mirror = makeMirror()
+        defer { try? mirror.reset() }
+        let composed = "/home/u/.claude/projects/caf\u{E9}/a/s.jsonl"
+        let decomposed = "/home/u/.claude/projects/cafe\u{301}/a/s.jsonl"
+        try mirror.apply(snapshot(files: [file(composed, size: 3, chunks: [(0, "{}\n")])]))
+        let stranger = try #require(mirror.local(composed)).deletingLastPathComponent()
+            .appendingPathComponent("stranger")
+        try Data("x".utf8).write(to: stranger)
+        try mirror.apply(snapshot(files: [file(decomposed, size: 3, reset: false, chunks: [])]))
+        #expect(try bytes(try #require(mirror.local(decomposed))) == Data("{}\n".utf8))
+        #expect(!exists(stranger))
+    }
+
+    // MARK: Records that name the same entry here
+
+    /// Runs one snapshot holding `files` and `dirs` in /home/u beside an
+    /// ordinary file in /home/v, then a second on the same stream, and
+    /// returns the first's warnings and the vouch index.
+    private func applyBesideAnotherHome(
+        _ mirror: RemoteMirror, files: [RemoteFileRecord], dirs: [String] = []
+    ) throws -> (warnings: [String], index: RemoteStateVouch.Index) {
+        let other = "/home/v/.claude/projects/p/s.jsonl"
+        let dirRecords = dirs.map { RemoteDirRecord(path: $0, mtime: 1_792_000_000, created: nil) }
+        let first = snapshot(
+            homes: ["/home/u", "/home/v"],
+            files: files + [file(other, size: 3, chunks: [(0, "{}\n")])],
+            dirs: dirRecords)
+        let warnings = try mirror.apply(first)
+        #expect(try bytes(try #require(mirror.local(other))) == Data("{}\n".utf8))
+        // The stream carries on: the next snapshot appends to what landed.
+        try mirror.apply(snapshot(homes: ["/home/u", "/home/v"], files: files + [
+            file(other, size: 6, reset: false, chunks: [(3, "[]\n")])
+        ], dirs: dirRecords))
+        #expect(try bytes(try #require(mirror.local(other))) == Data("{}\n[]\n".utf8))
+        return (warnings, RemoteStateVouch.index(first, mirror: mirror))
+    }
+
+    @Test("a file and a directory that differ only in case cost only the file")
+    func fileAndDirDifferingInCase() throws {
+        let mirror = makeMirror()
+        defer { try? mirror.reset() }
+        let base = "/home/u/.codex/sessions/2026/08/01"
+        let clash = base + "/A"
+        let child = base + "/a/rollout-x.jsonl"
+        let result = try applyBesideAnotherHome(mirror, files: [
+            file(clash, size: 3, chunks: [(0, "{}\n")]),
+            file(child, size: 3, chunks: [(0, "[]\n")]),
+        ], dirs: [base + "/a"])
+        #expect(result.warnings.contains { $0.contains(clash) })
+        #expect(try bytes(try #require(mirror.local(child))) == Data("[]\n".utf8))
+        #expect(result.index.omitted.contains(clash))
+        #expect(!result.index.listed.contains(clash))
+    }
+
+    @Test("a file and a directory under the same path string cost only the file")
+    func fileAndDirWithOnePath() throws {
+        let mirror = makeMirror()
+        defer { try? mirror.reset() }
+        let clash = "/home/u/.codex/sessions/p"
+        let child = clash + "/c.jsonl"
+        let result = try applyBesideAnotherHome(mirror, files: [
+            file(clash, size: 3, chunks: [(0, "{}\n")]),
+            file(child, size: 3, chunks: [(0, "[]\n")]),
+        ], dirs: [clash])
+        #expect(result.warnings.contains { $0.contains(clash) })
+        #expect(try bytes(try #require(mirror.local(child))) == Data("[]\n".utf8))
+        #expect(result.index.omitted.contains(clash))
+    }
+
+    @Test("two files that differ only in case are both skipped, never written over each other")
+    func filesDifferingInCase() throws {
+        let mirror = makeMirror()
+        defer { try? mirror.reset() }
+        let upper = "/home/u/.codex/sessions/X.jsonl"
+        let lower = "/home/u/.codex/sessions/x.jsonl"
+        let result = try applyBesideAnotherHome(mirror, files: [
+            file(upper, size: 3, chunks: [(0, "{}\n")]),
+            file(lower, size: 3, chunks: [(0, "[]\n")]),
+        ])
+        for path in [upper, lower] {
+            #expect(result.warnings.contains { $0.contains(path) })
+            #expect(result.index.omitted.contains(path))
+            #expect(!result.index.listed.contains(path))
+        }
+    }
+
+    @Test("a directory the sweep could not empty, standing where a file goes, costs only that file")
+    func unemptiedDirectoryAtFilePath() throws {
+        let mirror = makeMirror()
+        defer { try? mirror.reset() }
+        let path = "/home/u/.codex/sessions/z"
+        try mirror.apply(snapshot(files: [file(path + "/c", size: 3, chunks: [(0, "{}\n")])]))
+        let directory = try #require(mirror.local(path))
+        // Unlistable, so the sweep leaves what is inside it.
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: directory.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path) }
+        let other = "/home/u/.codex/sessions/o.jsonl"
+        let warnings = try mirror.apply(snapshot(files: [
+            file(path, size: 3, chunks: [(0, "[]\n")]),
+            file(other, size: 3, chunks: [(0, "{}\n")]),
+        ]))
+        #expect(warnings.contains { $0.contains(path) })
+        #expect(try bytes(try #require(mirror.local(other))) == Data("{}\n".utf8))
+    }
+
+    // MARK: What writing a snapshot may cost
+
+    private static let megabyte = 1024 * 1024
+
+    @Test("a record laid out as no helper ships one is an omission, and nothing is written")
+    func unshippedChunkLayoutIsOmitted() throws {
+        let mirror = makeMirror()
+        defer { try? mirror.reset() }
+        let spread = "/home/u/.codex/sessions/spread.jsonl"
+        // Many one-byte chunks across a multi-gigabyte file. The gaps are
+        // just past where APFS stops zero-filling, so a build that wrote
+        // this record would cost the test no disk; the layout alone is
+        // what makes it an omission.
+        let stride = 17 * Self.megabyte
+        let spreadRecord = file(spread, size: 240 * stride + 1, chunks: (0..<240).map { ($0 * stride, "x") })
+        let unanchored = "/home/u/.codex/sessions/unanchored.jsonl"
+        let unanchoredRecord = file(unanchored, size: 20, chunks: [(1, "a"), (10, "b")])
+        let three = "/home/u/.codex/sessions/three.jsonl"
+        let threeRecord = file(three, size: 20, chunks: [(0, "a"), (5, "b"), (10, "c")])
+        let warnings = try mirror.apply(snapshot(files: [spreadRecord, unanchoredRecord, threeRecord]))
+        for (path, record) in [(spread, spreadRecord), (unanchored, unanchoredRecord), (three, threeRecord)] {
+            #expect(!exists(try #require(mirror.local(path))), "\(path) was written")
+            #expect(warnings.contains { $0.contains(path) })
+            #expect(RemoteMirror.keepsOldCopy(of: record))
+        }
+        // What the helper does ship still lands: a head and a far tail, or
+        // one chunk anywhere.
+        let headTail = "/home/u/.codex/sessions/head-tail.jsonl"
+        let tailOnly = "/home/u/.claude/projects/p/tail.jsonl"
+        try mirror.apply(snapshot(files: [
+            file(headTail, size: 40 * Self.megabyte, chunks: [(40 * Self.megabyte - 1, "t"), (0, "h")]),
+            file(tailOnly, size: 3 * Self.megabyte, chunks: [(3 * Self.megabyte - 1, "t")]),
+        ]))
+        #expect(exists(try #require(mirror.local(headTail))))
+        #expect(exists(try #require(mirror.local(tailOnly))))
+    }
+
+    @Test("a snapshot whose gaps the file system would zero-fill past the budget is refused before writing")
+    func gapFillPastTheBudgetIsRefused() throws {
+        let budget = RemoteMirror.Budget(allocatedBytes: 4 * Self.megabyte, entries: 1000)
+        let mirror = RemoteMirror(
+            root: FileManager.default.temporaryDirectory.appendingPathComponent("mirror-\(UUID().uuidString)"),
+            budget: budget)
+        defer { try? mirror.reset() }
+        // Each a head and a tail, 3 MB apart: punched once written, so
+        // the mirror would end up nearly empty, but filled first.
+        let paths = (0..<2).map { "/home/u/.codex/sessions/gap-\($0).jsonl" }
+        let records = paths.map { file($0, size: 3 * Self.megabyte + 1, chunks: [(0, "h"), (3 * Self.megabyte, "t")]) }
+        #expect(throws: RemoteMirrorError.self) { try mirror.apply(snapshot(files: records)) }
+        for path in paths {
+            #expect(!exists(try #require(mirror.local(path))))
+        }
+    }
+
+    @Test("on a volume that cannot punch holes, writing stops once the mirror passes its budget")
+    func unpunchedWritesStopAtTheBudget() throws {
+        let budget = RemoteMirror.Budget(allocatedBytes: 10 * Self.megabyte, entries: 1000)
+        let mirror = RemoteMirror(
+            root: FileManager.default.temporaryDirectory.appendingPathComponent("mirror-\(UUID().uuidString)"),
+            budget: budget, punchesHoles: false)
+        defer { try? mirror.reset() }
+        let held = "/home/u/.local/share/opencode/opencode.db"
+        let whole = Data(repeating: 1, count: 5 * Self.megabyte)
+        try mirror.apply(snapshot(files: [RemoteFileRecord(
+            path: held, size: whole.count, mtime: 1_792_000_000, created: nil, reset: true,
+            chunks: [RemoteChunk(offset: 0, data: whole)])]))
+        // Four files whose 2 MB gaps fill, 8 MB in all: inside the budget
+        // as an estimate of fill alone, past it on top of what is held.
+        let paths = (0..<4).map { "/home/u/.codex/sessions/gap-\($0).jsonl" }
+        let records = paths.map { file($0, size: 2 * Self.megabyte + 1, chunks: [(0, "h"), (2 * Self.megabyte, "t")]) }
+        let unchanged = file(held, size: whole.count, reset: false, chunks: [])
+        #expect(throws: RemoteMirrorError.self) { try mirror.apply(snapshot(files: [unchanged] + records)) }
+        #expect(!exists(try #require(mirror.local(paths[3]))), "kept writing past the budget")
     }
 }

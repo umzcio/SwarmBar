@@ -446,6 +446,14 @@ extension RemoteMonitorSupervisor: RemoteActing {
     /// it was read from. A row carried from a home that poll did not look
     /// at keeps a pid checked against an older process table, and the pid
     /// may since have gone to another user's agent sitting at a prompt.
+    ///
+    /// The process must also be the row's own tool, by the name the helper
+    /// resolved for it, which is also the name the helper re-checks at
+    /// press time, so a pid that now names another agent takes nothing. A
+    /// Claude or Grok row's pid is read from a record of the tool's own,
+    /// which outlives the process, so it is used only when the helper
+    /// shipped the process's start time: then discovery, reading the same
+    /// snapshot, held it to the record (RemoteProcessFacts.isAgent).
     private func paneTarget(for session: AgentSession, forAnswer: Bool = false) -> PaneTarget? {
         guard let hostName = session.host,
               store.remoteReachability[hostName] == .reachable,
@@ -468,8 +476,17 @@ extension RemoteMonitorSupervisor: RemoteActing {
             guard let pid = session.pid, !sharesPid(session) else { return nil }
             process = processes.first { $0.pid == Int(pid) && $0.user == owner }
         }
-        guard let process, process.user == owner, let pane = process.pane else { return nil }
+        guard let process, process.user == owner, let pane = process.pane,
+              ProbeResult.tool(forProcess: process.comm) == session.tool,
+              !Self.pidFromOwnRecord(session.tool) || process.startedAt != nil
+        else { return nil }
         return (process, pane, connection)
+    }
+
+    /// Tools whose session names its process by pid in a record of its
+    /// own, which a reused pid can satisfy (RemoteProcessFacts.isAgent).
+    nonisolated static func pidFromOwnRecord(_ tool: AgentTool) -> Bool {
+        tool == .claudeCode || tool == .grokBuild
     }
 
     /// Whether another row of the same host and tool carries this row's

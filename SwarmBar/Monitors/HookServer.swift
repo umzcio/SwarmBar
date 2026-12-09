@@ -307,6 +307,10 @@ final class HookServer: ApprovalResponding {
         /// Records which host process raised a relayed Kimi-family prompt
         /// (RemoteProcessBinding). Nil for local.
         var bindRemoteProcess: ((UUID, AgentTool) -> Void)? = nil
+        /// The home a relayed event came from and its owner, for a row it
+        /// creates (AgentSession.remoteHome). Nil for local.
+        var remoteHome: String? = nil
+        var remoteOwner: String? = nil
     }
 
     /// A tool switched off in Settings shows no row, so a held request
@@ -361,7 +365,7 @@ final class HookServer: ApprovalResponding {
             store.applyHookEvent(
                 sessionID: sessionID, tool: tool, status: status, sticky: sticky,
                 cwd: cwd, accountLabel: context.accountLabel, title: sessionTitle,
-                host: context.host)
+                host: context.host, remoteHome: context.remoteHome, remoteOwner: context.remoteOwner)
         }
 
         switch event {
@@ -503,6 +507,17 @@ final class HookServer: ApprovalResponding {
         if held, pendingApprovals.values.contains(where: { $0.remote?.rid == rid }) { return }
 
         let release: () -> Void = held ? { respond(Data("{}".utf8), nil) } : {}
+        // The host chooses every session id it relays, so one it has not
+        // shown before makes a row only while its home and host are under
+        // their share (SessionStore.admitsRemoteHookRow). Past that it is
+        // let go now, before any row, pin, hold or record is made for it.
+        if let local = Self.relayedSessionID(event: event, body: body) {
+            let id = RemoteIdentity.sessionID(hostID: origin.hostID, home: origin.home, localID: local)
+            guard store.admitsRemoteHookRow(id, host: origin.hostName, home: origin.home) else {
+                release()
+                return
+            }
+        }
         let context = HookContext(
             rowID: { RemoteIdentity.sessionID(hostID: origin.hostID, home: origin.home, localID: $0) },
             // A home the mirror refuses cannot say whose session this is,
@@ -538,8 +553,20 @@ final class HookServer: ApprovalResponding {
             bindRemoteProcess: { sessionID, tool in
                 RemoteProcessBinding.bind(
                     sessionID, hostID: origin.hostID, home: origin.home, agent: origin.agent, tool: tool)
-            })
+            },
+            remoteHome: origin.home,
+            remoteOwner: origin.owner)
         dispatch(event: event, body: body, context: context)
+    }
+
+    /// The tool's own id for the session a relayed event names, mapped as
+    /// `dispatch` maps it, before it is scoped to the host and home. Nil
+    /// for an event that names none, which `dispatch` lets go itself.
+    nonisolated static func relayedSessionID(event: String, body: [String: Any]) -> UUID? {
+        if event == "OpenCodePermission" || event == "OpenCodeReplied" {
+            return (body["sessionID"] as? String).map { StableID.uuid(for: $0) }
+        }
+        return (body["session_id"] as? String).map { UUID(uuidString: $0) ?? StableID.uuid(for: $0) }
     }
 
     /// The helper says a held request is over: answered from another Mac,
@@ -665,7 +692,7 @@ final class HookServer: ApprovalResponding {
             sessionID: sessionID, tool: .openCode,
             status: .waitingApproval(command: prompt),
             sticky: true, cwd: body["directory"] as? String, accountLabel: nil,
-            host: context.host
+            host: context.host, remoteHome: context.remoteHome, remoteOwner: context.remoteOwner
         )
         if prompt.offersApprove, holding {
             context.hold(sessionID, .openCodePlugin)
@@ -729,7 +756,8 @@ final class HookServer: ApprovalResponding {
             }.filter { !$0.isEmpty }
             if !lines.isEmpty { return ApprovalPrompt(lines.joined(separator: "\n")) }
         }
-        return ApprovalPrompt(ApprovalPrompt.describe(tool: toolName, arguments: input))
+        return ApprovalPrompt(ApprovalPrompt.describe(
+            tool: toolName, arguments: input, acting: ActingArguments.claudeCode))
     }
 
     /// What Approve on an OpenCode request releases: the tool call the
@@ -754,7 +782,12 @@ final class HookServer: ApprovalResponding {
             return .unreadable(
                 "SwarmBar cannot read the exact call OpenCode is asking about. Review it in the terminal.")
         }
-        if openCodeShellTools.contains(tool), let command = input.removeValue(forKey: "command") as? String {
+        // Taken out of the arguments only once it is known to be a string:
+        // removeValue runs before the cast, so removing first dropped an
+        // argv array from a prompt still offered as exact. Anything else
+        // stays an argument and is described as JSON.
+        if openCodeShellTools.contains(tool), let command = input["command"] as? String {
+            input.removeValue(forKey: "command")
             // The description and timeout change nothing about what runs.
             // Anything else might (the working directory, the shell, a
             // background flag), and is shown after the command.
@@ -762,7 +795,8 @@ final class HookServer: ApprovalResponding {
             let rest = ApprovalPrompt.describeArguments(input)
             return ApprovalPrompt(rest.isEmpty ? command : command + "\n" + rest)
         }
-        return ApprovalPrompt(ApprovalPrompt.describe(tool: tool, arguments: input))
+        return ApprovalPrompt(ApprovalPrompt.describe(
+            tool: tool, arguments: input, acting: ActingArguments.openCode))
     }
 
     /// OpenCode 1's shell tool is "bash"; OpenCode 2 renamed it "shell".
