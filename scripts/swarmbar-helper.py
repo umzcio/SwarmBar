@@ -2218,11 +2218,12 @@ def agent_processes(warnings, screens=True, over=None, owners=None):
     set-uid; sudo and su set both.
 
     `owners`, when given, is the uids owning the snapshot's homes, the only
-    users whose processes the Mac reads. They are fitted before anyone
-    else, so processes under uids that own no home (an account with
-    subordinate uids may run one under each of thousands) cannot use up
-    the total ahead of them. Those other users are counted in one warning
-    rather than named in `over`, which is about homes."""
+    users whose processes the Mac reads. Processes under any other uid (an
+    account with subordinate uids may run one under each of thousands) are
+    not looked at or listed: fitted after the owners only by count, they
+    still spent the descriptor, open-file, time and byte totals as equals.
+    Those other users are counted in one warning rather than named in
+    `over`, which is about homes."""
     try:
         completed = run_command(
             # uid= alongside user=: both GNU and BSD ps take it, and GNU's
@@ -2266,11 +2267,11 @@ def agent_processes(warnings, screens=True, over=None, owners=None):
     def homeless(uid):
         return owners is not None and uid not in owners
     fitted, kept, strangers = 0, [], 0
-    for uid, mine in sorted(by_user.items(), key=lambda item: (homeless(item[0]), len(item[1]))):
+    for uid, mine in sorted(by_user.items(), key=lambda item: len(item[1])):
+        if homeless(uid):
+            strangers += 1
+            continue
         if len(mine) > MAX_AGENT_PROCESSES_PER_USER or fitted + len(mine) > MAX_AGENT_PROCESSES:
-            if homeless(uid):
-                strangers += 1
-                continue
             warnings.append("agent processes of %s not listed: %d is over the budget"
                             % (mine[0]["user"], len(mine)))
             if over is not None:
@@ -2370,16 +2371,12 @@ def agent_processes(warnings, screens=True, over=None, owners=None):
             if left(uid) <= 0:
                 late.append(uid)
     for uid in late:
-        if homeless(uid):
-            strangers += 1
-            continue
         warnings.append("agent processes of %s not listed: out of time to look at them"
                         % queues[uid][0][1]["user"])
         if over is not None:
             over.append(queues[uid][0][1]["user"])
     if strangers:
-        warnings.append("agent processes of %d users who own no home not listed: over the budget"
-                        % strangers)
+        warnings.append("agent processes of %d users who own no home not listed" % strangers)
     processes, listed_uids = [], []
     for position in sorted(looked):
         uid = agents[position]["uid"]

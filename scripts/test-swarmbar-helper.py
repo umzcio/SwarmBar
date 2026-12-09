@@ -2012,9 +2012,44 @@ class ProcessTableTests(unittest.TestCase):
                 mock.patch.object(helper, "MAX_AGENT_PROCESSES", 4):
             table = helper.agent_processes(warnings, over=over, owners={1000})
         self.assertEqual(sorted(p["pid"] for p in table if p["user"] == "u"), [200, 201, 202])
-        self.assertEqual(len(table), 4)
+        # find_01S3uy6VU588dLgJrWDQAS3i: the Mac reads no record of theirs,
+        # so none is looked at or listed.
+        self.assertEqual(len(table), 3)
         self.assertEqual(over, [])
         self.assertTrue([w for w in warnings if "own no home" in w], warnings)
+
+    def test_uids_owning_no_home_spend_none_of_the_shared_totals(self):
+        # find_01S3uy6VU588dLgJrWDQAS3i: home owners came first only in the
+        # count. Descriptors, open files, time and record bytes were still
+        # shared with uids owning no home, each at its own caps, so they
+        # could spend every total in the first round and leave the owner's
+        # codex processes unread or the owner named in processes_over.
+        ps = "".join("  %d  1 %d s%d pts/1 codex codex\n" % (100 + i, 5000 + i, i)
+                     for i in range(20))
+        ps += "".join("  %d  1 1000 u pts/2 codex codex\n" % (200 + i) for i in range(3))
+        clock = [1000.0]
+
+        def links(pid, limit=None):
+            if pid < 200:
+                # A slow look at a stranger's process.
+                clock[0] += 2
+            held = ["/h/.codex/sessions/%d-%d.jsonl" % (pid, n) for n in range(4)]
+            return held if limit is None else held[:limit + 1]
+        over, warnings = [], []
+        with mock.patch.object(helper.platform, "system", return_value="Linux"), \
+                mock.patch.object(helper, "proc_fd_links", side_effect=links), \
+                mock.patch.object(helper.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(helper, "MAX_FDS_TOTAL", 40), \
+                mock.patch.object(helper, "MAX_OPEN_TOTAL", 20), \
+                mock.patch.object(helper, "MAX_PROCESS_BYTES", 3000), \
+                mock.patch.object(helper, "run_command", FakeRunner(ps=ps)):
+            table = helper.agent_processes(warnings, over=over, owners={1000})
+            table = helper.fit_process_text(table, warnings, over)
+        mine = [p for p in table if p["user"] == "u"]
+        self.assertEqual(sorted(p["pid"] for p in mine), [200, 201, 202])
+        self.assertTrue(all(len(p["open"]) == 4 and not p.get("open_failed") for p in mine), mine)
+        self.assertNotIn("u", over)
+        self.assertEqual([p for p in table if p["user"] != "u"], [])
 
     def test_open_files_of_one_process_are_bounded(self):
         ps = "  10  1 1000 z pts/1 codex codex\n"
