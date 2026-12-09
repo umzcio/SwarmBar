@@ -283,7 +283,7 @@ enum SetupPlanner {
             all[index].change.description = "Edit by hand: \(all[index].change.path) would run \(proseQuoted(bridge)), "
                 + "which SwarmBar couldn't check. Sort that file out first, then set this host up again."
         }
-        let narrow = watchAs == .everyUser && !probe.sudoOK
+        let narrow = watchAs == .everyUser && !probe.sudoOK && !isOthersView(probe, loginEUID)
         let rootLogin = (loginEUID ?? probe.euid) == 0
         // Root's view names root, never the login user.
         let login = loginUser ?? (loginEUID == nil ? probe.user : nil)
@@ -404,8 +404,20 @@ enum SetupPlanner {
             changes: linked(configs + kept), installHelper: false, sudoersUser: nil, watchAs: watchAs,
             helperDestination: helperDestination(homes: homes, watchAs: watchAs), system: probe.system,
             useSudo: watchAs == .everyUser && !rootLogin,
-            isPartial: watchAs == .everyUser && !probe.sudoOK && !rootLogin,
+            isPartial: watchAs == .everyUser && !probe.sudoOK && !rootLogin && !isOthersView(probe, loginEUID),
             loginUser: loginUser ?? (loginEUID == nil ? probe.user : nil))
+    }
+
+    /// Whether `probe` is another account's view than the login user's:
+    /// root's, had through sudo or the narrow rule. Its `sudoOK` is that
+    /// account's own `sudo -n true`, which says nothing about the login,
+    /// and the view exists only because sudo or the rule already works for
+    /// the login, so it never plans the rule again or reads as partial. Read
+    /// as the login's, root failing its own sudo (no sudoers entry for root,
+    /// a PAM step) put the rule on a plan covering every home.
+    private static func isOthersView(_ probe: ProbeResult, _ loginEUID: Int?) -> Bool {
+        guard let loginEUID else { return false }
+        return probe.euid != loginEUID
     }
 
     /// The tool a kimi_events key names: its binary's path, or the BearCode

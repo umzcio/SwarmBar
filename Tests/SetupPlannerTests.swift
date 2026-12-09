@@ -225,19 +225,67 @@ import Testing
     }
 
     @Test func sudoRuleNamesTheLoginUser() throws {
-        // Root's view under a host where sudo needs a password: the rule is
-        // for the login user, never for the root the view names.
-        let view = Self.probe(user: "root", euid: 0, sudo: false, tools: ["/root": ["claude"]],
-                              claudeDirs: ["/root": Self.missing("/root/.claude")])
-        let plan = try SetupPlanner.plan(probe: view, watchAs: .everyUser, bundled: Self.bridges,
+        // The login user's own view, without passwordless sudo: the rule is
+        // for the login user, never for root.
+        let own = Self.probe(user: "u", sudo: false, homes: ["/home/u": "u"], tools: ["/home/u": ["claude"]],
+                             claudeDirs: ["/home/u": Self.missing("/home/u/.claude")])
+        let plan = try SetupPlanner.plan(probe: own, watchAs: .everyUser, bundled: Self.bridges,
                                          kimiEvents: [:], loginEUID: 1000, loginUser: "u")
         #expect(plan.sudoersUser == "u")
         #expect(plan.loginUser == "u")
-        // Without a login name from a view that is not the login user's,
-        // there is no one to name.
-        let unnamed = try SetupPlanner.plan(probe: view, watchAs: .everyUser, bundled: Self.bridges,
-                                            kimiEvents: [:], loginEUID: 1000)
-        #expect(unnamed.sudoersUser == nil)
+        #expect(plan.isPartial)
+    }
+
+    @Test func rootsViewNeverPlansTheRuleFromRootsOwnSudo() throws {
+        // find_014Pt1W83LrNxA39rzqW4KMR: a root view exists only once sudo or
+        // the rule already works for the login, so root's own `sudo -n true`
+        // failing (no sudoers entry for root, a PAM step) says nothing about
+        // the login. Read as the login's, it set the rule up again on a plan
+        // covering every home, which then dropped the paste prompt's owner
+        // isolation in other users' homes.
+        let view = Self.probe(user: "root", euid: 0, sudo: false, homes: ["/root": "root", "/home/v": "v"],
+                              tools: ["/root": ["claude"], "/home/v": ["claude"]],
+                              claudeDirs: ["/root": Self.missing("/root/.claude"),
+                                           "/home/v": Self.missing("/home/v/.claude")])
+        let plan = try SetupPlanner.plan(probe: view, watchAs: .everyUser, bundled: Self.bridges,
+                                         kimiEvents: [:], loginEUID: 1000, loginUser: "u")
+        #expect(plan.sudoersUser == nil)
+        #expect(!plan.isPartial)
+        #expect(plan.useSudo)
+        let undo = try SetupPlanner.undoPlan(probe: view, watchAs: .everyUser, loginEUID: 1000, loginUser: "u")
+        #expect(!undo.isPartial)
+        // Its prompt runs as root and drops to v in v's home.
+        let prompt = SetupCommand.prompt(plan: plan, hostName: "devbox").text
+        #expect(prompt.contains("sudo -u 'v' -- sh -s"))
+        #expect(!prompt.contains("chown 'v'"))
+    }
+
+    @Test func promptNeverActsByPathInAnotherUsersHome() throws {
+        // find_014Pt1W83LrNxA39rzqW4KMR: owner isolation was skipped for every
+        // change whenever the plan set up the sudo rule, on the reasoning that
+        // such a plan only reaches the login user's own home. Nothing held
+        // the planner to that, and an agent working as root then checked,
+        // backed up, wrote and chowned by path in a home whose owner could
+        // swap in a link between the steps.
+        let probe = Self.probe(user: "u", sudo: false, homes: ["/home/u": "u", "/home/v": "v"],
+                               tools: ["/home/u": ["claude"], "/home/v": ["claude", "opencode"]],
+                               configs: ["/home/v": [Self.config("claude", "/home/v/.claude/settings.json", "{}\n")]],
+                               claudeDirs: ["/home/u": Self.missing("/home/u/.claude")])
+        let plan = try Self.plan(probe)
+        #expect(plan.sudoersUser == "u")
+        #expect(plan.changes.contains { $0.isSent && $0.path.hasPrefix("/home/v/") })
+        let prompt = SetupCommand.prompt(plan: plan, hostName: "devbox")
+        let lines = prompt.text.split(separator: "\n").map(String.init)
+        for line in lines where line.contains("/home/v") {
+            for action in ["Backup:", "Prepare:", "Owner:", "Check:", "Remove:", "cat \"$t\" >", "mktemp", "cp -p",
+                           "chown", "mkdir"] {
+                #expect(!line.contains(action), "\(line)")
+            }
+        }
+        // Left out for the setup command, and the login's own home still pasted.
+        let sentInV = plan.changes.indices.filter { plan.changes[$0].isSent && plan.changes[$0].path.hasPrefix("/home/v/") }
+        #expect(Set(sentInV).isSubset(of: Set(prompt.omitted)))
+        #expect(prompt.text.contains("cat \"$t\" > '/home/u/.claude/settings.json'"))
     }
 
     @Test func loginUserPlanTouchesOnlyOwnHome() throws {

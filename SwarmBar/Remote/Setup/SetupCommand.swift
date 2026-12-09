@@ -139,6 +139,8 @@ enum SetupCommand {
         "This file is too large to paste safely. Use 'Let SwarmBar do it' or the command for this host instead."
     static let ownerUnknown = "SwarmBar doesn't know who owns this file's home, and it won't have root write "
         + "there. Use 'Let SwarmBar do it' or the command for this host instead."
+    static let notLoginHome = "This file is in another account's home, and this prompt only changes files in "
+        + "your own. Use the setup command for this host instead."
 
     /// Who a change's commands run as when the agent is root.
     private enum RunAs {
@@ -151,6 +153,9 @@ enum SetupCommand {
         /// The home's owner is not known, so the change is left out rather
         /// than run as root.
         case unknown
+        /// A plan that sets up the narrow rule: the prompt is only for the
+        /// login user's own home, and a change anywhere else is left out.
+        case elsewhere
     }
 
     /// Root must never act inside a home it does not own. The steps are
@@ -159,12 +164,20 @@ enum SetupCommand {
     /// a file or a parent folder for a symlink between the hash check and
     /// the write and have root write, back up or chown anywhere. Run as the
     /// owner, in one shell, a symlink there is only the owner's own problem.
+    ///
+    /// A plan that sets up the narrow rule is the login user's to paste,
+    /// with no passwordless sudo, so only the login's own home is written
+    /// as is there. Any other home is left out rather than written plainly:
+    /// whether such a plan can name one is the planner's to keep, and the
+    /// agent may well be root regardless.
     private static func runAs(_ change: PlannedChange, _ plan: SetupPlan) -> RunAs {
-        // The agent is root only when every user is watched and no narrow
-        // rule is being set up: then the prompt says run as root, or the
-        // login itself is root.
-        guard plan.watchAs == .everyUser, plan.sudoersUser == nil else { return .asIs }
+        guard plan.watchAs == .everyUser else { return .asIs }
         guard let user = change.home?.user, isSafeOwner(user) else { return .unknown }
+        if plan.sudoersUser != nil {
+            return user == plan.loginUser ? .asIs : .elsewhere
+        }
+        // The agent is root here: the prompt says run as root, or the login
+        // itself is root.
         return user == "root" ? .asIs : .owner(user)
     }
 
@@ -300,6 +313,12 @@ enum SetupCommand {
             if case .unknown = runAs {
                 omitted.append(index)
                 step.append(ownerUnknown)
+                out.append(step.joined(separator: "\n"))
+                continue
+            }
+            if case .elsewhere = runAs {
+                omitted.append(index)
+                step.append(notLoginHome)
                 out.append(step.joined(separator: "\n"))
                 continue
             }
