@@ -73,11 +73,16 @@ enum RemoteDiscovery {
     /// kept for as long as the monitor runs.
     ///
     /// A home or tool not looked at with no earlier reading to keep (the
-    /// monitor just started) cannot say which rows were its own, so the
-    /// tool's rows in `existing` (the store's, for this host) that nothing
-    /// else accounts for are kept as they are, rather than synced away.
-    /// They are not recorded as the home's reading, and like any carried
-    /// row take no keystrokes.
+    /// monitor just started) keeps that tool's rows in `existing` (the
+    /// store's, for this host) that name it as their home
+    /// (AgentSession.remoteHome) and that nothing else accounts for, as
+    /// they are, rather than syncing them away, up to what one pass may
+    /// contribute (maxSessionsPerToolAndHome). They are not recorded as the
+    /// home's reading, and like any carried row take no keystrokes. Rows of
+    /// every other home, and rows that name no home, are synced as usual:
+    /// keeping a whole tool's rows for the host let one account, by staying
+    /// frozen, keep every other home's ended sessions forever, and grow the
+    /// store by whatever fresh ids another home listed each pass.
     ///
     /// `read` is the owner of each row this pass read and its tools sync,
     /// by id (Result.owners): never a carried row, nor a row of a tool the
@@ -89,7 +94,7 @@ enum RemoteDiscovery {
           read: [UUID: String]) {
         var sessions = result.sessions
         var byHome: [String: [AgentTool: [AgentSession]]] = [:]
-        var unknown = Set<AgentTool>()
+        var unknown: [String: Set<AgentTool>] = [:]
         var read: [UUID: String] = [:]
         for (tool, rows) in result.sessions where !result.unverifiedTools.contains(tool) {
             for row in rows { read[row.id] = result.owners[row.id] }
@@ -106,7 +111,7 @@ enum RemoteDiscovery {
             }
             for tool in notRead {
                 guard let kept = previous[home]?[tool] else {
-                    unknown.insert(tool)
+                    unknown[home, default: []].insert(tool)
                     entry[tool] = nil
                     continue
                 }
@@ -118,8 +123,15 @@ enum RemoteDiscovery {
         }
         if !unknown.isEmpty {
             let present = Set(sessions.values.joined().map(\.id))
-            for row in existing where unknown.contains(row.tool) && !present.contains(row.id) {
-                sessions[row.tool, default: []].append(row)
+            var left: [String: [AgentTool: [AgentSession]]] = [:]
+            for row in existing where !present.contains(row.id) {
+                guard let home = row.remoteHome, unknown[home]?.contains(row.tool) == true else { continue }
+                left[home, default: [:]][row.tool, default: []].append(row)
+            }
+            for home in left.keys.sorted() {
+                for (tool, rows) in left[home] ?? [:] {
+                    sessions[tool, default: []] += capped(rows)
+                }
             }
         }
         return (sessions, byHome, read)

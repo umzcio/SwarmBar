@@ -510,16 +510,25 @@ struct RemoteDiscoveryMirrorTests {
     /// left alone rather than synced away; a reading, once there is one,
     /// takes over.
     @Test func aFrozenHomeWithNoReadingLeavesExistingRowsAlone() {
-        let fresh = AgentSession(tool: .claudeCode, projectName: "v", status: .idle, host: "devbox")
-        let showing = AgentSession(tool: .claudeCode, projectName: "u", status: .idle, host: "devbox")
-        let codex = AgentSession(tool: .codex, projectName: "u", status: .idle, host: "devbox")
+        let fresh = AgentSession(
+            tool: .claudeCode, projectName: "v", status: .idle, host: "devbox", remoteHome: "/home/v")
+        let showing = AgentSession(
+            tool: .claudeCode, projectName: "u", status: .idle, host: "devbox", remoteHome: "/home/u")
+        let codex = AgentSession(
+            tool: .codex, projectName: "u", status: .idle, host: "devbox", remoteHome: "/home/u")
+        // v's home was read and no longer has this one: it goes, whatever
+        // u's home is doing (find_01X2C8mr95LaCLC6ZJrr1Qvu).
+        let ended = AgentSession(
+            tool: .claudeCode, projectName: "v", status: .idle, host: "devbox", remoteHome: "/home/v")
+        // A row that says no home cannot be shown to be u's.
+        let unattributed = AgentSession(tool: .claudeCode, projectName: "?", status: .idle, host: "devbox")
         let homes: Set<String> = ["/home/u", "/home/v"]
         let frozen = RemoteDiscovery.Result(
             sessions: [.claudeCode: [fresh]], warnings: [], processesFailed: false,
             unverifiedTools: [], byHome: ["/home/v": [.claudeCode: [fresh]]],
             frozenHomes: ["/home/u"], listedHomes: homes)
         let first = RemoteDiscovery.carryingFrozenHomes(
-            frozen, previous: [:], existing: [fresh, showing, codex])
+            frozen, previous: [:], existing: [fresh, showing, codex, ended, unattributed])
         #expect(Set((first.sessions[.claudeCode] ?? []).map(\.id)) == [fresh.id, showing.id])
         #expect(first.sessions[.codex]?.map(\.id) == [codex.id])
         // What is left alone is not a reading of the home.
@@ -540,6 +549,53 @@ struct RemoteDiscoveryMirrorTests {
             codexOnly, previous: [:], existing: [fresh, showing, codex])
         #expect(tool.sessions[.claudeCode]?.map(\.id) == [fresh.id])
         #expect(tool.sessions[.codex]?.map(\.id) == [codex.id])
+    }
+
+    /// find_01X2C8mr95LaCLC6ZJrr1Qvu: one home stays frozen with no
+    /// earlier reading while another, read every pass, presents fresh
+    /// session ids each time. The read home's ended rows must leave the
+    /// store on the pass that no longer finds them, so the host's row
+    /// count does not grow however many passes the freeze lasts, and what
+    /// the frozen home keeps stays within one pass's cap.
+    @MainActor
+    @Test func aFrozenHomeWithNoReadingKeepsOnlyItsOwnRowsAcrossPasses() {
+        let store = SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+        let homes: Set<String> = ["/home/u", "/home/v"]
+        // Rows of u's home already on screen, more than one pass may
+        // contribute, so the cap shows.
+        let limit = RemoteDiscovery.maxSessionsPerToolAndHome
+        let mine = (0..<(limit + 3)).map { index in
+            AgentSession(
+                id: StableID.uuid(for: "u\(index)"), tool: .claudeCode, projectName: "u", status: .idle,
+                lastActivityAt: Date.now.addingTimeInterval(TimeInterval(-index)),
+                host: "devbox", remoteHome: "/home/u", remoteOwner: "u")
+        }
+        store.sync(tool: .claudeCode, host: "devbox", sessions: mine)
+        var lastByHome: [String: [AgentTool: [AgentSession]]] = [:]
+        var previousPass: Set<UUID> = []
+        for pass in 0..<6 {
+            let theirs = (0..<4).map { index in
+                AgentSession(
+                    id: StableID.uuid(for: "v\(pass)-\(index)"), tool: .claudeCode, projectName: "v",
+                    status: .idle, host: "devbox", remoteHome: "/home/v", remoteOwner: "v")
+            }
+            let result = RemoteDiscovery.Result(
+                sessions: [.claudeCode: theirs], warnings: [], processesFailed: false,
+                unverifiedTools: [], byHome: ["/home/v": [.claudeCode: theirs]],
+                frozenHomes: ["/home/u"], listedHomes: homes)
+            let carried = RemoteDiscovery.carryingFrozenHomes(
+                result, previous: lastByHome, existing: store.sessions.filter { $0.host == "devbox" })
+            lastByHome = carried.byHome
+            for tool in AgentTool.allCases {
+                store.sync(tool: tool, host: "devbox", sessions: carried.sessions[tool] ?? [])
+            }
+            let ids = Set(store.sessions.map(\.id))
+            #expect(ids.isDisjoint(with: previousPass), "pass \(pass) kept v's ended rows")
+            #expect(Set(theirs.map(\.id)).isSubset(of: ids))
+            #expect(store.sessions.filter { $0.remoteHome == "/home/u" }.count <= limit)
+            #expect(store.sessions.count <= limit + theirs.count)
+            previousPass = Set(theirs.map(\.id))
+        }
     }
 
     /// An unreadable codex process of a home's user leaves that home's
