@@ -69,6 +69,19 @@ def big_record(marker, size):
     return '{"m":"%s","pad":"%s"}\n' % (marker, padding)
 
 
+def too_deep_under(*heads):
+    """A stand-in for os.path.realpath that raises RecursionError for any
+    of `heads` or a path beneath one, as realpath before Python 3.13 does
+    on a long link chain, and resolves everything else as usual."""
+    real = os.path.realpath
+
+    def resolve(path, *args, **kwargs):
+        if any(path == head or path.startswith(head + os.sep) for head in heads):
+            raise RecursionError("maximum recursion depth exceeded")
+        return real(path, *args, **kwargs)
+    return resolve
+
+
 class TailOfTests(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="swarmbar-helper-test-")
@@ -1162,11 +1175,16 @@ class CrossUserReadTests(unittest.TestCase):
         self.assertNotIn(os.path.join(agy, "conversations", "c1.db"), self.paths(snap))
         omitted = dict((item["path"], item["reason"]) for item in snap["omitted"])
         self.assertIn("cannot", omitted.get(os.path.join(self.a, ".grok", "active_sessions.json"), ""))
-        # The same chain reached between a check and the resolve.
+        # The same chain reached between a check and the resolve. Python
+        # 3.13 and later resolve links in a loop and follow the chain to its
+        # end, so the RecursionError older ones raise is raised here on
+        # every version.
         real_isdir = os.path.isdir
         with self.foreign(), mock.patch.object(helper.os.path, "isdir",
                                                lambda p: True if p.endswith("projects")
-                                               else real_isdir(p)):
+                                               else real_isdir(p)), \
+                mock.patch.object(helper.os.path, "realpath",
+                                  too_deep_under(os.path.join(self.a, ".claude-x"))):
             self.assertNotIn(os.path.join(self.a, ".claude-x", "projects"),
                              helper.claude_roots([]))
 
@@ -5176,10 +5194,14 @@ class ProbeTests(unittest.TestCase):
             os.makedirs(os.path.dirname(head), exist_ok=True)
             os.symlink(os.path.join(links, "l0"), head)
         real_isdir = os.path.isdir
+        # Python 3.13 and later follow the chain to its end in a loop, so
+        # the RecursionError older ones raise is raised on every version.
         with mock.patch.dict(os.environ, {"SWARMBAR_HELPER_HOMES": self.home + ":" + other}), \
                 mock.patch.object(helper, "cross_user", return_value=os.geteuid()), \
                 mock.patch.object(helper.os.path, "isdir",
-                                  lambda p: True if ".claude-x" in p else real_isdir(p)):
+                                  lambda p: True if ".claude-x" in p else real_isdir(p)), \
+                mock.patch.object(helper.os.path, "realpath",
+                                  too_deep_under(*[os.path.join(other, head) for head in heads])):
             result = self.probe()
         self.assertTrue(result["ok"], result)
         mine = dict((c["tool"], c) for c in result["configs"][self.home])
