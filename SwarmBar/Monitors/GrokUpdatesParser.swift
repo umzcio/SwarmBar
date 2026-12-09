@@ -126,19 +126,27 @@ enum GrokUpdatesParser {
             return .unreadable(
                 "Grok has not recorded what this \(tool) call would do. Review it in the terminal.")
         }
-        // Taken out of the arguments only once it is known to be a string.
-        // removeValue runs before the cast, so removing first dropped an
-        // argv array or an object from a prompt still offered as exact;
-        // anything else stays an argument and is described as JSON.
-        if let command = input["command"] as? String {
+        // The bare command line is Grok's shell tool's alone, named by the
+        // call: a string `command` on any other tool once became the whole
+        // first line with the tool's name dropped, so a write or an MCP
+        // call carrying one read as a shell command. Taken out of the
+        // arguments only once it is known to be a string. removeValue runs
+        // before the cast, so removing first dropped an argv array or an
+        // object from a prompt still offered as exact; anything else stays
+        // an argument and is described as JSON.
+        if call.title == Self.shellTool, let command = input["command"] as? String {
             input.removeValue(forKey: "command")
             // The whole command, every line of it, with anything else the
             // call carries (its working directory, say) after it.
             let rest = ApprovalPrompt.describeArguments(input)
             return ApprovalPrompt(rest.isEmpty ? command : command + "\n" + rest)
         }
-        return ApprovalPrompt(ApprovalPrompt.describe(tool: call.title, arguments: input))
+        return ApprovalPrompt(ApprovalPrompt.describe(
+            tool: call.title, arguments: input, acting: ActingArguments.grok))
     }
+
+    /// Grok's shell tool, as its calls name it.
+    nonisolated static let shellTool = "run_terminal_command"
 
     private nonisolated static func question(from update: [String: Any]) -> String? {
         guard let rawInput = update["rawInput"] as? [String: Any],

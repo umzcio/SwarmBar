@@ -265,7 +265,8 @@ enum AntigravityConversation {
                 context: summary)
         }
         return ApprovalPrompt(ApprovalPrompt.describe(
-            tool: call.tool ?? "Tool call", arguments: arguments))
+            tool: call.tool ?? "Tool call", arguments: arguments,
+            acting: ActingArguments.antigravity))
     }
 
     typealias Frame = (tool: String?, arguments: [String: Any])

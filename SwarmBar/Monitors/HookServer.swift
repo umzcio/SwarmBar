@@ -729,7 +729,8 @@ final class HookServer: ApprovalResponding {
             }.filter { !$0.isEmpty }
             if !lines.isEmpty { return ApprovalPrompt(lines.joined(separator: "\n")) }
         }
-        return ApprovalPrompt(ApprovalPrompt.describe(tool: toolName, arguments: input))
+        return ApprovalPrompt(ApprovalPrompt.describe(
+            tool: toolName, arguments: input, acting: ActingArguments.claudeCode))
     }
 
     /// What Approve on an OpenCode request releases: the tool call the
@@ -762,7 +763,8 @@ final class HookServer: ApprovalResponding {
             let rest = ApprovalPrompt.describeArguments(input)
             return ApprovalPrompt(rest.isEmpty ? command : command + "\n" + rest)
         }
-        return ApprovalPrompt(ApprovalPrompt.describe(tool: tool, arguments: input))
+        return ApprovalPrompt(ApprovalPrompt.describe(
+            tool: tool, arguments: input, acting: ActingArguments.openCode))
     }
 
     /// OpenCode 1's shell tool is "bash"; OpenCode 2 renamed it "shell".

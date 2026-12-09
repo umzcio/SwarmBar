@@ -813,9 +813,9 @@ struct GrokPermissionDetectionTests {
     }
 
     @Test func aFileCallShowsItsFullPath() {
-        let tail = call("c1", "write_file", "{\"file_path\":\"/tmp/a/.ssh/config\",\"content\":\"x\"}")
-        #expect(GrokUpdatesParser.pendingToolPrompt(tail: tail, tool: "write_file", callID: nil, fromStart: true)
-            == "write_file /tmp/a/.ssh/config\ncontent: x")
+        let tail = call("c1", "write", "{\"file_path\":\"/tmp/a/.ssh/config\",\"content\":\"x\"}")
+        #expect(GrokUpdatesParser.pendingToolPrompt(tail: tail, tool: "write", callID: nil, fromStart: true)
+            == "write /tmp/a/.ssh/config\ncontent: x")
     }
 
     @Test func theCallIDIsReadFromEvents() throws {
@@ -1670,8 +1670,8 @@ struct AntigravityPendingQuestionTests {
     @Test func aGatedToolCallShowsItsRealArguments() throws {
         let pending = try #require(AntigravityConversation.pending(inMetadata: nativeGateMetadata))
         #expect(pending.prompt == ApprovalPrompt(
-            "write_to_file /Users/example/GitHub/hello.txt\nCodeContent: hello\n"
-                + "Description: Writes a file that says hello\nOverwrite: false"))
+            "write_to_file /Users/example/GitHub/hello.txt\nCodeContent: hello\nOverwrite: false\n"
+                + "Description: Writes a file that says hello"))
     }
 
     /// A model following injected text can call `curl … | sh` "Listing
@@ -1882,7 +1882,7 @@ struct AntigravityPendingQuestionTests {
         let pending = AntigravityConversation.pending(
             inText: #"{"TargetFile":"/tmp/x","toolAction":"Writing file"}"#)
         #expect(pending?.summary == "Writing file")
-        #expect(pending?.prompt == "Tool call /tmp/x")
+        #expect(pending?.prompt == "Tool call\nTargetFile: /tmp/x")
     }
 
     /// agy's own permission gate, copied off a real terminal. The answer
