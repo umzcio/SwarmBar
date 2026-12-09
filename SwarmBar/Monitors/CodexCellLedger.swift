@@ -1,0 +1,272 @@
+import Darwin
+import Foundation
+
+/// Whether a Codex rollout may have a code-mode cell still running, judged
+/// from the whole file rather than from the tail discovery reads.
+///
+/// A cell that yields is answered "Script running with cell ID N" while its
+/// program runs on, so a later call inside it can put a prompt on screen
+/// with no record of its own, and it outlives the turn that started it.
+/// The parser counts such a cell only when the yield is in the text it is
+/// given: a 64 KB tail, or 4 MB when that tail does not reach the turn's
+/// start. A cell that yielded further back was simply not there, so a tail
+/// holding the current turn's start named a harmless escalation as the only
+/// request while `y` answered the cell's prompt, and a subagent whose turn
+/// had ended read as asking nothing.
+///
+/// So before a request is named exact, every record of the rollout is
+/// accounted for here. Rollouts only grow, so a file is read once from its
+/// start and after that only for what was appended, with the cells found so
+/// far kept beside the offset read to. Only lines that can carry a cell are
+/// parsed: the yield and completion outputs open "Script ", and the `wait`
+/// calls name a `cell_id`. Codex writes its records with a JSON encoder that
+/// never escapes ASCII, so both appear as plain bytes, and every other line
+/// is passed over by a byte search. Cells are read by the parser's own rule
+/// (CodexSessionParser.CodeModeCells), so the two passes cannot disagree.
+///
+/// "No cell running" is said only when every complete line was read. Short
+/// of that the answer is "may be": a file past the ceiling, a line past its
+/// own, a line that does not parse, a NUL (a hole in a remote mirror where
+/// the helper shipped nothing, or the mirror trimmed before this read it),
+/// a read that fails, or a pass that ran out of its byte budget. Progress
+/// already made is kept, so a spent budget only puts the answer off to a
+/// later pass.
+enum CodexCellLedger {
+    /// Past this a rollout is not read for cells, and a row on it never
+    /// offers Approve. The largest seen on the machine where this was
+    /// written was 1.3 GB.
+    nonisolated static let maxFileBytes: UInt64 = 2 << 30
+    /// A single line longer than this cannot be weighed.
+    nonisolated static let maxLineBytes = 64 << 20
+    /// What one discovery pass, or one press, may read for cells in all.
+    nonisolated static let passBudgetBytes = 256 << 20
+    /// Cells and pending waits held per file. A rollout holding more is
+    /// "may be" for good.
+    nonisolated static let maxTrackedIDs = 4096
+    private nonisolated static let chunkBytes = 1 << 20
+
+    /// Bytes a pass may still read. Shared by every file of one pass.
+    final class Budget: @unchecked Sendable {
+        private let lock = NSLock()
+        private var remaining: Int
+
+        nonisolated init(bytes: Int = CodexCellLedger.passBudgetBytes) {
+            remaining = bytes
+        }
+
+        /// Takes `wanted` bytes if they are all left, else nothing.
+        nonisolated func take(_ wanted: Int) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard wanted <= remaining else { return false }
+            remaining -= wanted
+            return true
+        }
+    }
+
+    private struct Entry {
+        var device: UInt64
+        var inode: UInt64
+        /// Where the next unread line starts.
+        var offset: UInt64
+        var cells = CodexSessionParser.CodeModeCells()
+        /// Something was met that can never be weighed in this file.
+        var poisoned = false
+        /// The file's first bytes and the bytes just before `offset`, as
+        /// read. A rollout only grows, so both stay put; when either has
+        /// changed the file was rewritten under its name, and what was read
+        /// says nothing about it.
+        var head: [UInt8] = []
+        var anchor: [UInt8] = []
+    }
+
+    private nonisolated static let anchorBytes = 256
+
+    /// `count` bytes at `offset`, or nil when they cannot all be read.
+    private nonisolated static func bytes(_ fd: Int32, at offset: UInt64, count: Int) -> [UInt8]? {
+        var out = [UInt8](repeating: 0, count: count)
+        guard count > 0 else { return out }
+        let got = out.withUnsafeMutableBytes { pread(fd, $0.baseAddress, count, off_t(offset)) }
+        return got == count ? out : nil
+    }
+
+    /// Whether what `entry` read is still the start of the file.
+    private nonisolated static func stillHolds(_ entry: Entry, fd: Int32) -> Bool {
+        guard entry.offset > 0 else { return true }
+        return bytes(fd, at: 0, count: entry.head.count) == entry.head
+            && bytes(fd, at: entry.offset - UInt64(entry.anchor.count), count: entry.anchor.count) == entry.anchor
+    }
+
+    private final class Store: @unchecked Sendable {
+        let lock = NSLock()
+        var entries: [String: Entry] = [:]
+    }
+
+    private nonisolated static let store = Store()
+
+    /// Whether `file` may have a code-mode cell running: true unless every
+    /// complete line of it has been read and no cell is left running.
+    nonisolated static func mayHaveRunningCell(_ file: URL, budget: Budget) -> Bool {
+        let path = file.path
+        guard let handle = try? FileHandle(forReadingFrom: file) else { return true }
+        defer { try? handle.close() }
+        var info = stat()
+        guard fstat(handle.fileDescriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_size >= 0
+        else { return true }
+        let size = UInt64(info.st_size)
+        let device = UInt64(bitPattern: Int64(info.st_dev))
+        let inode = UInt64(info.st_ino)
+        guard size <= maxFileBytes else { return true }
+
+        store.lock.lock()
+        var entry = store.entries[path]
+        store.lock.unlock()
+        if let known = entry, known.device != device || known.inode != inode {
+            entry = nil
+        }
+        let fd = handle.fileDescriptor
+        if let known = entry, known.offset <= size, !stillHolds(known, fd: fd) {
+            entry = nil
+        }
+        var current = entry ?? Entry(device: device, inode: inode, offset: 0)
+        // Shorter than what was read: a mirror being trimmed in place. What
+        // was read came from the same append-only rollout, so it is kept,
+        // but nothing is said until the file is whole again.
+        guard current.offset <= size else { return true }
+
+        var settled = read(handle, size: size, into: &current, budget: budget)
+        if current.offset > 0 {
+            let count = Int(min(UInt64(anchorBytes), current.offset))
+            // Only from the first line: a remote mirror's trim keeps that
+            // line and zeroes what follows it.
+            let head = current.head.isEmpty
+                ? bytes(fd, at: 0, count: count).map { first in
+                    Array(first.prefix { $0 != UInt8(ascii: "\n") })
+                }
+                : current.head
+            let anchor = bytes(fd, at: current.offset - UInt64(count), count: count)
+            if let head, let anchor {
+                current.head = head
+                current.anchor = anchor
+            } else {
+                // Nothing to check the next read against, so it starts over.
+                current = Entry(device: device, inode: inode, offset: 0)
+                settled = false
+            }
+        }
+        store.lock.lock()
+        store.entries[path] = current
+        store.lock.unlock()
+        return !settled || current.poisoned || !current.cells.running.isEmpty
+    }
+
+    /// Reads `entry` forward from its offset to the last complete line,
+    /// applying every line that can carry a cell. True when it got there
+    /// with nothing left it could not weigh.
+    private nonisolated static func read(
+        _ handle: FileHandle, size: UInt64, into entry: inout Entry, budget: Budget
+    ) -> Bool {
+        if entry.poisoned { return false }
+        do {
+            try handle.seek(toOffset: entry.offset)
+        } catch {
+            return false
+        }
+        var pending = [UInt8]()
+        var position = entry.offset
+        while position < size {
+            let wanted = Int(min(UInt64(chunkBytes), size - position))
+            guard budget.take(wanted) else { return false }
+            guard let chunk = try? handle.read(upToCount: wanted), !chunk.isEmpty else { return false }
+            position += UInt64(chunk.count)
+            pending.append(contentsOf: chunk)
+
+            var lineStart = 0
+            let outcome: LineOutcome = pending.withUnsafeBytes { raw in
+                while lineStart < raw.count {
+                    guard let newline = index(of: UInt8(ascii: "\n"), in: raw, from: lineStart) else { break }
+                    let line = UnsafeRawBufferPointer(rebasing: raw[lineStart..<newline])
+                    switch weigh(line, into: &entry.cells) {
+                    case .weighed:
+                        lineStart = newline + 1
+                        entry.offset += UInt64(line.count + 1)
+                    case let other:
+                        return other
+                    }
+                }
+                return .weighed
+            }
+            switch outcome {
+            case .weighed:
+                break
+            case .hole:
+                return false
+            case .unreadable:
+                entry.poisoned = true
+                return false
+            }
+            if entry.cells.tracked > maxTrackedIDs {
+                entry.poisoned = true
+                return false
+            }
+            pending.removeFirst(lineStart)
+            if pending.count > maxLineBytes {
+                entry.poisoned = true
+                return false
+            }
+        }
+        // A last line still being written may be a yield on its way in.
+        return pending.withUnsafeBytes { !mayCarryCell($0) && index(of: 0, in: $0, from: 0) == nil }
+    }
+
+    private enum LineOutcome {
+        case weighed
+        /// A NUL: bytes nobody wrote, so nothing can be said past it yet.
+        case hole
+        /// A line that should be read and cannot be.
+        case unreadable
+    }
+
+    private nonisolated static func weigh(
+        _ line: UnsafeRawBufferPointer, into cells: inout CodexSessionParser.CodeModeCells
+    ) -> LineOutcome {
+        if index(of: 0, in: line, from: 0) != nil { return .hole }
+        guard mayCarryCell(line) else { return .weighed }
+        guard let record = (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any]
+        else { return .unreadable }
+        if record["type"] as? String == "response_item",
+           let payload = record["payload"] as? [String: Any] {
+            cells.apply(payload)
+        }
+        return .weighed
+    }
+
+    private nonisolated static let markers: [[UInt8]] = [Array("Script ".utf8), Array("cell_id".utf8)]
+
+    private nonisolated static func mayCarryCell(_ line: UnsafeRawBufferPointer) -> Bool {
+        guard let base = line.baseAddress, !line.isEmpty else { return false }
+        return markers.contains { marker in
+            marker.withUnsafeBytes { needle in
+                memmem(base, line.count, needle.baseAddress, needle.count) != nil
+            }
+        }
+    }
+
+    private nonisolated static func index(of byte: UInt8, in raw: UnsafeRawBufferPointer, from start: Int) -> Int? {
+        guard let base = raw.baseAddress, start < raw.count else { return nil }
+        guard let found = memchr(base + start, Int32(byte), raw.count - start) else { return nil }
+        return base.distance(to: UnsafeRawPointer(found))
+    }
+
+    /// Drops what is held for files no longer in a discovery window, only
+    /// beneath the roots that pass scanned, as TailCache.retain does.
+    nonisolated static func retain(paths: Set<String>, under roots: [String]) {
+        let prefixes = roots.map { $0.hasSuffix("/") ? $0 : $0 + "/" }
+        store.lock.lock()
+        store.entries = store.entries.filter { path, _ in
+            paths.contains(path) || !prefixes.contains { path.hasPrefix($0) }
+        }
+        store.lock.unlock()
+    }
+}
