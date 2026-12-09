@@ -1130,6 +1130,62 @@ class CrossUserReadTests(unittest.TestCase):
         self.assertIn({"path": link, "reason": "leads outside its home"}, snap["omitted"])
         self.assertNotIn(base64.b64encode(b"root:secret\n").decode("ascii"), json.dumps(snap))
 
+    def chain(self, head, length=1500):
+        """Makes `head` the first of `length` links, each to the next, the
+        last to a directory. Before Python 3.13 os.path.realpath follows
+        each link in a frame of its own, with no limit of the kernel's, so
+        resolving through it raises RecursionError."""
+        home = os.path.dirname(head)
+        while os.path.dirname(home) != self.base:
+            home = os.path.dirname(home)
+        links = tempfile.mkdtemp(prefix=".chain-", dir=home)
+        os.mkdir(os.path.join(links, "l%d" % length))
+        for n in range(length):
+            os.symlink("l%d" % (n + 1), os.path.join(links, "l%d" % n))
+        os.makedirs(os.path.dirname(head), exist_ok=True)
+        os.symlink(os.path.join(links, "l0"), head)
+
+    def test_a_link_chain_costs_only_its_own_paths(self):
+        # find_01ES21Y9YSjydbG9EEvfFsNf: the chain's RecursionError passed
+        # every handler expecting OSError and failed the whole snapshot,
+        # every user's files and processes with it.
+        agy = os.path.join(self.a, ".gemini", "antigravity-cli")
+        self.put(os.path.join(agy, "conversations", "c1.db"), b"db")
+        self.chain(os.path.join(agy, "presence"))
+        self.chain(os.path.join(self.a, ".grok"))
+        self.chain(os.path.join(self.a, ".claude-x", "projects"))
+        theirs = self.put(os.path.join(self.b, ".grok", "active_sessions.json"), b"{}")
+        with self.foreign():
+            snap = helper.snapshot()
+        self.assertTrue(snap["ok"])
+        self.assertIn(theirs, self.paths(snap))
+        self.assertNotIn(os.path.join(agy, "conversations", "c1.db"), self.paths(snap))
+        omitted = dict((item["path"], item["reason"]) for item in snap["omitted"])
+        self.assertIn("cannot", omitted.get(os.path.join(self.a, ".grok", "active_sessions.json"), ""))
+        # The same chain reached between a check and the resolve.
+        real_isdir = os.path.isdir
+        with self.foreign(), mock.patch.object(helper.os.path, "isdir",
+                                               lambda p: True if p.endswith("projects")
+                                               else real_isdir(p)):
+            self.assertNotIn(os.path.join(self.a, ".claude-x", "projects"),
+                             helper.claude_roots([]))
+
+    def test_a_link_chain_at_a_hook_marker_costs_only_its_home(self):
+        for marker in helper.HOOK_MARKERS:
+            self.chain(os.path.join(self.a, marker))
+        self.put(os.path.join(self.b, helper.HOOK_MARKERS[0]), b"#!/bin/sh\n")
+        with self.foreign():
+            self.assertEqual(helper.hook_homes(), [self.b])
+        # Whatever else one home's tree raises stays with that home.
+        real = helper.has_bridge_marker
+
+        def marker(home):
+            if home == self.a:
+                raise RuntimeError("hostile tree")
+            return real(home)
+        with self.foreign(), mock.patch.object(helper, "has_bridge_marker", marker):
+            self.assertEqual(helper.hook_homes(), [self.b])
+
     def test_own_home_still_follows_its_links(self):
         # This process's own home is read as before: nothing it could be
         # shown through a link is more than it can read itself.
@@ -4929,6 +4985,37 @@ class ProbeTests(unittest.TestCase):
         self.put(".swarmbar/swarmbar-remote-hook.sh", "#!/bin/sh\n", 0o700)
         self.put(".swarmbar/swarmbar-helper", "# helper\n", 0o700)
         self.put(".config/opencode/plugins/swarmbar-remote.js", "// plugin\n")
+
+    def test_a_link_chain_in_one_home_never_fails_the_probe(self):
+        # find_01ES21Y9YSjydbG9EEvfFsNf: os.path.realpath raised
+        # RecursionError on a long chain of links, which the probe's reads,
+        # expecting OSError, let through to fail every home's view.
+        self.populate()
+        other = os.path.join(self.root, "home", "v")
+        links = os.path.join(other, ".chain")
+        os.makedirs(os.path.join(links, "l1500"))
+        for n in range(1500):
+            os.symlink("l%d" % (n + 1), os.path.join(links, "l%d" % n))
+        heads = (".kimi-code/config.toml", ".config/opencode/opencode.json",
+                 ".swarmbar/swarmbar-remote-hook.sh", ".codex", ".claude-x")
+        for relative in heads:
+            head = os.path.join(other, relative)
+            os.makedirs(os.path.dirname(head), exist_ok=True)
+            os.symlink(os.path.join(links, "l0"), head)
+        real_isdir = os.path.isdir
+        with mock.patch.dict(os.environ, {"SWARMBAR_HELPER_HOMES": self.home + ":" + other}), \
+                mock.patch.object(helper, "cross_user", return_value=os.geteuid()), \
+                mock.patch.object(helper.os.path, "isdir",
+                                  lambda p: True if ".claude-x" in p else real_isdir(p)):
+            result = self.probe()
+        self.assertTrue(result["ok"], result)
+        mine = dict((c["tool"], c) for c in result["configs"][self.home])
+        self.assertTrue(mine["claude"]["sha256"])
+        self.assertTrue(mine["kimi"]["sha256"])
+        self.assertIn(other, [home["path"] for home in result["homes"]])
+        # Could not resolve is listed as could not read, never as absent.
+        theirs = [c for c in result["configs"][other] if c["tool"] == "kimi"]
+        self.assertEqual([c["sha256"] for c in theirs], [None])
 
     def test_huge_files_in_one_home_never_fail_the_probe(self):
         # A user's 1 TiB sparse helper copy and config. Read whole, either
