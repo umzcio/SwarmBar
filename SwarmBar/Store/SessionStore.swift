@@ -596,7 +596,9 @@ final class SessionStore {
         cwd: String?,
         accountLabel: String?,
         title: String? = nil,
-        host: String? = nil
+        host: String? = nil,
+        remoteHome: String? = nil,
+        remoteOwner: String? = nil
     ) {
         // Hooks arrive independently of polling, so a disabled tool would
         // otherwise reappear the moment one of its agents did anything.
@@ -627,7 +629,9 @@ final class SessionStore {
                 // A row a relayed hook creates belongs to its host from the
                 // start, so it never offers this Mac's terminal actions.
                 host: host,
-                attentionEventID: eventID
+                attentionEventID: eventID,
+                remoteHome: remoteHome,
+                remoteOwner: remoteOwner
             ))
         }
     }

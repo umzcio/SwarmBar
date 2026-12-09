@@ -234,6 +234,20 @@ struct RemoteDiscoveryTests {
         }
     }
 
+    /// find_01L2yVWxi9SbaLkSZJz9Fqap: every row carries the home it was
+    /// read from and that home's owner, as the snapshot's `homes` names
+    /// them, so the popover can say whose session it is.
+    @Test("every row carries its home and that home's owner", .enabled(if: pythonAvailable))
+    func everyRowCarriesItsHomeAndOwner() async throws {
+        let rig = try await Rig.make()
+        defer { rig.remove() }
+        let result = RemoteDiscovery.sessions(
+            snapshot: rig.snapshot, mirror: rig.mirror, hostID: hostID, hostName: "devbox", now: .now)
+        let rows = result.values.flatMap { $0 }
+        #expect(rows.count == AgentTool.allCases.count)
+        #expect(rows.allSatisfy { $0.remoteHome == rig.home && $0.remoteOwner == "u" })
+    }
+
     @Test("session ids are scoped to the host", .enabled(if: pythonAvailable))
     func idsAreHostScoped() async throws {
         let rig = try await Rig.make()

@@ -71,11 +71,11 @@ struct SwarmBarApp: App {
                 wantsIt = (defaults.object(forKey: "notifyApprovals") as? Bool) ?? true
                 // Not "wants to run a command": AskUserQuestion also arrives
                 // through the permission hook, with the question as the body.
-                title = "\(session.projectName) needs your approval"
+                title = "\(RemoteRowLabel.subject(of: session)) needs your approval"
                 kind = .approval
             } else {
                 wantsIt = (defaults.object(forKey: "notifyWaiting") as? Bool) ?? false
-                title = "\(session.projectName) is waiting on you"
+                title = "\(RemoteRowLabel.subject(of: session)) is waiting on you"
                 kind = .waiting
             }
             guard wantsIt else { return }
@@ -94,7 +94,7 @@ struct SwarmBarApp: App {
                   case .done(let summary) = session.status else { return }
             Self.postUnlessOnScreen(
                 session,
-                title: "\(session.projectName) is waiting on you",
+                title: "\(RemoteRowLabel.subject(of: session)) is waiting on you",
                 body: summary.isEmpty ? session.tool.label : summary,
                 sound: NotificationSounds.current(for: .waiting))
         }

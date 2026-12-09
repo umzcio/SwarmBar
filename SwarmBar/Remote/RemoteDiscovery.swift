@@ -235,7 +235,13 @@ enum RemoteDiscovery {
                         vouched.insert(id)
                     }
                     owners[id] = home.user
-                    return $0.withID(id, host: hostName)
+                    // Whose session this is goes on the row itself, so the
+                    // popover can say so (RemoteRowLabel) and a home not
+                    // looked at later keeps only its own rows.
+                    var row = $0.withID(id, host: hostName)
+                    row.remoteHome = home.path
+                    row.remoteOwner = home.user
+                    return row
                 }
                 found[tool, default: []] += rekeyed
                 byHome[home.path, default: [:]][tool, default: []] += rekeyed

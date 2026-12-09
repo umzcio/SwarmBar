@@ -307,6 +307,10 @@ final class HookServer: ApprovalResponding {
         /// Records which host process raised a relayed Kimi-family prompt
         /// (RemoteProcessBinding). Nil for local.
         var bindRemoteProcess: ((UUID, AgentTool) -> Void)? = nil
+        /// The home a relayed event came from and its owner, for a row it
+        /// creates (AgentSession.remoteHome). Nil for local.
+        var remoteHome: String? = nil
+        var remoteOwner: String? = nil
     }
 
     /// A tool switched off in Settings shows no row, so a held request
@@ -361,7 +365,7 @@ final class HookServer: ApprovalResponding {
             store.applyHookEvent(
                 sessionID: sessionID, tool: tool, status: status, sticky: sticky,
                 cwd: cwd, accountLabel: context.accountLabel, title: sessionTitle,
-                host: context.host)
+                host: context.host, remoteHome: context.remoteHome, remoteOwner: context.remoteOwner)
         }
 
         switch event {
@@ -538,7 +542,9 @@ final class HookServer: ApprovalResponding {
             bindRemoteProcess: { sessionID, tool in
                 RemoteProcessBinding.bind(
                     sessionID, hostID: origin.hostID, home: origin.home, agent: origin.agent, tool: tool)
-            })
+            },
+            remoteHome: origin.home,
+            remoteOwner: origin.owner)
         dispatch(event: event, body: body, context: context)
     }
 
@@ -665,7 +671,7 @@ final class HookServer: ApprovalResponding {
             sessionID: sessionID, tool: .openCode,
             status: .waitingApproval(command: prompt),
             sticky: true, cwd: body["directory"] as? String, accountLabel: nil,
-            host: context.host
+            host: context.host, remoteHome: context.remoteHome, remoteOwner: context.remoteOwner
         )
         if prompt.offersApprove, holding {
             context.hold(sessionID, .openCodePlugin)

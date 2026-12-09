@@ -555,6 +555,32 @@ struct RemoteHookRelayTests {
         #expect(decision["behavior"] == .string("allow"))
     }
 
+    /// find_01L2yVWxi9SbaLkSZJz9Fqap: a row a relayed hook creates names
+    /// its home and that home's owner, from the newest snapshot's `homes`,
+    /// exactly as the row discovery would find.
+    @Test func aRowARelayedHookCreatesNamesItsOwner() async throws {
+        let (store, server) = rig()
+        let mirror = try makeMirror()
+        let (events, sink) = AsyncStream.makeStream(of: HelperEvent.self)
+        let home = home
+        let relay = RemoteHookRelay(
+            hostID: hostID, hostName: "devbox", mirror: mirror, events: events,
+            replier: FakeReplier(), hookServer: server, approvalsOff: { [] },
+            ownerOf: { $0 == home ? "u" : nil })
+        let running = Task { await relay.run() }
+        defer { running.cancel() }
+
+        let raw = UUID().uuidString
+        sink.yield(try hookLine(
+            rid: "o1", path: "/hook/PermissionRequest", body: permissionBody(raw),
+            peer: ["curl", "bash", "claude"], held: false))
+        await settle { store.sessions.contains { $0.id == rowID(raw) } }
+        let row = try #require(store.sessions.first { $0.id == rowID(raw) })
+        #expect(row.remoteHome == home)
+        #expect(row.remoteOwner == "u")
+        #expect(RemoteRowLabel.badge(for: row) == "u@devbox")
+    }
+
     @Test func relayRepliesEmptyAtOnceWhenTheMacDeclines() async throws {
         let (_, server) = rig()
         let mirror = try makeMirror()

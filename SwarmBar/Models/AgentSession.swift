@@ -28,6 +28,17 @@ struct AgentSession: Identifiable, Equatable, Sendable {
     /// Identity of the request itself, independent of transcript mtime.
     /// Nil for providers that only expose a status snapshot.
     var attentionEventID: String?
+    /// For a remote row, the home on its host it was read from, spelled as
+    /// the helper's `homes` spells it, and the account that owns that home
+    /// by the same list. Nil for this Mac. Both come from the helper's own
+    /// attribution, never from anything written inside the home. A host
+    /// watched as every user lists other accounts' sessions beside the
+    /// user's own, and any account can write state that reads like the
+    /// user's project, so the row names whose it is (RemoteRowLabel), and
+    /// a home that was not looked at keeps only its own rows
+    /// (RemoteDiscovery.carryingFrozenHomes).
+    var remoteHome: String?
+    var remoteOwner: String?
 
     /// This session under another id and host. `id` is a constant, so the
     /// copy is rebuilt field by field, and it lives here beside the stored
@@ -47,7 +58,9 @@ struct AgentSession: Identifiable, Equatable, Sendable {
             title: title,
             processAlive: processAlive,
             host: host,
-            attentionEventID: attentionEventID)
+            attentionEventID: attentionEventID,
+            remoteHome: remoteHome,
+            remoteOwner: remoteOwner)
     }
 
     init(
@@ -63,7 +76,9 @@ struct AgentSession: Identifiable, Equatable, Sendable {
         title: String? = nil,
         processAlive: Bool = false,
         host: String? = nil,
-        attentionEventID: String? = nil
+        attentionEventID: String? = nil,
+        remoteHome: String? = nil,
+        remoteOwner: String? = nil
     ) {
         self.id = id
         self.tool = tool
@@ -78,6 +93,8 @@ struct AgentSession: Identifiable, Equatable, Sendable {
         self.processAlive = processAlive
         self.host = host
         self.attentionEventID = attentionEventID
+        self.remoteHome = remoteHome
+        self.remoteOwner = remoteOwner
     }
 
     /// What the row's elapsed timer should measure: run length while
