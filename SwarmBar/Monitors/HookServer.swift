@@ -507,6 +507,17 @@ final class HookServer: ApprovalResponding {
         if held, pendingApprovals.values.contains(where: { $0.remote?.rid == rid }) { return }
 
         let release: () -> Void = held ? { respond(Data("{}".utf8), nil) } : {}
+        // The host chooses every session id it relays, so one it has not
+        // shown before makes a row only while its home and host are under
+        // their share (SessionStore.admitsRemoteHookRow). Past that it is
+        // let go now, before any row, pin, hold or record is made for it.
+        if let local = Self.relayedSessionID(event: event, body: body) {
+            let id = RemoteIdentity.sessionID(hostID: origin.hostID, home: origin.home, localID: local)
+            guard store.admitsRemoteHookRow(id, host: origin.hostName, home: origin.home) else {
+                release()
+                return
+            }
+        }
         let context = HookContext(
             rowID: { RemoteIdentity.sessionID(hostID: origin.hostID, home: origin.home, localID: $0) },
             // A home the mirror refuses cannot say whose session this is,
@@ -546,6 +557,16 @@ final class HookServer: ApprovalResponding {
             remoteHome: origin.home,
             remoteOwner: origin.owner)
         dispatch(event: event, body: body, context: context)
+    }
+
+    /// The tool's own id for the session a relayed event names, mapped as
+    /// `dispatch` maps it, before it is scoped to the host and home. Nil
+    /// for an event that names none, which `dispatch` lets go itself.
+    nonisolated static func relayedSessionID(event: String, body: [String: Any]) -> UUID? {
+        if event == "OpenCodePermission" || event == "OpenCodeReplied" {
+            return (body["sessionID"] as? String).map { StableID.uuid(for: $0) }
+        }
+        return (body["session_id"] as? String).map { UUID(uuidString: $0) ?? StableID.uuid(for: $0) }
     }
 
     /// The helper says a held request is over: answered from another Mac,

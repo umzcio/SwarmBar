@@ -43,6 +43,7 @@ final class SessionStore {
         remoteUnreachableSince.removeValue(forKey: host)
         for id in ids {
             hookOverrides.removeValue(forKey: id)
+            unvouchedHookRows.removeValue(forKey: id)
             acknowledgedAt.removeValue(forKey: id)
             alertedStatus.removeValue(forKey: id)
             endedSessions.removeValue(forKey: id)
@@ -260,6 +261,10 @@ final class SessionStore {
         }
         let incomingIds = Set(incoming.map(\.id))
         for session in incoming { upsert(session) }
+        if let host {
+            for id in incomingIds { unvouchedHookRows.removeValue(forKey: id) }
+            releaseUnvouchedPins(tool: tool, host: host)
+        }
         if host == nil, Self.provesProcessPerSession.contains(tool) {
             // A pinned prompt for a tool answered at its terminal cannot
             // outlive the process: nothing holds it, and the row would keep
@@ -465,6 +470,7 @@ final class SessionStore {
     private func pruneSessionRecords() {
         let known = Set(sessions.map(\.id))
         endedSessions = endedSessions.filter { known.contains($0.key) }
+        unvouchedHookRows = unvouchedHookRows.filter { known.contains($0.key) }
         acknowledgedAt = acknowledgedAt.filter { known.contains($0.key) }
         remindedTurn = remindedTurn.filter { known.contains($0.key) }
     }
@@ -507,6 +513,70 @@ final class SessionStore {
     }
 
     @ObservationIgnored private(set) var hookOverrides: [UUID: HookOverride] = [:]
+
+    /// The most rows relayed hooks may have made that their host's own
+    /// discovery has not listed: per home, per host, and in all. A relayed
+    /// event's session id is the host's to choose, so without a ceiling one
+    /// account posting fresh ids decides how large the store, the popover
+    /// and the stream of banners grow. Far past the handful of sessions an
+    /// honest home starts between two polls.
+    nonisolated static let maxHookRowsPerHome = 8
+    nonisolated static let maxHookRowsPerHost = 32
+    nonisolated static let maxHookRows = 128
+
+    /// How long a pinned request on such a row is kept when nothing here
+    /// holds it. A held one ends with its hold.
+    nonisolated static let unvouchedPinLifetime: TimeInterval = 60
+
+    /// `unvouchedPinLifetime`, per store, so a test need not wait a minute.
+    /// Never changed by the app.
+    @ObservationIgnored var unvouchedPinLifetimeInterval: TimeInterval = SessionStore.unvouchedPinLifetime
+
+    /// Remote rows a relayed hook made that their host's discovery has not
+    /// yet listed, with their host and home. A row leaves this once a sync
+    /// lists it, or once it is gone.
+    @ObservationIgnored private var unvouchedHookRows: [UUID: (host: String, home: String?)] = [:]
+
+    /// Whether a relayed hook event for row `id` from `home` on `host` may
+    /// go ahead: always for a row already showing, otherwise only while
+    /// that home, that host and the whole store are under their share of
+    /// rows nothing but hooks vouches for. HookServer lets a refused event
+    /// go at once and makes nothing for it.
+    func admitsRemoteHookRow(_ id: UUID, host: String, home: String) -> Bool {
+        if sessions.contains(where: { $0.id == id }) { return true }
+        guard unvouchedHookRows.count < Self.maxHookRows else { return false }
+        var onHost = 0, inHome = 0
+        for entry in unvouchedHookRows.values where entry.host == host {
+            onHost += 1
+            if entry.home == home { inHome += 1 }
+        }
+        return onHost < Self.maxHookRowsPerHost && inHome < Self.maxHookRowsPerHome
+    }
+
+    /// This host's rows that its discovery has listed, for a home not
+    /// looked at to keep (RemoteDiscovery.carryingFrozenHomes). A row only
+    /// a hook made is left out, or carrying it would make it a discovered
+    /// row and lift it out of the bound and the expiry above.
+    func discoveredRows(host: String) -> [AgentSession] {
+        sessions.filter { $0.host == host && unvouchedHookRows[$0.id] == nil }
+    }
+
+    /// Lets go of pins on this host's rows of `tool` that only a hook made,
+    /// that discovery has not listed for `unvouchedPinLifetimeInterval`,
+    /// and whose request nothing here holds. Nothing else would ever clear
+    /// them: the request was answered {} already, and the host may never
+    /// send another event for an id it made up.
+    private func releaseUnvouchedPins(tool: AgentTool, host: String) {
+        let now = Date.now
+        for (id, entry) in unvouchedHookRows where entry.host == host {
+            guard let pin = hookOverrides[id], pin.sticky,
+                  now.timeIntervalSince(pin.at) >= unvouchedPinLifetimeInterval,
+                  approvalResponder?.isHolding(sessionID: id) != true,
+                  sessions.contains(where: { $0.id == id && $0.tool == tool })
+            else { continue }
+            hookOverrides.removeValue(forKey: id)
+        }
+    }
     /// Whether a Kimi-family session's own process, proved by its hook,
     /// is gone. A seam for tests.
     @ObservationIgnored var boundProcessGone: (UUID) -> Bool = { SessionProcessRegistry.isGone($0) }
@@ -617,7 +687,10 @@ final class SessionStore {
                 if let title, !title.isEmpty { session.title = title }
             }
         } else {
-            // Hook fired before the poller discovered the transcript.
+            // Hook fired before the poller discovered the transcript. A
+            // relayed one is counted until its host's discovery lists it
+            // (admitsRemoteHookRow).
+            if let host { unvouchedHookRows[sessionID] = (host, remoteHome) }
             let path = cwd.map { URL(fileURLWithPath: $0) }
             upsert(AgentSession(
                 id: sessionID,
@@ -640,17 +713,30 @@ final class SessionStore {
         hookOverrides.removeValue(forKey: sessionID)
     }
 
+    /// Runs inside `sync`, which publishes attention and the icon once it
+    /// is done, so the rows are indexed once and written back once rather
+    /// than searched for and republished per pin: on the main actor, with a
+    /// pin per row, that cost grew with the square of the rows.
     private func reapplyHookOverrides() {
+        guard !hookOverrides.isEmpty else { return }
+        var index: [UUID: Int] = [:]
+        for (position, session) in sessions.enumerated() { index[session.id] = position }
+        var rows = sessions
+        var changed = false
         for (id, override) in hookOverrides {
             if !override.sticky, Date.now.timeIntervalSince(override.at) > Self.hookGrace {
                 hookOverrides.removeValue(forKey: id)
                 continue
             }
-            update(id: id) {
-                $0.status = override.status
-                $0.attentionEventID = override.attentionEventID
+            guard let position = index[id] else { continue }
+            if rows[position].status != override.status
+                || rows[position].attentionEventID != override.attentionEventID {
+                rows[position].status = override.status
+                rows[position].attentionEventID = override.attentionEventID
+                changed = true
             }
         }
+        if changed { sessions = rows }
     }
 
     func update(id: UUID, _ mutate: (inout AgentSession) -> Void) {
@@ -1190,4 +1276,10 @@ final class SessionStore {
 protocol ApprovalResponding: AnyObject {
     /// Returns true if a pending hook decision existed and was resolved.
     func resolveApproval(sessionID: UUID, allow: Bool) -> Bool
+    /// Whether a decision can still be sent for this row.
+    func isHolding(sessionID: UUID) -> Bool
+}
+
+extension ApprovalResponding {
+    func isHolding(sessionID: UUID) -> Bool { false }
 }

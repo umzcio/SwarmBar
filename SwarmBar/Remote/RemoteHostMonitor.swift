@@ -262,7 +262,7 @@ struct RemoteHostMonitor: SessionMonitor {
         // A home this pass did not look at keeps its last reading in place
         // of nothing, and only that home.
         let carried = RemoteDiscovery.carryingFrozenHomes(
-            result, previous: state.lastByHome, existing: store.sessions.filter { $0.host == name })
+            result, previous: state.lastByHome, existing: store.discoveredRows(host: name))
         state.lastByHome = carried.byHome
         let synced = AgentTool.allCases.filter { !result.unverifiedTools.contains($0) }
         for tool in synced {

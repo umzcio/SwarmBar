@@ -930,6 +930,130 @@ struct RemoteHookRelayTests {
         #expect(server.resolveApproval(sessionID: id, allow: true) == false)
     }
 
+    // MARK: - Rows relayed hooks make (find_01MgrgZCZ67bnTxNG6psMz7K)
+
+    private func origin(home: String, host: String = "devbox", mirror: RemoteMirror) -> RemoteHookOrigin {
+        RemoteHookOrigin(
+            hostID: hostID, hostName: host, home: home, mirrorHome: mirror.local(home),
+            peer: ["curl", "bash", "claude"], approvalsOff: [])
+    }
+
+    /// One home posting requests for fresh session ids makes a bounded
+    /// number of rows, pins and holds; every request past the bound is let
+    /// go at once with nothing made for it. Another home on the same host
+    /// still shows.
+    @Test func aFloodOfFreshSessionsFromOneHomeMakesBoundedRows() throws {
+        let (store, server) = rig()
+        let mirror = try makeMirror()
+        var released = 0
+        for index in 0..<200 {
+            server.handleRemote(
+                event: "PermissionRequest", body: permissionBody(UUID().uuidString), accountLabel: nil,
+                origin: origin(mirror: mirror), rid: "f\(index)", held: true) { json, _ in
+                    if isEmptyAnswer(json) { released += 1 }
+                }
+        }
+        let cap = SessionStore.maxHookRowsPerHome
+        let rows = store.sessions.filter { $0.host == "devbox" }
+        #expect(rows.count == cap)
+        #expect(store.hookOverrides.count == cap)
+        #expect(rows.filter { server.isHolding(sessionID: $0.id) }.count == cap)
+        #expect(released == 200 - cap)
+
+        let raw = UUID().uuidString
+        server.handleRemote(
+            event: "PermissionRequest", body: permissionBody(raw), accountLabel: nil,
+            origin: origin(home: "/home/v", mirror: mirror), rid: "v1", held: true) { _, _ in }
+        let other = RemoteIdentity.sessionID(hostID: hostID, home: "/home/v", localID: UUID(uuidString: raw)!)
+        #expect(store.sessions.contains { $0.id == other })
+    }
+
+    /// The same bound per host and in all, so many homes, or many hosts,
+    /// cannot add up to an unbounded store either.
+    @Test func hookRowsAreBoundedPerHostAndInAll() throws {
+        let (store, server) = rig()
+        let mirror = try makeMirror()
+        for host in 0..<6 {
+            for home in 0..<10 {
+                for index in 0..<SessionStore.maxHookRowsPerHome {
+                    server.handleRemote(
+                        event: "PreToolUse", body: permissionBody(UUID().uuidString), accountLabel: nil,
+                        origin: origin(home: "/home/h\(home)", host: "host\(host)", mirror: mirror),
+                        rid: "p\(host)-\(home)-\(index)", held: false) { _, _ in }
+                }
+            }
+            #expect(store.sessions.filter { $0.host == "host\(host)" }.count <= SessionStore.maxHookRowsPerHost)
+        }
+        #expect(store.sessions.count == SessionStore.maxHookRows)
+        #expect(store.hookOverrides.count == SessionStore.maxHookRows)
+    }
+
+    /// A pinned request nothing holds, for a session the host's discovery
+    /// never lists, is let go after a bounded time with no further event,
+    /// and its row leaves. Its place is then free for another.
+    @Test func anUnheldPinNoDiscoveryVouchesForIsLetGo() throws {
+        let (store, server) = rig()
+        let mirror = try makeMirror()
+        let raw = UUID().uuidString
+        server.handleRemote(
+            event: "PermissionRequest", body: permissionBody(raw), accountLabel: nil,
+            origin: origin(mirror: mirror), rid: "u1", held: false) { _, _ in }
+        let id = rowID(raw)
+        #expect(store.hookOverrides[id]?.sticky == true)
+
+        store.unvouchedPinLifetimeInterval = 3600
+        store.sync(tool: .claudeCode, host: "devbox", sessions: [])
+        #expect(store.sessions.contains { $0.id == id })
+
+        store.unvouchedPinLifetimeInterval = 0
+        store.sync(tool: .claudeCode, host: "devbox", sessions: [])
+        #expect(!store.sessions.contains { $0.id == id })
+        #expect(store.hookOverrides[id] == nil)
+    }
+
+    /// A held request keeps its row and pin until the hold ends, as before,
+    /// and so does a pin on a session discovery lists.
+    @Test func aHeldOrDiscoveredPinIsKept() throws {
+        let (store, server) = rig()
+        let mirror = try makeMirror()
+        store.unvouchedPinLifetimeInterval = 0
+
+        let heldRaw = UUID().uuidString
+        server.handleRemote(
+            event: "PermissionRequest", body: permissionBody(heldRaw), accountLabel: nil,
+            origin: origin(mirror: mirror), rid: "h1", held: true) { _, _ in }
+        let held = rowID(heldRaw)
+        store.sync(tool: .claudeCode, host: "devbox", sessions: [])
+        #expect(store.sessions.contains { $0.id == held })
+        #expect(server.isHolding(sessionID: held))
+
+        let seenRaw = UUID().uuidString
+        server.handleRemote(
+            event: "PermissionRequest", body: permissionBody(seenRaw), accountLabel: nil,
+            origin: origin(mirror: mirror), rid: "s1", held: false) { _, _ in }
+        let seen = try #require(store.sessions.first { $0.id == rowID(seenRaw) })
+        store.sync(tool: .claudeCode, host: "devbox", sessions: [seen])
+        store.sync(tool: .claudeCode, host: "devbox", sessions: [seen])
+        #expect(store.hookOverrides[seen.id]?.sticky == true)
+        #expect(store.sessions.first { $0.id == seen.id }?.status == .waitingApproval(command: "git push"))
+    }
+
+    /// A row only a hook made is not handed to a frozen home to keep, or
+    /// keeping it would make it a discovered row, outside the bound and
+    /// the expiry. Once discovery lists it, it is a discovered row.
+    @Test func onlyDiscoveredRowsAreOfferedToAFrozenHome() throws {
+        let (store, server) = rig()
+        let mirror = try makeMirror()
+        let raw = UUID().uuidString
+        server.handleRemote(
+            event: "PermissionRequest", body: permissionBody(raw), accountLabel: nil,
+            origin: origin(mirror: mirror), rid: "d1", held: false) { _, _ in }
+        let row = try #require(store.sessions.first { $0.id == rowID(raw) })
+        #expect(store.discoveredRows(host: "devbox").isEmpty)
+        store.sync(tool: .claudeCode, host: "devbox", sessions: [row])
+        #expect(store.discoveredRows(host: "devbox").map(\.id) == [row.id])
+    }
+
     // MARK: - Scripts
 
     @Test func remoteScriptsNeverTouchLoopback() throws {
