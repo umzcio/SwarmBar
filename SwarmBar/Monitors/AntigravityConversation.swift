@@ -122,12 +122,12 @@ enum AntigravityConversation {
     /// which call is being asked about and offers the terminal.
     ///
     /// A step that may hold a call SwarmBar cannot see counts toward that
-    /// too. The frame reader cannot see every tool name (an MCP name with a
-    /// dash or a dot), and the summary keys that otherwise mark an unframed
-    /// call are the model's to leave off, so a step holding an argument
-    /// object with neither once counted as no call, and the readable call
-    /// beside it passed for the only one. Alone, such a step still proves
-    /// nothing is being asked, as before.
+    /// too. An argument object with no frame around it names no tool, and
+    /// the summary keys that otherwise mark it as a call are the model's to
+    /// leave off, so a step holding an argument object with neither once
+    /// counted as no call, and the readable call beside it passed for the
+    /// only one. Alone, such a step still proves nothing is being asked, as
+    /// before.
     nonisolated static func pending(inMetadata blobs: [Data]) -> Pending? {
         var calls: [Pending] = []
         var unseen = 0
@@ -149,18 +149,23 @@ enum AntigravityConversation {
         return newest
     }
 
-    /// The metadata column is a protobuf, but the tool call's arguments sit
-    /// inside it as a plain JSON string, so the document can be lifted out
-    /// whole rather than decoding a schema SwarmBar does not have.
+    /// The metadata column is a protobuf, and the tool call sits in it as
+    /// three length-prefixed fields: the call id, the tool name, and the
+    /// arguments as a plain JSON document,
+    ///
+    ///     0x0A <n> <call id>  0x12 <n> <tool name>  0x1A <varint n> {json}
+    ///
+    /// so the call can be lifted out whole rather than decoding a schema
+    /// SwarmBar does not have. Read as bytes: a length past 127 is a two
+    /// byte varint, and bytes from 0x80 up do not survive a trip through a
+    /// String.
     ///
     /// A blob past `maxMetadataBytes` is not read: it may be a call, and
     /// one SwarmBar cannot read, so it counts as one and offers the
     /// terminal.
     nonisolated static func pending(inMetadata blob: Data) -> Pending? {
         guard blob.count <= maxMetadataBytes else { return unreadableCall(summary: nil) }
-        // Invalid protobuf bytes become replacement characters; the ASCII
-        // JSON in the middle survives intact.
-        return pending(inText: String(decoding: blob, as: UTF8.self))
+        return pending(inBytes: [UInt8](blob))
     }
 
     /// Whether the text holds anything that could open a call's argument
@@ -192,49 +197,44 @@ enum AntigravityConversation {
                 context: summary))
     }
 
+    /// The same, for metadata already in a String. Only ASCII survives the
+    /// trip intact, which is all an unframed argument object needs.
     nonisolated static func pending(inText text: String) -> Pending? {
         guard text.utf8.count <= maxMetadataBytes else { return unreadableCall(summary: nil) }
+        return pending(inBytes: Array(text.utf8))
+    }
+
+    private nonisolated static func pending(inBytes bytes: [UInt8]) -> Pending? {
+        guard let calls = argumentObjects(in: bytes) else {
+            // An argument object that would not parse: whatever it is, it
+            // cannot be ruled out as a call.
+            return unreadableCall(summary: nil)
+        }
+        guard let call = calls.first else { return nil }
+        // The summary and action are context only, and come from the
+        // call's own object, never from one nested in it.
+        let written = ((call.arguments["toolSummary"] as? String)
+            ?? (call.arguments["toolAction"] as? String))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let summary = (written?.isEmpty == false ? written : nil)
+            ?? call.tool.map(AntigravityTranscript.humanize)
+        guard calls.count == 1 else { return unreadableCall(summary: summary) }
         // An ask_question call: the question and its options are right
         // there, so no corroboration is needed. Only when the step's one
         // framed call NAMES that tool: going by a `questions` key alone let
         // a model add one to a gated run_command's arguments, and the row
         // then showed a harmless question while Approve answered the gate
         // for the command.
-        let calls = framedCalls(in: text)
-        if let calls, calls.count == 1, calls[0].tool == "ask_question",
-           let questions = calls[0].arguments["questions"] as? [[String: Any]],
+        if call.tool == "ask_question",
+           let questions = call.arguments["questions"] as? [[String: Any]],
            let first = questions.first,
            let prompt = first["question"] as? String, !prompt.isEmpty {
-            let json = calls[0].arguments
             return Pending(
                 question: prompt,
                 options: (first["options"] as? [String]) ?? [],
-                summary: (json["toolSummary"] as? String) ?? prompt,
+                summary: (call.arguments["toolSummary"] as? String) ?? prompt,
                 prompt: ApprovalPrompt(prompt)
             )
-        }
-        // Any other tool call. The summary and action are context only, so
-        // they come from the framed call's own object when there is one and
-        // are looked for leniently otherwise.
-        let framed = calls?.count == 1 ? calls?.first : nil
-        let summaryObject = framed?.arguments
-            ?? outermostObject(in: text).flatMap { json in
-                json["toolSummary"] != nil || json["toolAction"] != nil ? json : nil
-            }
-            ?? embeddedJSONObject(in: text, containingKey: "\"toolSummary\"")
-            ?? embeddedJSONObject(in: text, containingKey: "\"toolAction\"")
-        let written = ((summaryObject?["toolSummary"] as? String)
-            ?? (summaryObject?["toolAction"] as? String))?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let summary = (written?.isEmpty == false ? written : nil)
-            ?? framed?.tool.map(AntigravityTranscript.humanize)
-        guard let calls else {
-            // A frame that would not parse: whatever it is, it cannot be
-            // ruled out as a call.
-            return unreadableCall(summary: summary)
-        }
-        if calls.count > 1 {
-            return unreadableCall(summary: summary)
         }
         // A framed call counts whether or not the model wrote summary keys
         // into it. With no frame, only an argument object carrying them
@@ -242,7 +242,7 @@ enum AntigravityConversation {
         guard let summary else { return nil }
         return Pending(
             question: nil, options: [], summary: summary,
-            prompt: gatedPrompt(in: text, summary: summary, calls: calls))
+            prompt: gatedPrompt(call, summary: summary))
     }
 
     /// The gated call's own arguments, for the approval row. The summary
@@ -250,137 +250,162 @@ enum AntigravityConversation {
     /// following injected text can describe `curl … | sh` as "Listing
     /// files", so it is only ever shown as context.
     ///
-    /// The call is read from the protobuf frame that names the tool and
-    /// carries its arguments, `<length><tool name>{…}` (sampled live as
-    /// `\u{0d}write_to_file{"CodeContent":…}`). Exactly one such frame
-    /// must be present: a second one, say inside other text the step
-    /// carries, makes the call ambiguous, and an ambiguous call is not
-    /// offered for approval.
-    ///
-    /// Found by structure, never by the model-written summary keys: those
-    /// can be left off the call and put on an object nested in its
-    /// arguments beside decoy values, and the nested object was once shown
-    /// as the request while Approve allowed the real one.
-    nonisolated static func gatedPrompt(in text: String, summary: String) -> ApprovalPrompt {
-        gatedPrompt(in: text, summary: summary, calls: framedCalls(in: text))
-    }
-
-    private nonisolated static func gatedPrompt(
-        in text: String, summary: String, calls: [Frame]?
-    ) -> ApprovalPrompt {
-        let unreadable = ApprovalPrompt.unreadable(
-            "SwarmBar cannot read what Antigravity is asking to do. Review it in the terminal.",
-            context: summary)
-        guard let calls else { return unreadable }
-        let call: Frame
-        if calls.count == 1 {
-            call = calls[0]
-        } else if calls.isEmpty,
-                  occurrences(of: "\"toolSummary\"", in: text) <= 1,
-                  occurrences(of: "\"toolAction\"", in: text) <= 1,
-                  let json = outermostObject(in: text),
-                  json["toolSummary"] != nil || json["toolAction"] != nil {
-            // No frame (a tool name the frame reader cannot see), but one
-            // outermost argument object, carrying the keys itself.
-            call = (nil, json)
-        } else {
-            return unreadable
-        }
+    /// The call is the step's one argument object, found by structure and
+    /// never by the model-written summary keys: those can be left off the
+    /// call and put on an object nested in its arguments beside decoy
+    /// values, and the nested object was once shown as the request while
+    /// Approve allowed the real one.
+    private nonisolated static func gatedPrompt(_ call: Frame, summary: String) -> ApprovalPrompt {
         var arguments = call.arguments
         arguments.removeValue(forKey: "toolSummary")
         arguments.removeValue(forKey: "toolAction")
-        guard !arguments.isEmpty else { return unreadable }
+        guard !arguments.isEmpty else {
+            return .unreadable(
+                "SwarmBar cannot read what Antigravity is asking to do. Review it in the terminal.",
+                context: summary)
+        }
         return ApprovalPrompt(ApprovalPrompt.describe(
             tool: call.tool ?? "Tool call", arguments: arguments))
     }
 
     typealias Frame = (tool: String?, arguments: [String: Any])
 
-    /// Every `<length><name>{json}` frame, which is how a tool call's
-    /// arguments sit in the step's metadata, read whether or not the model
-    /// wrote summary keys into it. Nil when the text cannot be read: a
-    /// candidate frame that does not parse (a repeated key, say), since
-    /// what lies inside it can then be anything, and an object nested in
-    /// it must never stand in for the call.
+    /// Every argument object in a step's metadata: a framed call, with the
+    /// tool its frame names, or an object with no frame around it (tool
+    /// nil). Nil when the metadata cannot be read, since what lies in an
+    /// object that does not parse can be anything.
     ///
-    /// One pass. A parsed frame is skipped whole, so nothing nested inside
-    /// it is ever taken for a frame of its own; the first frame that does
-    /// not parse ends the scan; and a second frame ends it too, since two
-    /// already make the call ambiguous. Each candidate used to restart a
-    /// full parse to the end of the text and the scan then moved on by one
-    /// scalar, so a few megabytes of unclosed frames never finished.
-    nonisolated static func framedCalls(in text: String) -> [Frame]? {
-        guard text.utf8.count <= maxMetadataBytes else { return nil }
-        let scalars = text.unicodeScalars
+    /// One pass from the start, and every object found is skipped whole,
+    /// so nothing inside one, in its strings above all, is ever looked at
+    /// again. Frames were once recognised by their local shape, a length
+    /// byte and a name just before a `{`, wherever that shape appeared,
+    /// and text of that shape inside a string of an argument object the
+    /// reader could not frame passed for the call: the parser handed its
+    /// brace read the enclosing punctuation with the quotes inverted and
+    /// returned an object, and the row showed the forged name while Approve
+    /// answered agy's gate for the real call. A real frame needs the raw
+    /// 0x12 and 0x1A bytes, which no JSON string holds unescaped, and a
+    /// length that covers its JSON exactly.
+    ///
+    /// Outside a frame, a `{` followed (after whitespace) by a quote or by
+    /// `}` opens an object, which must parse. An empty one is ignored:
+    /// agy's own binary tails carry `{}`. A second object ends the scan,
+    /// since two already make the call ambiguous; an opening that does not
+    /// parse ends it too, which keeps the work linear.
+    nonisolated static func argumentObjects(in bytes: [UInt8]) -> [Frame]? {
+        guard bytes.count <= maxMetadataBytes else { return nil }
         var found: [Frame] = []
-        var index = scalars.startIndex
-        while index < scalars.endIndex {
-            guard scalars[index] == "{" else {
-                index = scalars.index(after: index)
+        var index = 0
+        while index < bytes.count {
+            guard bytes[index] == UInt8(ascii: "{") else {
+                index += 1
                 continue
             }
-            var nameStart = index
-            var length = 0
-            while nameStart > scalars.startIndex, length < 127 {
-                let previous = scalars.index(before: nameStart)
-                let scalar = scalars[previous]
-                guard scalar.isASCII, scalar.properties.isAlphabetic
-                        || ("0"..."9").contains(scalar) || scalar == "_"
-                else { break }
-                nameStart = previous
-                length += 1
+            if let header = frameHeader(in: bytes, before: index) {
+                let end = index + header.length
+                guard end <= bytes.count,
+                      let object = strictObject(bytes[index..<end])
+                else { return nil }
+                found.append((header.tool, object))
+                if found.count > 1 { return found }
+                index = end
+                continue
             }
-            guard length > 0, nameStart > scalars.startIndex,
-                  scalars[scalars.index(before: nameStart)].value == UInt32(length)
+            var next = index + 1
+            while next < bytes.count, [0x20, 0x09, 0x0A, 0x0D].contains(bytes[next]) {
+                next += 1
+            }
+            guard next < bytes.count,
+                  bytes[next] == UInt8(ascii: "\"") || bytes[next] == UInt8(ascii: "}")
             else {
-                index = scalars.index(after: index)
+                index += 1
                 continue
             }
-            guard let parsed = StrictJSONObject.parse(in: text, from: index) else { return nil }
-            found.append((String(scalars[nameStart..<index]), parsed.object))
-            if found.count > 1 { return found }
-            index = parsed.end
+            guard let end = objectEnd(in: bytes, from: index),
+                  let object = strictObject(bytes[index..<end])
+            else { return nil }
+            if !object.isEmpty {
+                found.append((nil, object))
+                if found.count > 1 { return found }
+            }
+            index = end
         }
         return found
     }
 
-    private nonisolated static func occurrences(of needle: String, in text: String) -> Int {
-        var count = 0
-        var searchStart = text.startIndex
-        while let found = text.range(of: needle, options: .literal, range: searchStart..<text.endIndex) {
-            count += 1
-            searchStart = found.upperBound
+    /// The frame whose JSON opens at `open`: `0x12 <n> <name> 0x1A <varint
+    /// length>` directly before it, with a name of printable ASCII (an MCP
+    /// name carries dashes and dots). Nil when the bytes before the brace
+    /// are not that header.
+    private nonisolated static func frameHeader(
+        in bytes: [UInt8], before open: Int
+    ) -> (tool: String, length: Int)? {
+        // The varint ends just before the brace: its last byte is below
+        // 0x80 and any before it are continuation bytes, 0x80 and up.
+        let last = open - 1
+        guard last >= 0, bytes[last] < 0x80 else { return nil }
+        var first = last
+        while first > 0, bytes[first - 1] >= 0x80, last - first < 4 {
+            first -= 1
         }
-        return count
+        let tag = first - 1
+        guard tag >= 0, bytes[tag] == 0x1A else { return nil }
+        var length = 0
+        for (shift, byte) in bytes[first...last].enumerated() {
+            length |= Int(byte & 0x7F) << (7 * shift)
+        }
+        // The name, a single-byte length before it and field 2's tag
+        // before that.
+        for count in 1...127 {
+            let start = tag - count
+            guard start >= 2, (0x21...0x7E).contains(bytes[start]) else { return nil }
+            if bytes[start - 1] == UInt8(count), bytes[start - 2] == 0x12 {
+                return (String(decoding: bytes[start..<tag], as: UTF8.self), length)
+            }
+        }
+        return nil
     }
 
-    /// The object opened by the first `{` in the text, parsed with the key
-    /// rules, or nil. Nothing precedes that brace that could enclose it, so
-    /// it is never an object nested inside another one; the last brace
-    /// before a key, which the unframed reading once used, can be.
-    private nonisolated static func outermostObject(in text: String) -> [String: Any]? {
-        guard let open = text.unicodeScalars.firstIndex(of: "{") else { return nil }
-        return StrictJSONObject.parse(in: text, from: open)?.object
+    /// Where the object opened at `open` closes, counting brackets outside
+    /// strings. Byte by byte is exact for UTF-8: a quote, a backslash or a
+    /// bracket byte is never part of a longer character. Whether the text
+    /// between is really JSON is `strictObject`'s to decide.
+    private nonisolated static func objectEnd(in bytes: [UInt8], from open: Int) -> Int? {
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var index = open
+        while index < bytes.count {
+            let byte = bytes[index]
+            if inString {
+                if escaped {
+                    escaped = false
+                } else if byte == UInt8(ascii: "\\") {
+                    escaped = true
+                } else if byte == UInt8(ascii: "\"") {
+                    inString = false
+                }
+            } else if byte == UInt8(ascii: "\"") {
+                inString = true
+            } else if byte == UInt8(ascii: "{") || byte == UInt8(ascii: "[") {
+                depth += 1
+            } else if byte == UInt8(ascii: "}") || byte == UInt8(ascii: "]") {
+                depth -= 1
+                if depth == 0 { return index + 1 }
+            }
+            index += 1
+        }
+        return nil
     }
 
-    /// Finds the JSON object that opens immediately before `key` and
-    /// returns it parsed. Brace counting has to respect strings, since the
-    /// questions themselves contain braces and quotes, so it goes through
-    /// `StrictJSONObject`'s scalar scan. Searched literally, so a quote or
-    /// brace with a mark fused onto it is still found.
-    ///
-    /// Lenient, and only ever used for the summary, which is context: the
-    /// object it finds can be nested inside the call's arguments, so it is
-    /// never what Approve is shown beside.
-    nonisolated static func embeddedJSONObject(
-        in text: String, containingKey key: String
-    ) -> [String: Any]? {
-        guard let keyRange = text.range(of: key, options: .literal) else { return nil }
-        // The object opens at the last `{` at or before the key.
-        guard let open = text.range(
-            of: "{", options: [.backwards, .literal], range: text.startIndex..<keyRange.upperBound
-        )?.lowerBound else { return nil }
-        return StrictJSONObject.parse(in: text, from: open, checkingKeys: false)?.object
+    /// The bytes as exactly one JSON object, read with the key rules, or
+    /// nil: invalid UTF-8, anything after the object, or a repeated key.
+    private nonisolated static func strictObject(_ slice: ArraySlice<UInt8>) -> [String: Any]? {
+        guard let text = String(bytes: slice, encoding: .utf8),
+              let parsed = StrictJSONObject.parse(in: text, from: text.startIndex),
+              parsed.end == text.unicodeScalars.endIndex
+        else { return nil }
+        return parsed.object
     }
 }
 

