@@ -288,6 +288,42 @@ struct SessionTTYScopeTests {
             forSession: id, tool: .openCode, projectPath: dir, lookups: lookups(own: 100)) == nil)
     }
 
+    /// find_01GgrRSuyw4YKK8ZG5Fvm3Dr: a Codex row's terminal was the first
+    /// live process lsof listed for the rollout, whatever it was. Any
+    /// process of the user that held the file open with a lower pid got
+    /// the `y`, the ESC and the reply. Now exactly one process may hold the
+    /// rollout, besides SwarmBar's own reads, and it must be Codex run by
+    /// this user; anything else resolves to no terminal, so the answer
+    /// falls back to focusing.
+    @Test func aCodexRowResolvesOnlyToTheOneCodexHoldingItsRollout() {
+        let codex = 200, other = 100, me = 300
+        func holder(_ outputs: [String]) -> Int? {
+            TerminalFocuser.codexHolder(
+                inLsofOutputs: outputs, ownPid: me, isCodex: { $0 == codex }, isAlive: { _ in true })
+        }
+        #expect(holder(["p\(codex)\n"]) == codex)
+        #expect(holder(["p\(codex)\np\(me)\n"]) == codex, "SwarmBar reading the file is not a second holder")
+        #expect(holder(["p\(other)\np\(codex)\n"]) == nil, "a lower pid that is not Codex")
+        #expect(holder(["p\(codex)\np\(codex + 1)\n"]) == nil, "two holders cannot say which is asking")
+        #expect(holder(["p\(other)\n"]) == nil, "a holder that is not Codex")
+        #expect(holder(["p\(codex)\n", "p\(codex)\n"]) == nil, "two rollouts claiming one session")
+        #expect(holder([""]) == nil)
+        #expect(holder([]) == nil)
+
+        let ttys = [codex: "ttys002", other: "ttys001"]
+        func row(_ outputs: [String]) -> String? {
+            let found = holder(outputs)
+            return TerminalFocuser.tty(
+                forSession: id, tool: .codex, projectPath: dir,
+                lookups: TerminalFocuser.SessionLookups(
+                    claudePid: { _ in nil }, grokPid: { _ in nil },
+                    codexPid: { _ in found }, antigravityPid: { _ in nil },
+                    directoryPids: { _, _ in [] }, tty: { ttys[$0] }))
+        }
+        #expect(row(["p\(other)\np\(codex)\n"]) == nil)
+        #expect(row(["p\(codex)\n"]) == "ttys002")
+    }
+
     /// OpenCode is found the way the Kimi family is, by its own processes
     /// in the row's directory, and only while they share one terminal.
     @Test func anOpenCodeRowResolvesOnlyToItsOwnProcessesInItsDirectory() {

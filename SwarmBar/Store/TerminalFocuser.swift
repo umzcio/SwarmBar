@@ -950,16 +950,47 @@ enum TerminalFocuser {
         let root = fm.homeDirectoryForCurrentUser.appendingPathComponent(".codex/sessions")
         let suffix = "\(id.uuidString.lowercased()).jsonl"
         guard let enumerator = fm.enumerator(at: root, includingPropertiesForKeys: nil) else { return nil }
+        var outputs: [String] = []
         for case let file as URL in enumerator
         where file.lastPathComponent.lowercased().hasSuffix(suffix) {
-            guard let output = run("/usr/sbin/lsof", ["-n", "-P", "-F", "p", file.path])
-            else { continue }
-            for line in output.split(separator: "\n") where line.hasPrefix("p") {
-                if let pid = Int(line.dropFirst()), let alive = pid_t(processID: pid),
-                   kill(alive, 0) == 0 { return pid }
-            }
+            outputs.append(run("/usr/sbin/lsof", ["-n", "-P", "-F", "p", file.path]) ?? "")
         }
-        return nil
+        return codexHolder(
+            inLsofOutputs: outputs, ownPid: Int(getpid()),
+            isCodex: { ProcessIdentity.isNamedProcess($0, names: codexNames) },
+            isAlive: { pid in pid_t(processID: pid).map { kill($0, 0) == 0 } ?? false })
+    }
+
+    nonisolated static let codexNames: Set<String> = ["codex"]
+
+    /// The pure half of `codexPid`: `outputs` holds `lsof -F p` over each
+    /// rollout file that names the session.
+    ///
+    /// This used to return the first live pid lsof printed, whatever
+    /// process it was. The rollout sits in the user's own home, so any
+    /// process of the user could hold it open, and one with a lower pid
+    /// than Codex's took the row: Approve's `y`, Deny's ESC and a reply all
+    /// went to that process's terminal, perhaps another agent's prompt.
+    ///
+    /// Now the row has a terminal only when exactly one live process holds
+    /// the rollout, not counting SwarmBar's own reads of it, and that
+    /// process is Codex run by this user (ProcessIdentity.isNamed). Two
+    /// holders, a holder that is not Codex, or two rollouts claiming the
+    /// session resolve to nothing, and every caller then focuses rather
+    /// than types. No start time is asked for, as it is for a pid read from
+    /// a record: lsof shows who holds the file now, so a pid outliving its
+    /// process does not arise, and a resumed session's Codex starts after
+    /// its rollout was created.
+    nonisolated static func codexHolder(
+        inLsofOutputs outputs: [String], ownPid: Int, isCodex: (Int) -> Bool, isAlive: (Int) -> Bool
+    ) -> Int? {
+        guard outputs.count == 1, let output = outputs.first else { return nil }
+        let holders = Set(output.split(separator: "\n")
+            .filter { $0.hasPrefix("p") }
+            .compactMap { Int($0.dropFirst()) })
+            .filter { $0 != ownPid && isAlive($0) }
+        guard holders.count == 1, let pid = holders.first, isCodex(pid) else { return nil }
+        return pid
     }
 
     /// The session's live Claude Code pid, from the same records and the
