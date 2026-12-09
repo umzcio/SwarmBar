@@ -4858,6 +4858,40 @@ def spawn_step(owner, kind, directory, child):
         **ids)
 
 
+# What each step hands back, slot by slot: "dir" and "file" are the
+# owner's own, "socket" a Unix stream socket.
+STEP_FDS = {"prepare": ("dir", "file"), "bind": ("socket", "socket"),
+            "connect": ("socket",), "clear": ()}
+
+
+def step_fds_fit(kind, fds, uid):
+    """Whether a step child handed back exactly what `kind` makes. The
+    child runs as the home's owner, who may take it over where same-uid
+    attach is allowed, so its descriptors are its word: root later unlinks
+    socket names through the directory one, and unpacks them by count."""
+    wanted = STEP_FDS.get(kind)
+    if wanted is None or len(fds) != len(wanted):
+        return False
+    for fd, want in zip(fds, wanted):
+        try:
+            info = os.fstat(fd)
+        except OSError:
+            return False
+        if want == "socket":
+            if not stat_module.S_ISSOCK(info.st_mode):
+                return False
+            probe = socket.socket(fileno=fd)
+            try:
+                if probe.family != socket.AF_UNIX or probe.type != socket.SOCK_STREAM:
+                    return False
+            finally:
+                probe.detach()
+        elif info.st_uid != uid or not (stat_module.S_ISDIR(info.st_mode) if want == "dir"
+                                         else stat_module.S_ISREG(info.st_mode)):
+            return False
+    return True
+
+
 def run_as_user(owner, kind, directory):
     """Runs one step ("prepare", "bind", "connect" or "clear") as the home's owner
     and returns the descriptors it produced.
@@ -4899,9 +4933,11 @@ def run_as_user(owner, kind, directory):
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.wait()
-    if data != b"ok":
+    if data != b"ok" or not step_fds_fit(kind, fds, uid):
         for fd in fds:
             os.close(fd)
+        if data == b"ok":
+            raise HookHomeError("step answered with descriptors it does not make")
         raise HookHomeError(data.decode("utf-8", "replace")[len("error:"):] or "step failed")
     return fds
 
@@ -4917,8 +4953,10 @@ REMOVABLE = (ALLOWED[5], ALLOWED[6], ALLOWED[7])
 SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 # Far past any config or bridge script.
 WRITE_MAX_BYTES = 4 * 1024 * 1024
-# fsync on a slow disk is the long part.
+# fsync on a slow disk is the long part. The whole job, not each read.
 FILE_STEP_SECONDS = 30
+# A file step answers with one small result object.
+FILE_REPLY_MAX = 64 * 1024
 
 
 def matches_allowed(relative, patterns):
@@ -5001,15 +5039,25 @@ def run_file_step(owner, kind, job):
                     % error_text(error)}
         finally:
             child.close()
-        chunks = []
+        chunks, size = [], 0
         try:
+            deadline = time.monotonic() + FILE_STEP_SECONDS
             parent.settimeout(FILE_STEP_SECONDS)
             parent.sendall(json.dumps(job).encode("utf-8"))
             parent.shutdown(socket.SHUT_WR)
             while True:
+                # The child runs as the home's owner, so how much it says
+                # and how slowly are the owner's to choose.
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise socket.timeout("timed out")
+                parent.settimeout(remaining)
                 chunk = parent.recv(65536)
                 if not chunk:
                     break
+                size += len(chunk)
+                if size > FILE_REPLY_MAX:
+                    raise OSError(errno.EMSGSIZE, "reply too long")
                 chunks.append(chunk)
         except (socket.timeout, OSError) as error:
             proc.kill()
@@ -6110,7 +6158,9 @@ class HookRelay(object):
             hub = HookHome(self, home)
             try:
                 hub.start()
-            except HookHomeError as error:
+            except Exception as error:
+                # One home is never a reason to leave the rest unserved.
+                hub.release()
                 warnings.append("hook socket unavailable for %s: %s" % (home, error))
                 continue
             with self.lock:

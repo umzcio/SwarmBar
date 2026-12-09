@@ -6244,6 +6244,186 @@ class KimiEventsTests(unittest.TestCase):
         runner.assert_not_called()
 
 
+class StandInStep(object):
+    """Takes the place of spawn_step: `act` runs on a thread with its own
+    copy of the child's end of the socketpair, as a step child the watched
+    user had taken over would."""
+
+    def __init__(self, act):
+        self.act = act
+        self.thread = None
+        self.sock = None
+
+    def __call__(self, owner, kind, directory, child):
+        self.sock = child.dup()
+        self.thread = threading.Thread(target=self.run)
+        self.thread.daemon = True
+        self.thread.start()
+        return self
+
+    def run(self):
+        try:
+            self.act(self.sock)
+        except OSError:
+            pass
+        finally:
+            self.sock.close()
+
+    def kill(self):
+        # Its sends fail from here on, as a dead child's would. macOS
+        # refuses SHUT_RDWR once the parent has shut its own writing side.
+        for how in (socket.SHUT_RDWR, socket.SHUT_WR):
+            try:
+                self.sock.shutdown(how)
+                return
+            except OSError:
+                pass
+
+    def wait(self, timeout=None):
+        self.thread.join(5)
+        return 0
+
+
+def open_descriptors():
+    return len(os.listdir("/dev/fd"))
+
+
+class StepReplyTests(unittest.TestCase):
+    """A step child runs as the home's owner, who may take it over where
+    same-uid attach is allowed, so what it hands back is checked rather
+    than trusted."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.me = os.geteuid()
+        self.owner = ("someone", self.me, os.getegid())
+        self.lock = os.path.join(self.root, "hook.lock")
+        open(self.lock, "w").close()
+        child = mock.patch.object(helper, "STEP_CHILD", True)
+        child.start()
+        self.addCleanup(child.stop)
+
+    def opened(self, count):
+        fds = []
+        for index in range(count):
+            fds.append(os.open(self.root if index == 0 else self.lock, os.O_RDONLY))
+        self.addCleanup(lambda: [os.close(fd) for fd in fds])
+        return fds
+
+    def sending(self, fds, data=b"ok"):
+        if not fds:
+            return StandInStep(lambda sock: sock.sendall(data))
+        return StandInStep(lambda sock: socket.send_fds(sock, [data], fds))
+
+    def test_only_the_expected_descriptors_are_kept(self):
+        for kind, good in (("prepare", 2), ("bind", 2), ("connect", 1), ("clear", 0)):
+            for count in (0, 1, 2, 3, 8):
+                if count == good:
+                    continue
+                fds = self.opened(count)
+                before = open_descriptors()
+                step = self.sending(fds)
+                with mock.patch.object(helper, "spawn_step", step):
+                    with self.assertRaises(helper.HookHomeError, msg=(kind, count)):
+                        helper.run_as_user(self.owner, kind, self.root)
+                step.thread.join(5)
+                self.assertEqual(open_descriptors(), before, (kind, count))
+
+    def test_prepare_needs_the_owners_directory_and_lock(self):
+        step = self.sending(self.opened(2))
+        with mock.patch.object(helper, "spawn_step", step):
+            fds = helper.run_as_user(self.owner, "prepare", self.root)
+        self.assertEqual(len(fds), 2)
+        for fd in fds:
+            os.close(fd)
+        # The same descriptors for a home someone else owns: root would
+        # unlink the socket names in a directory that is not that home's.
+        before = open_descriptors()
+        step = self.sending(self.opened(2))
+        with mock.patch.object(helper.os, "geteuid", return_value=0), \
+                mock.patch.object(helper, "spawn_step", step):
+            with self.assertRaises(helper.HookHomeError):
+                helper.run_as_user(("other", self.me + 1, 0), "prepare", self.root)
+        step.thread.join(5)
+        self.assertEqual(open_descriptors(), before + 2)
+        # Swapped, or not a directory and a file at all.
+        for kind, fds in (("prepare", list(reversed(self.opened(2)))),
+                          ("bind", self.opened(2)), ("connect", self.opened(1))):
+            step = self.sending(fds)
+            with mock.patch.object(helper, "spawn_step", step):
+                with self.assertRaises(helper.HookHomeError, msg=kind):
+                    helper.run_as_user(self.owner, kind, self.root)
+
+    def test_sockets_must_be_unix_stream_sockets(self):
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        datagram = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.addCleanup(listener.close)
+        self.addCleanup(datagram.close)
+        step = self.sending([listener.fileno()])
+        with mock.patch.object(helper, "spawn_step", step):
+            fds = helper.run_as_user(self.owner, "connect", self.root)
+        os.close(fds[0])
+        step = self.sending([datagram.fileno()])
+        with mock.patch.object(helper, "spawn_step", step):
+            with self.assertRaises(helper.HookHomeError):
+                helper.run_as_user(self.owner, "connect", self.root)
+
+    def test_one_failing_home_never_stops_the_rest(self):
+        started = []
+
+        def start(hub):
+            started.append(hub.home)
+            if hub.home == "/h/a":
+                raise ValueError("not enough values to unpack")
+        relay = helper.HookRelay(emit=EventSink())
+        with mock.patch.object(helper, "hook_homes", return_value=["/h/a", "/h/b"]), \
+                mock.patch.object(helper, "home_owner", return_value=self.owner), \
+                mock.patch.object(helper.HookHome, "start", start), \
+                mock.patch.object(helper.HookHome, "close", lambda hub: None):
+            try:
+                warnings = relay.refresh()
+                self.assertEqual(started, ["/h/a", "/h/b"])
+                self.assertEqual(list(relay.hubs), ["/h/b"])
+                self.assertTrue(any("/h/a" in warning for warning in warnings), warnings)
+            finally:
+                relay.close()
+
+    def test_a_file_step_reply_is_bounded_in_size(self):
+        sent = []
+
+        def flood(sock):
+            sock.recv(65536)
+            # Bounded only so the test itself ends, whatever the helper does.
+            for _ in range(1024):
+                sock.sendall(b"x" * 65536)
+                sent.append(65536)
+        step = StandInStep(flood)
+        began = time.monotonic()
+        with mock.patch.object(helper, "spawn_step", step):
+            result = helper.run_file_step(self.owner, "write", {"path": "/x"})
+        self.assertFalse(result["ok"])
+        self.assertLess(time.monotonic() - began, 10)
+        step.thread.join(5)
+        self.assertFalse(step.thread.is_alive())
+        self.assertLess(sum(sent), 16 * 1024 * 1024)
+
+    def test_a_file_step_reply_is_bounded_in_time(self):
+        # A trickle never trips the per-read timeout.
+        def trickle(sock):
+            sock.recv(65536)
+            for _ in range(160):
+                sock.sendall(b" ")
+                time.sleep(0.05)
+        step = StandInStep(trickle)
+        began = time.monotonic()
+        with mock.patch.object(helper, "FILE_STEP_SECONDS", 1), \
+                mock.patch.object(helper, "spawn_step", step):
+            result = helper.run_file_step(self.owner, "write", {"path": "/x"})
+        self.assertFalse(result["ok"])
+        self.assertLess(time.monotonic() - began, 4)
+
+
 class ChildStdinTests(unittest.TestCase):
     """The helper's stdin is the Mac's request stream, write_file contents
     and replies included. A tmux client hands its descriptors to its
