@@ -56,6 +56,17 @@ struct ClaudeSessionParserTests {
     }
 }
 
+/// No process facts at all, for Codex tests about prompts, not liveness.
+struct CodexNoProcesses: ProcessFacts {
+    func isAlive(_ pid: Int) -> Bool { false }
+    func directoryCounts(processNames: [String]) -> [String: Int] { [:] }
+    func directoryCounts(processName: String, orCommandPattern: String) -> [String: Int] { [:] }
+    func codexPidsBySessionSuffix(sessionsRoot: String) -> [String: Int] { [:] }
+    func heldFiles(processName: String, inDirectory: String) -> [String: Int] { [:] }
+    func cwd(pid: Int) -> String? { nil }
+    func pid(processNames: [String], cwd: String) -> Int? { nil }
+}
+
 @MainActor
 struct CodexSessionParserTests {
     let now = ClaudeSessionParser.date("2026-08-01T10:05:00.000Z")!
@@ -567,6 +578,62 @@ struct CodexSessionParserTests {
         #expect(CodexAnswerCheck.livePending(sessionID: id, home: home, now: now) == ApprovalPrompt("ls"))
     }
 
+    /// find_01HxNfSEatVdnpPvhJRp4LE1: a code-mode cell that yielded further
+    /// back than the text read is still running, and a later call inside it
+    /// can raise a prompt with no record of its own. A tail holding the
+    /// current turn's start named a harmless escalation as exact, and `y`
+    /// answered the cell's prompt. Neither the row nor the press may name a
+    /// request while a cell anywhere in the rollout yielded and no `wait`
+    /// reported it over, however many bytes or turns follow the yield.
+    @Test func aCellThatYieldedBeforeTheTextReadBlocksApprove() throws {
+        let home = FileManager.default.temporaryDirectory
+            .appendingPathComponent("codex-old-cell-\(UUID().uuidString)")
+        let dir = home.appendingPathComponent(".codex/sessions/2026/08/01")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let id = UUID()
+        let file = dir.appendingPathComponent("rollout-2026-08-01T10-00-00-\(id.uuidString.lowercased()).jsonl")
+        let yielded = call("custom_tool_call", "input", "await sleep(1000); text(1)", id: "call_cell")
+        let running = #"{"timestamp":"2026-08-01T10:03:05.000Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"call_cell","output":"Script running with cell ID 7\nWall time 31.0 seconds\nOutput:\n"}}"#
+        let waited = call("function_call", "arguments", #"{"cell_id":"7","yield_time_ms":1000}"#, id: "call_wait", name: "wait")
+        let over = #"{"timestamp":"2026-08-01T10:03:20.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_wait","output":[{"type":"input_text","text":"Script completed\nWall time 0.0 seconds\nOutput:\n"}]}}"#
+        let started = #"{"timestamp":"2026-08-01T10:03:30.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"t2"}}"#
+        let shownCall = call("custom_tool_call", "input",
+            #"text(await tools.exec_command({cmd:"ls",sandbox_permissions:"require_escalated"}))"#, id: "call_shown")
+        let filler = #"{"timestamp":"2026-08-01T10:03:10.000Z","type":"response_item","payload":{"type":"reasoning","note":""# + String(repeating: "x", count: 4000) + #""}}"#
+        let context = DiscoveryContext(
+            home: home, processes: CodexNoProcesses(), locate: { URL(fileURLWithPath: $0) }, screen: { _ in nil })
+
+        func states(_ lines: [String]) throws -> (row: ApprovalPrompt?, press: ApprovalPrompt?) {
+            try Data((lines.joined(separator: "\n") + "\n").utf8).write(to: file)
+            let tail = try #require(ClaudeCodeMonitor.tail(of: file))
+            #expect(!tail.contains("cell ID 7"), "the fixture must push the yield out of the tail")
+            let rows = CodexMonitor.discover(now: now, context: context)
+            return (approval(rows.first?.status), CodexAnswerCheck.livePending(sessionID: id, home: home, now: now))
+        }
+
+        // Behind the 64 KB tail, and behind the 4 MB window too, with the
+        // current turn's start in reach, and across more than one turn.
+        for fillCount in [40, 1100] {
+            let fill = Array(repeating: filler, count: fillCount)
+            for lines in [
+                [yielded, running] + fill + [started, shownCall],
+                [yielded, running, started] + fill + [started, shownCall],
+            ] {
+                let seen = try states(lines)
+                #expect(seen.row != nil, "\(fillCount)")
+                #expect(seen.row?.offersApprove == false, "\(fillCount)")
+                #expect(seen.row?.text.contains("ls") == false, "\(fillCount)")
+                #expect(!CodexAnswerCheck.mayAnswer(shown: ApprovalPrompt("ls"), pending: seen.press), "\(fillCount)")
+            }
+            // A wait that reported the script over settles it, however far
+            // back, and the one request left is exact again.
+            let settled = try states([yielded, running, waited, over] + fill + [started, shownCall])
+            #expect(settled.row == ApprovalPrompt("ls"), "\(fillCount)")
+            #expect(settled.press == ApprovalPrompt("ls"), "\(fillCount)")
+        }
+    }
+
     /// A remote mirror holds a rollout at its true size with zeros wherever
     /// the helper shipped nothing, so reading it from offset 0 is not
     /// reading it from the start, and the unshipped bytes can hold a call.
@@ -808,6 +875,110 @@ struct CodexSessionParserTests {
         #expect(CodexSessionParser.pendingApproval(tail: tail) == nil)
         #expect(CodexSessionParser.parse(tail: tail, now: now)
                 == .runningTool(activity: "Running exec"))
+    }
+}
+
+/// The whole-file pass that says whether any code-mode cell of a rollout
+/// may still be running (find_01HxNfSEatVdnpPvhJRp4LE1).
+@MainActor
+struct CodexCellLedgerTests {
+    private let yielded = #"{"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"call_c","input":"await sleep(1)"}}"#
+    private let running = #"{"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"call_c","output":"Script running with cell ID 4\nWall time 31.0 seconds"}}"#
+    private let waited = #"{"type":"response_item","payload":{"type":"function_call","name":"wait","call_id":"call_w","arguments":"{\"cell_id\":\"4\"}"}}"#
+    private let over = #"{"type":"response_item","payload":{"type":"function_call_output","call_id":"call_w","output":"Script completed\nWall time 0.0 seconds"}}"#
+    private let quiet = #"{"type":"response_item","payload":{"type":"reasoning","note":"nothing"}}"#
+
+    private func file() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("codex-ledger-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("rollout-test.jsonl")
+    }
+
+    private func append(_ lines: [String], to url: URL) throws {
+        let handle = try FileHandle(forWritingTo: url)
+        defer { try? handle.close() }
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data((lines.joined(separator: "\n") + "\n").utf8))
+    }
+
+    private func may(_ url: URL, budget: Int = CodexCellLedger.passBudgetBytes) -> Bool {
+        CodexCellLedger.mayHaveRunningCell(url, budget: CodexCellLedger.Budget(bytes: budget))
+    }
+
+    /// Read once, then only for what was appended, and the verdict follows
+    /// the cells as they start and end.
+    @Test func theVerdictFollowsTheFileAsItGrows() throws {
+        let url = try file()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        try Data((quiet + "\n").utf8).write(to: url)
+        #expect(!may(url))
+        try append([yielded, running], to: url)
+        #expect(may(url))
+        try append([quiet, waited, over], to: url)
+        #expect(!may(url))
+        // A last line still being written may be a yield on its way in.
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data(running.dropLast(20).utf8))
+        try handle.close()
+        #expect(may(url))
+    }
+
+    /// A NUL is bytes nobody wrote, a remote mirror's hole, so nothing past
+    /// it is known, and a pass that runs out of budget says nothing either.
+    @Test func aHoleOrASpentBudgetCannotTell() throws {
+        let url = try file()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        var bytes = Data((quiet + "\n").utf8)
+        bytes.append(Data(count: 10_000))
+        bytes.append(Data(("\n" + quiet + "\n").utf8))
+        try bytes.write(to: url)
+        #expect(may(url))
+        #expect(may(url), "still a hole, so still cannot tell")
+        // Written over in place, it reads on.
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.seek(toOffset: UInt64(quiet.utf8.count + 1))
+        try handle.write(contentsOf: Data(repeating: UInt8(ascii: " "), count: 10_000))
+        try handle.close()
+        #expect(!may(url))
+
+        let big = try file()
+        defer { try? FileManager.default.removeItem(at: big.deletingLastPathComponent()) }
+        try Data((Array(repeating: quiet, count: 30_000).joined(separator: "\n") + "\n").utf8).write(to: big)
+        #expect(may(big, budget: 1000))
+        #expect(!may(big))
+    }
+
+    /// A file rewritten under its name is read again from its start, never
+    /// from where the old one ended.
+    @Test func aRewrittenFileIsReadAgain() throws {
+        let url = try file()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        try Data(([quiet, quiet, quiet].joined(separator: "\n") + "\n").utf8).write(to: url)
+        #expect(!may(url))
+        try Data(([yielded, running, quiet].joined(separator: "\n") + "\n").utf8).write(to: url)
+        #expect(may(url))
+    }
+
+    /// A remote mirror trims a long rollout in place, keeping its first line
+    /// and its last 4 MB at the same offsets. What was read before the trim
+    /// still stands, and growth after it is read as before.
+    @Test func whatWasReadSurvivesATrim() throws {
+        let url = try file()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        try Data((([quiet, yielded, running] + Array(repeating: quiet, count: 2000)).joined(separator: "\n") + "\n").utf8)
+            .write(to: url)
+        #expect(may(url))
+        var trimmed = try Data(contentsOf: url)
+        let headEnd = try #require(trimmed.firstIndex(of: UInt8(ascii: "\n"))) + 1
+        trimmed.replaceSubrange(headEnd..<(trimmed.count - 1000), with: Data(count: trimmed.count - 1000 - headEnd))
+        // In place, as the mirror does it, never by replacing the file.
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.write(contentsOf: trimmed)
+        try handle.close()
+        #expect(may(url), "the cell read before the trim is still running")
+        try append([waited, over], to: url)
+        #expect(!may(url))
     }
 }
 
@@ -1726,6 +1897,87 @@ struct CodexSubagentTests {
             + Array(subagent().dropFirst()))])
         #expect(unattributed.shown?.offersApprove == false)
         #expect(!unattributed.pressable)
+    }
+
+    /// find_01HxNfSEatVdnpPvhJRp4LE1: a subagent whose turn has ended reads
+    /// as asking nothing, but a code-mode cell it yielded earlier, further
+    /// back than its tail, can still be running and prompting in the
+    /// parent's terminal. The parent's row and its press must refuse until
+    /// a `wait` reports that cell over.
+    @Test func aSubagentCellYieldedBeforeItsTailBlocksTheParent() throws {
+        let filler = line("response_item", #"{"type":"reasoning","note":""# + String(repeating: "x", count: 4000) + #""}"#)
+        let yielded = line("response_item", #"{"type":"custom_tool_call","name":"exec","call_id":"call_cell","input":"await sleep(1000); text(1)"}"#)
+        let running = line("response_item", #"{"type":"custom_tool_call_output","call_id":"call_cell","output":"Script running with cell ID 3\nWall time 31.0 seconds\nOutput:\n"}"#)
+        let waited = line("response_item", #"{"type":"function_call","name":"wait","call_id":"call_wait","arguments":"{\"cell_id\":\"3\"}"}"#)
+        let over = line("response_item", #"{"type":"function_call_output","call_id":"call_wait","output":"Script terminated\nWall time 0.0 seconds\n"}"#)
+        let ended = line("event_msg", #"{"type":"task_complete","last_agent_message":"Tidied."}"#)
+        let head = Array(subagent().prefix(3))
+        let fill = Array(repeating: filler, count: 40)
+
+        let blocked = try parentRow(beside: [(rollout(Self.child), head + [yielded, running] + fill + [ended])])
+        #expect(blocked.shown != nil)
+        #expect(blocked.shown?.offersApprove == false)
+        #expect(blocked.shown?.text.contains("ls") == false)
+        #expect(!blocked.pressable)
+
+        // Reported over, it settles, and the ended turn leaves nothing.
+        let settled = try parentRow(beside: [(rollout(Self.child),
+            head + [yielded, running, waited, over] + fill + [ended])])
+        #expect(settled.shown == ApprovalPrompt("ls"))
+        #expect(settled.pressable)
+    }
+
+    /// find_011ez7S3CuiYcXnVZrzi8zHL: every waiting row re-weighed every
+    /// rollout that might be its thread, so a home's owner who wrote
+    /// thousands of rollouts made a pass cost rows times threads, and the
+    /// host's other users waited on it. A pass now weighs each thread at
+    /// most once, and past a ceiling the rest count as possibly asking,
+    /// which takes Approve away rather than costing more.
+    @Test func eachThreadIsWeighedOncePerPassUpToACeiling() throws {
+        final class Calls: @unchecked Sendable { var count: [String: Int] = [:] }
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("codex-many-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let quiet = [line("event_msg", #"{"type":"task_started","turn_id":"t1"}"#),
+                     line("event_msg", #"{"type":"task_complete","last_agent_message":"Done."}"#)]
+            .joined(separator: "\n") + "\n"
+
+        func pass(rows: Int, unattributed: Int) throws -> (asking: [Bool], calls: Calls) {
+            let calls = Calls()
+            var threads: [CodexMonitor.ThreadRollout] = []
+            var rowFiles: [(URL, String)] = []
+            func add(_ name: String, session: String?) throws -> URL {
+                let file = dir.appendingPathComponent(name)
+                try Data(quiet.utf8).write(to: file)
+                threads.append(CodexMonitor.ThreadRollout(file: file, sessionId: session, tail: {
+                    calls.count[name, default: 0] += 1
+                    return quiet
+                }))
+                return file
+            }
+            for index in 0..<rows {
+                let session = UUID().uuidString.lowercased()
+                rowFiles.append((try add("row-\(index)-\(UUID().uuidString).jsonl", session: session), session))
+            }
+            for index in 0..<unattributed {
+                _ = try add("orphan-\(index)-\(UUID().uuidString).jsonl", session: nil)
+            }
+            let set = CodexMonitor.ThreadSet(threads)
+            let asking = rowFiles.map { file, session in
+                CodexMonitor.otherThreadMayBeAsking(file: file, sessionId: session, among: set)
+            }
+            return (asking, calls)
+        }
+
+        let within = try pass(rows: 300, unattributed: 200)
+        #expect(within.asking.allSatisfy { !$0 })
+        #expect(within.calls.count.values.allSatisfy { $0 == 1 })
+        #expect(within.calls.count.count == 200, "a row's own session holds no other thread")
+
+        let past = try pass(rows: 50, unattributed: CodexMonitor.maxThreadVerdicts + 50)
+        #expect(past.asking.allSatisfy { $0 })
+        #expect(past.calls.count.values.reduce(0, +) <= CodexMonitor.maxThreadVerdicts)
     }
 
     @Test func aSettledOrUnrelatedThreadLeavesTheParentApprovable() throws {
