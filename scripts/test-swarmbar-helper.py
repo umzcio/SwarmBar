@@ -3065,6 +3065,60 @@ class TmuxProgramTests(unittest.TestCase):
         os.symlink(self.tmux, os.path.join(links, "tmux"))
         self.assertEqual(self.as_root(self.me, [links]), os.path.realpath(self.tmux))
 
+    def test_a_link_counts_only_where_it_sits(self):
+        # Whoever can change a link chooses what runs, even when every file
+        # it could lead to is root's own. A link in a directory this uid
+        # owns may name a root-only program for this uid's clients, never
+        # for root's or a third account's.
+        self.require_trusted_temp()
+        target = "/usr/bin/true"
+        if not helper.root_only_path(target):
+            self.skipTest("no root-only program to point at")
+        links = os.path.join(self.root, "links")
+        os.makedirs(links)
+        os.chmod(links, 0o755)
+        os.symlink(target, os.path.join(links, "tmux"))
+        self.assertIsNone(self.as_root(0, [links]))
+        self.assertIsNone(self.as_root(self.me + 1, [links]))
+        if self.me != 0:
+            self.assertEqual(self.as_root(self.me, [links]), target)
+
+    def test_every_link_on_the_way_is_vetted(self):
+        # links/tmux -> ../loose/hop -> bin/tmux: the hop sits in a
+        # directory anybody can write, so anybody could repoint it.
+        self.require_trusted_temp()
+        loose = os.path.join(self.root, "loose")
+        os.makedirs(loose)
+        os.chmod(loose, 0o777)
+        os.symlink(self.tmux, os.path.join(loose, "hop"))
+        links = os.path.join(self.root, "links")
+        os.makedirs(links)
+        os.chmod(links, 0o755)
+        os.symlink("../loose/hop", os.path.join(links, "tmux"))
+        self.assertIsNone(self.as_root(self.me, [links]))
+        # A relative link, as Homebrew makes, still resolves for its owner.
+        os.remove(os.path.join(links, "tmux"))
+        os.symlink("../bin/tmux", os.path.join(links, "tmux"))
+        if self.me != 0:
+            self.assertEqual(self.as_root(self.me, [links]), os.path.realpath(self.tmux))
+
+    def test_a_root_server_client_gets_a_fixed_cwd_and_reduced_env(self):
+        # The caller's working directory and environment reach root through
+        # sudo, and a tmux client is a program root runs.
+        seen = {}
+
+        def run(argv, timeout=5, input=None, **options):
+            seen.update(options)
+            return completed(argv, 0, "")
+        with mock.patch.object(helper.os, "geteuid", return_value=0), \
+                mock.patch.dict(os.environ, {"HOME": "/caller", "TMUX": "x"}), \
+                mock.patch.object(helper, "tmux_program", lambda uid: "/usr/bin/tmux"), \
+                mock.patch.object(helper, "run_command", run):
+            helper.tmux_command("/tmp/tmux-0/default", 0, ["list-panes"])
+        self.assertEqual(seen.get("cwd"), "/")
+        self.assertIn("env", seen)
+        self.assertTrue(set(seen["env"]) <= set(helper.TMUX_CLIENT_ENV), seen["env"])
+
     def test_not_executable_or_missing_is_skipped(self):
         self.require_trusted_temp()
         os.chmod(self.tmux, 0o644)
@@ -3189,6 +3243,42 @@ class TmuxOwnerTests(unittest.TestCase):
             # No account to take groups from: not contacted at all.
             self.assertIsNone(helper.tmux_identity(1501))
 
+    def short_ints_only(self):
+        # Turning digits into an int is quadratic on a python without the
+        # digit limit (the stock macOS 3.9), so text a server or a screen
+        # chose must never reach int() longer than a pid can be.
+        real = int
+
+        def bounded(value=0, *args):
+            if isinstance(value, (str, bytes)) and len(value) > 20:
+                raise AssertionError("int() of %d characters" % len(value))
+            return real(value, *args)
+        return mock.patch.object(helper, "int", bounded, create=True)
+
+    def test_a_huge_pane_pid_is_skipped_unconverted(self):
+        huge = "9" * 1000000
+        run, _ = self.recorder({"/tmp/tmux-1500/default": "%1 " + huge + "\n%2 42\n",
+                                "/tmp/tmux-1600/default": "%3 77\n"})
+        entry = mock.Mock(pw_name="alice", pw_gid=1500)
+        with mock.patch.object(helper, "tmux_sockets",
+                               return_value=[("/tmp/tmux-1500/default", 1500),
+                                             ("/tmp/tmux-1600/default", 1600)]), \
+                mock.patch.object(helper.os, "geteuid", return_value=0), \
+                mock.patch("pwd.getpwuid", return_value=entry), \
+                mock.patch.object(helper, "supplementary_groups", return_value=[1500]), \
+                mock.patch.object(helper, "tmux_program", lambda uid: "tmux"), \
+                mock.patch.object(helper, "run_command", run), self.short_ints_only():
+            panes = helper.tmux_panes()
+        # The other line of that server, and the other user's server, still count.
+        self.assertEqual(panes, {(42, 1500): {"socket": "/tmp/tmux-1500/default", "id": "%2"},
+                                 (77, 1600): {"socket": "/tmp/tmux-1600/default", "id": "%3"}})
+
+    def test_a_huge_option_number_on_screen_is_not_converted(self):
+        screen = "❯ " + "0" * 1000000 + "1. Yes\n"
+        with self.short_ints_only():
+            self.assertFalse(helper.shows_selector(screen))
+            self.assertTrue(helper.shows_selector("❯ 1. Yes\n"))
+
     def recorder(self, panes=None):
         calls = []
 
@@ -3215,14 +3305,15 @@ class TmuxOwnerTests(unittest.TestCase):
             panes = helper.tmux_panes()
         self.assertEqual(panes, {(42, 1500): {"socket": "/tmp/tmux-1500/default", "id": "%1"}})
         by_socket = dict((argv[2], options) for argv, options in calls)
-        self.assertIn("env", by_socket["/tmp/tmux-1500/default"])
-        del by_socket["/tmp/tmux-1500/default"]["env"]
         for options in by_socket.values():
+            self.assertIn("env", options)
+            del options["env"]
             self.assertEqual(options.pop("output_limit"), helper.TMUX_OUTPUT_MAX)
         self.assertEqual(by_socket["/tmp/tmux-1500/default"],
                          {"user": 1500, "group": 1500, "extra_groups": [1500], "cwd": "/"})
-        # Root's own server is root's: run as root, as before.
-        self.assertEqual(by_socket["/tmp/tmux-0/default"], {})
+        # Root's own server is root's: run as root, as before, but from /
+        # and with none of the caller's environment.
+        self.assertEqual(by_socket["/tmp/tmux-0/default"], {"cwd": "/"})
 
     def test_login_user_never_contacts_another_users_server(self):
         if self.me == 0:
@@ -3388,6 +3479,47 @@ class TmuxBudgetTests(unittest.TestCase):
                                       timeout=5, output_limit=64 * 1024)
         self.assertEqual((done.returncode, done.stdout, done.stderr),
                          (0, b"hello\n", b"there\n"))
+
+    def test_output_is_bounded_with_input_too(self):
+        # load-buffer is fed the paste on stdin, and what comes back is
+        # still the server's to choose.
+        with mock.patch.object(helper.time, "monotonic", self.real_monotonic):
+            began = self.real_monotonic()
+            with self.assertRaises(helper.OutputTooLarge):
+                helper.run_command(["/bin/sh", "-c", "cat >/dev/null; while :; do echo xxxxxxxx; done"],
+                                   timeout=5, input=b"paste", output_limit=64 * 1024)
+            self.assertLess(self.real_monotonic() - began, 10)
+            # Every byte of a paste larger than a pipe holds still arrives.
+            paste = b"y" * (1024 * 1024 + 7)
+            done = helper.run_command(["/bin/sh", "-c", "wc -c"], timeout=10, input=paste,
+                                      output_limit=64 * 1024)
+            self.assertEqual(int(done.stdout.strip()), len(paste))
+            done = helper.run_command(["/bin/sh", "-c", "cat"], timeout=5, input=b"",
+                                      output_limit=1024)
+            self.assertEqual(done.stdout, b"")
+
+    def test_a_paste_load_carries_the_bound(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, True)
+        flood = os.path.join(root, "tmux")
+        with open(flood, "w") as handle:
+            handle.write("#!/bin/sh\ncat >/dev/null\nwhile :; do echo xxxxxxxx; done\n")
+        os.chmod(flood, 0o755)
+        with mock.patch.object(helper.time, "monotonic", self.real_monotonic), \
+                mock.patch.object(helper, "tmux_program", lambda uid: flood):
+            self.assertIsNone(helper.tmux_command(
+                "/tmp/tmux-%d/default" % os.geteuid(), os.geteuid(),
+                ["load-buffer", "-b", "b", "-"], input=b"reply"))
+        seen = {}
+
+        def run(argv, timeout=5, input=None, **options):
+            seen.update(options)
+            return completed(argv, 0, "")
+        with mock.patch.object(helper, "tmux_program", lambda uid: "tmux"), \
+                mock.patch.object(helper, "run_command", run):
+            helper.tmux_command("/tmp/tmux-%d/default" % os.geteuid(), os.geteuid(),
+                                ["load-buffer", "-b", "b", "-"], input=b"reply")
+        self.assertEqual(seen.get("output_limit"), helper.TMUX_OUTPUT_MAX)
 
     def test_bounded_output_still_times_out(self):
         with mock.patch.object(helper.time, "monotonic", self.real_monotonic):
@@ -6112,6 +6244,186 @@ class KimiEventsTests(unittest.TestCase):
         runner.assert_not_called()
 
 
+class StandInStep(object):
+    """Takes the place of spawn_step: `act` runs on a thread with its own
+    copy of the child's end of the socketpair, as a step child the watched
+    user had taken over would."""
+
+    def __init__(self, act):
+        self.act = act
+        self.thread = None
+        self.sock = None
+
+    def __call__(self, owner, kind, directory, child):
+        self.sock = child.dup()
+        self.thread = threading.Thread(target=self.run)
+        self.thread.daemon = True
+        self.thread.start()
+        return self
+
+    def run(self):
+        try:
+            self.act(self.sock)
+        except OSError:
+            pass
+        finally:
+            self.sock.close()
+
+    def kill(self):
+        # Its sends fail from here on, as a dead child's would. macOS
+        # refuses SHUT_RDWR once the parent has shut its own writing side.
+        for how in (socket.SHUT_RDWR, socket.SHUT_WR):
+            try:
+                self.sock.shutdown(how)
+                return
+            except OSError:
+                pass
+
+    def wait(self, timeout=None):
+        self.thread.join(5)
+        return 0
+
+
+def open_descriptors():
+    return len(os.listdir("/dev/fd"))
+
+
+class StepReplyTests(unittest.TestCase):
+    """A step child runs as the home's owner, who may take it over where
+    same-uid attach is allowed, so what it hands back is checked rather
+    than trusted."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.me = os.geteuid()
+        self.owner = ("someone", self.me, os.getegid())
+        self.lock = os.path.join(self.root, "hook.lock")
+        open(self.lock, "w").close()
+        child = mock.patch.object(helper, "STEP_CHILD", True)
+        child.start()
+        self.addCleanup(child.stop)
+
+    def opened(self, count):
+        fds = []
+        for index in range(count):
+            fds.append(os.open(self.root if index == 0 else self.lock, os.O_RDONLY))
+        self.addCleanup(lambda: [os.close(fd) for fd in fds])
+        return fds
+
+    def sending(self, fds, data=b"ok"):
+        if not fds:
+            return StandInStep(lambda sock: sock.sendall(data))
+        return StandInStep(lambda sock: socket.send_fds(sock, [data], fds))
+
+    def test_only_the_expected_descriptors_are_kept(self):
+        for kind, good in (("prepare", 2), ("bind", 2), ("connect", 1), ("clear", 0)):
+            for count in (0, 1, 2, 3, 8):
+                if count == good:
+                    continue
+                fds = self.opened(count)
+                before = open_descriptors()
+                step = self.sending(fds)
+                with mock.patch.object(helper, "spawn_step", step):
+                    with self.assertRaises(helper.HookHomeError, msg=(kind, count)):
+                        helper.run_as_user(self.owner, kind, self.root)
+                step.thread.join(5)
+                self.assertEqual(open_descriptors(), before, (kind, count))
+
+    def test_prepare_needs_the_owners_directory_and_lock(self):
+        step = self.sending(self.opened(2))
+        with mock.patch.object(helper, "spawn_step", step):
+            fds = helper.run_as_user(self.owner, "prepare", self.root)
+        self.assertEqual(len(fds), 2)
+        for fd in fds:
+            os.close(fd)
+        # The same descriptors for a home someone else owns: root would
+        # unlink the socket names in a directory that is not that home's.
+        before = open_descriptors()
+        step = self.sending(self.opened(2))
+        with mock.patch.object(helper.os, "geteuid", return_value=0), \
+                mock.patch.object(helper, "spawn_step", step):
+            with self.assertRaises(helper.HookHomeError):
+                helper.run_as_user(("other", self.me + 1, 0), "prepare", self.root)
+        step.thread.join(5)
+        self.assertEqual(open_descriptors(), before + 2)
+        # Swapped, or not a directory and a file at all.
+        for kind, fds in (("prepare", list(reversed(self.opened(2)))),
+                          ("bind", self.opened(2)), ("connect", self.opened(1))):
+            step = self.sending(fds)
+            with mock.patch.object(helper, "spawn_step", step):
+                with self.assertRaises(helper.HookHomeError, msg=kind):
+                    helper.run_as_user(self.owner, kind, self.root)
+
+    def test_sockets_must_be_unix_stream_sockets(self):
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        datagram = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.addCleanup(listener.close)
+        self.addCleanup(datagram.close)
+        step = self.sending([listener.fileno()])
+        with mock.patch.object(helper, "spawn_step", step):
+            fds = helper.run_as_user(self.owner, "connect", self.root)
+        os.close(fds[0])
+        step = self.sending([datagram.fileno()])
+        with mock.patch.object(helper, "spawn_step", step):
+            with self.assertRaises(helper.HookHomeError):
+                helper.run_as_user(self.owner, "connect", self.root)
+
+    def test_one_failing_home_never_stops_the_rest(self):
+        started = []
+
+        def start(hub):
+            started.append(hub.home)
+            if hub.home == "/h/a":
+                raise ValueError("not enough values to unpack")
+        relay = helper.HookRelay(emit=EventSink())
+        with mock.patch.object(helper, "hook_homes", return_value=["/h/a", "/h/b"]), \
+                mock.patch.object(helper, "home_owner", return_value=self.owner), \
+                mock.patch.object(helper.HookHome, "start", start), \
+                mock.patch.object(helper.HookHome, "close", lambda hub: None):
+            try:
+                warnings = relay.refresh()
+                self.assertEqual(started, ["/h/a", "/h/b"])
+                self.assertEqual(list(relay.hubs), ["/h/b"])
+                self.assertTrue(any("/h/a" in warning for warning in warnings), warnings)
+            finally:
+                relay.close()
+
+    def test_a_file_step_reply_is_bounded_in_size(self):
+        sent = []
+
+        def flood(sock):
+            sock.recv(65536)
+            # Bounded only so the test itself ends, whatever the helper does.
+            for _ in range(1024):
+                sock.sendall(b"x" * 65536)
+                sent.append(65536)
+        step = StandInStep(flood)
+        began = time.monotonic()
+        with mock.patch.object(helper, "spawn_step", step):
+            result = helper.run_file_step(self.owner, "write", {"path": "/x"})
+        self.assertFalse(result["ok"])
+        self.assertLess(time.monotonic() - began, 10)
+        step.thread.join(5)
+        self.assertFalse(step.thread.is_alive())
+        self.assertLess(sum(sent), 16 * 1024 * 1024)
+
+    def test_a_file_step_reply_is_bounded_in_time(self):
+        # A trickle never trips the per-read timeout.
+        def trickle(sock):
+            sock.recv(65536)
+            for _ in range(160):
+                sock.sendall(b" ")
+                time.sleep(0.05)
+        step = StandInStep(trickle)
+        began = time.monotonic()
+        with mock.patch.object(helper, "FILE_STEP_SECONDS", 1), \
+                mock.patch.object(helper, "spawn_step", step):
+            result = helper.run_file_step(self.owner, "write", {"path": "/x"})
+        self.assertFalse(result["ok"])
+        self.assertLess(time.monotonic() - began, 4)
+
+
 class ChildStdinTests(unittest.TestCase):
     """The helper's stdin is the Mac's request stream, write_file contents
     and replies included. A tmux client hands its descriptors to its
@@ -6167,8 +6479,10 @@ class ChildStdinTests(unittest.TestCase):
         # The locale stays, so capture-pane keeps the selector's symbols.
         self.assertEqual(seen[0]["env"], {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
                                           "LC_ALL": "C.UTF-8"})
-        # Root's own server is root's own: its environment as it is.
-        self.assertNotIn("env", seen[1])
+        # Root's own server gets the same: the rest of root's environment
+        # came from the sudo caller.
+        self.assertEqual(seen[1]["env"], seen[0]["env"])
+        self.assertEqual(seen[1]["cwd"], "/")
 
 
 class ApplyTests(unittest.TestCase):
@@ -6388,6 +6702,32 @@ class RootPathTests(unittest.TestCase):
             for name in ("tmux", "ps"):
                 found = shutil.which(name)
                 self.assertFalse(found and found.startswith(planted), found)
+
+    def test_root_ignores_the_test_overrides_in_the_callers_environment(self):
+        # Under a sudoers that passes the caller's environment, these would
+        # name root's homes (skipping owned_home) and its tmux roots.
+        shared = tempfile.mkdtemp(prefix="swarmbar-shared-")
+        self.addCleanup(shutil.rmtree, shared, True)
+        planted = {"SWARMBAR_HELPER_HOMES": shared, "SWARMBAR_HELPER_STEP_CHILD": "1",
+                   "SWARMBAR_HELPER_ANYTHING": "x", "TMUX_TMPDIR": shared}
+        with mock.patch.dict(os.environ, planted), \
+                mock.patch.object(helper.os, "geteuid", return_value=0), \
+                mock.patch.object(helper, "trusted_root_path", return_value="/usr/bin:/bin"):
+            helper.pin_root_path()
+            for name in planted:
+                # Never assertNotIn: its message would print the environment.
+                self.assertFalse(name in os.environ, name)
+            with mock.patch.object(helper, "home_candidates", return_value=[shared]), \
+                    mock.patch.object(helper, "owned_home", return_value=False):
+                self.assertEqual(helper.home_dirs(), [])
+        # The step-child switch is read as the module loads, before
+        # pin_root_path can run, so it is refused as root there.
+        with mock.patch.dict(os.environ, planted), \
+                mock.patch.object(os, "geteuid", return_value=0):
+            fresh = importlib.util.module_from_spec(
+                importlib.util.spec_from_file_location("swarmbar_helper_fresh", _spec.origin))
+            fresh.__spec__.loader.exec_module(fresh)
+        self.assertIsNone(fresh.STEP_CHILD)
 
     def test_login_user_keeps_their_path(self):
         with mock.patch.dict(os.environ, {"PATH": "/opt/mine/bin:/usr/bin"}):

@@ -1517,13 +1517,13 @@ def run_command(argv, timeout=5, input=None, **options):
     so reading what is left after a timeout is bounded too: the call
     returns either way, never waiting on a process it did not start.
 
-    `output_limit` (bytes, with no `input`) is for a child whose output is
-    someone else's to choose, as a tmux client's is its server's: it is
-    killed, and OutputTooLarge raised, once either stream passes it.
+    `output_limit` (bytes) is for a child whose output is someone else's to
+    choose, as a tmux client's is its server's: it is killed, and
+    OutputTooLarge raised, once either stream passes it, `input` or not.
     """
     limit = options.pop("output_limit", None)
-    if limit is not None and input is None and not options.get("start_new_session"):
-        return run_bounded(argv, timeout, limit, options)
+    if limit is not None and not options.get("start_new_session"):
+        return run_bounded(argv, timeout, limit, options, input)
     if not options.get("start_new_session"):
         if input is None:
             options = dict(options, stdin=subprocess.DEVNULL)
@@ -1567,22 +1567,42 @@ class OutputTooLarge(subprocess.SubprocessError):
     pass
 
 
-def run_bounded(argv, timeout, limit, options):
+def run_bounded(argv, timeout, limit, options, input=None):
     """run_command for a child whose output is not trusted: read as it
     comes, never more than `limit` bytes a stream, and never past
     `timeout`. Either one kills the child; nothing is ever buffered
-    beyond the limit, however fast it writes."""
-    with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, **options) as proc:
+    beyond the limit, however fast it writes. `input` is written to its
+    stdin alongside, without blocking, so a child that prints instead of
+    reading cannot hold the write up either."""
+    with subprocess.Popen(argv, stdin=subprocess.DEVNULL if input is None else subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options) as proc:
         buffers = {proc.stdout: bytearray(), proc.stderr: bytearray()}
         streams = list(buffers)
+        writers, pending = [], memoryview(input or b"")
+        if input is not None:
+            if pending:
+                os.set_blocking(proc.stdin.fileno(), False)
+                writers.append(proc.stdin)
+            else:
+                proc.stdin.close()
         deadline = time.monotonic() + timeout
         try:
-            while streams:
+            while streams or writers:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise subprocess.TimeoutExpired(argv, timeout)
-                ready, _, _ = select.select(streams, [], [], remaining)
+                ready, writable, _ = select.select(streams, writers, [], remaining)
+                if writable:
+                    try:
+                        pending = pending[os.write(proc.stdin.fileno(), pending[:64 * 1024]):]
+                    except BlockingIOError:
+                        pass
+                    except BrokenPipeError:
+                        # The child stopped reading; what it says decides.
+                        pending = pending[:0]
+                    if not pending:
+                        proc.stdin.close()
+                        writers = []
                 for stream in ready:
                     data = os.read(stream.fileno(), 64 * 1024)
                     if not data:
@@ -1906,6 +1926,45 @@ def path_trusted_for(path, uid):
         current = parent
 
 
+# Links followed while resolving one candidate, as the kernel bounds it.
+LINK_HOPS_MAX = 40
+
+
+def trusted_target(path, uid):
+    """The real path `path` leads to, resolved a component at a time, when
+    every link followed on the way sits in a directory only root or `uid`
+    can change (path_trusted_for), else None. Whoever can change a link
+    chooses where it leads, so vetting only the file it ends at would let
+    them pick any trusted file, a root-owned program that is not tmux
+    among them."""
+    current = "/"
+    pending = [part for part in path.split("/") if part]
+    hops = LINK_HOPS_MAX
+    while pending:
+        name = pending.pop(0)
+        if name == ".":
+            continue
+        if name == "..":
+            current = os.path.dirname(current)
+            continue
+        candidate = os.path.join(current, name)
+        try:
+            info = os.lstat(candidate)
+            if not stat_module.S_ISLNK(info.st_mode):
+                current = candidate
+                continue
+            hops -= 1
+            if hops < 0 or not path_trusted_for(current, uid):
+                return None
+            target = os.readlink(candidate)
+        except OSError:
+            return None
+        if target.startswith("/"):
+            current = "/"
+        pending = [part for part in target.split("/") if part] + pending
+    return current
+
+
 def tmux_program(uid, directories=TMUX_DIRECTORIES):
     """The tmux to run a client with, as `uid`, the owner of the server it
     connects to (tmux_identity).
@@ -1914,15 +1973,18 @@ def tmux_program(uid, directories=TMUX_DIRECTORIES):
     user's and theirs to choose, as it always was. Root: an absolute path,
     never a PATH lookup, to a tmux that nobody but root and `uid` can have
     changed, resolved through links so the file that runs is the file that
-    was vetted. The client runs as `uid`, so a tmux that `uid` owns grants
-    nothing `uid` did not already have, while one anybody else could
-    replace would run as `uid` on their behalf. For root's own servers that
+    was vetted, and reached only through links that nobody else can change
+    either (trusted_target). The client runs as `uid`, so a tmux that `uid`
+    owns grants nothing `uid` did not already have, while one anybody else
+    could replace would run as `uid` on their behalf. For root's own servers that
     leaves root-only builds, exactly what the pinned PATH allows. None when
     no candidate qualifies, and that server is not contacted."""
     if os.geteuid() != 0:
         return "tmux"
     for directory in directories:
-        real = os.path.realpath(os.path.join(directory, "tmux"))
+        real = trusted_target(os.path.join(directory, "tmux"), uid)
+        if real is None:
+            continue
         try:
             info = os.stat(real)
         except OSError:
@@ -1934,7 +1996,8 @@ def tmux_program(uid, directories=TMUX_DIRECTORIES):
     return None
 
 
-# What a tmux client run as another user keeps of this process's environment.
+# What a tmux client the root helper starts keeps of this process's
+# environment.
 TMUX_CLIENT_ENV = ("PATH", "LANG", "LC_ALL", "LC_CTYPE")
 
 
@@ -1949,19 +2012,20 @@ def tmux_command(socket_path, uid, args, input=None, timeout=5):
         return None
     argv = [program, "-S", socket_path] + args
     options = dict(ids)
-    if ids:
-        # A client run as another user needs nothing of root's environment
-        # but where programs live and the locale. Without the locale tmux
-        # takes the client for a non-UTF-8 terminal and capture-pane turns
-        # the selector's symbols into underscores.
+    if ids or os.geteuid() == 0:
+        # A client root starts needs nothing of root's environment but where
+        # programs live and the locale, whoever owns the server. Under sudo
+        # the rest, and the working directory, are the caller's. Without
+        # the locale tmux takes the client for a non-UTF-8 terminal and
+        # capture-pane turns the selector's symbols into underscores.
         options["env"] = dict((name, os.environ[name]) for name in TMUX_CLIENT_ENV
                               if name in os.environ)
+        options.setdefault("cwd", "/")
     if input is not None:
         options["input"] = input
-    else:
-        # What comes back is the server's to choose, and any user can run
-        # one that streams without end.
-        options["output_limit"] = TMUX_OUTPUT_MAX
+    # What comes back is the server's to choose, and any user can run one
+    # that streams without end, load-buffer's paste or not.
+    options["output_limit"] = TMUX_OUTPUT_MAX
     try:
         return run_command(argv, timeout=timeout, **options)
     except (OSError, subprocess.SubprocessError):
@@ -1979,6 +2043,10 @@ TMUX_LIST_SECONDS = 2
 TMUX_SOCKETS_PER_USER = 8
 TMUX_PANES_BUDGET_SECONDS = 8
 TMUX_OUTPUT_MAX = 1024 * 1024
+# The most digits a pid a server claims may have. int() is quadratic on a
+# python without the digit limit (bounded_int), and the field is the
+# server's to choose, so anything longer is skipped unconverted.
+PID_DIGITS_MAX = 10
 
 
 def tmux_panes(uids=None, only=None, skipped=None):
@@ -2036,7 +2104,7 @@ def tmux_panes(uids=None, only=None, skipped=None):
                 continue
             for line in done.stdout.decode("utf-8", "replace").splitlines():
                 fields = line.split()
-                if len(fields) != 2:
+                if len(fields) != 2 or len(fields[1]) > PID_DIGITS_MAX:
                     continue
                 try:
                     key = (int(fields[1]), uid)
@@ -3312,7 +3380,9 @@ def shows_selector(screen, typed=""):
         if dot <= 0:
             continue
         digits = option[:dot]
-        if not re.match(r"^[+-]?[0-9]+$", digits) or not 1 <= int(digits) <= 9:
+        # Bounded before int(): the screen is the agent's to draw, and a
+        # long run of digits is quadratic to convert (PID_DIGITS_MAX).
+        if not re.match(r"^[+-]?[0-9]{1,9}$", digits) or not 1 <= int(digits) <= 9:
             continue
         if not option[dot + 1:].strip():
             continue
@@ -4294,8 +4364,10 @@ MAX_DECIDING = 8
 MAX_SOCKET_PATH = 103
 # None runs each home step in a child exactly when running as root. True runs
 # the child path as an ordinary user, for tests; SWARMBAR_HELPER_STEP_CHILD=1
-# sets it for a whole helper process.
-STEP_CHILD = True if os.environ.get("SWARMBAR_HELPER_STEP_CHILD") == "1" else None
+# sets it for a whole helper process, never a root one (pin_root_path runs
+# only after this is read).
+STEP_CHILD = True if os.environ.get("SWARMBAR_HELPER_STEP_CHILD") == "1" \
+    and os.geteuid() != 0 else None
 # A step child that has not answered by then is killed.
 USER_STEP_SECONDS = 5
 GROK_INDEX_MAX_BYTES = 4 * 1024 * 1024
@@ -4786,6 +4858,40 @@ def spawn_step(owner, kind, directory, child):
         **ids)
 
 
+# What each step hands back, slot by slot: "dir" and "file" are the
+# owner's own, "socket" a Unix stream socket.
+STEP_FDS = {"prepare": ("dir", "file"), "bind": ("socket", "socket"),
+            "connect": ("socket",), "clear": ()}
+
+
+def step_fds_fit(kind, fds, uid):
+    """Whether a step child handed back exactly what `kind` makes. The
+    child runs as the home's owner, who may take it over where same-uid
+    attach is allowed, so its descriptors are its word: root later unlinks
+    socket names through the directory one, and unpacks them by count."""
+    wanted = STEP_FDS.get(kind)
+    if wanted is None or len(fds) != len(wanted):
+        return False
+    for fd, want in zip(fds, wanted):
+        try:
+            info = os.fstat(fd)
+        except OSError:
+            return False
+        if want == "socket":
+            if not stat_module.S_ISSOCK(info.st_mode):
+                return False
+            probe = socket.socket(fileno=fd)
+            try:
+                if probe.family != socket.AF_UNIX or probe.type != socket.SOCK_STREAM:
+                    return False
+            finally:
+                probe.detach()
+        elif info.st_uid != uid or not (stat_module.S_ISDIR(info.st_mode) if want == "dir"
+                                         else stat_module.S_ISREG(info.st_mode)):
+            return False
+    return True
+
+
 def run_as_user(owner, kind, directory):
     """Runs one step ("prepare", "bind", "connect" or "clear") as the home's owner
     and returns the descriptors it produced.
@@ -4827,9 +4933,11 @@ def run_as_user(owner, kind, directory):
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.wait()
-    if data != b"ok":
+    if data != b"ok" or not step_fds_fit(kind, fds, uid):
         for fd in fds:
             os.close(fd)
+        if data == b"ok":
+            raise HookHomeError("step answered with descriptors it does not make")
         raise HookHomeError(data.decode("utf-8", "replace")[len("error:"):] or "step failed")
     return fds
 
@@ -4845,8 +4953,10 @@ REMOVABLE = (ALLOWED[5], ALLOWED[6], ALLOWED[7])
 SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 # Far past any config or bridge script.
 WRITE_MAX_BYTES = 4 * 1024 * 1024
-# fsync on a slow disk is the long part.
+# fsync on a slow disk is the long part. The whole job, not each read.
 FILE_STEP_SECONDS = 30
+# A file step answers with one small result object.
+FILE_REPLY_MAX = 64 * 1024
 
 
 def matches_allowed(relative, patterns):
@@ -4929,15 +5039,25 @@ def run_file_step(owner, kind, job):
                     % error_text(error)}
         finally:
             child.close()
-        chunks = []
+        chunks, size = [], 0
         try:
+            deadline = time.monotonic() + FILE_STEP_SECONDS
             parent.settimeout(FILE_STEP_SECONDS)
             parent.sendall(json.dumps(job).encode("utf-8"))
             parent.shutdown(socket.SHUT_WR)
             while True:
+                # The child runs as the home's owner, so how much it says
+                # and how slowly are the owner's to choose.
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise socket.timeout("timed out")
+                parent.settimeout(remaining)
                 chunk = parent.recv(65536)
                 if not chunk:
                     break
+                size += len(chunk)
+                if size > FILE_REPLY_MAX:
+                    raise OSError(errno.EMSGSIZE, "reply too long")
                 chunks.append(chunk)
         except (socket.timeout, OSError) as error:
             proc.kill()
@@ -6038,7 +6158,9 @@ class HookRelay(object):
             hub = HookHome(self, home)
             try:
                 hub.start()
-            except HookHomeError as error:
+            except Exception as error:
+                # One home is never a reason to leave the rest unserved.
+                hub.release()
                 warnings.append("hook socket unavailable for %s: %s" % (home, error))
                 continue
             with self.lock:
@@ -6135,10 +6257,19 @@ def pin_root_path():
     anything starts a program. Under sudo the caller's PATH can arrive
     intact, and every bare name the helper runs (ps, tmux, lsof, sudo,
     visudo, and whatever those start) would otherwise be the caller's
-    choice of program, run as root."""
+    choice of program, run as root.
+
+    The rest of what the helper reads from its environment goes too: the
+    SWARMBAR_HELPER_* test overrides, which name homes outright with no
+    owned_home check, and TMUX_TMPDIR, which names where servers are
+    looked for. A sudoers that passes the caller's environment would hand
+    every one of them to root."""
     if os.geteuid() != 0:
         return
     os.environ["PATH"] = trusted_root_path() or "/usr/bin:/bin"
+    for name in list(os.environ):
+        if name.startswith("SWARMBAR_HELPER_") or name == "TMUX_TMPDIR":
+            del os.environ[name]
 
 
 def fsync_directory(directory):
