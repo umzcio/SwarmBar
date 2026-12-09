@@ -755,7 +755,12 @@ final class HookServer: ApprovalResponding {
             return .unreadable(
                 "SwarmBar cannot read the exact call OpenCode is asking about. Review it in the terminal.")
         }
-        if openCodeShellTools.contains(tool), let command = input.removeValue(forKey: "command") as? String {
+        // Taken out of the arguments only once it is known to be a string:
+        // removeValue runs before the cast, so removing first dropped an
+        // argv array from a prompt still offered as exact. Anything else
+        // stays an argument and is described as JSON.
+        if openCodeShellTools.contains(tool), let command = input["command"] as? String {
+            input.removeValue(forKey: "command")
             // The description and timeout change nothing about what runs.
             // Anything else might (the working directory, the shell, a
             // background flag), and is shown after the command.

