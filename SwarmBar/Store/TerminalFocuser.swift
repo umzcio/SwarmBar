@@ -1249,21 +1249,68 @@ enum TerminalFocuser {
         return process.terminationStatus == 0
     }
 
+    /// What `runScript` hands osascript: its arguments, and its standard input.
+    struct ScriptInvocation: Equatable {
+        let arguments: [String]
+        let input: String
+    }
+
+    /// The script and its data both go in on standard input, and osascript
+    /// is given only "-" to say so.
+    ///
+    /// They used to be osascript's arguments: the script with `-e`, the
+    /// data after it. Any account on the Mac can list another's process
+    /// arguments while it runs, and these held the reply being pasted (in
+    /// the paste script's source) and the text read off the terminal (the
+    /// prompt panel, with the command under approval, as data). A pipe is
+    /// held by the two processes alone.
+    ///
+    /// The data still never becomes source. Each value is written as
+    /// `character id {…}`, the list of its scalars' numbers, so nothing in
+    /// it can end a literal or be read as a word: the only tokens are
+    /// digits and commas SwarmBar wrote. The script itself, unchanged, is
+    /// wrapped in a script object whose run handler gets the values as its
+    /// `argv`, exactly as osascript's arguments arrived before.
+    nonisolated static func scriptInvocation(_ script: String, arguments: [String]) -> ScriptInvocation {
+        guard !arguments.isEmpty else { return ScriptInvocation(arguments: ["-"], input: script) }
+        let values = arguments.map { value -> String in
+            let scalars = value.unicodeScalars.map { String($0.value) }
+            return scalars.isEmpty ? "\"\"" : "(character id {\(scalars.joined(separator: ", "))})"
+        }
+        let wrapped = """
+            script swarmbarScript
+            \(script)
+            end script
+            return run script swarmbarScript with parameters {\(values.joined(separator: ", "))}
+            """
+        return ScriptInvocation(arguments: ["-"], input: wrapped)
+    }
+
     /// `arguments` reach the script's `on run argv` handler as data, never
     /// as source, which is how anything read off a terminal gets in.
-    private nonisolated static func runScript(_ script: String, arguments: [String] = []) -> String? {
-        run("/usr/bin/osascript", ["-e", script] + arguments)?
+    nonisolated static func runScript(_ script: String, arguments: [String] = []) -> String? {
+        let invocation = scriptInvocation(script, arguments: arguments)
+        return run("/usr/bin/osascript", invocation.arguments, input: invocation.input)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private nonisolated static func run(_ tool: String, _ arguments: [String]) -> String? {
+    private nonisolated static func run(_ tool: String, _ arguments: [String], input: String? = nil) -> String? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: tool)
         process.arguments = arguments
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = Pipe()
+        let stdin = input.map { _ in Pipe() }
+        if let stdin { process.standardInput = stdin }
         do { try process.run() } catch { return nil }
+        if let stdin, let input {
+            // osascript reads all of its input before it runs anything, so
+            // writing it whole here cannot wait on the output below. A child
+            // that died first fails the write (SIGPIPE is ignored app-wide).
+            try? stdin.fileHandleForWriting.write(contentsOf: Data(input.utf8))
+            try? stdin.fileHandleForWriting.close()
+        }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         return String(decoding: data, as: UTF8.self)
