@@ -78,6 +78,9 @@ enum CodexCellLedger {
         /// says nothing about it.
         var head: [UInt8] = []
         var anchor: [UInt8] = []
+        /// Where the read stopped at a NUL. Until a byte is written there
+        /// nothing past it can be read, and it is not read again.
+        var holeAt: UInt64?
     }
 
     private nonisolated static let anchorBytes = 256
@@ -134,6 +137,12 @@ enum CodexCellLedger {
         // was read came from the same append-only rollout, so it is kept,
         // but nothing is said until the file is whole again.
         guard current.offset <= size else { return true }
+        if let hole = current.holeAt {
+            // A mirror's hole stays one until the file is rewritten, so the
+            // megabyte before it is not read again every pass.
+            if hole < size, bytes(fd, at: hole, count: 1) == [0] { return true }
+            current.holeAt = nil
+        }
 
         var settled = read(handle, size: size, into: &current, budget: budget)
         if current.offset > 0 {
@@ -185,7 +194,14 @@ enum CodexCellLedger {
             var lineStart = 0
             let outcome: LineOutcome = pending.withUnsafeBytes { raw in
                 while lineStart < raw.count {
-                    guard let newline = index(of: UInt8(ascii: "\n"), in: raw, from: lineStart) else { break }
+                    guard let newline = index(of: UInt8(ascii: "\n"), in: raw, from: lineStart) else {
+                        // The line still arriving: a NUL in it is a hole
+                        // now, and a mirror's can run for megabytes with no
+                        // newline, so it is not read to the end first.
+                        let rest = UnsafeRawBufferPointer(rebasing: raw[lineStart...])
+                        if let nul = index(of: 0, in: rest, from: 0) { return .hole(at: nul) }
+                        break
+                    }
                     let line = UnsafeRawBufferPointer(rebasing: raw[lineStart..<newline])
                     switch weigh(line, into: &entry.cells) {
                     case .weighed:
@@ -200,7 +216,10 @@ enum CodexCellLedger {
             switch outcome {
             case .weighed:
                 break
-            case .hole:
+            case .hole(let at):
+                // `at` counts from the start of the line being weighed,
+                // which is where `offset` stands.
+                entry.holeAt = entry.offset + UInt64(at)
                 return false
             case .unreadable:
                 entry.poisoned = true
@@ -222,8 +241,9 @@ enum CodexCellLedger {
 
     private enum LineOutcome {
         case weighed
-        /// A NUL: bytes nobody wrote, so nothing can be said past it yet.
-        case hole
+        /// A NUL, this far into the line: bytes nobody wrote, so nothing can
+        /// be said past it yet.
+        case hole(at: Int)
         /// A line that should be read and cannot be.
         case unreadable
     }
@@ -231,7 +251,7 @@ enum CodexCellLedger {
     private nonisolated static func weigh(
         _ line: UnsafeRawBufferPointer, into cells: inout CodexSessionParser.CodeModeCells
     ) -> LineOutcome {
-        if index(of: 0, in: line, from: 0) != nil { return .hole }
+        if let nul = index(of: 0, in: line, from: 0) { return .hole(at: nul) }
         guard mayCarryCell(line) else { return .weighed }
         guard let record = (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any]
         else { return .unreadable }

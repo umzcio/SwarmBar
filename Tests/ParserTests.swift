@@ -934,6 +934,13 @@ struct CodexCellLedgerTests {
         bytes.append(Data(("\n" + quiet + "\n").utf8))
         try bytes.write(to: url)
         #expect(may(url))
+        #expect(may(url), "still a hole, so still cannot tell")
+        // Written over in place, it reads on.
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.seek(toOffset: UInt64(quiet.utf8.count + 1))
+        try handle.write(contentsOf: Data(repeating: UInt8(ascii: " "), count: 10_000))
+        try handle.close()
+        #expect(!may(url))
 
         let big = try file()
         defer { try? FileManager.default.removeItem(at: big.deletingLastPathComponent()) }
