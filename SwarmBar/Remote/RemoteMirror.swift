@@ -54,6 +54,17 @@ struct RemoteMirror: Sendable {
     /// head and a 4 MB tail together. A record carrying more is from no
     /// helper SwarmBar ships, and is an omission like an oversized one.
     static let maxRecordBytes = 16 * 1024 * 1024
+    /// The most components a mirror path may have beneath `root`. Every
+    /// honest path is a dozen or so deep. Without a bound each path costs
+    /// work per component (the links cleared on the way to it, the sweep's
+    /// ancestors), and PATH_MAX alone still allows five hundred.
+    static let maxDepth = 64
+    /// The longest remote path `local` will look at. Canonical
+    /// decomposition shrinks UTF-8 by at most a factor of three (U+1FEF is
+    /// three bytes and decomposes to a one-byte grave accent), so nothing
+    /// longer could pass `holds`, and refusing it before splitting keeps
+    /// one path's cost bounded however long the host makes it.
+    static let maxRemotePathBytes = 4 * Int(PATH_MAX)
 
     let budget: Budget
 
@@ -115,6 +126,7 @@ struct RemoteMirror: Sendable {
     /// `A\u{0600}/..` as one harmless component while the kernel, which
     /// splits on the byte, reads `A\u{0600}` and then `..`.
     func local(_ remotePath: String) -> URL? {
+        guard remotePath.utf8.count <= Self.maxRemotePathBytes else { return nil }
         let bytes = Array(remotePath.utf8)
         guard bytes.first == Self.slash, !bytes.contains(0) else { return nil }
         let components = bytes.split(separator: Self.slash)
@@ -146,12 +158,17 @@ struct RemoteMirror: Sendable {
     /// decomposed: APFS takes 255 characters a name, counted in that
     /// spelling (measured: 255 ASCII or 85 of U+0390, three apiece, land,
     /// and one more fails), and the kernel 1024 bytes a path. Counted in
-    /// UTF-16 units, which are never fewer than the characters.
+    /// UTF-16 units, which are never fewer than the characters. Nor may it
+    /// lie more than `maxDepth` components beneath the root.
     func holds(_ url: URL) -> Bool {
         guard let representation = url.withUnsafeFileSystemRepresentation(Self.bytes),
-              representation.count < Int(PATH_MAX)
+              representation.count < Int(PATH_MAX),
+              let rootRepresentation = root.withUnsafeFileSystemRepresentation(Self.bytes)
         else { return false }
-        return !representation.split(separator: Self.slash).contains { name in
+        let names = representation.split(separator: Self.slash)
+        guard names.count - rootRepresentation.split(separator: Self.slash).count <= Self.maxDepth
+        else { return false }
+        return !names.contains { name in
             String(decoding: name, as: UTF8.self).utf16.count > Int(NAME_MAX)
         }
     }
@@ -249,17 +266,27 @@ struct RemoteMirror: Sendable {
             guard let url = local(path), url.path != root.path else { return nil }
             return url
         }
+        var warnings: [String] = []
+        var oversized: [String] = []
         // Every record must lie in one of the homes this snapshot lists.
         // The helper only ever ships from those, and the sweep below keeps
         // only what this snapshot accounts for, so a path anywhere else
-        // would be written once and then outlive every later snapshot.
-        let homes = snapshot.homes.compactMap { mapped($0.path) }.map { Array($0.path.utf8) }
+        // would be written once and then outlive every later snapshot. A
+        // home is held to the same bounds as a record, since everything
+        // below keeps its path and its ancestors.
+        let homeURLs = snapshot.homes.compactMap { home -> URL? in
+            guard let url = mapped(home.path) else { return nil }
+            guard holds(url) else {
+                warnings.append("skipped home \(home.path): \(Self.unheldReason)")
+                return nil
+            }
+            return url
+        }
+        let homes = homeURLs.map { Array($0.path.utf8) }
         func inHome(_ url: URL) -> Bool {
             let bytes = Array(url.path.utf8)
             return homes.contains { bytes == $0 || Self.isBeneath(bytes, $0) }
         }
-        var warnings: [String] = []
-        var oversized: [String] = []
         // A name this Mac cannot hold is that record's omission alone. The
         // name is its home's owner's to choose, and failing the snapshot
         // would let one account blind every home on the host.
@@ -289,16 +316,20 @@ struct RemoteMirror: Sendable {
             guard let url = mapped(record.path), inHome(url), held(record.path, url) else { return nil }
             return (record, url)
         }
-        let omitted = Set(snapshot.omitted.compactMap { mapped($0.path) }.filter(inHome).map(\.path)
-            + oversized)
+        // An omission this Mac could never hold keeps nothing, since
+        // nothing can be at its path; it is refused like a record.
+        let omissions = snapshot.omitted.compactMap { omission -> URL? in
+            guard let url = mapped(omission.path), inHome(url) else { return nil }
+            guard holds(url) else {
+                warnings.append("skipped \(omission.path): \(Self.unheldReason)")
+                return nil
+            }
+            return url
+        }
+        let omitted = Set(omissions.map(\.path) + oversized)
         let filePaths = Set(files.map(\.1.path))
 
-        var keep = Set<String>()
-        for path in files.map(\.1.path) + dirs.map(\.1.path) + omitted
-            + snapshot.homes.compactMap({ mapped($0.path)?.path }) {
-            keep.insert(path)
-            for ancestor in ancestors(of: path) { keep.insert(ancestor) }
-        }
+        let keep = Kept(files.map(\.1.path) + dirs.map(\.1.path) + omitted + homeURLs.map(\.path))
 
         // Sweep first, from the root, so whatever this snapshot does not
         // account for goes wherever it sits, a home no longer listed
@@ -422,20 +453,49 @@ struct RemoteMirror: Sendable {
         return (bytes, entries)
     }
 
-    /// Every directory between `path` and `root`, both excluded. Cut at
-    /// the byte slash, like `local`, so a component that opens with a
-    /// combining mark still counts as one.
-    private func ancestors(of path: String) -> [String] {
-        let base = Array(root.path.utf8)
-        guard let rest = Self.beneath(Array(path.utf8), base) else { return [] }
-        var found: [String] = []
-        var current = base
-        for component in rest.split(separator: Self.slash).dropLast() {
-            current.append(Self.slash)
-            current.append(contentsOf: component)
-            found.append(String(decoding: current, as: UTF8.self))
+    /// The paths a snapshot accounts for, and every directory on the way
+    /// to one. Kept as the paths themselves, sorted, rather than as a set
+    /// of every ancestor: a set costs each path its depth times its length,
+    /// which a host sending many deep paths turns into gigabytes, while
+    /// this costs the paths' own bytes and finds an ancestor by binary
+    /// search.
+    ///
+    /// Compared as canonically decomposed UTF-8, which is equal exactly
+    /// when two Strings are (String equality is canonical equivalence), so
+    /// a name the snapshot spells precomposed still matches the decomposed
+    /// spelling Foundation stored it under. A slash never decomposes or
+    /// reorders, so the key of an ancestor is a prefix of the key of
+    /// anything beneath it, cut at a slash, even when the next component
+    /// opens with a combining mark.
+    private struct Kept {
+        private let keys: [[UInt8]]
+
+        init(_ paths: [String]) {
+            keys = paths.map(Self.key).sorted { $0.lexicographicallyPrecedes($1) }
         }
-        return found
+
+        static func key(_ path: String) -> [UInt8] {
+            Array(path.decomposedStringWithCanonicalMapping.utf8)
+        }
+
+        /// True for a path listed or for any directory above one.
+        func contains(_ path: String) -> Bool {
+            let key = Self.key(path)
+            if let found = first(atLeast: key), keys[found] == key { return true }
+            let prefix = key + [RemoteMirror.slash]
+            guard let found = first(atLeast: prefix) else { return false }
+            return keys[found].starts(with: prefix)
+        }
+
+        /// The index of the first key not ordered before `key`.
+        private func first(atLeast key: [UInt8]) -> Int? {
+            var low = 0, high = keys.count
+            while low < high {
+                let middle = (low + high) / 2
+                if keys[middle].lexicographicallyPrecedes(key) { low = middle + 1 } else { high = middle }
+            }
+            return low < keys.count ? low : nil
+        }
     }
 
     /// Removes everything under `directory` that the snapshot no longer
@@ -447,7 +507,7 @@ struct RemoteMirror: Sendable {
     /// neither a directory nor a file this snapshot ships or omits is a file
     /// standing where a directory belongs, and goes too.
     private func sweep(
-        _ directory: String, keep: Set<String>, omitted: Set<String>, files: Set<String>
+        _ directory: String, keep: Kept, omitted: Set<String>, files: Set<String>
     ) throws {
         guard directory == root.path || Self.isBeneath(Array(directory.utf8), Array(root.path.utf8)) else {
             throw RemoteMirrorError.outsideMirror(directory)
@@ -610,7 +670,7 @@ struct RemoteMirror: Sendable {
         return attributes
     }
 
-    static let unheldReason = "its name is longer than this Mac's file system allows"
+    static let unheldReason = "its name is longer, or its path deeper, than this Mac's mirror allows"
 
     /// Why a record would make a mirror file past `maxFileBytes`, or nil
     /// when it would not. A chunk ending past the limit is skipped in

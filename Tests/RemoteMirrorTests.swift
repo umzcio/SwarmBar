@@ -806,4 +806,69 @@ struct RemoteMirrorTests {
         #expect(throws: RemoteMirrorError.self) { try mirror.apply(snapshot(files: [], dirs: dirs)) }
         #expect(mirror.usage().entries <= budget.entries)
     }
+
+    // MARK: What one path may cost
+
+    @Test("a home or an omission of hundreds of thousands of components is refused in bounded time")
+    func hugeHomeOrOmissionIsRefused() throws {
+        let mirror = makeMirror()
+        defer { try? mirror.reset() }
+        let long = String(repeating: "/a", count: 200_000)
+        // Checked before apply, so a build without the bound fails here
+        // rather than building every prefix of the path.
+        try #require(mirror.local("/home/u" + long) == nil)
+        let other = "/home/v/.claude/projects/p/s.jsonl"
+        let start = ContinuousClock.now
+        try mirror.apply(snapshot(
+            homes: ["/home/u", "/home/v", "/home/w" + long],
+            files: [file(other, size: 3, chunks: [(0, "{}\n")])],
+            omitted: [RemoteOmission(path: "/home/u" + long, reason: "synthetic")]))
+        #expect(ContinuousClock.now - start < .seconds(10))
+        #expect(try bytes(try #require(mirror.local(other))) == Data("{}\n".utf8))
+        #expect(!exists(try #require(mirror.local("/home/w"))))
+        #expect(!exists(try #require(mirror.local("/home/u/a"))))
+    }
+
+    @Test("a path deeper than the mirror allows is refused, as a file, dir, omission or home")
+    func overDeepPathsAreRefused() throws {
+        let mirror = makeMirror()
+        defer { try? mirror.reset() }
+        // "home" and "u" are two levels, so this is exactly maxDepth deep.
+        let deepest = "/home/u" + String(repeating: "/d", count: RemoteMirror.maxDepth - 2)
+        #expect(mirror.holds(try #require(mirror.local(deepest))))
+        let tooDeep = deepest + "/s.jsonl"
+        #expect(!mirror.holds(try #require(mirror.local(tooDeep))))
+
+        let other = "/home/v/.claude/projects/p/s.jsonl"
+        let deepHome = "/home" + String(repeating: "/h", count: RemoteMirror.maxDepth)
+        let warnings = try mirror.apply(snapshot(
+            homes: ["/home/u", "/home/v", deepHome],
+            files: [file(tooDeep, size: 3, chunks: [(0, "{}\n")]), file(other, size: 3, chunks: [(0, "{}\n")])],
+            dirs: [RemoteDirRecord(path: deepest + "/x", mtime: 1_792_000_000, created: nil)],
+            omitted: [RemoteOmission(path: deepest + "/o", reason: "synthetic")]))
+        #expect(try bytes(try #require(mirror.local(other))) == Data("{}\n".utf8))
+        #expect(!exists(try #require(mirror.local(tooDeep))))
+        #expect(!exists(try #require(mirror.local(deepest + "/x"))))
+        for path in [tooDeep, deepest + "/x", deepest + "/o", deepHome] {
+            #expect(warnings.contains { $0.contains(path) }, "no warning for \(path)")
+        }
+        let index = RemoteStateVouch.index(snapshot(files: [file(tooDeep, size: 3, chunks: [])]), mirror: mirror)
+        #expect(index.omitted.contains(tooDeep))
+        #expect(!index.listed.contains(tooDeep))
+    }
+
+    @Test("the sweep keeps an ancestor spelled precomposed in one snapshot and decomposed in the next")
+    func sweepKeepsCanonicallyEqualAncestors() throws {
+        let mirror = makeMirror()
+        defer { try? mirror.reset() }
+        let composed = "/home/u/.claude/projects/caf\u{E9}/a/s.jsonl"
+        let decomposed = "/home/u/.claude/projects/cafe\u{301}/a/s.jsonl"
+        try mirror.apply(snapshot(files: [file(composed, size: 3, chunks: [(0, "{}\n")])]))
+        let stranger = try #require(mirror.local(composed)).deletingLastPathComponent()
+            .appendingPathComponent("stranger")
+        try Data("x".utf8).write(to: stranger)
+        try mirror.apply(snapshot(files: [file(decomposed, size: 3, reset: false, chunks: [])]))
+        #expect(try bytes(try #require(mirror.local(decomposed))) == Data("{}\n".utf8))
+        #expect(!exists(stranger))
+    }
 }
