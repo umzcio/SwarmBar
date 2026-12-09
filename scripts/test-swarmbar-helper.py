@@ -3480,6 +3480,47 @@ class TmuxBudgetTests(unittest.TestCase):
         self.assertEqual((done.returncode, done.stdout, done.stderr),
                          (0, b"hello\n", b"there\n"))
 
+    def test_output_is_bounded_with_input_too(self):
+        # load-buffer is fed the paste on stdin, and what comes back is
+        # still the server's to choose.
+        with mock.patch.object(helper.time, "monotonic", self.real_monotonic):
+            began = self.real_monotonic()
+            with self.assertRaises(helper.OutputTooLarge):
+                helper.run_command(["/bin/sh", "-c", "cat >/dev/null; while :; do echo xxxxxxxx; done"],
+                                   timeout=5, input=b"paste", output_limit=64 * 1024)
+            self.assertLess(self.real_monotonic() - began, 10)
+            # Every byte of a paste larger than a pipe holds still arrives.
+            paste = b"y" * (1024 * 1024 + 7)
+            done = helper.run_command(["/bin/sh", "-c", "wc -c"], timeout=10, input=paste,
+                                      output_limit=64 * 1024)
+            self.assertEqual(int(done.stdout.strip()), len(paste))
+            done = helper.run_command(["/bin/sh", "-c", "cat"], timeout=5, input=b"",
+                                      output_limit=1024)
+            self.assertEqual(done.stdout, b"")
+
+    def test_a_paste_load_carries_the_bound(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, True)
+        flood = os.path.join(root, "tmux")
+        with open(flood, "w") as handle:
+            handle.write("#!/bin/sh\ncat >/dev/null\nwhile :; do echo xxxxxxxx; done\n")
+        os.chmod(flood, 0o755)
+        with mock.patch.object(helper.time, "monotonic", self.real_monotonic), \
+                mock.patch.object(helper, "tmux_program", lambda uid: flood):
+            self.assertIsNone(helper.tmux_command(
+                "/tmp/tmux-%d/default" % os.geteuid(), os.geteuid(),
+                ["load-buffer", "-b", "b", "-"], input=b"reply"))
+        seen = {}
+
+        def run(argv, timeout=5, input=None, **options):
+            seen.update(options)
+            return completed(argv, 0, "")
+        with mock.patch.object(helper, "tmux_program", lambda uid: "tmux"), \
+                mock.patch.object(helper, "run_command", run):
+            helper.tmux_command("/tmp/tmux-%d/default" % os.geteuid(), os.geteuid(),
+                                ["load-buffer", "-b", "b", "-"], input=b"reply")
+        self.assertEqual(seen.get("output_limit"), helper.TMUX_OUTPUT_MAX)
+
     def test_bounded_output_still_times_out(self):
         with mock.patch.object(helper.time, "monotonic", self.real_monotonic):
             began = self.real_monotonic()

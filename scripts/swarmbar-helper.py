@@ -1517,13 +1517,13 @@ def run_command(argv, timeout=5, input=None, **options):
     so reading what is left after a timeout is bounded too: the call
     returns either way, never waiting on a process it did not start.
 
-    `output_limit` (bytes, with no `input`) is for a child whose output is
-    someone else's to choose, as a tmux client's is its server's: it is
-    killed, and OutputTooLarge raised, once either stream passes it.
+    `output_limit` (bytes) is for a child whose output is someone else's to
+    choose, as a tmux client's is its server's: it is killed, and
+    OutputTooLarge raised, once either stream passes it, `input` or not.
     """
     limit = options.pop("output_limit", None)
-    if limit is not None and input is None and not options.get("start_new_session"):
-        return run_bounded(argv, timeout, limit, options)
+    if limit is not None and not options.get("start_new_session"):
+        return run_bounded(argv, timeout, limit, options, input)
     if not options.get("start_new_session"):
         if input is None:
             options = dict(options, stdin=subprocess.DEVNULL)
@@ -1567,22 +1567,42 @@ class OutputTooLarge(subprocess.SubprocessError):
     pass
 
 
-def run_bounded(argv, timeout, limit, options):
+def run_bounded(argv, timeout, limit, options, input=None):
     """run_command for a child whose output is not trusted: read as it
     comes, never more than `limit` bytes a stream, and never past
     `timeout`. Either one kills the child; nothing is ever buffered
-    beyond the limit, however fast it writes."""
-    with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, **options) as proc:
+    beyond the limit, however fast it writes. `input` is written to its
+    stdin alongside, without blocking, so a child that prints instead of
+    reading cannot hold the write up either."""
+    with subprocess.Popen(argv, stdin=subprocess.DEVNULL if input is None else subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options) as proc:
         buffers = {proc.stdout: bytearray(), proc.stderr: bytearray()}
         streams = list(buffers)
+        writers, pending = [], memoryview(input or b"")
+        if input is not None:
+            if pending:
+                os.set_blocking(proc.stdin.fileno(), False)
+                writers.append(proc.stdin)
+            else:
+                proc.stdin.close()
         deadline = time.monotonic() + timeout
         try:
-            while streams:
+            while streams or writers:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise subprocess.TimeoutExpired(argv, timeout)
-                ready, _, _ = select.select(streams, [], [], remaining)
+                ready, writable, _ = select.select(streams, writers, [], remaining)
+                if writable:
+                    try:
+                        pending = pending[os.write(proc.stdin.fileno(), pending[:64 * 1024]):]
+                    except BlockingIOError:
+                        pass
+                    except BrokenPipeError:
+                        # The child stopped reading; what it says decides.
+                        pending = pending[:0]
+                    if not pending:
+                        proc.stdin.close()
+                        writers = []
                 for stream in ready:
                     data = os.read(stream.fileno(), 64 * 1024)
                     if not data:
@@ -2003,10 +2023,9 @@ def tmux_command(socket_path, uid, args, input=None, timeout=5):
         options.setdefault("cwd", "/")
     if input is not None:
         options["input"] = input
-    else:
-        # What comes back is the server's to choose, and any user can run
-        # one that streams without end.
-        options["output_limit"] = TMUX_OUTPUT_MAX
+    # What comes back is the server's to choose, and any user can run one
+    # that streams without end, load-buffer's paste or not.
+    options["output_limit"] = TMUX_OUTPUT_MAX
     try:
         return run_command(argv, timeout=timeout, **options)
     except (OSError, subprocess.SubprocessError):
