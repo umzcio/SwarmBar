@@ -144,6 +144,10 @@ actor ProbeRunner {
                 guard supportsHelper(python: result.python) else {
                     return .failed(.pythonTooOld(result.python))
                 }
+                // Before any assessment or plan is made of it.
+                if let excess = result.excess() {
+                    return .failed(.other("The host's reply was too large to use: \(excess)"))
+                }
                 return .answered(result)
             }
         }

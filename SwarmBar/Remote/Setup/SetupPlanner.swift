@@ -92,13 +92,27 @@ struct BundledBridges: Equatable, Sendable {
 /// with the remote family, so the two families never touch each other's
 /// entries.
 enum SetupPlanner {
-    enum PlanError: Error, Equatable {
+    enum PlanError: Error, Equatable, LocalizedError {
         /// The probe listed no home to plan for. Could not look, which must
         /// not plan as nothing to do.
         case noHome(user: String)
+        /// More changes than one plan holds. The host decides how many
+        /// homes and profiles it lists, and the plan, its sheet and both
+        /// artifacts are built on the main actor.
+        case tooManyChanges(Int)
+
+        var errorDescription: String? {
+            switch self {
+            case .noHome(let user): "SwarmBar found no home to set up for \(user)."
+            case .tooManyChanges(let count):
+                "This host would need \(count) changes, more than SwarmBar makes in one setup."
+            }
+        }
     }
 
     static let absent = "absent"
+    /// The most changes one plan holds, far above an honest host's.
+    static let maxChanges = 4096
     /// Why an OpenCode config is a hand edit: comments a JSON round trip
     /// would eat, or a plugin list SwarmBar cannot keep as it is.
     static let openCodeRefusal = "has comments or a plugin list that isn't plain names"
@@ -273,17 +287,20 @@ enum SetupPlanner {
         var paths = Set<String>()
         let uniqueBridges = bridges.filter { paths.insert($0.change.path).inserted }
         var all = uniqueBridges + configs
+        guard all.count <= maxChanges else { throw PlanError.tooManyChanges(all.count) }
         markUnwritablePaths(&all)
         // Never wire a config to a bridge file SwarmBar could not check.
+        // By path, as changes turn into hand edits, so the list is walked
+        // once rather than once for every change.
+        var byHand = Set(all.filter { $0.change.action == .byHand }.map(\.change.path))
         for index in all.indices where all[index].change.isSent {
-            guard let bridge = all.first(where: {
-                all[index].needs.contains($0.change.path) && $0.change.action == .byHand
-            })?.change.path else { continue }
+            guard let bridge = all[index].needs.first(where: byHand.contains) else { continue }
+            byHand.insert(all[index].change.path)
             all[index].change.action = .byHand
             all[index].change.description = "Edit by hand: \(all[index].change.path) would run \(proseQuoted(bridge)), "
                 + "which SwarmBar couldn't check. Sort that file out first, then set this host up again."
         }
-        let narrow = watchAs == .everyUser && !probe.sudoOK
+        let narrow = watchAs == .everyUser && !probe.sudoOK && !isOthersView(probe, loginEUID)
         let rootLogin = (loginEUID ?? probe.euid) == 0
         // Root's view names root, never the login user.
         let login = loginUser ?? (loginEUID == nil ? probe.user : nil)
@@ -391,12 +408,19 @@ enum SetupPlanner {
         // A bridge file stays while a config that names it needs a hand
         // edit, decided only once every hand edit is known: OpenCode will
         // not start with a plugin entry whose file is gone.
+        guard configs.count + removals.count <= maxChanges else {
+            throw PlanError.tooManyChanges(configs.count + removals.count)
+        }
         markUnwritablePaths(&configs)
         let keep = Set(configs.filter { $0.change.action == .byHand }.compactMap(\.names))
         var paths = Set<String>()
         var kept = removals.filter { !keep.contains($0.change.path) && paths.insert($0.change.path).inserted }
+        var naming: [String: [String]] = [:]
+        for config in configs {
+            if let names = config.names { naming[names, default: []].append(config.change.path) }
+        }
         for index in kept.indices {
-            kept[index].needs = configs.filter { $0.names == kept[index].change.path }.map(\.change.path)
+            kept[index].needs = naming[kept[index].change.path] ?? []
         }
         markUnwritablePaths(&kept)
         let rootLogin = (loginEUID ?? probe.euid) == 0
@@ -404,8 +428,20 @@ enum SetupPlanner {
             changes: linked(configs + kept), installHelper: false, sudoersUser: nil, watchAs: watchAs,
             helperDestination: helperDestination(homes: homes, watchAs: watchAs), system: probe.system,
             useSudo: watchAs == .everyUser && !rootLogin,
-            isPartial: watchAs == .everyUser && !probe.sudoOK && !rootLogin,
+            isPartial: watchAs == .everyUser && !probe.sudoOK && !rootLogin && !isOthersView(probe, loginEUID),
             loginUser: loginUser ?? (loginEUID == nil ? probe.user : nil))
+    }
+
+    /// Whether `probe` is another account's view than the login user's:
+    /// root's, had through sudo or the narrow rule. Its `sudoOK` is that
+    /// account's own `sudo -n true`, which says nothing about the login,
+    /// and the view exists only because sudo or the rule already works for
+    /// the login, so it never plans the rule again or reads as partial. Read
+    /// as the login's, root failing its own sudo (no sudoers entry for root,
+    /// a PAM step) put the rule on a plan covering every home.
+    private static func isOthersView(_ probe: ProbeResult, _ loginEUID: Int?) -> Bool {
+        guard let loginEUID else { return false }
+        return probe.euid != loginEUID
     }
 
     /// The tool a kimi_events key names: its binary's path, or the BearCode
@@ -718,12 +754,17 @@ enum SetupPlanner {
     /// the planned writes and removals at those paths.
     private static func linked(_ pending: [Pending]) -> [PlannedChange] {
         var changes = pending.map(\.change)
+        // The sent changes at each path, in order, so each change looks up
+        // what it waits for rather than scanning the whole list.
+        var sentAt: [String: [Int]] = [:]
+        for (index, change) in changes.enumerated() where change.isSent {
+            sentAt[change.path, default: []].append(index)
+        }
         for (index, item) in pending.enumerated() {
             // Only earlier changes: the applier goes in order, and a plan
             // is built with what a change waits for ahead of it.
-            changes[index].dependsOn = changes.indices.filter { other in
-                other < index && changes[other].isSent && item.needs.contains(changes[other].path)
-            }
+            let waits = Set(item.needs.flatMap { sentAt[$0] ?? [] }.filter { $0 < index })
+            changes[index].dependsOn = waits.sorted()
         }
         return changes
     }

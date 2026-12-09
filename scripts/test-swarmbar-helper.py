@@ -1130,6 +1130,62 @@ class CrossUserReadTests(unittest.TestCase):
         self.assertIn({"path": link, "reason": "leads outside its home"}, snap["omitted"])
         self.assertNotIn(base64.b64encode(b"root:secret\n").decode("ascii"), json.dumps(snap))
 
+    def chain(self, head, length=1500):
+        """Makes `head` the first of `length` links, each to the next, the
+        last to a directory. Before Python 3.13 os.path.realpath follows
+        each link in a frame of its own, with no limit of the kernel's, so
+        resolving through it raises RecursionError."""
+        home = os.path.dirname(head)
+        while os.path.dirname(home) != self.base:
+            home = os.path.dirname(home)
+        links = tempfile.mkdtemp(prefix=".chain-", dir=home)
+        os.mkdir(os.path.join(links, "l%d" % length))
+        for n in range(length):
+            os.symlink("l%d" % (n + 1), os.path.join(links, "l%d" % n))
+        os.makedirs(os.path.dirname(head), exist_ok=True)
+        os.symlink(os.path.join(links, "l0"), head)
+
+    def test_a_link_chain_costs_only_its_own_paths(self):
+        # find_01ES21Y9YSjydbG9EEvfFsNf: the chain's RecursionError passed
+        # every handler expecting OSError and failed the whole snapshot,
+        # every user's files and processes with it.
+        agy = os.path.join(self.a, ".gemini", "antigravity-cli")
+        self.put(os.path.join(agy, "conversations", "c1.db"), b"db")
+        self.chain(os.path.join(agy, "presence"))
+        self.chain(os.path.join(self.a, ".grok"))
+        self.chain(os.path.join(self.a, ".claude-x", "projects"))
+        theirs = self.put(os.path.join(self.b, ".grok", "active_sessions.json"), b"{}")
+        with self.foreign():
+            snap = helper.snapshot()
+        self.assertTrue(snap["ok"])
+        self.assertIn(theirs, self.paths(snap))
+        self.assertNotIn(os.path.join(agy, "conversations", "c1.db"), self.paths(snap))
+        omitted = dict((item["path"], item["reason"]) for item in snap["omitted"])
+        self.assertIn("cannot", omitted.get(os.path.join(self.a, ".grok", "active_sessions.json"), ""))
+        # The same chain reached between a check and the resolve.
+        real_isdir = os.path.isdir
+        with self.foreign(), mock.patch.object(helper.os.path, "isdir",
+                                               lambda p: True if p.endswith("projects")
+                                               else real_isdir(p)):
+            self.assertNotIn(os.path.join(self.a, ".claude-x", "projects"),
+                             helper.claude_roots([]))
+
+    def test_a_link_chain_at_a_hook_marker_costs_only_its_home(self):
+        for marker in helper.HOOK_MARKERS:
+            self.chain(os.path.join(self.a, marker))
+        self.put(os.path.join(self.b, helper.HOOK_MARKERS[0]), b"#!/bin/sh\n")
+        with self.foreign():
+            self.assertEqual(helper.hook_homes(), [self.b])
+        # Whatever else one home's tree raises stays with that home.
+        real = helper.has_bridge_marker
+
+        def marker(home):
+            if home == self.a:
+                raise RuntimeError("hostile tree")
+            return real(home)
+        with self.foreign(), mock.patch.object(helper, "has_bridge_marker", marker):
+            self.assertEqual(helper.hook_homes(), [self.b])
+
     def test_own_home_still_follows_its_links(self):
         # This process's own home is read as before: nothing it could be
         # shown through a link is more than it can read itself.
@@ -1766,6 +1822,50 @@ class FakeRunner(object):
         return completed(argv, 1, "")
 
 
+class ProcessTimeShareTests(unittest.TestCase):
+    """The real process_cwd, so both of a Darwin look's lsof calls are
+    seen, at the real ratio of a user's share to the total."""
+
+    def setUp(self):
+        patches = [
+            mock.patch.object(helper, "tmux_sockets", return_value=[]),
+            mock.patch.object(helper, "tmux_identity", return_value={}),
+            mock.patch("pwd.getpwuid", side_effect=KeyError("no such uid")),
+            mock.patch.object(helper, "real_uids", return_value={}),
+            mock.patch.object(helper.platform, "system", return_value="Darwin"),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_one_slow_process_spends_only_its_own_users_share(self):
+        # find_01KSD5KiSpoMSsUN3wqLUfJn: every call in one look took its
+        # timeout from the share as it stood before the look, so a codex
+        # whose lsof never finishes got the whole share twice over, held
+        # files then cwd, and spent the snapshot's total. Every other user
+        # was then left out and named in processes_over.
+        ps = "  100  1 1000 slow ttys1 codex codex\n"
+        ps += "".join("  %d  1 1001 v ttys2 codex codex\n" % (200 + i) for i in range(3))
+        clock = [1000.0]
+        spent = {"slow": 0}
+
+        class Runner(FakeRunner):
+            def __call__(self, argv, timeout=5, **options):
+                if argv[0] == "lsof" and "100" in argv:
+                    clock[0] += timeout
+                    spent["slow"] += timeout
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                return FakeRunner.__call__(self, argv, timeout, **options)
+        over, warnings = [], []
+        with mock.patch.object(helper.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(helper, "run_command", Runner(ps=ps)):
+            table = helper.agent_processes(warnings, over=over)
+        self.assertEqual([p["pid"] for p in table], [200, 201, 202])
+        self.assertNotIn("v", over)
+        self.assertEqual(over, ["slow"])
+        self.assertLessEqual(spent["slow"], helper.PROCESS_SECONDS_PER_USER + 0.05)
+
+
 class RealUidTests(unittest.TestCase):
     def test_real_uids_are_read_from_proc_or_one_ps(self):
         pid = os.getpid()
@@ -2022,9 +2122,44 @@ class ProcessTableTests(unittest.TestCase):
                 mock.patch.object(helper, "MAX_AGENT_PROCESSES", 4):
             table = helper.agent_processes(warnings, over=over, owners={1000})
         self.assertEqual(sorted(p["pid"] for p in table if p["user"] == "u"), [200, 201, 202])
-        self.assertEqual(len(table), 4)
+        # find_01S3uy6VU588dLgJrWDQAS3i: the Mac reads no record of theirs,
+        # so none is looked at or listed.
+        self.assertEqual(len(table), 3)
         self.assertEqual(over, [])
         self.assertTrue([w for w in warnings if "own no home" in w], warnings)
+
+    def test_uids_owning_no_home_spend_none_of_the_shared_totals(self):
+        # find_01S3uy6VU588dLgJrWDQAS3i: home owners came first only in the
+        # count. Descriptors, open files, time and record bytes were still
+        # shared with uids owning no home, each at its own caps, so they
+        # could spend every total in the first round and leave the owner's
+        # codex processes unread or the owner named in processes_over.
+        ps = "".join("  %d  1 %d s%d pts/1 codex codex\n" % (100 + i, 5000 + i, i)
+                     for i in range(20))
+        ps += "".join("  %d  1 1000 u pts/2 codex codex\n" % (200 + i) for i in range(3))
+        clock = [1000.0]
+
+        def links(pid, limit=None):
+            if pid < 200:
+                # A slow look at a stranger's process.
+                clock[0] += 2
+            held = ["/h/.codex/sessions/%d-%d.jsonl" % (pid, n) for n in range(4)]
+            return held if limit is None else held[:limit + 1]
+        over, warnings = [], []
+        with mock.patch.object(helper.platform, "system", return_value="Linux"), \
+                mock.patch.object(helper, "proc_fd_links", side_effect=links), \
+                mock.patch.object(helper.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(helper, "MAX_FDS_TOTAL", 40), \
+                mock.patch.object(helper, "MAX_OPEN_TOTAL", 20), \
+                mock.patch.object(helper, "MAX_PROCESS_BYTES", 3000), \
+                mock.patch.object(helper, "run_command", FakeRunner(ps=ps)):
+            table = helper.agent_processes(warnings, over=over, owners={1000})
+            table = helper.fit_process_text(table, warnings, over)
+        mine = [p for p in table if p["user"] == "u"]
+        self.assertEqual(sorted(p["pid"] for p in mine), [200, 201, 202])
+        self.assertTrue(all(len(p["open"]) == 4 and not p.get("open_failed") for p in mine), mine)
+        self.assertNotIn("u", over)
+        self.assertEqual([p for p in table if p["user"] != "u"], [])
 
     def test_open_files_of_one_process_are_bounded(self):
         ps = "  10  1 1000 z pts/1 codex codex\n"
@@ -5023,6 +5158,76 @@ class ProbeTests(unittest.TestCase):
         self.put(".swarmbar/swarmbar-remote-hook.sh", "#!/bin/sh\n", 0o700)
         self.put(".swarmbar/swarmbar-helper", "# helper\n", 0o700)
         self.put(".config/opencode/plugins/swarmbar-remote.js", "// plugin\n")
+
+    def test_a_link_chain_in_one_home_never_fails_the_probe(self):
+        # find_01ES21Y9YSjydbG9EEvfFsNf: os.path.realpath raised
+        # RecursionError on a long chain of links, which the probe's reads,
+        # expecting OSError, let through to fail every home's view.
+        self.populate()
+        other = os.path.join(self.root, "home", "v")
+        links = os.path.join(other, ".chain")
+        os.makedirs(os.path.join(links, "l1500"))
+        for n in range(1500):
+            os.symlink("l%d" % (n + 1), os.path.join(links, "l%d" % n))
+        heads = (".kimi-code/config.toml", ".config/opencode/opencode.json",
+                 ".swarmbar/swarmbar-remote-hook.sh", ".codex", ".claude-x")
+        for relative in heads:
+            head = os.path.join(other, relative)
+            os.makedirs(os.path.dirname(head), exist_ok=True)
+            os.symlink(os.path.join(links, "l0"), head)
+        real_isdir = os.path.isdir
+        with mock.patch.dict(os.environ, {"SWARMBAR_HELPER_HOMES": self.home + ":" + other}), \
+                mock.patch.object(helper, "cross_user", return_value=os.geteuid()), \
+                mock.patch.object(helper.os.path, "isdir",
+                                  lambda p: True if ".claude-x" in p else real_isdir(p)):
+            result = self.probe()
+        self.assertTrue(result["ok"], result)
+        mine = dict((c["tool"], c) for c in result["configs"][self.home])
+        self.assertTrue(mine["claude"]["sha256"])
+        self.assertTrue(mine["kimi"]["sha256"])
+        self.assertIn(other, [home["path"] for home in result["homes"]])
+        # Could not resolve is listed as could not read, never as absent.
+        theirs = [c for c in result["configs"][other] if c["tool"] == "kimi"]
+        self.assertEqual([c["sha256"] for c in theirs], [None])
+
+    def test_one_home_has_only_a_share_of_the_probe(self):
+        # find_01VLYsPExUrMqVScn8agsUMG: every .claude* profile in a home
+        # was listed, and each one's settings and backup text returned,
+        # with no limit on how many or how much. Hardlinked into thousands
+        # of profiles, one maximum-size file made the root probe's reply
+        # bigger than the Mac reads, and setup failed for every user.
+        other = os.path.join(self.root, "home", "v")
+        os.makedirs(other)
+        big = os.path.join(other, "big.json")
+        with open(big, "w") as handle:
+            handle.write('{"a": "' + "x" * (helper.CONFIG_TEXT_MAX - 16) + '"}')
+        for n in range(2000):
+            profile = os.path.join(other, ".claude-%04d" % n)
+            os.makedirs(os.path.join(profile, "projects"))
+            os.link(big, os.path.join(profile, "settings.json"))
+            os.link(big, os.path.join(profile, "settings.json" + helper.BACKUP_SUFFIX))
+        for n in range(100):
+            self.put(".claude/w%d" % n, "")
+        self.put(".claude/projects/-home-u-work/s1.jsonl", '{"type":"user"}\n')
+        self.put(".claude/settings.json", '{"hooks": {}}\n')
+        started = time.monotonic()
+        with mock.patch.dict(os.environ, {"SWARMBAR_HELPER_HOMES": other + ":" + self.home}):
+            result = self.probe()
+        self.assertLess(time.monotonic() - started, 20)
+        self.assertTrue(result["ok"], result)
+        self.assertLess(len(json.dumps(result)), helper.PROBE_TEXT_TOTAL + 1024 * 1024)
+        self.assertLessEqual(len(result["configs"][other]), helper.MAX_PROBE_PROFILES_PER_HOME)
+        self.assertLessEqual(len(result["claude_dirs"][other]), helper.MAX_PROBE_PROFILES_PER_HOME)
+        # Partly looked at, never nothing there: the profiles past the
+        # share are named in a warning, and those listed keep their hash.
+        self.assertTrue(result["configs"][other])
+        self.assertTrue(all(c["sha256"] for c in result["configs"][other]))
+        self.assertTrue([w for w in result["warnings"] if other in w and "partly" in w])
+        self.assertLessEqual(len(result["warnings"]), helper.MAX_WARNINGS)
+        # Every other home's entries are intact.
+        mine = [c for c in result["configs"][self.home] if c["tool"] == "claude"]
+        self.assertEqual([c["text"] for c in mine], ['{"hooks": {}}\n'])
+        self.assertTrue(mine[0]["sha256"])
 
     def test_huge_files_in_one_home_never_fail_the_probe(self):
         # A user's 1 TiB sparse helper copy and config. Read whole, either

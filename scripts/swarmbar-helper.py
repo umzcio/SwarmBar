@@ -408,7 +408,10 @@ def claude_roots(warnings, partial=None):
             projects = os.path.join(home, entry, "projects")
             if not os.path.isdir(projects):
                 continue
-            resolved = os.path.realpath(projects)
+            try:
+                resolved = real_path(projects)
+            except OSError:
+                continue
             at_home = inside(resolved, real_home)
             if foreign is not None:
                 try:
@@ -436,6 +439,18 @@ def claude_roots(warnings, partial=None):
             seen.add(resolved)
             kept.add(projects)
     return [projects for projects, _, _ in found if projects in kept]
+
+
+def real_path(path):
+    """os.path.realpath, failing only with OSError. Before Python 3.13 it
+    follows each link in a Python frame of its own, with no limit of the
+    kernel's, so a chain of a thousand links, which any user may build in
+    their own home, raised RecursionError past every handler expecting
+    OSError, and one home failed the snapshot for every user."""
+    try:
+        return os.path.realpath(path)
+    except RecursionError:
+        raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), path)
 
 
 class NotShipped(OSError):
@@ -502,7 +517,7 @@ def shipped_opener(home):
                 os.close(fd)
                 raise
             return fd
-        resolved = os.path.realpath(name)
+        resolved = real_path(name)
         if not inside(resolved, real_home):
             raise NotShipped(errno.EPERM, "leads outside its home")
         parts = resolved[len(real_home.rstrip("/")) + 1:].split("/")
@@ -945,8 +960,8 @@ class HomeWalk(object):
 
     def resolved_parts(self, path):
         """The components of where `path` resolves below the home, or None
-        when it resolves outside."""
-        resolved = os.path.realpath(path)
+        when it resolves outside. Raises OSError when it cannot resolve."""
+        resolved = real_path(path)
         if resolved == self.real_home:
             return []
         if not inside(resolved, self.real_home):
@@ -1000,7 +1015,10 @@ class HomeWalk(object):
         list() would reach it."""
         if self.foreign is None:
             return os.path.exists(path)
-        parts = self.resolved_parts(path)
+        try:
+            parts = self.resolved_parts(path)
+        except OSError:
+            return False
         if not parts:
             return False
         try:
@@ -1349,7 +1367,17 @@ def manifest(now, warnings, shipped_before):
             # even to stat or to learn whether its target exists: what it
             # leads to is not theirs to show, so it reads the same whatever
             # is there.
-            if home in foreign and not inside(os.path.realpath(path), foreign[home]):
+            #
+            # This check and the gate below run on names the home's owner
+            # chose, so whatever they raise is that one path's, recorded as
+            # not looked at, never the snapshot's.
+            try:
+                leads_out = home in foreign and not inside(real_path(path), foreign[home])
+            except OSError as error:
+                seen.add(path)
+                unreadable[home][path] = "cannot resolve: %s" % error.strerror
+                continue
+            if leads_out:
                 seen.add(path)
                 omit(home, path, "leads outside its home")
                 continue
@@ -1363,7 +1391,12 @@ def manifest(now, warnings, shipped_before):
                 continue
             if spec.windowed and now - info.st_mtime >= DISCOVERY_WINDOW_SECONDS:
                 continue
-            if spec.gate is not None and not spec.gate(path, walks[home]):
+            try:
+                gated = spec.gate is not None and not spec.gate(path, walks[home])
+            except Exception as error:
+                unreadable[home][path] = "cannot examine: %s" % type(error).__name__
+                continue
+            if gated:
                 continue
             seen.add(path)
             # A name the Mac cannot hold would fail there, so it costs its
@@ -2329,11 +2362,12 @@ def agent_processes(warnings, screens=True, over=None, owners=None):
     set-uid; sudo and su set both.
 
     `owners`, when given, is the uids owning the snapshot's homes, the only
-    users whose processes the Mac reads. They are fitted before anyone
-    else, so processes under uids that own no home (an account with
-    subordinate uids may run one under each of thousands) cannot use up
-    the total ahead of them. Those other users are counted in one warning
-    rather than named in `over`, which is about homes."""
+    users whose processes the Mac reads. Processes under any other uid (an
+    account with subordinate uids may run one under each of thousands) are
+    not looked at or listed: fitted after the owners only by count, they
+    still spent the descriptor, open-file, time and byte totals as equals.
+    Those other users are counted in one warning rather than named in
+    `over`, which is about homes."""
     try:
         completed = run_command(
             # uid= alongside user=: both GNU and BSD ps take it, and GNU's
@@ -2377,11 +2411,11 @@ def agent_processes(warnings, screens=True, over=None, owners=None):
     def homeless(uid):
         return owners is not None and uid not in owners
     fitted, kept, strangers = 0, [], 0
-    for uid, mine in sorted(by_user.items(), key=lambda item: (homeless(item[0]), len(item[1]))):
+    for uid, mine in sorted(by_user.items(), key=lambda item: len(item[1])):
+        if homeless(uid):
+            strangers += 1
+            continue
         if len(mine) > MAX_AGENT_PROCESSES_PER_USER or fitted + len(mine) > MAX_AGENT_PROCESSES:
-            if homeless(uid):
-                strangers += 1
-                continue
             warnings.append("agent processes of %s not listed: %d is over the budget"
                             % (mine[0]["user"], len(mine)))
             if over is not None:
@@ -2406,14 +2440,21 @@ def agent_processes(warnings, screens=True, over=None, owners=None):
     spent = collections.Counter()
     deadline = time.monotonic() + PROCESS_BUDGET_SECONDS
 
-    def left(uid):
-        return min(PROCESS_SECONDS_PER_USER - spent[uid], deadline - time.monotonic())
+    def left(uid, began=None):
+        """What `uid` has left, counting the look begun at `began` so far:
+        each call in a look is cut to that, not to the share as it stood
+        before the look, or one process whose lsof never finishes got the
+        whole share once per call and could spend the total."""
+        now = time.monotonic()
+        used = spent[uid] + (now - began if began is not None else 0)
+        return min(PROCESS_SECONDS_PER_USER - used, deadline - now)
 
     def look_at(row):
         uid, pid = row["uid"], row["pid"]
+        began = time.monotonic()
 
         def call_timeout():
-            return min(PROCESS_CALL_SECONDS, left(uid))
+            return min(PROCESS_CALL_SECONDS, left(uid, began))
         pane = pane_for(pid, parents, panes, uid)
         entry = dict(row)
         del entry["uid"]
@@ -2450,7 +2491,7 @@ def agent_processes(warnings, screens=True, over=None, owners=None):
             "open": paths,
         })
         if row["comm"] in KIMI_AGENTS:
-            entry["started"] = process_start(pid)
+            entry["started"] = process_start(pid) if call_timeout() > 0 else None
         if row["comm"] in RECORDED_PID_AGENTS and call_timeout() > 0:
             entry["started_at"] = process_started_at(pid)
         if screens:
@@ -2483,16 +2524,12 @@ def agent_processes(warnings, screens=True, over=None, owners=None):
             if left(uid) <= 0:
                 late.append(uid)
     for uid in late:
-        if homeless(uid):
-            strangers += 1
-            continue
         warnings.append("agent processes of %s not listed: out of time to look at them"
                         % queues[uid][0][1]["user"])
         if over is not None:
             over.append(queues[uid][0][1]["user"])
     if strangers:
-        warnings.append("agent processes of %d users who own no home not listed: over the budget"
-                        % strangers)
+        warnings.append("agent processes of %d users who own no home not listed" % strangers)
     processes, listed_uids = [], []
     for position in sorted(looked):
         uid = agents[position]["uid"]
@@ -2683,16 +2720,64 @@ USER_HELPER = ".swarmbar/swarmbar-helper"
 SUDO_SECONDS = 5
 
 
+# A home's owner chooses how many .claude* profiles it holds and how big
+# each config and backup is, and the probe runs as root over every home in
+# one reply the Mac reads up to 32 MB of. So each home has a share: its top
+# level is read only up to MAX_ROOT_LISTING names (top_level), only the
+# first MAX_PROBE_PROFILES_PER_HOME profiles are looked at, its config texts
+# take at most PROBE_TEXT_PER_HOME of the reply as encoded, and at most
+# MAX_PROBE_WARNINGS_PER_HOME of its warnings are named. Homes are fitted
+# into PROBE_TEXT_TOTAL smallest first. A config past a share keeps its
+# path and hash but not its text, which the plan reads as one it cannot
+# edit; a home past its profile share is named as only partly looked at,
+# and its Claude setup reads as could not tell.
+MAX_PROBE_PROFILES_PER_HOME = 32
+PROBE_TEXT_PER_HOME = 4 * 1024 * 1024
+PROBE_TEXT_TOTAL = 16 * 1024 * 1024
+MAX_PROBE_WARNINGS_PER_HOME = 16
+
+
 def claude_config_dirs(home):
     """<home>/.claude* directories, backups left out by name, the same way
-    claude_roots leaves them out of discovery."""
+    claude_roots leaves them out of discovery. Only a share of them
+    (claude_profiles)."""
+    return claude_profiles(home)[0]
+
+
+def claude_profiles(home):
+    """(dirs, whole): the first MAX_PROBE_PROFILES_PER_HOME of a home's
+    .claude* directories, from at most MAX_ROOT_LISTING names at its top
+    level, and whether that was all of them."""
     try:
-        entries = sorted(os.listdir(home))
+        entries, whole = top_level(home)
     except OSError:
-        return []
-    return [os.path.join(home, entry) for entry in entries
-            if entry.startswith(".claude") and not is_backup_name(entry)
-            and os.path.isdir(os.path.join(home, entry))]
+        return [], True
+    found = []
+    for entry in entries:
+        if entry.startswith(".claude") and not is_backup_name(entry) \
+                and os.path.isdir(os.path.join(home, entry)):
+            if len(found) >= MAX_PROBE_PROFILES_PER_HOME:
+                return found, False
+            found.append(os.path.join(home, entry))
+    return found, whole
+
+
+def fit_config_text(entries, budget):
+    """(bytes kept, entries cut): drops the text and backup_text of each
+    of a home's config entries past `budget` bytes of the reply, keeping
+    its path and hash."""
+    used, cut = 0, 0
+    for entry in entries:
+        texts = [entry.get(key) for key in ("text", "backup_text")]
+        size = sum(encoded_size(text) for text in texts if text is not None)
+        if used + size <= budget:
+            used += size
+            continue
+        cut += 1
+        entry["text"] = None
+        if "backup_text" in entry:
+            entry["backup_text"] = None
+    return used, cut
 
 
 # The most the probe reads of any one file. Configs, bridges and the helper
@@ -2831,10 +2916,14 @@ def home_configs(home, warnings):
         else:
             candidates = [os.path.join(home, pattern)]
         for candidate in candidates:
-            resolved = os.path.realpath(candidate)
+            try:
+                resolved = real_path(candidate)
+                state = lookup_state(resolved)
+            except OSError:
+                # Could not resolve is could not look, never absent.
+                resolved, state = candidate, "unknown"
             if resolved in seen:
                 continue
-            state = lookup_state(resolved)
             if state == "absent" or (state == "present" and not os.path.isfile(resolved)):
                 continue
             seen.add(resolved)
@@ -2903,7 +2992,10 @@ def owned_state(home, path, uid):
         return "absent", None
     except OSError:
         return "unreadable", None
-    resolved = os.path.realpath(path)
+    try:
+        resolved = real_path(path)
+    except OSError:
+        return "unreadable", None
     if not owner_only_path(home, resolved, uid):
         return "unreadable", None
     digest = read_owned(resolved, uid, 0)
@@ -2951,7 +3043,11 @@ def home_claude_dirs(home, warnings):
             warnings.append("skipped Claude config dir that leads outside its user's own files: %s"
                             % directory)
             continue
-        real = os.path.realpath(directory)
+        try:
+            real = real_path(directory)
+        except OSError:
+            warnings.append("cannot resolve Claude config dir %s" % directory)
+            continue
         if real in seen:
             continue
         seen.add(real)
@@ -2967,7 +3063,10 @@ def mentions_bridge(home, path, uid):
     is not the home owner's own all the way down (owner_only_path). Like
     the config reads, it refuses rather than reads: one bit is still a
     read of a file someone else planted."""
-    resolved = os.path.realpath(path)
+    try:
+        resolved = real_path(path)
+    except OSError:
+        return None
     state = lookup_state(resolved)
     if state == "absent":
         return False
@@ -2988,8 +3087,8 @@ def own_state_dir(home, directory, foreign):
     as it is."""
     if foreign is None:
         return os.path.isdir(directory)
-    resolved = os.path.realpath(directory)
     try:
+        resolved = real_path(directory)
         info = os.stat(resolved)
     except OSError:
         return False
@@ -3032,7 +3131,7 @@ def home_installed(home, warnings):
             # not tell, and its False must not decide it.
             paths = [os.path.join(home, pattern) for name, pattern in CONFIG_TOOLS if name == tool]
             found = [mentions_bridge(home, path, uid) for path in paths
-                     if lookup_state(os.path.realpath(path)) != "absent"]
+                     if resolved_state(path) != "absent"]
             # One OpenCode config naming the bridge is enough, and one that
             # cannot be read leaves the rest unable to say no.
             if True in found:
@@ -3060,6 +3159,15 @@ def home_installed(home, warnings):
             installed.add(tool)
     return ([tool for tool in TOOL_ORDER if tool in installed],
             [tool for tool in TOOL_ORDER if tool in unknown])
+
+
+def resolved_state(path):
+    """lookup_state of where `path` resolves; "unknown" when it cannot be
+    resolved, which is never absent."""
+    try:
+        return lookup_state(real_path(path))
+    except OSError:
+        return "unknown"
 
 
 def installed_helpers(homes):
@@ -3128,12 +3236,55 @@ def probe():
         user = pwd.getpwuid(os.geteuid()).pw_name
     except (ImportError, KeyError):
         user = ""
-    installed, unknown, configs, bridges, claude_dirs = {}, {}, {}, {}, {}
-    for path in paths:
-        installed[path], unknown[path] = home_installed(path, warnings)
-        configs[path] = home_configs(path, warnings)
-        bridges[path] = home_bridges(path, warnings)
-        claude_dirs[path] = home_claude_dirs(path, warnings)
+    installed, unknown, configs, bridges, claude_dirs, tools = {}, {}, {}, {}, {}, {}
+    sizes = {}
+    for path in list(paths):
+        # Every name read here is the home owner's to choose, so whatever
+        # the look raises costs that home, left out of the reply with a
+        # warning (not looked at, so nothing is planned there), never
+        # every other home's view.
+        noted = []
+        try:
+            installed[path], unknown[path] = home_installed(path, noted)
+            configs[path] = home_configs(path, noted)
+            bridges[path] = home_bridges(path, noted)
+            claude_dirs[path] = home_claude_dirs(path, noted)
+            tools[path] = home_tools(path)
+            if not claude_profiles(path)[1]:
+                # The profiles not looked at may lack the hooks the ones
+                # listed have, so installed is not known.
+                noted.insert(0, "Claude profiles in %s only partly looked at: more than %d"
+                             % (path, MAX_PROBE_PROFILES_PER_HOME))
+                if "claude" in installed[path]:
+                    installed[path].remove("claude")
+                    unknown[path] = [tool for tool in TOOL_ORDER
+                                     if tool in unknown[path] or tool == "claude"]
+            sizes[path], cut = fit_config_text(configs[path], PROBE_TEXT_PER_HOME)
+            if cut:
+                noted.insert(0, "texts of %d configs in %s not sent: over the home's share"
+                             % (cut, path))
+        except Exception as error:
+            noted = ["home %s not looked at: %s" % (path, type(error).__name__)]
+            for table in (installed, unknown, configs, bridges, claude_dirs, tools, sizes):
+                table.pop(path, None)
+            paths.remove(path)
+            homes = [home for home in homes if home["path"] != path]
+        warnings.extend(noted[:MAX_PROBE_WARNINGS_PER_HOME])
+        if len(noted) > MAX_PROBE_WARNINGS_PER_HOME:
+            warnings.append("%d more warnings about %s not listed"
+                            % (len(noted) - MAX_PROBE_WARNINGS_PER_HOME, path))
+    # Smallest first, so one home's texts cannot crowd out the rest.
+    total = 0
+    for path in sorted(sizes, key=lambda path: sizes[path]):
+        if total + sizes[path] <= PROBE_TEXT_TOTAL:
+            total += sizes[path]
+            continue
+        fit_config_text(configs[path], 0)
+        warnings.append("config texts in %s not sent: over the probe's total" % path)
+    if len(warnings) > MAX_WARNINGS:
+        left = len(warnings) - (MAX_WARNINGS - 1)
+        warnings = warnings[:MAX_WARNINGS - 1] + ["%d more warnings not listed" % left]
+    warnings = [bounded_warning(warning) for warning in warnings]
     return {
         "ok": True,
         "protocol": PROTOCOL_VERSION,
@@ -3146,7 +3297,7 @@ def probe():
         "homes": homes,
         "processes": processes if processes is not None else [],
         "processes_failed": processes is None,
-        "tools": dict((path, home_tools(path)) for path in paths),
+        "tools": tools,
         "installed": installed,
         "installed_unknown": unknown,
         "configs": configs,
@@ -4842,8 +4993,18 @@ def bounded(work, seconds, default):
 
 
 def hook_homes():
-    """Homes with a remote bridge installed, in home_dirs order."""
-    return [home for home in home_dirs() if has_bridge_marker(home)]
+    """Homes with a remote bridge installed, in home_dirs order. Whatever
+    one home's tree makes the look raise costs that home its hub, never
+    every other home theirs."""
+    found = []
+    for home in home_dirs():
+        try:
+            marked = has_bridge_marker(home)
+        except Exception:
+            marked = False
+        if marked:
+            found.append(home)
+    return found
 
 
 def has_bridge_marker(home):
@@ -5041,7 +5202,10 @@ def allowed_target(path, patterns=ALLOWED):
         return None
     if ".." in path.split("/"):
         return None
-    resolved = os.path.realpath(path)
+    try:
+        resolved = real_path(path)
+    except OSError:
+        return None
     lexical = os.path.normpath(path)
     for home in home_dirs():
         real_home = os.path.realpath(home)
@@ -5236,7 +5400,10 @@ def kimi_build(binary):
         found = binary
     else:
         return None
-    real = os.path.realpath(found)
+    try:
+        real = real_path(found)
+    except OSError:
+        return None
     if not os.path.isfile(real) or not os.access(real, os.X_OK):
         return None
     if os.path.basename(found) in KIMI_BINARIES or os.path.basename(real) in KIMI_BINARIES \
@@ -5255,13 +5422,13 @@ def link_locations(path):
     for _ in range(40):
         if not os.path.islink(current):
             return locations
-        location = os.path.join(os.path.realpath(os.path.dirname(current)),
-                                os.path.basename(current))
-        locations.append(location)
         try:
+            location = os.path.join(real_path(os.path.dirname(current)),
+                                    os.path.basename(current))
             target = os.readlink(location)
         except OSError:
             return None
+        locations.append(location)
         current = os.path.join(os.path.dirname(location), target)
     return None
 

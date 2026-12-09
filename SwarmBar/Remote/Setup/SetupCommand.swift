@@ -53,6 +53,13 @@ enum SetupCommand {
     static func command(
         plan: SetupPlan, system: String, version: String, helperSHA256: String
     ) -> Result<String, Unavailable> {
+        // Deflate could not bring contents past this back under the limit,
+        // so they are not encoded, packed and thrown away.
+        let contents = plan.changes.reduce(0) { total, change in
+            guard case .write(let text, _) = change.action else { return total }
+            return total + text.utf8.count
+        }
+        guard contents <= maxBlobBytes * 64 else { return .failure(.tooLarge(bytes: contents)) }
         let operations = operations(plan: plan, helperSHA256: helperSHA256)
         guard !operations.isEmpty else { return .failure(.nothingToRun) }
         let blob = blob(operations)
@@ -121,6 +128,8 @@ enum SetupCommand {
     /// and a terminal's paste are both unreliable well before a config's
     /// real size limit.
     static let maxPasteBytes = 24 * 1024
+    /// And past this much in all, the writes after it are not pasted.
+    static let maxPasteTotal = 256 * 1024
     /// The files of a plan run under sudo belong to other users, so an
     /// agent working as the login user would fail on them, or worse, make
     /// them its own. The agent is never given a password: sudo either works
@@ -139,6 +148,8 @@ enum SetupCommand {
         "This file is too large to paste safely. Use 'Let SwarmBar do it' or the command for this host instead."
     static let ownerUnknown = "SwarmBar doesn't know who owns this file's home, and it won't have root write "
         + "there. Use 'Let SwarmBar do it' or the command for this host instead."
+    static let notLoginHome = "This file is in another account's home, and this prompt only changes files in "
+        + "your own. Use the setup command for this host instead."
 
     /// Who a change's commands run as when the agent is root.
     private enum RunAs {
@@ -151,6 +162,9 @@ enum SetupCommand {
         /// The home's owner is not known, so the change is left out rather
         /// than run as root.
         case unknown
+        /// A plan that sets up the narrow rule: the prompt is only for the
+        /// login user's own home, and a change anywhere else is left out.
+        case elsewhere
     }
 
     /// Root must never act inside a home it does not own. The steps are
@@ -159,12 +173,20 @@ enum SetupCommand {
     /// a file or a parent folder for a symlink between the hash check and
     /// the write and have root write, back up or chown anywhere. Run as the
     /// owner, in one shell, a symlink there is only the owner's own problem.
+    ///
+    /// A plan that sets up the narrow rule is the login user's to paste,
+    /// with no passwordless sudo, so only the login's own home is written
+    /// as is there. Any other home is left out rather than written plainly:
+    /// whether such a plan can name one is the planner's to keep, and the
+    /// agent may well be root regardless.
     private static func runAs(_ change: PlannedChange, _ plan: SetupPlan) -> RunAs {
-        // The agent is root only when every user is watched and no narrow
-        // rule is being set up: then the prompt says run as root, or the
-        // login itself is root.
-        guard plan.watchAs == .everyUser, plan.sudoersUser == nil else { return .asIs }
+        guard plan.watchAs == .everyUser else { return .asIs }
         guard let user = change.home?.user, isSafeOwner(user) else { return .unknown }
+        if plan.sudoersUser != nil {
+            return user == plan.loginUser ? .asIs : .elsewhere
+        }
+        // The agent is root here: the prompt says run as root, or the login
+        // itself is root.
         return user == "root" ? .asIs : .owner(user)
     }
 
@@ -262,6 +284,8 @@ enum SetupCommand {
         }
 
         var omitted: [Int] = []
+        var left: Set<Int> = []
+        var pasted = 0
         var tooLarge: Set<Int> = []
         var finalChecks: [String] = []
         var madeFolder = false
@@ -272,21 +296,27 @@ enum SetupCommand {
             // line below carry the path.
             guard isSpeakable(change, plan) else {
                 omitted.append(index)
+                left.insert(index)
                 out.append("\(number). " + (change.home == nil ? ownerUnknown : chosenElsewhere(change)))
                 continue
             }
             let path = shellQuoted(change.path)
             var step = ["\(number). \(change.description).", "File: \(path)"]
-            if case .write(let text, _) = change.action,
-               Data(text.utf8).base64EncodedString().utf8.count > maxPasteBytes {
-                omitted.append(index)
-                tooLarge.insert(index)
-                step.append(tooLargeToPaste)
-                out.append(step.joined(separator: "\n"))
-                continue
+            if case .write(let text, _) = change.action {
+                // Its encoded size, known without encoding it.
+                let size = (text.utf8.count + 2) / 3 * 4
+                if size > maxPasteBytes || pasted + size > maxPasteTotal {
+                    omitted.append(index)
+                    left.insert(index)
+                    tooLarge.insert(index)
+                    step.append(tooLargeToPaste)
+                    out.append(step.joined(separator: "\n"))
+                    continue
+                }
             }
-            if let waiting = change.dependsOn.first(where: omitted.contains) {
+            if let waiting = change.dependsOn.first(where: left.contains) {
                 omitted.append(index)
+                left.insert(index)
                 let needed = plan.changes[waiting]
                 step.append(!isSpeakable(needed, plan)
                     ? "Skip this one: it needs a file this prompt leaves out."
@@ -299,7 +329,15 @@ enum SetupCommand {
             let runAs = runAs(change, plan)
             if case .unknown = runAs {
                 omitted.append(index)
+                left.insert(index)
                 step.append(ownerUnknown)
+                out.append(step.joined(separator: "\n"))
+                continue
+            }
+            if case .elsewhere = runAs {
+                omitted.append(index)
+                left.insert(index)
+                step.append(notLoginHome)
                 out.append(step.joined(separator: "\n"))
                 continue
             }
@@ -311,6 +349,7 @@ enum SetupCommand {
                 }
                 let after = HelperInstaller.sha256(Data(text.utf8))
                 let encoded = Data(text.utf8).base64EncodedString()
+                pasted += encoded.utf8.count
                 let folder = (change.path as NSString).deletingLastPathComponent
                 let temp = "t=$(mktemp \(shellQuoted(folder + "/.swarmbar.XXXXXX")))"
                 let new = change.expectSHA256 == SetupPlanner.absent
