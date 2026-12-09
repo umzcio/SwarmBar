@@ -58,8 +58,12 @@ struct ApprovalPrompt: Equatable, Sendable, ExpressibleByStringLiteral {
         self.fidelity = fidelity
     }
 
+    /// Both strings are row text, never the request, so they are bounded
+    /// and made visible like any other (`DisplayText`).
     static func unreadable(_ reason: String, context: String = "") -> ApprovalPrompt {
-        ApprovalPrompt(text: context, fidelity: .unreadable(reason: reason))
+        ApprovalPrompt(
+            text: DisplayText.line(context),
+            fidelity: .unreadable(reason: DisplayText.line(reason)))
     }
 
     var isExact: Bool { fidelity == .exact }
@@ -70,14 +74,6 @@ struct ApprovalPrompt: Equatable, Sendable, ExpressibleByStringLiteral {
 
     // MARK: - Describing a tool call
 
-    /// The argument that names what a call acts on, shown beside the tool
-    /// name. Every other argument follows on its own line.
-    private static let primaryArguments = [
-        "file_path", "notebook_path", "path", "url", "command", "pattern",
-        // Antigravity's argument names.
-        "CommandLine", "TargetFile", "AbsolutePath", "DirectoryPath", "Url",
-    ]
-
     /// Arguments that carry a file's contents. Past `longContent`
     /// characters they are given as a size rather than inline; everything
     /// else is always shown whole.
@@ -87,40 +83,63 @@ struct ApprovalPrompt: Equatable, Sendable, ExpressibleByStringLiteral {
     ]
     static let longContent = 8_000
 
-    static func describe(tool: String, arguments: [String: Any]) -> String {
+    /// A tool call as the row shows it: the tool's name, then its acting
+    /// arguments in the tool's own order, then every other argument in key
+    /// order.
+    ///
+    /// `acting` is the calling agent's table (`ActingArguments`), keyed by
+    /// tool name. The first acting argument stands beside the tool's name
+    /// when it is a one-line string, since that is the place that reads as
+    /// what the call acts on; a multi-line or non-string one goes first as
+    /// its own `key: value` block instead. A tool the table does not know
+    /// promotes nothing: its name stands alone and every argument is listed
+    /// alike. A cross-tool list of argument names once chose the headline,
+    /// and a decoy the tool ignores (a `command` or `path` on Antigravity's
+    /// run_command) took it from the command that runs, while the real
+    /// command sank into the sorted lines, past the collapsed preview.
+    static func describe(
+        tool: String, arguments: [String: Any], acting: [String: [String]]
+    ) -> String {
         var rest = arguments
         var head = tool
-        if let key = primaryArguments.first(where: {
-            (arguments[$0] as? String).map { !hasLineFeed($0) } ?? false
-        }), let value = rest.removeValue(forKey: key) as? String {
-            head += " " + value
+        var lines: [String] = []
+        for (position, key) in (acting[tool] ?? []).enumerated() {
+            guard let value = rest.removeValue(forKey: key) else { continue }
+            if position == 0, let string = value as? String, !hasLineFeed(string) {
+                head += " " + string
+            } else {
+                lines.append(describeArgument(key, value))
+            }
         }
-        let lines = describeArguments(rest)
-        return lines.isEmpty ? head : head + "\n" + lines
+        let others = describeArguments(rest)
+        if !others.isEmpty { lines.append(others) }
+        return lines.isEmpty ? head : head + "\n" + lines.joined(separator: "\n")
     }
 
     /// One `key: value` line per argument, in key order, strings verbatim
     /// and anything else as JSON. A multi-line value starts on its own
     /// line so its first line cannot pass for the key's whole value.
     static func describeArguments(_ arguments: [String: Any]) -> String {
-        arguments.keys.sorted().map { key in
-            let value = arguments[key]
-            let text: String
-            if let string = value as? String {
-                text = string
-            } else if let value, JSONSerialization.isValidJSONObject([value]),
-                      let data = try? JSONSerialization.data(
-                        withJSONObject: [value], options: [.sortedKeys, .withoutEscapingSlashes]),
-                      let array = String(data: data, encoding: .utf8) {
-                text = String(array.dropFirst().dropLast())
-            } else {
-                text = String(describing: value ?? "null")
-            }
-            if contentArguments.contains(key), text.count > longContent {
-                return "\(key): \(text.count) characters, not shown here"
-            }
-            return hasLineFeed(text) ? "\(key):\n\(text)" : "\(key): \(text)"
-        }.joined(separator: "\n")
+        arguments.keys.sorted().map { describeArgument($0, arguments[$0]) }
+            .joined(separator: "\n")
+    }
+
+    private static func describeArgument(_ key: String, _ value: Any?) -> String {
+        let text: String
+        if let string = value as? String {
+            text = string
+        } else if let value, JSONSerialization.isValidJSONObject([value]),
+                  let data = try? JSONSerialization.data(
+                    withJSONObject: [value], options: [.sortedKeys, .withoutEscapingSlashes]),
+                  let array = String(data: data, encoding: .utf8) {
+            text = String(array.dropFirst().dropLast())
+        } else {
+            text = String(describing: value ?? "null")
+        }
+        if contentArguments.contains(key), text.count > longContent {
+            return "\(key): \(text.count) characters, not shown here"
+        }
+        return hasLineFeed(text) ? "\(key):\n\(text)" : "\(key): \(text)"
     }
 
     /// Whether the text breaks a line where the preview will. By scalar:
@@ -267,4 +286,66 @@ enum ApprovalPreviewText {
         let text = visible(prompt.text).trimmingCharacters(in: .whitespacesAndNewlines)
         return text.split(whereSeparator: { $0 == " " || $0 == "\n" }).first.map(String.init) ?? text
     }
+}
+
+/// Each agent's acting arguments, per tool: the arguments that decide what
+/// a call does, first one first. `ApprovalPrompt.describe` shows the first
+/// beside the tool's name and the rest ahead of every other argument, so
+/// they sit inside the collapsed preview whatever else the call carries.
+///
+/// Only names each tool is known to take, read off real sessions. A tool
+/// missing here is shown with its name alone and every argument alike,
+/// which is always safe; a wrong entry is not, so add one only from the
+/// tool's own records.
+enum ActingArguments {
+    /// agy's tools. `run_command` is its shell.
+    static let antigravity: [String: [String]] = [
+        "run_command": ["CommandLine", "BypassSandbox", "Cwd"],
+        "write_file": ["Path", "Content", "Overwrite"],
+        "edit_file": ["Path", "Target", "Replacement", "Edits"],
+        "read_file": ["Path"],
+        "write_to_file": ["TargetFile", "CodeContent", "Overwrite"],
+        "view_file": ["AbsolutePath"],
+        "list_dir": ["DirectoryPath"],
+        "read_url_content": ["Url"],
+        "search_web": ["query"],
+    ]
+
+    /// Claude Code's built-in tools, and the table for every hook payload
+    /// in its schema (Kimi and BearCode send that too). Bash is shown
+    /// before this is consulted.
+    static let claudeCode: [String: [String]] = [
+        "Read": ["file_path"],
+        "Write": ["file_path", "content"],
+        "Edit": ["file_path", "old_string", "new_string", "replace_all"],
+        "MultiEdit": ["file_path", "edits"],
+        "NotebookEdit": ["notebook_path", "new_source"],
+        "WebFetch": ["url"],
+        "WebSearch": ["query"],
+        "Glob": ["pattern", "path"],
+        "Grep": ["pattern", "path"],
+    ]
+
+    /// OpenCode's built-in tools. Its shell is shown before this is
+    /// consulted.
+    static let openCode: [String: [String]] = [
+        "read": ["filePath"],
+        "write": ["filePath", "content"],
+        "edit": ["filePath", "oldString", "newString", "replaceAll"],
+        "list": ["path"],
+        "glob": ["pattern"],
+        "grep": ["pattern"],
+        "webfetch": ["url"],
+    ]
+
+    /// Grok Build's tools. Its shell, run_terminal_command, is shown before
+    /// this is consulted.
+    static let grok: [String: [String]] = [
+        "write": ["file_path", "content"],
+        "search_replace": ["file_path", "old_string", "new_string"],
+        "read_file": ["target_file"],
+        "list_dir": ["target_directory"],
+        "grep": ["pattern", "path"],
+        "web_fetch": ["url"],
+    ]
 }

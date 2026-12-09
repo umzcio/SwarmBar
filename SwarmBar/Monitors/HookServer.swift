@@ -756,7 +756,8 @@ final class HookServer: ApprovalResponding {
             }.filter { !$0.isEmpty }
             if !lines.isEmpty { return ApprovalPrompt(lines.joined(separator: "\n")) }
         }
-        return ApprovalPrompt(ApprovalPrompt.describe(tool: toolName, arguments: input))
+        return ApprovalPrompt(ApprovalPrompt.describe(
+            tool: toolName, arguments: input, acting: ActingArguments.claudeCode))
     }
 
     /// What Approve on an OpenCode request releases: the tool call the
@@ -781,7 +782,12 @@ final class HookServer: ApprovalResponding {
             return .unreadable(
                 "SwarmBar cannot read the exact call OpenCode is asking about. Review it in the terminal.")
         }
-        if openCodeShellTools.contains(tool), let command = input.removeValue(forKey: "command") as? String {
+        // Taken out of the arguments only once it is known to be a string:
+        // removeValue runs before the cast, so removing first dropped an
+        // argv array from a prompt still offered as exact. Anything else
+        // stays an argument and is described as JSON.
+        if openCodeShellTools.contains(tool), let command = input["command"] as? String {
+            input.removeValue(forKey: "command")
             // The description and timeout change nothing about what runs.
             // Anything else might (the working directory, the shell, a
             // background flag), and is shown after the command.
@@ -789,7 +795,8 @@ final class HookServer: ApprovalResponding {
             let rest = ApprovalPrompt.describeArguments(input)
             return ApprovalPrompt(rest.isEmpty ? command : command + "\n" + rest)
         }
-        return ApprovalPrompt(ApprovalPrompt.describe(tool: tool, arguments: input))
+        return ApprovalPrompt(ApprovalPrompt.describe(
+            tool: tool, arguments: input, acting: ActingArguments.openCode))
     }
 
     /// OpenCode 1's shell tool is "bash"; OpenCode 2 renamed it "shell".
