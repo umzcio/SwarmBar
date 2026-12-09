@@ -2024,6 +2024,10 @@ TMUX_LIST_SECONDS = 2
 TMUX_SOCKETS_PER_USER = 8
 TMUX_PANES_BUDGET_SECONDS = 8
 TMUX_OUTPUT_MAX = 1024 * 1024
+# The most digits a pid a server claims may have. int() is quadratic on a
+# python without the digit limit (bounded_int), and the field is the
+# server's to choose, so anything longer is skipped unconverted.
+PID_DIGITS_MAX = 10
 
 
 def tmux_panes(uids=None, only=None, skipped=None):
@@ -2081,7 +2085,7 @@ def tmux_panes(uids=None, only=None, skipped=None):
                 continue
             for line in done.stdout.decode("utf-8", "replace").splitlines():
                 fields = line.split()
-                if len(fields) != 2:
+                if len(fields) != 2 or len(fields[1]) > PID_DIGITS_MAX:
                     continue
                 try:
                     key = (int(fields[1]), uid)
@@ -3357,7 +3361,9 @@ def shows_selector(screen, typed=""):
         if dot <= 0:
             continue
         digits = option[:dot]
-        if not re.match(r"^[+-]?[0-9]+$", digits) or not 1 <= int(digits) <= 9:
+        # Bounded before int(): the screen is the agent's to draw, and a
+        # long run of digits is quadratic to convert (PID_DIGITS_MAX).
+        if not re.match(r"^[+-]?[0-9]{1,9}$", digits) or not 1 <= int(digits) <= 9:
             continue
         if not option[dot + 1:].strip():
             continue

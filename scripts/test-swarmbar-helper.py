@@ -3243,6 +3243,42 @@ class TmuxOwnerTests(unittest.TestCase):
             # No account to take groups from: not contacted at all.
             self.assertIsNone(helper.tmux_identity(1501))
 
+    def short_ints_only(self):
+        # Turning digits into an int is quadratic on a python without the
+        # digit limit (the stock macOS 3.9), so text a server or a screen
+        # chose must never reach int() longer than a pid can be.
+        real = int
+
+        def bounded(value=0, *args):
+            if isinstance(value, (str, bytes)) and len(value) > 20:
+                raise AssertionError("int() of %d characters" % len(value))
+            return real(value, *args)
+        return mock.patch.object(helper, "int", bounded, create=True)
+
+    def test_a_huge_pane_pid_is_skipped_unconverted(self):
+        huge = "9" * 1000000
+        run, _ = self.recorder({"/tmp/tmux-1500/default": "%1 " + huge + "\n%2 42\n",
+                                "/tmp/tmux-1600/default": "%3 77\n"})
+        entry = mock.Mock(pw_name="alice", pw_gid=1500)
+        with mock.patch.object(helper, "tmux_sockets",
+                               return_value=[("/tmp/tmux-1500/default", 1500),
+                                             ("/tmp/tmux-1600/default", 1600)]), \
+                mock.patch.object(helper.os, "geteuid", return_value=0), \
+                mock.patch("pwd.getpwuid", return_value=entry), \
+                mock.patch.object(helper, "supplementary_groups", return_value=[1500]), \
+                mock.patch.object(helper, "tmux_program", lambda uid: "tmux"), \
+                mock.patch.object(helper, "run_command", run), self.short_ints_only():
+            panes = helper.tmux_panes()
+        # The other line of that server, and the other user's server, still count.
+        self.assertEqual(panes, {(42, 1500): {"socket": "/tmp/tmux-1500/default", "id": "%2"},
+                                 (77, 1600): {"socket": "/tmp/tmux-1600/default", "id": "%3"}})
+
+    def test_a_huge_option_number_on_screen_is_not_converted(self):
+        screen = "❯ " + "0" * 1000000 + "1. Yes\n"
+        with self.short_ints_only():
+            self.assertFalse(helper.shows_selector(screen))
+            self.assertTrue(helper.shows_selector("❯ 1. Yes\n"))
+
     def recorder(self, panes=None):
         calls = []
 
