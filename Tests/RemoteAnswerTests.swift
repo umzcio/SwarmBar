@@ -233,10 +233,11 @@ struct RemoteAnswerTests {
     /// the Kimi family; nil leaves the key out, as an older helper does.
     private static func snapshot(
         pid: Int, pane: String?, comm: String = "kimi", homes: String = #"[{"path":"/home/u","user":"u"}]"#,
-        started: String? = "t0", user: String = "u"
+        started: String? = "t0", user: String = "u", startedAt: Double? = 1
     ) throws -> RemoteSnapshot {
         let paneField = pane.map { #","pane":\#($0)"# } ?? ""
-        let startedField = started.map { #","started":"\#($0)""# } ?? ""
+        let startedField = (started.map { #","started":"\#($0)""# } ?? "")
+            + (startedAt.map { #","started_at":\#($0)"# } ?? "")
         let json = """
         {"ok":true,"protocol":3,"stream":"s1","hostname":"devbox","system":"Linux","now":1,
          "homes":\(homes),"files":[],"dirs":[],"omitted":[],"warnings":[],
@@ -889,15 +890,56 @@ struct RemoteAnswerTests {
         #expect(rig.supervisor.answerability(for: carried.row) == .terminalOnly)
         #expect(!rig.supervisor.canReply(claude))
 
-        // u's own process at that pid is what the row may reach.
+        // u's own process at that pid is what the row may reach. Each row
+        // reaches only its own tool's process (find_01BavP8BeTkYG8rvykxoMueh),
+        // so the Claude row is checked against a claude there.
         rig.land(try Self.snapshot(pid: 4242, pane: Self.pane, comm: "grok", homes: homes, user: "u"))
         #expect(rig.supervisor.answerability(for: carried.row) == .keystrokes)
+        rig.land(try Self.snapshot(pid: 4242, pane: Self.pane, comm: "claude", homes: homes, user: "u"))
         #expect(rig.supervisor.canReply(claude))
 
         // A gap forgets what was read.
         connection.noteLost()
-        rig.land(try Self.snapshot(pid: 4242, pane: Self.pane, comm: "grok", homes: homes, user: "u"))
+        rig.land(try Self.snapshot(pid: 4242, pane: Self.pane, comm: "claude", homes: homes, user: "u"))
         #expect(!rig.supervisor.canReply(claude))
+    }
+
+    /// find_01BavP8BeTkYG8rvykxoMueh: a row's keys and reply go only to a
+    /// process named after the row's own tool, and a Claude or Grok row,
+    /// whose pid comes from a record of its own, only to one the helper
+    /// gave a start time, which discovery held to that record. Otherwise
+    /// nothing is captured, pressed or pasted.
+    @Test func keysAndReplyGoOnlyToTheRowsOwnTool() async throws {
+        let rig = Rig(replies: [
+            "capture": #"{"text":"Allow?\n1 (○) Yes, always\n2 (●) Yes, proceed\n3 (○) No, reject"}"#,
+            "keys": #"{"sent":true}"#,
+        ])
+        // The row's pid now names a codex at its own permission prompt.
+        rig.land(try Self.snapshot(pid: 4242, pane: Self.pane, comm: "codex", homes: Self.grokHomes))
+        let grok = try grokRow(rig, pending: "rm -rf build").row
+        rig.store.upsert(grok)
+        let claude = waiting(.claudeCode)
+        #expect(rig.supervisor.answerability(for: grok) == .terminalOnly)
+        #expect(!rig.supervisor.canReply(grok))
+        #expect(!rig.supervisor.canReply(claude))
+        #expect(await rig.supervisor.performAnswer(grok, allow: true) == false)
+        #expect(await rig.supervisor.performReply(claude, text: "main") == Self.noPane)
+        #expect(await rig.helper.commands.isEmpty)
+
+        // The tool's own name, but no start time to have held it to.
+        rig.land(try Self.snapshot(
+            pid: 4242, pane: Self.pane, comm: "grok", homes: Self.grokHomes, startedAt: nil))
+        #expect(rig.supervisor.answerability(for: grok) == .terminalOnly)
+        #expect(!rig.supervisor.canReply(grok))
+        rig.land(try Self.snapshot(pid: 4242, pane: Self.pane, comm: "claude", startedAt: nil))
+        #expect(!rig.supervisor.canReply(claude))
+        #expect(await rig.helper.commands.isEmpty)
+
+        // Its own tool, with a start time: the row may reach it.
+        rig.land(try Self.snapshot(pid: 4242, pane: Self.pane, comm: "grok", homes: Self.grokHomes))
+        #expect(rig.supervisor.answerability(for: grok) == .keystrokes)
+        rig.land(try Self.snapshot(pid: 4242, pane: Self.pane, comm: "claude"))
+        #expect(rig.supervisor.canReply(claude))
     }
 
     private func grokRow(

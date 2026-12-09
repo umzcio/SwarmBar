@@ -1855,6 +1855,16 @@ class ProcessTableTests(unittest.TestCase):
         self.assertEqual(by_pid[800]["started"], "start-800")
         self.assertNotIn("started", by_pid[700])
 
+    def test_recorded_pid_agents_carry_an_absolute_start_time(self):
+        # Claude and Grok name their process by pid in a record of their
+        # own, which outlives it, so the Mac holds that pid to having
+        # started no later than the record (find_01BavP8BeTkYG8rvykxoMueh).
+        with mock.patch.object(helper, "process_started_at", side_effect=lambda pid: 1000.0 + pid):
+            table, _ = self.run_table(FakeRunner())
+        by_pid = dict((p["pid"], p) for p in table)
+        self.assertEqual(by_pid[700]["started_at"], 1700.0)
+        self.assertNotIn("started_at", by_pid[800])
+
     def test_bearcode_found_by_args(self):
         table, _ = self.run_table(FakeRunner())
         pids = sorted(p["pid"] for p in table)
@@ -4905,6 +4915,37 @@ class PeerChainTests(unittest.TestCase):
         self.assertTrue(first)
         self.assertEqual(helper.process_start(os.getpid()), first)
         self.assertIsNone(helper.process_start(0))
+
+    def test_process_started_at_of_this_process_is_recent(self):
+        started = helper.process_started_at(os.getpid())
+        self.assertIsInstance(started, float)
+        self.assertLessEqual(started, time.time() + 1)
+        self.assertGreater(started, time.time() - 86400)
+        self.assertIsNone(helper.process_started_at(0))
+
+    def test_process_started_at_counts_linux_ticks_after_boot(self):
+        with mock.patch.object(helper, "process_start", return_value="250"), \
+                mock.patch.object(helper, "boot_time", return_value=1000), \
+                mock.patch("os.sysconf", return_value=100):
+            self.assertEqual(helper.process_started_at(5), 1002.5)
+        with mock.patch.object(helper, "process_start", return_value="250"), \
+                mock.patch.object(helper, "boot_time", return_value=None):
+            self.assertIsNone(helper.process_started_at(5))
+
+    def test_process_started_at_reads_darwin_lstart(self):
+        text = "Tue Dec 8 10:00:00 2026"
+        with mock.patch.object(helper, "process_start", return_value=text):
+            self.assertEqual(helper.process_started_at(5),
+                             time.mktime(time.strptime(text, "%a %b %d %H:%M:%S %Y")))
+        with mock.patch.object(helper, "process_start", return_value="not a time"):
+            self.assertIsNone(helper.process_started_at(5))
+
+    def test_boot_time_reads_btime(self):
+        stat_text = b"cpu  1 2 3\nintr 1 2 3\nbtime 1700000000\nprocesses 5\n"
+        with mock.patch("builtins.open", mock.mock_open(read_data=stat_text)):
+            self.assertEqual(helper.boot_time(), 1700000000)
+        with mock.patch("builtins.open", side_effect=OSError("no /proc")):
+            self.assertIsNone(helper.boot_time())
 
     def test_peer_uid_of_a_socketpair_is_ours(self):
         left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)

@@ -25,10 +25,8 @@ protocol ProcessFacts: Sendable {
 
 extension ProcessFacts {
     /// A table that knows nothing of start times or names can only say the
-    /// pid is there. A remote host's table is read fresh from the helper on
-    /// each poll, and its keys are re-checked by pid and name on the host
-    /// at press time (target_still_there), so this default is what remote
-    /// discovery keeps.
+    /// pid is there. This Mac's and a remote host's tables both know more,
+    /// and answer for themselves (ProcessIdentity, RemoteProcessFacts).
     nonisolated func isAgent(_ pid: Int, names: Set<String>, recordedAt: Date?) -> Bool {
         isAlive(pid)
     }

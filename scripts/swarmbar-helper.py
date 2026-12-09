@@ -1696,6 +1696,11 @@ AGENT_COMMANDS = ("claude", "codex", "kimi", "kimi-code", "opencode", "grok", "a
 # from, so their processes carry a start time (process_start) and their
 # PermissionRequest names that process (peer_agent).
 KIMI_AGENTS = ("kimi", "kimi-code", "bearcode")
+# Claude and Grok name their process by pid in a record of their own
+# (sessions/<pid>.json, active_sessions.json), which outlives it. The Mac
+# holds such a pid to having started no later than its record, so their
+# processes carry an absolute start time (process_started_at).
+RECORDED_PID_AGENTS = ("claude", "grok")
 # BearCode runs as a bare node process, so its comm says nothing. Its command
 # line is the only thing that identifies it.
 BEARCODE_ARGS = "bearcode-cli/apps/kimi-code/dist/main.mjs"
@@ -2233,6 +2238,44 @@ def process_start(pid):
     return text if done.returncode == 0 and text else None
 
 
+def process_started_at(pid):
+    """When `pid` started, in seconds since 1970 by this host's clock, or
+    None when it cannot be read. Built from process_start's token: Linux's
+    is clock ticks after the boot time /proc/stat records, Darwin's is ps's
+    lstart, whole seconds in local time."""
+    token = process_start(pid)
+    if token is None:
+        return None
+    if token.isdigit():
+        boot = boot_time()
+        try:
+            hertz = os.sysconf("SC_CLK_TCK")
+        except (AttributeError, ValueError, OSError):
+            return None
+        if boot is None or hertz <= 0:
+            return None
+        return boot + int(token) / float(hertz)
+    try:
+        return time.mktime(time.strptime(token, "%a %b %d %H:%M:%S %Y"))
+    except (ValueError, OverflowError):
+        return None
+
+
+def boot_time():
+    """The btime of /proc/stat, when this host booted in seconds since 1970,
+    or None where there is none. Read each time: a stepped clock moves it."""
+    try:
+        with open("/proc/stat", "rb") as handle:
+            data = handle.read(1 << 20)
+    except OSError:
+        return None
+    for line in data.splitlines():
+        fields = line.split()
+        if len(fields) == 2 and fields[0] == b"btime" and fields[1].isdigit():
+            return int(fields[1])
+    return None
+
+
 def real_uids(pids):
     """{pid: real uid} for those of `pids` it can read. Linux's comes from
     /proc/<pid>/status, the first number on its Uid line; elsewhere one ps
@@ -2408,6 +2451,8 @@ def agent_processes(warnings, screens=True, over=None, owners=None):
         })
         if row["comm"] in KIMI_AGENTS:
             entry["started"] = process_start(pid)
+        if row["comm"] in RECORDED_PID_AGENTS and call_timeout() > 0:
+            entry["started_at"] = process_started_at(pid)
         if screens:
             timeout = call_timeout()
             entry["screen"] = pane_screen(dict(pane, uid=uid), timeout=timeout) \

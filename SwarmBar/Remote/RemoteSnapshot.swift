@@ -120,12 +120,20 @@ struct RemoteProcessRecord: Sendable, Equatable {
     /// only for the Kimi family, whose sessions are bound to a process by
     /// pid and start time (RemoteProcessBinding). Nil from an older helper.
     var started: String? = nil
+    /// When the process started, in seconds since 1970 by the host's clock.
+    /// Sent only for Claude Code and Grok, whose session records name their
+    /// process by pid, so a recorded pid is held to having started no later
+    /// than its record (RemoteProcessFacts.isAgent), as ProcessIdentity
+    /// holds it on this Mac. Nil from an older helper, or when the helper
+    /// could not read it.
+    var startedAt: TimeInterval? = nil
 }
 
 extension RemoteProcessRecord: Decodable {
     enum CodingKeys: String, CodingKey {
         case pid, ppid, user, comm, args, cwd, tty, pane, open, screen, started
         case openFailed = "open_failed"
+        case startedAt = "started_at"
     }
 
     init(from decoder: Decoder) throws {
@@ -160,7 +168,10 @@ extension RemoteProcessRecord: Decodable {
             screen: try container.decodeIfPresent(String.self, forKey: .screen),
             // Anything but a string is no start time, never a failed
             // snapshot: it only decides whether keys may be aimed.
-            started: (try? container.decodeIfPresent(String.self, forKey: .started)) ?? nil)
+            started: (try? container.decodeIfPresent(String.self, forKey: .started)) ?? nil,
+            // The same: anything but a finite number is no start time.
+            startedAt: ((try? container.decodeIfPresent(Double.self, forKey: .startedAt)) ?? nil)
+                .flatMap { $0.isFinite ? $0 : nil })
     }
 }
 

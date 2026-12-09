@@ -32,6 +32,34 @@ struct RemoteProcessFacts: ProcessFacts {
         processes.contains { $0.pid == pid }
     }
 
+    /// A pid a tool wrote into its own record (Claude's sessions/<pid>.json,
+    /// Grok's active_sessions.json) outlives its process, and the number
+    /// goes to whatever the host starts next. Bare membership in the table
+    /// let a dead session's record bind its row to another agent of the
+    /// same user, sitting at its own prompt. So, as ProcessIdentity on this
+    /// Mac: the process must carry one of the tool's names, and, where the
+    /// helper shipped its start time, have started no later than the record
+    /// (a start time with no record time proves nothing). The table holds
+    /// only the home owner's processes, which is the owner check.
+    ///
+    /// An older helper ships no start time, so the name is all there is.
+    /// Such a row keeps its pid and stays alive, as it did, but takes no
+    /// keys or reply (RemoteMonitorSupervisor.paneTarget), and an older
+    /// helper is never aimed at anyway.
+    nonisolated func isAgent(_ pid: Int, names: Set<String>, recordedAt: Date?) -> Bool {
+        guard let record = processes.first(where: { $0.pid == pid }), names.contains(record.comm)
+        else { return false }
+        guard let started = record.startedAt else { return true }
+        guard let recordedAt else { return false }
+        return Date(timeIntervalSince1970: started) <= recordedAt.addingTimeInterval(ProcessIdentity.slack)
+    }
+
+    /// One of `names`, run by the home's owner: enough to keep a row
+    /// alive, never to bind it to the pid.
+    nonisolated func isNamedAgent(_ pid: Int, names: Set<String>) -> Bool {
+        processes.contains { $0.pid == pid && names.contains($0.comm) }
+    }
+
     nonisolated func directoryCounts(processNames: [String]) -> [String: Int] {
         counts(processes.filter { processNames.contains($0.comm) })
     }

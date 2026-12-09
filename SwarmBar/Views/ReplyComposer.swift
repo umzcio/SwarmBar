@@ -43,7 +43,7 @@ struct ReplyComposer: View {
                 Text(session.projectName)
                     .swarmFont(.rowTitle)
                     .lineLimit(1)
-                Text("Reply to \(session.tool.label)")
+                Text(RemoteRowLabel.replyHeading(for: session))
                     .swarmFont(.caption)
                     .foregroundStyle(.secondary)
             }
