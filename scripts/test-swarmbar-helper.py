@@ -6446,6 +6446,32 @@ class RootPathTests(unittest.TestCase):
                 found = shutil.which(name)
                 self.assertFalse(found and found.startswith(planted), found)
 
+    def test_root_ignores_the_test_overrides_in_the_callers_environment(self):
+        # Under a sudoers that passes the caller's environment, these would
+        # name root's homes (skipping owned_home) and its tmux roots.
+        shared = tempfile.mkdtemp(prefix="swarmbar-shared-")
+        self.addCleanup(shutil.rmtree, shared, True)
+        planted = {"SWARMBAR_HELPER_HOMES": shared, "SWARMBAR_HELPER_STEP_CHILD": "1",
+                   "SWARMBAR_HELPER_ANYTHING": "x", "TMUX_TMPDIR": shared}
+        with mock.patch.dict(os.environ, planted), \
+                mock.patch.object(helper.os, "geteuid", return_value=0), \
+                mock.patch.object(helper, "trusted_root_path", return_value="/usr/bin:/bin"):
+            helper.pin_root_path()
+            for name in planted:
+                # Never assertNotIn: its message would print the environment.
+                self.assertFalse(name in os.environ, name)
+            with mock.patch.object(helper, "home_candidates", return_value=[shared]), \
+                    mock.patch.object(helper, "owned_home", return_value=False):
+                self.assertEqual(helper.home_dirs(), [])
+        # The step-child switch is read as the module loads, before
+        # pin_root_path can run, so it is refused as root there.
+        with mock.patch.dict(os.environ, planted), \
+                mock.patch.object(os, "geteuid", return_value=0):
+            fresh = importlib.util.module_from_spec(
+                importlib.util.spec_from_file_location("swarmbar_helper_fresh", _spec.origin))
+            fresh.__spec__.loader.exec_module(fresh)
+        self.assertIsNone(fresh.STEP_CHILD)
+
     def test_login_user_keeps_their_path(self):
         with mock.patch.dict(os.environ, {"PATH": "/opt/mine/bin:/usr/bin"}):
             if os.geteuid() == 0:

@@ -4339,8 +4339,10 @@ MAX_DECIDING = 8
 MAX_SOCKET_PATH = 103
 # None runs each home step in a child exactly when running as root. True runs
 # the child path as an ordinary user, for tests; SWARMBAR_HELPER_STEP_CHILD=1
-# sets it for a whole helper process.
-STEP_CHILD = True if os.environ.get("SWARMBAR_HELPER_STEP_CHILD") == "1" else None
+# sets it for a whole helper process, never a root one (pin_root_path runs
+# only after this is read).
+STEP_CHILD = True if os.environ.get("SWARMBAR_HELPER_STEP_CHILD") == "1" \
+    and os.geteuid() != 0 else None
 # A step child that has not answered by then is killed.
 USER_STEP_SECONDS = 5
 GROK_INDEX_MAX_BYTES = 4 * 1024 * 1024
@@ -6180,10 +6182,19 @@ def pin_root_path():
     anything starts a program. Under sudo the caller's PATH can arrive
     intact, and every bare name the helper runs (ps, tmux, lsof, sudo,
     visudo, and whatever those start) would otherwise be the caller's
-    choice of program, run as root."""
+    choice of program, run as root.
+
+    The rest of what the helper reads from its environment goes too: the
+    SWARMBAR_HELPER_* test overrides, which name homes outright with no
+    owned_home check, and TMUX_TMPDIR, which names where servers are
+    looked for. A sudoers that passes the caller's environment would hand
+    every one of them to root."""
     if os.geteuid() != 0:
         return
     os.environ["PATH"] = trusted_root_path() or "/usr/bin:/bin"
+    for name in list(os.environ):
+        if name.startswith("SWARMBAR_HELPER_") or name == "TMUX_TMPDIR":
+            del os.environ[name]
 
 
 def fsync_directory(directory):
