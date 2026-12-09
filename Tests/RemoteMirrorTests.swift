@@ -780,9 +780,9 @@ struct RemoteMirrorTests {
         let omission = RemoteOmission(path: "/home/u/fill", reason: "synthetic")
         var refused = false
         for poll in 0..<64 {
-            // Many tiny chunks, each costing at least a block on disk.
-            let chunks = (0..<4).map { ($0 * 8192, "x") }
-            let record = file("/home/u/fill/\(poll).bin", size: 4 * 8192, chunks: chunks)
+            // A head and a tail, each costing at least a block on disk.
+            let chunks = [(0, "x"), (8192, "x")]
+            let record = file("/home/u/fill/\(poll).bin", size: 2 * 8192, chunks: chunks)
             do {
                 try mirror.apply(snapshot(files: [record], omitted: [omission]))
             } catch RemoteMirrorError.overBudget {
@@ -962,5 +962,80 @@ struct RemoteMirrorTests {
         ]))
         #expect(warnings.contains { $0.contains(path) })
         #expect(try bytes(try #require(mirror.local(other))) == Data("{}\n".utf8))
+    }
+
+    // MARK: What writing a snapshot may cost
+
+    private static let megabyte = 1024 * 1024
+
+    @Test("a record laid out as no helper ships one is an omission, and nothing is written")
+    func unshippedChunkLayoutIsOmitted() throws {
+        let mirror = makeMirror()
+        defer { try? mirror.reset() }
+        let spread = "/home/u/.codex/sessions/spread.jsonl"
+        // Many one-byte chunks across a multi-gigabyte file. The gaps are
+        // just past where APFS stops zero-filling, so a build that wrote
+        // this record would cost the test no disk; the layout alone is
+        // what makes it an omission.
+        let stride = 17 * Self.megabyte
+        let spreadRecord = file(spread, size: 240 * stride + 1, chunks: (0..<240).map { ($0 * stride, "x") })
+        let unanchored = "/home/u/.codex/sessions/unanchored.jsonl"
+        let unanchoredRecord = file(unanchored, size: 20, chunks: [(1, "a"), (10, "b")])
+        let three = "/home/u/.codex/sessions/three.jsonl"
+        let threeRecord = file(three, size: 20, chunks: [(0, "a"), (5, "b"), (10, "c")])
+        let warnings = try mirror.apply(snapshot(files: [spreadRecord, unanchoredRecord, threeRecord]))
+        for (path, record) in [(spread, spreadRecord), (unanchored, unanchoredRecord), (three, threeRecord)] {
+            #expect(!exists(try #require(mirror.local(path))), "\(path) was written")
+            #expect(warnings.contains { $0.contains(path) })
+            #expect(RemoteMirror.keepsOldCopy(of: record))
+        }
+        // What the helper does ship still lands: a head and a far tail, or
+        // one chunk anywhere.
+        let headTail = "/home/u/.codex/sessions/head-tail.jsonl"
+        let tailOnly = "/home/u/.claude/projects/p/tail.jsonl"
+        try mirror.apply(snapshot(files: [
+            file(headTail, size: 40 * Self.megabyte, chunks: [(40 * Self.megabyte - 1, "t"), (0, "h")]),
+            file(tailOnly, size: 3 * Self.megabyte, chunks: [(3 * Self.megabyte - 1, "t")]),
+        ]))
+        #expect(exists(try #require(mirror.local(headTail))))
+        #expect(exists(try #require(mirror.local(tailOnly))))
+    }
+
+    @Test("a snapshot whose gaps the file system would zero-fill past the budget is refused before writing")
+    func gapFillPastTheBudgetIsRefused() throws {
+        let budget = RemoteMirror.Budget(allocatedBytes: 4 * Self.megabyte, entries: 1000)
+        let mirror = RemoteMirror(
+            root: FileManager.default.temporaryDirectory.appendingPathComponent("mirror-\(UUID().uuidString)"),
+            budget: budget)
+        defer { try? mirror.reset() }
+        // Each a head and a tail, 3 MB apart: punched once written, so
+        // the mirror would end up nearly empty, but filled first.
+        let paths = (0..<2).map { "/home/u/.codex/sessions/gap-\($0).jsonl" }
+        let records = paths.map { file($0, size: 3 * Self.megabyte + 1, chunks: [(0, "h"), (3 * Self.megabyte, "t")]) }
+        #expect(throws: RemoteMirrorError.self) { try mirror.apply(snapshot(files: records)) }
+        for path in paths {
+            #expect(!exists(try #require(mirror.local(path))))
+        }
+    }
+
+    @Test("on a volume that cannot punch holes, writing stops once the mirror passes its budget")
+    func unpunchedWritesStopAtTheBudget() throws {
+        let budget = RemoteMirror.Budget(allocatedBytes: 10 * Self.megabyte, entries: 1000)
+        let mirror = RemoteMirror(
+            root: FileManager.default.temporaryDirectory.appendingPathComponent("mirror-\(UUID().uuidString)"),
+            budget: budget, punchesHoles: false)
+        defer { try? mirror.reset() }
+        let held = "/home/u/.local/share/opencode/opencode.db"
+        let whole = Data(repeating: 1, count: 5 * Self.megabyte)
+        try mirror.apply(snapshot(files: [RemoteFileRecord(
+            path: held, size: whole.count, mtime: 1_792_000_000, created: nil, reset: true,
+            chunks: [RemoteChunk(offset: 0, data: whole)])]))
+        // Four files whose 2 MB gaps fill, 8 MB in all: inside the budget
+        // as an estimate of fill alone, past it on top of what is held.
+        let paths = (0..<4).map { "/home/u/.codex/sessions/gap-\($0).jsonl" }
+        let records = paths.map { file($0, size: 2 * Self.megabyte + 1, chunks: [(0, "h"), (2 * Self.megabyte, "t")]) }
+        let unchanged = file(held, size: whole.count, reset: false, chunks: [])
+        #expect(throws: RemoteMirrorError.self) { try mirror.apply(snapshot(files: [unchanged] + records)) }
+        #expect(!exists(try #require(mirror.local(paths[3]))), "kept writing past the budget")
     }
 }

@@ -69,10 +69,14 @@ struct RemoteMirror: Sendable {
     static let maxRemotePathBytes = 4 * Int(PATH_MAX)
 
     let budget: Budget
+    /// Off only in tests, to stand in for a volume that refuses
+    /// F_PUNCHHOLE.
+    let punchesHoles: Bool
 
-    init(root: URL, budget: Budget = .standard) {
+    init(root: URL, budget: Budget = .standard, punchesHoles: Bool = true) {
         self.root = root.standardizedFileURL
         self.budget = budget
+        self.punchesHoles = punchesHoles
     }
 
     /// Where a host's mirror lives. Only computed here, never created: the
@@ -394,6 +398,24 @@ struct RemoteMirror: Sendable {
         if let reason = budget.refusal(bytes: before.bytes + cost.bytes, entries: before.entries + cost.entries) {
             throw RemoteMirrorError.overBudget(reason)
         }
+        // And what writing it costs on the way. A gap the file system
+        // zero-fills is punched once its file is written, so it never shows
+        // in the mirror's size, but it is still allocated and freed, and
+        // the host chooses every gap. An honest snapshot fills a few hundred
+        // megabytes at most, since the helper's byte budgets bound the
+        // files it ships fresh.
+        let fill = files.reduce(0) { total, item in
+            let (record, url) = item
+            var info = stat()
+            let end = !record.reset && lstat(url.path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG
+                ? Int(info.st_size) : 0
+            return total + Self.estimatedFill(record, from: end)
+        }
+        if fill > budget.allocatedBytes {
+            throw RemoteMirrorError.overBudget(
+                "writing it would zero-fill \(fill) bytes of gaps, over the mirror's "
+                + "\(budget.allocatedBytes) byte budget")
+        }
 
         // A name the file system still refuses, past what holds() can
         // foresee, is skipped the same way, and so is an entry of the wrong
@@ -411,13 +433,27 @@ struct RemoteMirror: Sendable {
                 refused.insert(url.path)
             }
         }
+        // What the writes have really added, file by file. The estimate
+        // assumes every gap is punched, and on a volume that refuses
+        // F_PUNCHHOLE each gap stays, so writing stops as soon as the real
+        // figure passes the budget rather than once the disk is full.
+        var grown = 0
+        func allocated(_ url: URL) -> Int {
+            var info = stat()
+            return lstat(url.path, &info) == 0 ? Int(info.st_blocks) * 512 : 0
+        }
         for (record, url) in files {
             do {
+                let start = allocated(url)
+                defer { grown += allocated(url) - start }
                 warnings += try write(record, to: url)
             } catch where Self.isNameRefusal(error) {
                 warnings.append("skipped \(record.path): \(Self.unheldReason)")
             } catch where Self.isConflict(error) {
                 warnings.append("skipped \(record.path): \(Self.collisionReason)")
+            }
+            if let reason = budget.refusal(bytes: before.bytes + grown, entries: 0) {
+                throw RemoteMirrorError.overBudget(reason)
             }
         }
         // Last, because creating and removing entries above moves a
@@ -488,6 +524,26 @@ struct RemoteMirror: Sendable {
             }
         }
         return (bytes, files.count + dirs)
+    }
+
+    /// How far past the last allocated block a write may land and still
+    /// have APFS allocate the whole gap before it, measured on this Mac.
+    static let zeroFillReach = 16 * 1024 * 1024
+
+    /// The most the file system may zero-fill writing `record` over a file
+    /// that ends at `end`: each gap before a chunk, up to `zeroFillReach`.
+    /// Walked as `write` walks it, in offset order, skipping what it skips.
+    /// A trim can fill once more per file, so the true figure is at most
+    /// about twice this.
+    static func estimatedFill(_ record: RemoteFileRecord, from end: Int) -> Int {
+        var end = end, fill = 0
+        for chunk in record.chunks.sorted(by: { $0.offset < $1.offset }) {
+            guard chunk.data.count <= maxFileBytes, chunk.offset <= maxFileBytes - chunk.data.count
+            else { continue }
+            if chunk.offset > end { fill += min(chunk.offset - end, zeroFillReach) }
+            end = max(end, chunk.offset + chunk.data.count)
+        }
+        return fill
     }
 
     /// What the mirror holds now: allocated bytes and entries, read with
@@ -765,6 +821,13 @@ struct RemoteMirror: Sendable {
         if carried > maxRecordBytes {
             return "its chunks carry \(carried) bytes, over the \(maxRecordBytes) byte limit for one record"
         }
+        // The helper ships one chunk (whole, tail or growth) or a head at
+        // offset zero and a tail. Any other layout is from no helper
+        // SwarmBar ships, and every gap in it costs this Mac a zero-fill.
+        let chunks = record.chunks
+        if chunks.count > 2 || (chunks.count == 2 && !chunks.contains { $0.offset == 0 }) {
+            return "its \(chunks.count) chunks are laid out as no SwarmBar helper ships them"
+        }
         return nil
     }
 
@@ -829,6 +892,7 @@ struct RemoteMirror: Sendable {
     /// allocated zeros. Best effort: a volume that refuses it still holds
     /// the right bytes, only more of them, and the trim then fires sooner.
     private func punchHole(_ handle: FileHandle, from: UInt64, to: UInt64) {
+        guard punchesHoles else { return }
         var info = stat()
         guard fstat(handle.fileDescriptor, &info) == 0 else { return }
         let block = UInt64(max(info.st_blksize, 512))
