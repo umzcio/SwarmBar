@@ -1906,6 +1906,45 @@ def path_trusted_for(path, uid):
         current = parent
 
 
+# Links followed while resolving one candidate, as the kernel bounds it.
+LINK_HOPS_MAX = 40
+
+
+def trusted_target(path, uid):
+    """The real path `path` leads to, resolved a component at a time, when
+    every link followed on the way sits in a directory only root or `uid`
+    can change (path_trusted_for), else None. Whoever can change a link
+    chooses where it leads, so vetting only the file it ends at would let
+    them pick any trusted file, a root-owned program that is not tmux
+    among them."""
+    current = "/"
+    pending = [part for part in path.split("/") if part]
+    hops = LINK_HOPS_MAX
+    while pending:
+        name = pending.pop(0)
+        if name == ".":
+            continue
+        if name == "..":
+            current = os.path.dirname(current)
+            continue
+        candidate = os.path.join(current, name)
+        try:
+            info = os.lstat(candidate)
+            if not stat_module.S_ISLNK(info.st_mode):
+                current = candidate
+                continue
+            hops -= 1
+            if hops < 0 or not path_trusted_for(current, uid):
+                return None
+            target = os.readlink(candidate)
+        except OSError:
+            return None
+        if target.startswith("/"):
+            current = "/"
+        pending = [part for part in target.split("/") if part] + pending
+    return current
+
+
 def tmux_program(uid, directories=TMUX_DIRECTORIES):
     """The tmux to run a client with, as `uid`, the owner of the server it
     connects to (tmux_identity).
@@ -1914,15 +1953,18 @@ def tmux_program(uid, directories=TMUX_DIRECTORIES):
     user's and theirs to choose, as it always was. Root: an absolute path,
     never a PATH lookup, to a tmux that nobody but root and `uid` can have
     changed, resolved through links so the file that runs is the file that
-    was vetted. The client runs as `uid`, so a tmux that `uid` owns grants
-    nothing `uid` did not already have, while one anybody else could
-    replace would run as `uid` on their behalf. For root's own servers that
+    was vetted, and reached only through links that nobody else can change
+    either (trusted_target). The client runs as `uid`, so a tmux that `uid`
+    owns grants nothing `uid` did not already have, while one anybody else
+    could replace would run as `uid` on their behalf. For root's own servers that
     leaves root-only builds, exactly what the pinned PATH allows. None when
     no candidate qualifies, and that server is not contacted."""
     if os.geteuid() != 0:
         return "tmux"
     for directory in directories:
-        real = os.path.realpath(os.path.join(directory, "tmux"))
+        real = trusted_target(os.path.join(directory, "tmux"), uid)
+        if real is None:
+            continue
         try:
             info = os.stat(real)
         except OSError:
@@ -1934,7 +1976,8 @@ def tmux_program(uid, directories=TMUX_DIRECTORIES):
     return None
 
 
-# What a tmux client run as another user keeps of this process's environment.
+# What a tmux client the root helper starts keeps of this process's
+# environment.
 TMUX_CLIENT_ENV = ("PATH", "LANG", "LC_ALL", "LC_CTYPE")
 
 
@@ -1949,13 +1992,15 @@ def tmux_command(socket_path, uid, args, input=None, timeout=5):
         return None
     argv = [program, "-S", socket_path] + args
     options = dict(ids)
-    if ids:
-        # A client run as another user needs nothing of root's environment
-        # but where programs live and the locale. Without the locale tmux
-        # takes the client for a non-UTF-8 terminal and capture-pane turns
-        # the selector's symbols into underscores.
+    if ids or os.geteuid() == 0:
+        # A client root starts needs nothing of root's environment but where
+        # programs live and the locale, whoever owns the server. Under sudo
+        # the rest, and the working directory, are the caller's. Without
+        # the locale tmux takes the client for a non-UTF-8 terminal and
+        # capture-pane turns the selector's symbols into underscores.
         options["env"] = dict((name, os.environ[name]) for name in TMUX_CLIENT_ENV
                               if name in os.environ)
+        options.setdefault("cwd", "/")
     if input is not None:
         options["input"] = input
     else:

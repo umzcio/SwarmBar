@@ -3065,6 +3065,60 @@ class TmuxProgramTests(unittest.TestCase):
         os.symlink(self.tmux, os.path.join(links, "tmux"))
         self.assertEqual(self.as_root(self.me, [links]), os.path.realpath(self.tmux))
 
+    def test_a_link_counts_only_where_it_sits(self):
+        # Whoever can change a link chooses what runs, even when every file
+        # it could lead to is root's own. A link in a directory this uid
+        # owns may name a root-only program for this uid's clients, never
+        # for root's or a third account's.
+        self.require_trusted_temp()
+        target = "/usr/bin/true"
+        if not helper.root_only_path(target):
+            self.skipTest("no root-only program to point at")
+        links = os.path.join(self.root, "links")
+        os.makedirs(links)
+        os.chmod(links, 0o755)
+        os.symlink(target, os.path.join(links, "tmux"))
+        self.assertIsNone(self.as_root(0, [links]))
+        self.assertIsNone(self.as_root(self.me + 1, [links]))
+        if self.me != 0:
+            self.assertEqual(self.as_root(self.me, [links]), target)
+
+    def test_every_link_on_the_way_is_vetted(self):
+        # links/tmux -> ../loose/hop -> bin/tmux: the hop sits in a
+        # directory anybody can write, so anybody could repoint it.
+        self.require_trusted_temp()
+        loose = os.path.join(self.root, "loose")
+        os.makedirs(loose)
+        os.chmod(loose, 0o777)
+        os.symlink(self.tmux, os.path.join(loose, "hop"))
+        links = os.path.join(self.root, "links")
+        os.makedirs(links)
+        os.chmod(links, 0o755)
+        os.symlink("../loose/hop", os.path.join(links, "tmux"))
+        self.assertIsNone(self.as_root(self.me, [links]))
+        # A relative link, as Homebrew makes, still resolves for its owner.
+        os.remove(os.path.join(links, "tmux"))
+        os.symlink("../bin/tmux", os.path.join(links, "tmux"))
+        if self.me != 0:
+            self.assertEqual(self.as_root(self.me, [links]), os.path.realpath(self.tmux))
+
+    def test_a_root_server_client_gets_a_fixed_cwd_and_reduced_env(self):
+        # The caller's working directory and environment reach root through
+        # sudo, and a tmux client is a program root runs.
+        seen = {}
+
+        def run(argv, timeout=5, input=None, **options):
+            seen.update(options)
+            return completed(argv, 0, "")
+        with mock.patch.object(helper.os, "geteuid", return_value=0), \
+                mock.patch.dict(os.environ, {"HOME": "/caller", "TMUX": "x"}), \
+                mock.patch.object(helper, "tmux_program", lambda uid: "/usr/bin/tmux"), \
+                mock.patch.object(helper, "run_command", run):
+            helper.tmux_command("/tmp/tmux-0/default", 0, ["list-panes"])
+        self.assertEqual(seen.get("cwd"), "/")
+        self.assertIn("env", seen)
+        self.assertTrue(set(seen["env"]) <= set(helper.TMUX_CLIENT_ENV), seen["env"])
+
     def test_not_executable_or_missing_is_skipped(self):
         self.require_trusted_temp()
         os.chmod(self.tmux, 0o644)
@@ -3215,14 +3269,15 @@ class TmuxOwnerTests(unittest.TestCase):
             panes = helper.tmux_panes()
         self.assertEqual(panes, {(42, 1500): {"socket": "/tmp/tmux-1500/default", "id": "%1"}})
         by_socket = dict((argv[2], options) for argv, options in calls)
-        self.assertIn("env", by_socket["/tmp/tmux-1500/default"])
-        del by_socket["/tmp/tmux-1500/default"]["env"]
         for options in by_socket.values():
+            self.assertIn("env", options)
+            del options["env"]
             self.assertEqual(options.pop("output_limit"), helper.TMUX_OUTPUT_MAX)
         self.assertEqual(by_socket["/tmp/tmux-1500/default"],
                          {"user": 1500, "group": 1500, "extra_groups": [1500], "cwd": "/"})
-        # Root's own server is root's: run as root, as before.
-        self.assertEqual(by_socket["/tmp/tmux-0/default"], {})
+        # Root's own server is root's: run as root, as before, but from /
+        # and with none of the caller's environment.
+        self.assertEqual(by_socket["/tmp/tmux-0/default"], {"cwd": "/"})
 
     def test_login_user_never_contacts_another_users_server(self):
         if self.me == 0:
@@ -6167,8 +6222,10 @@ class ChildStdinTests(unittest.TestCase):
         # The locale stays, so capture-pane keeps the selector's symbols.
         self.assertEqual(seen[0]["env"], {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
                                           "LC_ALL": "C.UTF-8"})
-        # Root's own server is root's own: its environment as it is.
-        self.assertNotIn("env", seen[1])
+        # Root's own server gets the same: the rest of root's environment
+        # came from the sudo caller.
+        self.assertEqual(seen[1]["env"], seen[0]["env"])
+        self.assertEqual(seen[1]["cwd"], "/")
 
 
 class ApplyTests(unittest.TestCase):
