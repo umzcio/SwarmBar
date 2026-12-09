@@ -1766,6 +1766,50 @@ class FakeRunner(object):
         return completed(argv, 1, "")
 
 
+class ProcessTimeShareTests(unittest.TestCase):
+    """The real process_cwd, so both of a Darwin look's lsof calls are
+    seen, at the real ratio of a user's share to the total."""
+
+    def setUp(self):
+        patches = [
+            mock.patch.object(helper, "tmux_sockets", return_value=[]),
+            mock.patch.object(helper, "tmux_identity", return_value={}),
+            mock.patch("pwd.getpwuid", side_effect=KeyError("no such uid")),
+            mock.patch.object(helper, "real_uids", return_value={}),
+            mock.patch.object(helper.platform, "system", return_value="Darwin"),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_one_slow_process_spends_only_its_own_users_share(self):
+        # find_01KSD5KiSpoMSsUN3wqLUfJn: every call in one look took its
+        # timeout from the share as it stood before the look, so a codex
+        # whose lsof never finishes got the whole share twice over, held
+        # files then cwd, and spent the snapshot's total. Every other user
+        # was then left out and named in processes_over.
+        ps = "  100  1 1000 slow ttys1 codex codex\n"
+        ps += "".join("  %d  1 1001 v ttys2 codex codex\n" % (200 + i) for i in range(3))
+        clock = [1000.0]
+        spent = {"slow": 0}
+
+        class Runner(FakeRunner):
+            def __call__(self, argv, timeout=5, **options):
+                if argv[0] == "lsof" and "100" in argv:
+                    clock[0] += timeout
+                    spent["slow"] += timeout
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                return FakeRunner.__call__(self, argv, timeout, **options)
+        over, warnings = [], []
+        with mock.patch.object(helper.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(helper, "run_command", Runner(ps=ps)):
+            table = helper.agent_processes(warnings, over=over)
+        self.assertEqual([p["pid"] for p in table], [200, 201, 202])
+        self.assertNotIn("v", over)
+        self.assertEqual(over, ["slow"])
+        self.assertLessEqual(spent["slow"], helper.PROCESS_SECONDS_PER_USER + 0.05)
+
+
 class RealUidTests(unittest.TestCase):
     def test_real_uids_are_read_from_proc_or_one_ps(self):
         pid = os.getpid()

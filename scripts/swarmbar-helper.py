@@ -2296,14 +2296,21 @@ def agent_processes(warnings, screens=True, over=None, owners=None):
     spent = collections.Counter()
     deadline = time.monotonic() + PROCESS_BUDGET_SECONDS
 
-    def left(uid):
-        return min(PROCESS_SECONDS_PER_USER - spent[uid], deadline - time.monotonic())
+    def left(uid, began=None):
+        """What `uid` has left, counting the look begun at `began` so far:
+        each call in a look is cut to that, not to the share as it stood
+        before the look, or one process whose lsof never finishes got the
+        whole share once per call and could spend the total."""
+        now = time.monotonic()
+        used = spent[uid] + (now - began if began is not None else 0)
+        return min(PROCESS_SECONDS_PER_USER - used, deadline - now)
 
     def look_at(row):
         uid, pid = row["uid"], row["pid"]
+        began = time.monotonic()
 
         def call_timeout():
-            return min(PROCESS_CALL_SECONDS, left(uid))
+            return min(PROCESS_CALL_SECONDS, left(uid, began))
         pane = pane_for(pid, parents, panes, uid)
         entry = dict(row)
         del entry["uid"]
@@ -2340,7 +2347,7 @@ def agent_processes(warnings, screens=True, over=None, owners=None):
             "open": paths,
         })
         if row["comm"] in KIMI_AGENTS:
-            entry["started"] = process_start(pid)
+            entry["started"] = process_start(pid) if call_timeout() > 0 else None
         if screens:
             timeout = call_timeout()
             entry["screen"] = pane_screen(dict(pane, uid=uid), timeout=timeout) \
