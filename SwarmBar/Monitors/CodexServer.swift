@@ -117,6 +117,10 @@ enum CodexServer {
 
     /// What the outcomes say, as a row can show it. Fixed text throughout:
     /// nothing the server sent is ever shown.
+    ///
+    /// Codex may still wait after a refusal, so each says where to answer. Only
+    /// `notWaiting` and `gone` call it over, and only on the server's word for
+    /// it: somebody told so by mistake walks away from a Codex that waits.
     enum Reason {
         static let noServer = "Codex has no background server running for this session."
         static let notLoaded = "Codex's background server does not hold this session."
@@ -138,6 +142,7 @@ enum CodexServer {
 
         static func other(_ what: String) -> String { "Codex is asking for \(what). Answer it in the terminal." }
         static let anything = "something other than this command"
+        static let unmatched = "something SwarmBar cannot match to this command"
         static let input = "input to a running command"
         static let network = "network access"
         static let permissions = "extra permissions with this command"
@@ -273,9 +278,13 @@ enum CodexServer {
         case "idle", "systemError":
             return .other(Reason.notWaiting)
         case "active":
-            guard let flags = status["activeFlags"] as? [Any],
-                  flags.contains(where: { same($0, "waitingOnApproval") })
-            else { return .other(Reason.notWaiting) }
+            guard let flags = status["activeFlags"] as? [Any] else { return .other(Reason.unclear) }
+            guard flags.contains(where: { same($0, "waitingOnApproval") }) else {
+                // A question to the person is no approval. Whatever else it
+                // waits on may be one, by the name a later server has for it.
+                let known = flags.allSatisfy { same($0, "waitingOnUserInput") }
+                return .other(known ? Reason.notWaiting : Reason.unclear)
+            }
             // Codex leaves a subagent's prompt on the terminal after another
             // client answers it, looking as if it still waited.
             return given(session["parentThreadId"]) ? .other(Reason.subagent) : .waiting
@@ -387,6 +396,12 @@ enum CodexServer {
 
         /// The one request to answer, and the number to answer it by.
         func pick(for decision: String) throws(Stop) -> (Asked, Int64) {
+            // The server has said that the session waits, so when nothing
+            // fits, something waits all the same. It may be the row's own: the
+            // server keeps some requests from this client without a word, and
+            // without a call id one in a shell not known here goes unseen.
+            // Only a request that came and was then settled is over.
+            guard !named.isEmpty else { throw .refused(Reason.other(Reason.unmatched)) }
             let waiting = named.filter { asked in !(asked.number.map(resolved.contains) ?? false) }
             guard let asked = waiting.first else { throw .refused(Reason.gone) }
             guard waiting.count == 1 else { throw .refused(Reason.several) }

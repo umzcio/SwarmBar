@@ -662,6 +662,23 @@ struct CodexRequestTests {
         return try heard.pick(for: "accept").1
     }
 
+    private static let unmatched = CodexServer.Stop.refused(Reason.other(Reason.unmatched))
+
+    /// By now the server has said that the session waits. So when nothing
+    /// fits, something waits all the same, and only the request itself, come
+    /// and then settled, says that it is over.
+    @Test(arguments: ["call_1", nil])
+    func onlyARequestThatWasSettledIsGone(callID: String?) {
+        let other = Said.asks(["itemId": "call_2", "command": "/bin/zsh -lc 'echo two'"], id: 8)
+        #expect(throws: Self.unmatched) { try pick(callID: callID) }
+        #expect(throws: Self.unmatched) { try pick(Said.resolved(), callID: callID) }
+        #expect(throws: Self.unmatched) { try pick(other, callID: callID) }
+        #expect(throws: Self.unmatched) { try pick(other, Said.resolved(8), callID: callID) }
+        let gone = CodexServer.Stop.refused(Reason.gone)
+        #expect(throws: gone) { try pick(Said.asks(), Said.resolved(), callID: callID) }
+        #expect(throws: gone) { try pick(Said.asks(), other, Said.resolved(), callID: callID) }
+    }
+
     /// Commands are compared byte for byte. Swift calls several of these
     /// pairs equal.
     @Test(arguments: [
@@ -674,7 +691,7 @@ struct CodexRequestTests {
         for (shown, asked) in [(shown, asked), (asked, shown)] {
             let message = Said.asks(["command": .text("/bin/zsh -lc '\(asked)'")])
             #expect(throws: CodexServer.Stop.refused(Reason.different)) { try pick(message, command: shown) }
-            #expect(throws: CodexServer.Stop.refused(Reason.gone)) { try pick(message, callID: nil, command: shown) }
+            #expect(throws: Self.unmatched) { try pick(message, callID: nil, command: shown) }
             #expect(throws: Never.self) { try pick(message, command: asked) }
             #expect(throws: Never.self) { try pick(message, callID: nil, command: asked) }
         }
@@ -692,7 +709,7 @@ struct CodexRequestTests {
         for (shown, asked) in [(shown, asked), (asked, shown)] {
             let message = Said.asks(["cwd": .text(asked)])
             #expect(throws: CodexServer.Stop.refused(Reason.different)) { try pick(message, folder: shown) }
-            #expect(throws: CodexServer.Stop.refused(Reason.gone)) { try pick(message, callID: nil, folder: shown) }
+            #expect(throws: Self.unmatched) { try pick(message, callID: nil, folder: shown) }
         }
     }
 
@@ -864,6 +881,19 @@ struct CodexServerTests {
         Case("a session waiting on a question, not an approval", .refused(Reason.notWaiting)) {
             $0.reads = [Said.session(["type": "active", "activeFlags": ["waitingOnUserInput"]])]
         },
+        // Codex may still wait, so none of these may be called over.
+        Case("the turn goes on and what it waits on is not said", .refused(Reason.unclear)) {
+            $0.reads = [Said.session(["type": "active"])]
+        },
+        Case("what it waits on is no list", .refused(Reason.unclear)) {
+            $0.reads = [Said.session(["type": "active", "activeFlags": "waitingOnApproval"])]
+        },
+        Case("it waits on something nobody knows", .refused(Reason.unclear)) {
+            $0.reads = [Said.session(["type": "active", "activeFlags": ["waitingOnUserInput", "waitingOnReview"]])]
+        },
+        Case("it waits on something nobody knows after joining", .refused(Reason.unclear)) {
+            $0.reads = [Said.waiting, Said.session(["type": "active", "activeFlags": ["waitingOnReview"]])]
+        },
         Case("a subagent's session", .refused(Reason.subagent)) {
             $0.reads = [Said.session(
                 ["type": "active", "activeFlags": ["waitingOnApproval"]],
@@ -955,11 +985,13 @@ struct CodexServerTests {
         Case("accept only in another shape", .refused(Reason.notOffered)) {
             $0.asks = [Said.asks(["availableDecisions": [["accept": true], "acceptForSession", "cancel"]])]
         },
-        Case("the request never comes", limits: .brief, .refused(Reason.gone)) { $0.asks = [] },
-        Case("only another session's request comes", limits: .brief, .refused(Reason.gone)) {
+        // The real server keeps a human-only checkpoint from a client that did
+        // not ask for those, and says nothing about keeping it.
+        Case("the request never comes", limits: .brief, .refused(Reason.other(Reason.unmatched))) { $0.asks = [] },
+        Case("only another session's request comes", limits: .brief, .refused(Reason.other(Reason.unmatched))) {
             $0.asks = [Said.asks(["threadId": "01a2b3c4-d5e6-7f80-9a1b-ffffffffffff"])]
         },
-        Case("only another request comes", limits: .brief, .refused(Reason.gone)) {
+        Case("only another request comes", limits: .brief, .refused(Reason.other(Reason.unmatched))) {
             $0.asks = [Said.asks(["itemId": "call_2"])]
         },
         Case("the request was settled before we could answer", .refused(Reason.gone)) {
@@ -1049,7 +1081,12 @@ struct CodexServerTests {
         switch outcome {
         case .answered, .unconfirmed:
             #expect(visit.answers == ["{\"id\":7,\"result\":{\"decision\":\"\(one.allow ? "accept" : "cancel")\"}}"])
-        case .refused, .notServed:
+        case .refused(let why):
+            #expect(visit.answers.isEmpty)
+            // Codex may be left waiting, so it says where to answer, unless
+            // the server's own word is that nothing waits any more.
+            #expect(why.hasSuffix("Answer it in the terminal.") || [Reason.gone, Reason.notWaiting].contains(why))
+        case .notServed:
             #expect(visit.answers.isEmpty)
         }
         #expect(visit.left || one.testDescription.contains("breaks off") || one.testDescription == "closes at once")
@@ -1235,6 +1272,28 @@ struct CodexServerTests {
         }
         #expect(codex.answer(codex.layout.request(callID: nil)) == .answered)
         #expect(codex.finish().answers == ["{\"id\":7,\"result\":{\"decision\":\"accept\"}}"])
+    }
+
+    /// Without an id the row's own request can look like another: its login
+    /// shell is no system one, its folder is spelled another way, its command
+    /// is not told. Codex still waits, so the person is sent to the terminal
+    /// and not told that it is over.
+    @Test func inCodeModeWhatDoesNotFitMayBeTheRowsOwn() throws {
+        let changes: [[String: J]] = [
+            ["command": "/opt/tools/bin/bash -lc 'echo hi'"], ["cwd": "/work/./project"],
+            ["command": "<command included NUL byte>"],
+            ["networkApprovalContext": ["host": "x", "protocol": "https"], "command": .absent, "cwd": .absent],
+        ]
+        for change in changes {
+            let codex = try FakeCodex { visitor in
+                var play = FakeCodex.Play()
+                play.asks = [Said.asks(change.merging(["itemId": "exec-1"], uniquingKeysWith: { $1 }))]
+                try visitor.serve(play)
+            }
+            #expect(codex.answer(codex.layout.request(callID: nil), limits: .brief)
+                == .refused(Reason.other(Reason.unmatched)), "\(J.object(change).json)")
+            #expect(codex.finish().answers.isEmpty)
+        }
     }
 
     @Test func codeModeStillAsksForNothingMore() throws {
