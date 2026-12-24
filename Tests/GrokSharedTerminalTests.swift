@@ -400,7 +400,7 @@ struct GrokGatedCallTests {
     }
 
     /// The calls of a message can be counted only from its first. Where that
-    /// is out of reach, there or here, or one between cannot be read, the row
+    /// is out of reach in either file, or one of them cannot be read, the row
     /// says so.
     @Test func aMessageReadOnlyInPartNamesNoCall() throws {
         let tooFar = ApprovalPrompt.unreadable(
@@ -430,9 +430,9 @@ struct GrokGatedCallTests {
         }
     }
 
-    /// Grok writes the prompt down before the call it is about, by up to
-    /// two tenths of a second. The call before it, answered and still
-    /// running, passed for the one asked about meanwhile.
+    /// Grok writes the prompt down before the call it is about, by some
+    /// tenths of a second. The call before it, answered and still running,
+    /// passed for the one asked about meanwhile.
     @Test func aCallNotWrittenDownYetIsNotTakenForTheOneBefore() throws {
         let first = [Lines.call("c1", "make test", at: 60_000), Lines.asRun("c1", Lines.bash("make test"), at: 60_000)]
         for second in [60_000, 61_000] {

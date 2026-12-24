@@ -247,7 +247,7 @@ final class GrokSessions {
     }
 
     /// Whether Grok notes of a subagent that it is over, which it does beside
-    /// the session that started it. A host lists that for as long as this one
+    /// the session that lists it. A host lists that for as long as this one
     /// is open, and the subagent's events only while they are recent.
     private func hasEnded(_ id: String, under parent: URL) -> Bool {
         let note = "subagents/\(id)/meta.json"
