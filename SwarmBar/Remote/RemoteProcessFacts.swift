@@ -65,22 +65,22 @@ struct RemoteProcessFacts: ProcessFacts {
     /// Whether the process that ran a row of `tool` when it was last read
     /// has gone. By its pid, or for a tool whose sessions are only matched by
     /// directory, by there being none of it left there. False when nothing
-    /// says. The table is gone through once, however many rows are asked of.
+    /// says, as when one of them is somewhere the helper could not see. The
+    /// table is gone through once, however many rows are asked of.
     nonisolated func hasEnded(_ tool: AgentTool) -> (AgentSession) -> Bool {
-        let working: [String: Int]
+        let running = processes.filter {
+            ProbeResult.tool(forProcess: $0.comm) == tool
+                || tool == .bearCode && $0.args.contains(KimiMonitor.BearCode.commandPattern)
+        }
         switch tool {
         case .claudeCode, .codex, .grokBuild, .antigravity:
-            let running = Set(processes.filter { ProbeResult.tool(forProcess: $0.comm) == tool }.map(\.pid))
-            return { row in row.processAlive && row.pid.map { !running.contains(Int($0)) } ?? false }
-        case .kimiCode:
-            working = directoryCounts(processNames: KimiMonitor.processNames)
-        case .bearCode:
-            working = directoryCounts(
-                processName: KimiMonitor.BearCode.processName, orCommandPattern: KimiMonitor.BearCode.commandPattern)
-        case .openCode:
-            working = directoryCounts(processNames: [OpenCodeMonitor.processName])
+            let pids = Set(running.map(\.pid))
+            return { row in row.processAlive && row.pid.map { !pids.contains(Int($0)) } ?? false }
+        case .kimiCode, .bearCode, .openCode:
+            let directories = Set(running.map(\.cwd))
+            guard !directories.contains("") else { return { _ in false } }
+            return { row in row.processAlive && row.projectPath.map { !directories.contains($0.path) } ?? false }
         }
-        return { row in row.processAlive && row.projectPath.map { working[$0.path] == nil } ?? false }
     }
 
     nonisolated func directoryCounts(processNames: [String]) -> [String: Int] {

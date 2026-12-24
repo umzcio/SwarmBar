@@ -766,9 +766,12 @@ struct RemoteUnseenTests {
             #expect(!hasEnded(tool, pid: nil), "with no pid nothing says")
             #expect(!hasEnded(tool, alive: false), "it was not known to run")
         }
-        for (tool, comm) in [(AgentTool.kimiCode, "kimi"), (.kimiCode, "kimi-code"), (.bearCode, "bearcode"), (.openCode, "opencode")] {
+        // The last one is BearCode as node runs it, told by its command line.
+        for (tool, comm) in [(AgentTool.kimiCode, "kimi"), (.kimiCode, "kimi-code"), (.bearCode, "bearcode"), (.openCode, "opencode"),
+                             (.bearCode, "node /opt/" + KimiMonitor.BearCode.commandPattern)] {
             #expect(!hasEnded(tool, (71, comm, "/w/demo")), "another of its directory is as good")
-            #expect(hasEnded(tool, (70, comm, "/elsewhere")))
+            #expect(hasEnded(tool, (70, comm, "/elsewhere"), (71, "claude", "")))
+            #expect(!hasEnded(tool, (70, comm, "/elsewhere"), (71, comm, "")), "nobody could see where that one is")
             #expect(!hasEnded(tool, at: nil))
         }
     }
