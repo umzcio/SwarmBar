@@ -50,11 +50,13 @@ struct JSONText {
     /// Far past any real config. A host chooses what it reports as one, and
     /// every value here costs memory many times its size in the text.
     static let maxBytes = 4 * 1024 * 1024
+    /// Nor does a real one nest anywhere near this deep, and what reads one
+    /// by recursion has to fit in the 512 KB any thread but the first has.
+    static let maxDepth = 100
 
     /// Nil unless the text is one JSON object. JSONSerialization decides
     /// that, so what counts as JSON is what it always was: no comments, but
-    /// a trailing comma is let by, as OpenCode does. It also refuses
-    /// anything nested past 512 levels, which bounds the recursion here.
+    /// a trailing comma is let by, as OpenCode does.
     init?(_ text: String) {
         guard text.utf8.count <= Self.maxBytes else { return nil }
         let trimmed = Data(text.trimmingCharacters(in: .whitespacesAndNewlines).utf8)
@@ -184,6 +186,9 @@ struct JSONText {
     private struct Reader {
         let bytes: [UInt8]
         var at = 0
+        private var depth = 0
+
+        init(bytes: [UInt8]) { self.bytes = bytes }
 
         /// The object that is the whole text, whatever leads up to it.
         mutating func object() -> Node? {
@@ -225,6 +230,9 @@ struct JSONText {
         /// A bracket's items and its closing `end`, one comma between each
         /// and perhaps one after the last.
         private mutating func items(until end: UInt8, read: (inout Reader) -> Bool) -> Bool {
+            depth += 1
+            defer { depth -= 1 }
+            guard depth <= JSONText.maxDepth else { return false }
             at += 1
             skipWhitespace()
             while at < bytes.count, bytes[at] != end {

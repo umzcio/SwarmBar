@@ -355,6 +355,23 @@ struct OpenCodeConfigTransformTests {
             == #"{"pl\u0075gin": ["a", "/x/swarmbar.js"]}"#)
     }
 
+    /// A host decides how deep its text goes. As deep as JSON is taken here,
+    /// reading one ran off the end of any stack but the main thread's, this
+    /// test's included.
+    @Test func nestingPastAnyRealConfigIsRefused() throws {
+        func nested(_ levels: Int) -> String {
+            String(repeating: "{\"a\":", count: levels) + "1" + String(repeating: "}", count: levels)
+        }
+        let deepest = nested(JSONText.maxDepth)
+        let installed = try OpenCodeConfigTransform.install(deepest, pluginSpec: "file:///x/swarmbar.js")
+        #expect(try OpenCodeConfigTransform.uninstall(installed) == deepest)
+        for levels in [JSONText.maxDepth + 1, 510] {
+            #expect(throws: IntegrationTransformError.self, "\(levels)") {
+                _ = try OpenCodeConfigTransform.install(nested(levels), pluginSpec: "file:///x/swarmbar.js")
+            }
+        }
+    }
+
     /// Paths go in as JSON writes them, whatever they hold.
     @Test func thePathIsEscaped() throws {
         let spec = "file:///Users/a \"b\"\\c\u{E9}/swarmbar.js"
