@@ -1782,6 +1782,61 @@ class ProtocolTests(unittest.TestCase):
         for line in lines:
             json.loads(line)
 
+    def test_an_answer_goes_ahead_of_the_events_that_wait(self):
+        # A home that floods always has its next line ready. Each time one
+        # was written its thread took the output back before the answer
+        # waiting for it had woken, and on a slow link lines of megabytes
+        # went first until the Mac gave up on the helper.
+        class SlowOut(object):
+            """Every line but the first waits for the test to let it by."""
+
+            def __init__(self):
+                self.lines, self.started = [], threading.Semaphore(0)
+                self.go = threading.Semaphore(0)
+
+            def write(self, text):
+                self.lines.append(json.loads(text))
+                self.started.release()
+                self.go.acquire(timeout=5)
+
+            def flush(self):
+                pass
+
+        out = SlowOut()
+        with mock.patch.object(helper, "_OUT", out):
+            relay = helper.HookRelay()
+            self.addCleanup(relay.close)
+            for n in range(6):
+                self.assertTrue(relay.emit({"event": "hook", "home": "/home/a", "n": n}))
+            # The first is on its way, and nothing takes its place.
+            self.assertTrue(out.started.acquire(timeout=5))
+            answers = [threading.Thread(target=helper.write_line, args=({"id": n},)) for n in (1, 2)]
+            for answer in answers:
+                answer.start()
+            self.assertTrue(wait_until(lambda: helper._TURN.answers == 2))
+            for _ in range(8):
+                out.go.release()
+            for answer in answers:
+                answer.join(5)
+            self.assertTrue(wait_until(lambda: len(out.lines) == 8))
+        self.assertEqual([line.get("n", "answer") for line in out.lines],
+                         [0, "answer", "answer", 1, 2, 3, 4, 5])
+        self.assertEqual(sorted(line["id"] for line in out.lines[1:3]), [1, 2])
+
+    def test_an_output_that_is_gone_keeps_nobody_waiting(self):
+        # The writer goes on to its next event, and the next answer fails
+        # as the last did rather than wait for a turn that never comes.
+        gone = mock.Mock()
+        gone.write.side_effect = BrokenPipeError
+        with mock.patch.object(helper, "_OUT", gone):
+            for _ in range(2):
+                with self.assertRaises(BrokenPipeError):
+                    helper.write_line({"id": 1})
+                with self.assertRaises(BrokenPipeError):
+                    helper.write_text("{}\n")
+        self.assertFalse(helper._TURN.writing)
+        self.assertEqual(helper._TURN.answers, 0)
+
     def test_homes_override(self):
         a = tempfile.mkdtemp(prefix="swarmbar-home-a-")
         b = tempfile.mkdtemp(prefix="swarmbar-home-b-")

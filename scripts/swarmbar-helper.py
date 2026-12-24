@@ -96,11 +96,45 @@ PROTOCOL_VERSION = 3
 # helper restarted underneath it and that anything cached is stale.
 STREAM_ID = os.urandom(8).hex()
 
-# The stream main was given, and the lock that keeps lines whole. Socket
-# threads push events while the request loop answers, so every write goes
-# through write_line or two JSON objects could interleave mid-line.
+# The stream main was given. Socket threads push events while the request
+# loop answers, so every line goes through write_text, which writes one at a
+# time, or two JSON objects could interleave mid-line.
 _OUT = sys.stdout
-_WRITE_LOCK = threading.Lock()
+
+
+class OutputTurn(object):
+    """Whose turn it is to write to the Mac: one line at a time, and an
+    answer before any event.
+
+    A lock let events go first. While one home floods, the event writer has
+    its next line ready the moment the last is written, and it took the lock
+    back before the answer waiting for it had woken: python hands a lock to
+    whoever is there, not to whoever waited longest. On a slow link that
+    put several lines of megabytes ahead of an answer, and the Mac ends a
+    helper it has waited 30 seconds for, for every home on the host."""
+
+    def __init__(self):
+        self.changed = threading.Condition()
+        self.writing = False
+        self.answers = 0
+
+    def take(self, answer):
+        with self.changed:
+            if answer:
+                self.answers += 1
+            while self.writing or (self.answers and not answer):
+                self.changed.wait()
+            if answer:
+                self.answers -= 1
+            self.writing = True
+
+    def give(self):
+        with self.changed:
+            self.writing = False
+            self.changed.notify_all()
+
+
+_TURN = OutputTurn()
 
 
 def valid_text(text):
@@ -162,15 +196,19 @@ def json_line(obj):
     return json.dumps(valid_unicode(obj)) + "\n"
 
 
-def write_text(line):
+def write_text(line, answer=False):
     """The only function that writes to the output stream."""
-    with _WRITE_LOCK:
+    _TURN.take(answer)
+    try:
         _OUT.write(line)
         _OUT.flush()
+    finally:
+        _TURN.give()
 
 
 def write_line(obj):
-    write_text(json_line(obj))
+    """Answers a request."""
+    write_text(json_line(obj), answer=True)
 
 # Only files touched inside this window are worth shipping. Matches
 # ClaudeCodeMonitor.discoveryWindow on the Mac.
