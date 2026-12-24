@@ -324,7 +324,7 @@ struct HostileJSONTests {
     private static let pieces = [
         "a", "Z", "7", " ", "\"", "\\", "/", "{", "}", "[", "]", ":", ",", "\n", "\t", "\r", "\u{8}", "\u{C}", "\u{1F}",
         "\u{E9}", "e\u{301}", "a\u{302}\u{301}\u{323}", "\u{540D}\u{524D}", "\u{1F469}\u{200D}\u{1F680}", "\u{1D165}",
-        "\u{2028}", "\u{0915}\u{094D}\u{0937}", "null", "\\u0041",
+        "\u{2028}", "\u{FEFF}", "\u{0915}\u{094D}\u{0937}", "null", "\\u0041",
     ]
 
     private func text(_ rng: inout Seeded) -> String {

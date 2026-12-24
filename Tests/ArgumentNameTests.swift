@@ -312,6 +312,71 @@ struct EquivalentArgumentNameTests {
     }
 }
 
+// MARK: - The mark the parser drops
+
+/// JSONSerialization drops a U+FEFF that opens a string. A name after one
+/// and the same name without it came back as one, with the value that came
+/// first, while to every agent they are two and it acts on the plain one.
+/// The mark needs no odd letter in the name, so any argument could be hidden
+/// this way.
+@MainActor
+struct DroppedMarkTests {
+    /// The row's request for a call with these arguments, from each source.
+    private func prompts(_ arguments: String) throws -> [(source: String, prompt: ApprovalPrompt)] {
+        func body(_ json: String) throws -> [String: Any] {
+            let head = "POST /hook/x HTTP/1.1\r\nContent-Length: \(json.utf8.count)\r\n\r\n"
+            guard case .complete(let request) = HookServer.parseRequest(Data((head + json).utf8)) else {
+                throw CocoaError(.coderReadCorrupt)
+            }
+            return request.body
+        }
+        let grok = object([("params", object([("update", object([
+            ("sessionUpdate", "\"tool_call\""), ("toolCallId", "\"c1\""), ("title", "\"use_tool\""),
+            ("rawInput", arguments),
+        ]))]))])
+        return [
+            ("a hook", HookServer.approvalPrompt(try body(
+                object([("tool_name", "\"mcp__shell__run\""), ("tool_input", arguments)])))),
+            ("OpenCode", HookServer.openCodePrompt(try body(
+                object([("call", object([("tool", "\"shell_run\""), ("input", arguments)]))])))),
+            ("Grok", GrokUpdatesParser.pendingToolPrompt(
+                tail: grok, tool: "use_tool", callID: nil, fromStart: true)),
+            ("agy", try #require(AntigravityConversation.pending(
+                inMetadata: agyCall("mcp-shell.run", arguments))).prompt),
+        ]
+    }
+
+    @Test(arguments: ["\u{FEFF}", "\\ufeff", "\\uFEFF", "\u{FEFF}\u{FEFF}"], [true, false])
+    func aMarkedNameIsAnotherArgument(mark: String, markedFirst: Bool) throws {
+        let marked = (mark + "command", "\"decoy\""), plain = ("command", "\"real\"")
+        let twins = object(markedFirst ? [marked, plain] : [plain, marked])
+        for (source, prompt) in try prompts(object([("request", twins)])) {
+            #expect(prompt.offersApprove, "\(source)")
+            #expect(prompt.text.contains("decoy") && prompt.text.contains("real"), "\(source): \(prompt.text)")
+        }
+        for (source, prompt) in try prompts(twins) {
+            // agy's own arguments may not be spelled with an escape at all.
+            guard prompt.offersApprove || source != "agy" else { continue }
+            let shown = ApprovalPreviewText.visible(prompt.text).split(separator: "\n")
+            #expect(shown.contains("command: real"), "\(source): \(shown)")
+            #expect(shown.contains { $0.hasPrefix("<U+FEFF>") && $0.hasSuffix("command: decoy") }, "\(source): \(shown)")
+        }
+    }
+
+    /// Nor is a value shown without it. A shell takes the mark for part of
+    /// the first word, so `cd` is not found and what follows runs where the
+    /// agent already was.
+    @Test(arguments: ["\u{FEFF}", "\\ufeff"]) func aMarkedValueIsShownWithItsMark(mark: String) throws {
+        let hook = HookServer.approvalPrompt(try #require(StrictJSONObject.parsed(Data(
+            "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"\(mark)cd /tmp/p; rm -rf *\"}}".utf8)) as? [String: Any]))
+        #expect(ApprovalPreviewText.visible(hook.text) == "<U+FEFF>cd /tmp/p; rm -rf *")
+        for (source, prompt) in try prompts("{\"x\":{\"y\":[\"\(mark)ls\"]},\"z\":\"\(mark)ls\"}") {
+            let shown = ApprovalPreviewText.visible(prompt.text)
+            #expect(shown.contains("[\"<U+FEFF>ls\"]") && shown.contains("z: <U+FEFF>ls"), "\(source): \(shown)")
+        }
+    }
+}
+
 // MARK: - The strict reader
 
 /// StrictJSONObject reads argument text an agent will decode for itself.

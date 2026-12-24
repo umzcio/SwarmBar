@@ -37,24 +37,31 @@ enum StrictJSONObject {
         let scalars = text.unicodeScalars
         guard let open = scalars[start...].firstIndex(where: { !$0.properties.isWhitespace }),
               scalars[open] == "{",
-              let end = scan(
+              let scan = scan(
                 scalars[open...], maxDepth: maxDepth, checkingKeys: checkingKeys, ignoringCase: ignoringCase),
-              let object = read(scalars[open..<end]) as? [String: Any]
+              let object = read(scalars[open..<scan.end], scan) as? [String: Any]
         else { return nil }
-        return (object, end)
+        return (object, scan.end)
     }
 
     /// JSON text that an agent, or an account on a watched host, wrote, as
-    /// JSONSerialization reads it. Nil for text that is not JSON, and for
-    /// text that would cost far more than its size to parse or to use
-    /// (`scan`).
+    /// JSONSerialization reads it with every string whole (`read`). Nil for
+    /// text that is not JSON, and for text that would cost far more than
+    /// its size to parse or to use (`scan`).
     nonisolated static func parsed(_ data: Data) -> Any? {
         String(data: data, encoding: .utf8).flatMap { parsed($0[...]) }
     }
 
     nonisolated static func parsed(_ text: Substring) -> Any? {
-        guard scan(text.unicodeScalars, maxDepth: maxParsedDepth, checkingKeys: false) != nil else { return nil }
-        return read(text.unicodeScalars)
+        scan(text.unicodeScalars, maxDepth: maxParsedDepth, checkingKeys: false)
+            .flatMap { read(text.unicodeScalars, $0) }
+    }
+
+    private struct Scan {
+        /// Just past the object or list.
+        let end: String.Index
+        /// Where a string opens with a U+FEFF.
+        let marked: [String.Index]
     }
 
     /// One pass over an object or a list, before anything is built from it:
@@ -78,13 +85,14 @@ enum StrictJSONObject {
     /// Nothing an agent or a tool writes comes near any of these limits.
     private nonisolated static func scan(
         _ scalars: Substring.UnicodeScalarView, maxDepth: Int, checkingKeys: Bool, ignoringCase: Bool = false
-    ) -> String.Index? {
+    ) -> Scan? {
         // The names met so far in each object and list still open, outermost
         // first. Compared as Strings, which match by canonical equivalence:
         // a superset of scalar equality, so two keys that differ only in
         // normalization are refused too rather than left to the bridge
         // into a Swift dictionary to pick between.
         var names: [(count: Int, seen: Set<String>)] = []
+        var marked: [String.Index] = []
         // The string being read, or the last one that was: its text runs
         // from just past the quote that opened it to the one that closed it.
         var inString = false
@@ -112,6 +120,7 @@ enum StrictJSONObject {
                     said = escaped
                     hasEscape = true
                 }
+                if here == stringStart, said == "\u{FEFF}" { marked.append(here) }
                 marks = isMark(said) ? marks + 1 : 0
                 guard marks <= maxMarks else { return nil }
                 continue
@@ -127,7 +136,7 @@ enum StrictJSONObject {
                 names.append((0, []))
             case "}", "]":
                 guard names.popLast() != nil else { return nil }
-                if names.isEmpty { return index }
+                if names.isEmpty { return Scan(end: index, marked: marked) }
             case ":":
                 // The string before a colon is a name.
                 guard let last = names.indices.last, names[last].count < maxNames else { return nil }
@@ -146,8 +155,22 @@ enum StrictJSONObject {
         return nil
     }
 
-    private nonisolated static func read(_ scalars: Substring.UnicodeScalarView) -> Any? {
-        try? JSONSerialization.jsonObject(with: Data(Substring(scalars).utf8))
+    /// Scanned text as JSONSerialization reads it, but with every string as
+    /// it was written. The parser drops a U+FEFF that opens a string, so
+    /// one is given twice there. A name after the mark and the same name
+    /// without it are two arguments to the agent and were one to the
+    /// parser, which kept the first: the row showed a decoy, and Approve
+    /// released the other. A command after a mark does not run as the same
+    /// command without it, which is what the row showed.
+    private nonisolated static func read(_ scalars: Substring.UnicodeScalarView, _ scan: Scan) -> Any? {
+        var text = ""
+        var copied = scalars.startIndex
+        for mark in scan.marked {
+            text += Substring(scalars[copied..<mark]) + "\u{FEFF}"
+            copied = mark
+        }
+        text += Substring(scalars[copied...])
+        return try? JSONSerialization.jsonObject(with: Data(text.utf8))
     }
 
     /// What a string written with escapes says, or nil when JSON allows no
