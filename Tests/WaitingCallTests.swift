@@ -106,6 +106,20 @@ struct WaitingCallTests {
         #expect(request(onHost)?.codexHome.path == "/home/a/.codex")
     }
 
+    /// A command can hold what its row spells out and no screen shows: a
+    /// tab, a carriage return, an escape sequence, spaces at its end. What
+    /// answers it is held to all of that, as Codex has it.
+    @Test func aCodexCommandKeepsWhatNoScreenShows() throws {
+        let written = #"printf a\\tb\\u001b[2K\\rls\\u200b  \\n"#, command = "printf a\tb\u{1B}[2K\rls\u{200B}  \n"
+        for line in [Self.plainCall(written), Self.codeModeCall(written)] {
+            let (here, onHost) = try waiting(Self.rollout(line))
+            for call in [here, onHost] {
+                #expect(call?.prompt == ApprovalPrompt(command))
+                #expect(request(call).map { Array($0.command.utf8) } == Array(command.utf8))
+            }
+        }
+    }
+
     /// In code mode Codex's server gives the command an id of its own, which
     /// the rollout never holds. The cell's would match nothing there.
     @Test func aCodeModeCallHasNoIdToMatch() throws {

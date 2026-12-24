@@ -109,9 +109,10 @@ struct CodexOpenRolloutTests {
         #expect(rows.map(\.id) == [UUID(uuidString: Self.session)], "an old or subagent rollout makes no row")
         var shown: ApprovalPrompt?
         if case .waitingApproval(let prompt) = rows.first?.status { shown = prompt }
-        let press = CodexAnswerCheck.livePending(
+        let press = CodexAnswerCheck.waiting(
             sessionID: try #require(UUID(uuidString: Self.session)), home: home, processes: processes)
-        return (shown, press)
+        #expect((press?.asked != nil) == (press?.prompt.offersApprove == true), "only a request that is known is handed over")
+        return (shown, press?.prompt)
     }
 
     static func write(_ rollouts: [Rollout], in home: URL) throws {
