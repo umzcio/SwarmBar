@@ -992,11 +992,11 @@ class SnapshotBudgetTests(unittest.TestCase):
         planted = self.recordless(self.a, 3)
         unfinished = self.put(os.path.join(self.a, ".grok", "sessions", "w", "s", "events.jsonl"),
                               b'{"still being written')
-        first, reads, reasons = self.counted()
+        _, reads, reasons = self.counted()
         self.assertEqual(sorted(reasons), sorted(planted + [unfinished]))
         self.assertGreater(reads.total(self.a), 3 * helper.MAX_TAIL_BYTES)
         for _ in range(2):
-            again, reads, known = self.counted()
+            _, reads, known = self.counted()
             self.assertEqual(reads.total(self.a), 0)
             # Omitted for the same reason each time, never silently.
             self.assertEqual(known, reasons)
@@ -1115,7 +1115,7 @@ class SnapshotBudgetTests(unittest.TestCase):
         lines = b"\n" + b"".join(b'{"i":%d}\n' % index for index in range(2000))
         planted = self.transcripts(self.a, 90, 20 * 1024 * 1024, tail=lines)
         ships = collections.Counter()
-        for turn in range(4):
+        for _ in range(4):
             snap, _, reasons = self.counted()
             self.assertLessEqual(self.fill(snap), helper.HOME_FILL_BUDGET)
             ships.update(item["path"] for item in snap["files"] if item["chunks"])
@@ -1133,7 +1133,7 @@ class SnapshotBudgetTests(unittest.TestCase):
             first, _, _ = self.counted()
             self.assertLessEqual(self.fill(first), helper.SNAPSHOT_FILL_BUDGET)
             self.assertEqual(self.listed_under(first, homes[-1]), [])
-            second, _, reasons = self.counted()
+            second, _, _ = self.counted()
             self.assertTrue(self.listed_under(second, homes[-1])[0].startswith(homes[-1]))
             self.assertLessEqual(self.fill(second), helper.SNAPSHOT_FILL_BUDGET)
 
@@ -1983,7 +1983,7 @@ class SnapshotTimeTests(unittest.TestCase):
     def test_homes_that_are_only_slow_all_have_their_turn(self):
         # None takes much of its share, and there are more than fit.
         homes = self.homes(*["h%02d" % index for index in range(30)])
-        for name, seconds, fit in (("file_chunks", 0.3, 10), ("claude_root", 0.25, 10)):
+        for name, seconds in (("file_chunks", 0.3), ("claude_root", 0.25)):
             forget_snapshots()
             listed = self.turns(homes, homes, 9, name, seconds)
             for home in homes:
