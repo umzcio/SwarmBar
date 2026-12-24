@@ -18,7 +18,7 @@ enum HostProblem: Equatable, Sendable {
         case .unresolvable: "Name doesn't resolve"
         case .noPython: "python3 isn't installed"
         case .pythonTooOld(nil): "python3 is too old (needs 3.9)"
-        case .pythonTooOld(let version?): "python3 is too old (needs 3.9), found \(version)"
+        case .pythonTooOld(let version?): DisplayText.line("python3 is too old (needs 3.9), found \(version)")
         case .other(let text): text
         }
     }
@@ -72,6 +72,9 @@ enum SSHFailure {
     /// The line that says what went wrong is usually the last one: ssh puts
     /// its warnings first ("Warning: Permanently added ..."), and a python
     /// traceback ends with the exception. Frames and warnings are skipped.
+    /// The host's shell and login banner write here too, so it comes back
+    /// neutral as well as short: `limit` counts Characters, and one of them
+    /// can be all of stderr.
     static func lastMeaningfulLine(of stderr: String, limit: Int = 200) -> String {
         let lines = stderr.split(whereSeparator: \.isNewline).filter { raw in
             let line = raw.trimmingCharacters(in: .whitespaces)
@@ -79,6 +82,8 @@ enum SSHFailure {
                 && !line.hasPrefix("Traceback (most recent call last)")
                 && !(raw.first?.isWhitespace ?? false)
         }
-        return lines.last.map { String($0.trimmingCharacters(in: .whitespaces).prefix(limit)) } ?? ""
+        return lines.last.map {
+            DisplayText.line(String($0.trimmingCharacters(in: .whitespaces).prefix(limit)))
+        } ?? ""
     }
 }

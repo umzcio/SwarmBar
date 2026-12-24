@@ -142,12 +142,12 @@ struct DiscoveryContextTests {
             to: sessionDir.appendingPathComponent("state.json"))
         let facts = FakeFacts(counts: ["/home/u/proj": 1], pidsByCwd: ["/home/u/proj": 777])
 
-        let remote = KimiMonitor.discover(
-            now: .now, context: context(home: home, facts: facts, resolvesPids: true))
+        let remote = try #require(KimiMonitor.discover(
+            now: .now, context: context(home: home, facts: facts, resolvesPids: true)))
         #expect(remote.first?.processAlive == true)
         #expect(remote.first?.pid == 777)
 
-        let local = KimiMonitor.discover(now: .now, context: context(home: home, facts: facts))
+        let local = try #require(KimiMonitor.discover(now: .now, context: context(home: home, facts: facts)))
         #expect(local.first?.processAlive == true)
         #expect(local.first?.pid == nil)
     }

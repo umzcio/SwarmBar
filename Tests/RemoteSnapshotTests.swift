@@ -197,6 +197,47 @@ struct RemoteSnapshotTests {
         #expect(snapshot.processes.first?.cwd == "/home/u/\u{FFFD}")
     }
 
+    // MARK: Whose home it is
+
+    private func snapshot(ownedBy user: String) throws -> RemoteSnapshot {
+        let name = String(decoding: try JSONEncoder().encode(user), as: UTF8.self)
+        let json = """
+        {"ok":true,"protocol":3,"stream":"s","hostname":"h","system":"Linux","now":0,
+         "homes":[{"path":"/home/a","user":\(name)},{"path":"/home/b","user":"b"}],
+         "files":[],"dirs":[],"omitted":[],"warnings":[],"processes":[],"processes_failed":false}
+        """
+        return try RemoteSnapshot.decode(Data(json.utf8))
+    }
+
+    /// Tested by index, or every run would print the megabytes.
+    static let implausibleOwners = [
+        "", " ", "\u{A0}\u{2003}", "root\nroot", "root\u{2028}", "a\tb", "a\u{0}b", "a\u{1B}[2Kb", "\u{202E}toor",
+        "a" + String(repeating: "\u{301}", count: 40), String(repeating: "x", count: RemoteHome.maxOwnerBytes + 1),
+        String(repeating: "x", count: 4 << 20),
+    ]
+
+    @Test("an owner no account could have leaves that home, and only it, unnamed",
+          arguments: implausibleOwners.indices)
+    func implausibleOwnerIsUnnamed(index: Int) throws {
+        let user = Self.implausibleOwners[index]
+        let homes = try snapshot(ownedBy: user).homes
+        #expect(homes[0].owner == nil)
+        #expect(homes[0].ownerLabel == RemoteHome.unnamedOwner)
+        // The helper's own spelling is kept for matching its processes.
+        #expect(homes[0].user == user)
+        #expect(homes[1].owner == "b")
+    }
+
+    @Test("an account name keeps its spelling, however a directory spells it", arguments: [
+        "u", "_www", "svc-build$", "first.last", "EXAMPLE\\first.last", "first.last@ad.example.org",
+        "j\u{FC}rgen", "ju\u{308}rgen", String(repeating: "x", count: RemoteHome.maxOwnerBytes),
+    ])
+    func plausibleOwnerIsKept(user: String) throws {
+        let home = try snapshot(ownedBy: user).homes[0]
+        #expect(home.owner.map { Array($0.utf8) } == Array(user.utf8))
+        #expect(home.ownerLabel == user)
+    }
+
     // MARK: Size limits
 
     private static let tiny = RemoteSnapshot.Limits(lineBytes: 4096, records: 4, chunkBytes: 8)

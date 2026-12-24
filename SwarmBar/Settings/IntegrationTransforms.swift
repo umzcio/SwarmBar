@@ -273,11 +273,18 @@ enum TomlHooksTransform {
 }
 
 /// OpenCode's opencode.json(c): a "plugin" array of module specs. The
-/// plugin file itself lives in ~/.config/opencode/plugins/. Files with
-/// comments are refused rather than rewritten, since a JSON round-trip
-/// would eat them, and so is a "plugin" value that is not a list of plain
-/// names: SwarmBar cannot keep what it does not understand, and reading
-/// such a list as empty replaced or wiped the user's own plugins.
+/// plugin file itself lives in ~/.config/opencode/plugins/.
+///
+/// Only the "plugin" list is written, as an edit to the text around it:
+/// every other byte stays the person's own. OpenCode follows the last
+/// permission rule that matches, so the order a config is written in is
+/// part of its policy, and writing the whole file back with sorted keys
+/// once put a deny in front of the allow it was there to override.
+///
+/// A file this cannot edit is refused: one with comments, one that names
+/// "plugin" twice, and one whose list is not plain names. SwarmBar cannot
+/// keep what it does not understand, and reading such a list as empty
+/// replaced or wiped the user's own plugins.
 enum OpenCodeConfigTransform {
     static func isInstalled(_ text: String, family: BridgeFamily = .local) -> Bool {
         guard let data = text.data(using: .utf8),
@@ -288,47 +295,197 @@ enum OpenCodeConfigTransform {
         return ((root["plugin"] as? [Any]) ?? []).contains { ($0 as? String).map(family.owns) ?? false }
     }
 
+    /// Adds the entry at the end of the list, or puts it where an older one
+    /// of this family stands, and drops any other of the family's.
     static func install(_ text: String, pluginSpec: String, family: BridgeFamily = .local) throws -> String {
-        var root = try parse(text)
-        var plugins = try pluginList(root).filter { !family.owns($0) }
-        plugins.append(pluginSpec)
-        root["plugin"] = plugins
-        return try serialize(root)
-    }
-
-    static func uninstall(_ text: String, family: BridgeFamily = .local) throws -> String {
-        var root = try parse(text)
-        let plugins = try pluginList(root).filter { !family.owns($0) }
-        root["plugin"] = plugins.isEmpty ? nil : plugins
-        return try serialize(root)
-    }
-
-    /// The "plugin" list, which must be plain names. Absent or null is an
-    /// empty list; anything else is a hand edit.
-    private static func pluginList(_ root: [String: Any]) throws -> [String] {
-        guard let value = root["plugin"], !(value is NSNull) else { return [] }
-        guard let list = value as? [Any], let names = list as? [String], names.count == list.count else {
-            throw IntegrationTransformError.unparseable(
-                "opencode config's \"plugin\" list holds something other than plain names; edit it by hand")
+        let config = try parse(text)
+        let entry = JSONText.literal(pluginSpec)
+        guard let plugin = try pluginMember(config) else { return adding(entry, to: config) }
+        guard let names = try plainNames(plugin.value, in: config) else {
+            return config.replacing([.init(plugin.value.range, Array("[".utf8) + entry + Array("]".utf8))])
         }
-        return names
+        let ours = names.indices.filter { family.owns(names[$0].name) }
+        if let first = ours.first {
+            var edits = removing(Set(ours.dropFirst()), from: names.map(\.range), in: config)
+            if !names[first].name.utf8.elementsEqual(pluginSpec.utf8) {
+                edits.append(.init(names[first].range, entry))
+            }
+            return edits.isEmpty ? text : config.replacing(edits)
+        }
+        guard let last = names.last else {
+            // A list that is there but empty gets a space no list SwarmBar
+            // adds has, which is how uninstall knows to leave the list.
+            let inside = plugin.value.range.lowerBound + 1
+            return config.replacing([.init(inside..<inside, Array(" ".utf8) + entry)])
+        }
+        let gap = config.bytes[config.whitespace(before: last.range.lowerBound)]
+        let spaced = names.count > 1 || gap.contains(newline) ? Array(gap) : Array(" ".utf8)
+        let end = last.range.upperBound
+        return config.replacing([.init(end..<end, Array(",".utf8) + spaced + entry)])
     }
 
-    private static func parse(_ text: String) throws -> [String: Any] {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty { return [:] }
-        guard let data = trimmed.data(using: .utf8),
-              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-        else {
+    /// Takes the family's entries back out, and the list with them when
+    /// installing is what added it, which leaves the bytes that were there
+    /// before.
+    static func uninstall(_ text: String, family: BridgeFamily = .local) throws -> String {
+        let config = try parse(text)
+        guard let plugin = try pluginMember(config), let names = try plainNames(plugin.value, in: config)
+        else { return text }
+        let ours = Set(names.indices.filter { family.owns(names[$0].name) })
+        guard let first = names.first, !ours.isEmpty else { return text }
+        if ours.count < names.count {
+            return config.replacing(removing(ours, from: names.map(\.range), in: config))
+        }
+        let opening = config.whitespace(before: first.range.lowerBound)
+        if config.bytes[opening].elementsEqual(" ".utf8) {
+            let closing = config.whitespace(before: plugin.value.range.upperBound - 1)
+            return config.replacing([.init(opening.lowerBound..<closing.lowerBound)])
+        }
+        if let index = config.members.firstIndex(where: { $0.key == pluginKey }), config.members.count > 1 {
+            return config.replacing(removing([index], from: config.members.map(\.range), in: config))
+        }
+        // The list was all there was. One written over several lines went
+        // into an object with nothing in it, not even a space (`adding`).
+        let end = config.root.range.upperBound - 1
+        let kept = config.bytes[opening].contains(newline) ? end : config.whitespace(before: end).lowerBound
+        return config.replacing([.init((config.root.range.lowerBound + 1)..<kept)])
+    }
+
+    /// Whether `text` is, to the byte, what an earlier version's install
+    /// made of `original`: read into a dictionary, the entry added, and
+    /// written back with sorted keys. If so nobody has touched the file
+    /// since, and undoing that install is giving `original` back. The same
+    /// if all that has happened since is SwarmBar putting the rules back in
+    /// their order.
+    ///
+    /// Byte for byte, because two configs that say the same in another
+    /// order are not the same config to OpenCode. Never for an `original`
+    /// with an entry of the family's in it: the plugin file goes when the
+    /// entry does, and OpenCode does not start with an entry whose file is
+    /// gone.
+    static func isOlderInstall(_ text: String, of original: String, family: BridgeFamily) -> Bool {
+        let trimmed = original.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let others = try? names(original), !others.contains(where: family.owns),
+              let entry = (try? names(text))?.last(where: family.owns),
+              var root = (try? JSONSerialization.jsonObject(
+                with: Data((trimmed.isEmpty ? "{}" : trimmed).utf8))) as? [String: Any]
+        else { return false }
+        root["plugin"] = others + [entry]
+        guard let data = try? JSONSerialization.data(
+            withJSONObject: root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+        else { return false }
+        let written = String(decoding: data, as: UTF8.self) + "\n"
+        if written.utf8.elementsEqual(text.utf8) { return true }
+        guard case .sorted(let restored?) = OpenCodeRuleOrder.of(written, backup: original) else { return false }
+        return restored.utf8.elementsEqual(text.utf8)
+    }
+
+    private static let pluginKey = Array("plugin".utf8)
+    private static let newline = UInt8(ascii: "\n")
+
+    /// The config with a "plugin" list of just `entry` after everything
+    /// else in it, written the way the rest of the file is: the same
+    /// indentation and line endings, or all on one line.
+    private static func adding(_ entry: [UInt8], to config: JSONText) -> String {
+        guard let last = config.members.last else {
+            let inside = (config.root.range.lowerBound + 1)..<(config.root.range.upperBound - 1)
+            let space = Array(config.bytes[inside])
+            let line = config.bytes.contains(UInt8(ascii: "\r")) ? "\r\n" : "\n"
+            if space.isEmpty {
+                return config.replacing([.init(inside, list(entry, colon: ": ", line: line, indent: "  ")
+                    + Array(line.utf8))])
+            }
+            let lead = space.contains(newline) ? Array("\(line)  ".utf8) : space
+            return config.replacing([
+                .init(inside.lowerBound..<inside.lowerBound, lead + list(entry, colon: ": "))])
+        }
+        let gap = config.bytes[config.whitespace(before: last.range.lowerBound)]
+        let between = String(decoding: config.bytes[last.keyRange.upperBound..<last.value.range.lowerBound], as: UTF8.self)
+        let colon = between.utf8.contains(newline) ? ": " : between
+        let member: [UInt8]
+        if let lineEnd = gap.lastIndex(of: newline) {
+            let isCRLF = gap[..<lineEnd].last == UInt8(ascii: "\r")
+            member = list(entry, colon: colon, line: isCRLF ? "\r\n" : "\n",
+                          indent: String(decoding: gap[(lineEnd + 1)...], as: UTF8.self))
+        } else {
+            let space = config.members.count > 1 ? Array(gap) : Array((colon == ":" ? "" : " ").utf8)
+            member = space + list(entry, colon: colon)
+        }
+        let end = last.range.upperBound
+        return config.replacing([.init(end..<end, Array(",".utf8) + member)])
+    }
+
+    /// `"plugin": [entry]`, over several lines when it is given a line
+    /// ending and the indentation of the file's members.
+    private static func list(
+        _ entry: [UInt8], colon: String, line: String? = nil, indent: String = ""
+    ) -> [UInt8] {
+        let start = line.map { $0 + indent } ?? ""
+        return Array("\(start)\"plugin\"\(colon)[\(start)\(line == nil ? "" : indent)".utf8)
+            + entry + Array("\(start)]".utf8)
+    }
+
+    /// The edits that take some of a list's items out, each with the comma
+    /// that set it off, and leave at least one.
+    private static func removing(
+        _ dropped: Set<Int>, from items: [Range<Int>], in config: JSONText
+    ) -> [JSONText.Edit] {
+        guard let first = items.indices.first(where: { !dropped.contains($0) }) else { return [] }
+        var edits: [JSONText.Edit] = []
+        if first > 0 { edits.append(.init(items[0].lowerBound..<items[first].lowerBound)) }
+        for index in items.indices where index > first && dropped.contains(index) {
+            let comma = config.whitespace(before: items[index].lowerBound).lowerBound - 1
+            edits.append(.init(comma..<items[index].upperBound))
+        }
+        return edits
+    }
+
+    /// The one "plugin" member, or nil when there is none. Two are refused:
+    /// OpenCode takes the last and other readers the first.
+    private static func pluginMember(_ config: JSONText) throws -> JSONText.Member? {
+        let found = config.members.filter { $0.key == pluginKey }
+        guard found.count < 2 else {
+            throw IntegrationTransformError.unparseable(
+                "opencode config has two \"plugin\" lists; edit it by hand")
+        }
+        return found.first
+    }
+
+    /// The names in the "plugin" list, none where there is no list.
+    private static func names(_ text: String) throws -> [String] {
+        let config = try parse(text)
+        guard let plugin = try pluginMember(config) else { return [] }
+        return try plainNames(plugin.value, in: config)?.map(\.name) ?? []
+    }
+
+    /// The "plugin" list, which must be plain names, each with its place.
+    /// Nil for null, which is no list; anything else is a hand edit.
+    private static func plainNames(
+        _ value: JSONText.Node, in config: JSONText
+    ) throws -> [(name: String, range: Range<Int>)]? {
+        if case .other = value.kind, config.bytes[value.range].elementsEqual("null".utf8) { return nil }
+        guard case .array(let items) = value.kind else { throw notPlainNames }
+        return try items.map { item in
+            guard let name = config.string(item) else { throw notPlainNames }
+            return (name, item.range)
+        }
+    }
+
+    private static let notPlainNames = IntegrationTransformError.unparseable(
+        "opencode config's \"plugin\" list holds something other than plain names; edit it by hand")
+
+    /// A config that is one JSON object, or nil. An empty file is an empty
+    /// config, as OpenCode reads it.
+    static func read(_ text: String) -> JSONText? {
+        let isBlank = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return JSONText(isBlank ? "{}\n" : text)
+    }
+
+    private static func parse(_ text: String) throws -> JSONText {
+        guard let config = read(text) else {
             throw IntegrationTransformError.unparseable(
                 "opencode config could not be parsed (comments in .jsonc are not supported); edit it by hand")
         }
-        return root
-    }
-
-    private static func serialize(_ root: [String: Any]) throws -> String {
-        let data = try JSONSerialization.data(
-            withJSONObject: root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
-        return String(decoding: data, as: UTF8.self) + "\n"
+        return config
     }
 }

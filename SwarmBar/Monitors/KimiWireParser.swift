@@ -12,30 +12,43 @@ import Foundation
 /// state, which is still a big step up from recency guessing.
 enum KimiWireParser {
     nonisolated static func parse(tail: String) -> SessionStatus? {
-        let lines = tail.split(separator: "\n").compactMap(decode)
-        let lastText = lines.reversed().lazy.compactMap(text(from:)).first
-        let finished = SessionStatus.finishedTurn(
-            fullText: lastText ?? "",
-            preview: (lastText).map(firstLine) ?? ""
-        )
+        parse(tail: Data(tail.utf8), budget: SQLiteSnapshot.Budget())
+    }
 
-        for line in lines.reversed() {
-            switch line["type"] as? String {
+    /// The status a tail describes, or nil when it describes none, or when
+    /// `budget` ran out before it was found.
+    ///
+    /// Read from the end back, and no further than it takes: a tail was once
+    /// decoded whole before its last line was looked at, and five hundred
+    /// of them filled with the shortest of lines took eighteen seconds.
+    nonisolated static func parse(tail: Data, budget: SQLiteSnapshot.Budget) -> SessionStatus? {
+        // Set by a line that says the turn is over, from which on only its
+        // last text is looked for. No later line can hold one: it would
+        // have told the status itself.
+        var isFinished = false
+        for record in BoundedRead.Records(tail) {
+            guard !budget.isSpent else { return nil }
+            guard let line = BoundedRead.json(record) as? [String: Any] else { continue }
+            if isFinished {
+                guard let text = text(from: line) else { continue }
+                return .finishedTurn(fullText: text, preview: firstLine(text))
+            }
+            switch BoundedRead.name(line["type"]) {
             case "turn.cancel":
                 return .idle
             case "turn.prompt", "llm.request":
                 return .working(activity: "Thinking…")
             case "usage.record":
-                return finished
+                isFinished = true
             case "context.append_loop_event":
                 guard let event = line["event"] as? [String: Any],
-                      let kind = event["type"] as? String
+                      let kind = BoundedRead.name(event["type"])
                 else { continue }
                 switch kind {
                 case "step.begin":
                     return .working(activity: "Working…")
                 case "step.end":
-                    return finished
+                    isFinished = true
                 case "content.part":
                     let part = event["part"] as? [String: Any]
                     if let text = part?["text"] as? String {
@@ -59,26 +72,23 @@ enum KimiWireParser {
                 continue
             }
         }
-        return nil
-    }
-
-    private nonisolated static func decode(_ raw: Substring) -> [String: Any]? {
-        guard let data = raw.data(using: .utf8) else { return nil }
-        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        return isFinished ? .finishedTurn(fullText: "", preview: "") : nil
     }
 
     private nonisolated static func text(from line: [String: Any]) -> String? {
-        guard line["type"] as? String == "context.append_loop_event",
+        guard BoundedRead.name(line["type"]) == "context.append_loop_event",
               let event = line["event"] as? [String: Any],
-              event["type"] as? String == "content.part",
+              BoundedRead.name(event["type"]) == "content.part",
               let part = event["part"] as? [String: Any]
         else { return nil }
         return part["text"] as? String
     }
 
+    /// By scalar, and of no more than a row could show some of: a split
+    /// compares Characters, which is quadratic in one that is a long run of
+    /// combining marks.
     private nonisolated static func firstLine(_ text: String) -> String {
-        let line = text.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
-            .first.map(String.init) ?? text
+        let line = String(text.unicodeScalars.prefix(DisplayText.maxInputScalars).prefix { $0 != "\n" })
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         return trimmed.count <= 90 ? trimmed : String(trimmed.prefix(90)) + "…"
     }

@@ -410,6 +410,36 @@ struct RemoteDiscoveryMirrorTests {
         #expect(seen.pid == 300)
     }
 
+    /// Two accounts whose names differ only in how an accent is composed
+    /// are equal as Strings, and each could then name the other's process
+    /// in a session record of its own.
+    @Test func aProcessOfALikeNamedUserIsNotThisHomes() throws {
+        defer { try? FileManager.default.removeItem(at: mirror.root) }
+        try writeKimiSession()
+        func pid(owner: String, running: String) -> pid_t? {
+            let kimi = Rig.record(300, "kimi-code", cwd: "/home/u/proj")
+            let process = RemoteProcessRecord(
+                pid: kimi.pid, ppid: 1, user: running, comm: kimi.comm, args: kimi.args, cwd: kimi.cwd,
+                tty: "pts/1", pane: nil, open: [], openFailed: false, screen: nil)
+            return discover(snapshot(homes: [RemoteHome(path: "/home/u", user: owner)], processes: [process]))
+                .sessions[.kimiCode]?.first?.pid
+        }
+        let composed = "ren\u{E9}e", decomposed = "rene\u{301}e"
+        #expect(pid(owner: composed, running: composed) == 300)
+        #expect(pid(owner: decomposed, running: decomposed) == 300)
+        #expect(pid(owner: composed, running: decomposed) == nil)
+        #expect(pid(owner: decomposed, running: composed) == nil)
+    }
+
+    /// The same for whose processes the helper left out over its budget:
+    /// only their own homes keep an old reading for it.
+    @Test func aLikeNamedUserOverTheProcessBudgetFreezesOnlyTheirHome() {
+        let composed = "ren\u{E9}e", decomposed = "rene\u{301}e"
+        let homes = [RemoteHome(path: "/home/a", user: composed), RemoteHome(path: "/home/b", user: decomposed)]
+        #expect(discover(snapshot(homes: homes, processes: [], over: [composed])).frozenHomes == ["/home/a"])
+        #expect(discover(snapshot(homes: homes, processes: [], over: [decomposed])).frozenHomes == ["/home/b"])
+    }
+
     /// find_01BavP8BeTkYG8rvykxoMueh: a Grok session that died at its
     /// prompt leaves its pid in active_sessions.json. Another agent that
     /// later holds the number, or a newer grok, must not lend the row a pid.
@@ -701,6 +731,164 @@ struct RemoteDiscoveryMirrorTests {
         let result = discover(snapshot(homes: [RemoteHome(path: "/home/u", user: "u")], processes: []))
         #expect(result.sessions[.kimiCode]?.isEmpty == true)
         #expect(result.warnings.contains { $0.contains("/home/u/../../etc/session_a") })
+    }
+
+    private func file(_ path: String, _ text: String, reset: Bool = true) -> RemoteFileRecord {
+        RemoteFileRecord(
+            path: path, size: text.utf8.count, mtime: Date.now.timeIntervalSince1970, created: nil, reset: reset,
+            chunks: reset ? [RemoteChunk(offset: 0, data: Data(text.utf8))] : [])
+    }
+
+    /// Two accounts' homes that this Mac holds as one directory. The second
+    /// plants a transcript, and a session record naming the first one's
+    /// Claude process, which read from the shared directory would be a row
+    /// of the first account's that a reply reaches its real session
+    /// through. Neither home is read: the rows from before keep their last
+    /// reading and take no keys or reply, one warning names both, and the
+    /// third home syncs as ever.
+    @MainActor
+    @Test(arguments: [("/home/ann", "/home/Ann"), ("/home/caf\u{E9}", "/home/cafe\u{301}"),
+                      ("/home/ann", "/home/Ann/b")])
+    func homesSharingADirectoryAreNotRead(victim: String, planter: String) throws {
+        defer { try? FileManager.default.removeItem(at: mirror.root) }
+        let mine = UUID(), planted = UUID(), other = UUID(), ended = UUID()
+        let text = try fixture("claude-working")
+        func transcript(_ home: String, _ id: UUID) -> String {
+            home + "/.claude/projects/-home-demo/\(id.uuidString.lowercased()).jsonl"
+        }
+        func session(_ home: String, _ id: UUID) -> RemoteFileRecord {
+            file(home + "/.claude/sessions/\(id.uuidString.lowercased()).json",
+                 "{\"sessionId\":\"\(id.uuidString.lowercased())\",\"pid\":4101,\"startedAt\":\(Int(Date.now.timeIntervalSince1970 * 1000))}")
+        }
+        var claude = RemoteProcessRecord(
+            pid: 4101, ppid: 1, user: "ann", comm: "claude", args: "claude", cwd: "/home/ann/demo",
+            tty: "pts/1", pane: nil, open: [], openFailed: false, screen: nil)
+        claude.startedAt = Date.now.timeIntervalSince1970 - 600
+        let v = RemoteHome(path: "/home/v", user: "v")
+        let store = SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+        func poll(_ homes: [RemoteHome], _ files: [RemoteFileRecord], previous: [String: [AgentTool: [AgentSession]]])
+            throws -> (result: RemoteDiscovery.Result, carried: [String: [AgentTool: [AgentSession]]], read: [UUID: String]) {
+            let next = snapshot(homes: homes, processes: [claude], files: files)
+            try mirror.apply(next)
+            let result = discover(next)
+            let carried = RemoteDiscovery.carryingFrozenHomes(
+                result, previous: previous, existing: store.discoveredRows(host: "devbox"))
+            store.sync(tool: .claudeCode, host: "devbox", sessions: carried.sessions[.claudeCode] ?? [])
+            return (result, carried.byHome, carried.read)
+        }
+        func row(_ home: String, _ id: UUID) -> UUID {
+            RemoteIdentity.sessionID(hostID: hostID, home: home, localID: id)
+        }
+
+        let ann = RemoteHome(path: victim, user: "ann"), mallory = RemoteHome(path: planter, user: "mallory")
+        let before = try poll([ann, v], [
+            file(transcript(victim, mine), text), session(victim, mine),
+            file(transcript("/home/v", other), text), file(transcript("/home/v", ended), text),
+        ], previous: [:])
+        #expect(before.read == [row(victim, mine): "ann", row("/home/v", other): "v", row("/home/v", ended): "v"])
+        let shown = try #require(store.sessions.first { $0.id == row(victim, mine) })
+        #expect(shown.pid == 4101)
+
+        let clash = try poll([ann, mallory, v], [
+            file(transcript(victim, mine), text, reset: false), session(victim, mine),
+            file(transcript(planter, planted), text), session(planter, planted),
+            file(transcript("/home/v", other), text, reset: false),
+        ], previous: before.carried)
+        #expect(clash.result.sessions[.claudeCode]?.map(\.id) == [row("/home/v", other)])
+        #expect(clash.result.frozenHomes == [victim, planter])
+        #expect(clash.result.unverifiedTools.isEmpty)
+        #expect(clash.result.owners == [row("/home/v", other): "v"])
+        #expect(clash.read == [row("/home/v", other): "v"])
+        #expect(clash.result.warnings.count == 1)
+        for home in [victim, planter] { #expect(clash.result.warnings[0].contains(home)) }
+        // What was read before is still showing, as it was. v's session that
+        // is gone has gone, and nothing planted ever appears.
+        #expect(store.sessions.first { $0.id == shown.id } == shown)
+        #expect(Set(store.sessions.map(\.id)) == [shown.id, row("/home/v", other)])
+        #expect(!store.sessions.contains { [row(victim, planted), row(planter, planted)].contains($0.id) })
+    }
+
+    /// A Kimi index names its session directories by path, and the path is
+    /// the account's to write. One naming another home's session would show
+    /// that home's state as this one's, whether the other home stands beside
+    /// this one or inside it.
+    @Test(arguments: ["/home/v", "/home"])
+    func aKimiIndexNamingAnotherHomesSessionReadsNothing(home: String) throws {
+        defer { try? FileManager.default.removeItem(at: mirror.root) }
+        try writeKimiSession()
+        try write(
+            "{\"sessionId\":\"session_b\",\"sessionDir\":\"/home/u/.kimi-code/sessions/wd_proj_ab12/session_a\",\"workDir\":\"/home/v/proj\"}\n",
+            remote: home + "/.kimi-code/session_index.jsonl")
+        let result = discover(snapshot(
+            homes: [RemoteHome(path: "/home/u", user: "u"), RemoteHome(path: home, user: "v")], processes: []))
+        #expect(result.frozenHomes.isEmpty)
+        #expect(result.sessions[.kimiCode]?.map(\.remoteOwner) == ["u"])
+        #expect(result.warnings.contains { $0.contains("/home/u/.kimi-code/sessions/wd_proj_ab12/session_a") })
+    }
+
+    /// A compromised helper names a home's owner with megabytes of text, or
+    /// with line breaks and bidi marks. The home is read, its processes
+    /// matched by the helper's exact spelling, but no row or warning
+    /// carries the name, and its rows, whose owner cannot be told, are not
+    /// read as anybody's to answer. Every other home is as it was.
+    @Test(arguments: [false, true])
+    func anImplausibleOwnerIsNeverShownAndTakesNoKeys(huge: Bool) throws {
+        defer { try? FileManager.default.removeItem(at: mirror.root) }
+        let user = huge ? String(repeating: "x", count: 1 << 20) : "root\n\u{202E}root"
+        try writeKimiSession()
+        let other = UUID()
+        try write(
+            try fixture("claude-working"),
+            remote: "/home/v/.claude/projects/-home-v-demo/\(other.uuidString.lowercased()).jsonl")
+        let homes = [RemoteHome(path: "/home/u", user: user), RemoteHome(path: "/home/v", user: "v")]
+        let kimi = Rig.record(300, "kimi-code", cwd: "/home/u/proj")
+        let process = RemoteProcessRecord(
+            pid: kimi.pid, ppid: 1, user: user, comm: kimi.comm, args: kimi.args, cwd: kimi.cwd,
+            tty: "pts/1", pane: nil, open: [], openFailed: false, screen: nil)
+
+        let result = discover(snapshot(homes: homes, processes: [process]))
+        let row = try #require(result.sessions[.kimiCode]?.first)
+        #expect(row.processAlive)
+        #expect(row.pid == 300)
+        #expect(row.remoteOwner == RemoteHome.unnamedOwner)
+        #expect(RemoteRowLabel.badge(for: row) == "unknown user@devbox")
+        let theirs = try #require(result.sessions[.claudeCode]?.first)
+        #expect(theirs.remoteOwner == "v")
+        // Only a row whose owner is known may take keys or a reply.
+        #expect(RemoteDiscovery.carryingFrozenHomes(result, previous: [:]).read == [theirs.id: "v"])
+
+        // Left out over the helper's process budget, it is still matched by
+        // its exact name, and still never quoted.
+        let cut = discover(snapshot(homes: homes, processes: [], over: [user]))
+        #expect(cut.frozenHomes == ["/home/u"])
+        #expect(cut.warnings.count == 1)
+        for warning in cut.warnings + result.warnings {
+            #expect(!warning.contains(user))
+            #expect(DisplayText.line(warning) == warning)
+        }
+    }
+
+    /// A path in a warning is the host's to choose too, and one no mirror
+    /// could hold can be any length.
+    @Test func aWarningQuotesAPathAsOneBoundedLine() throws {
+        defer { try? FileManager.default.removeItem(at: mirror.root) }
+        let long = "/home/u/" + String(repeating: "d\n", count: 1 << 19)
+        let index = (0..<200).map {
+            "{\"sessionId\":\"session_\($0)\",\"sessionDir\":\"/home/u/../../etc/\($0)\",\"workDir\":\"/home/u/p\"}\n"
+        }
+        try write(index.joined(), remote: "/home/v/.kimi-code/session_index.jsonl")
+        let result = discover(snapshot(
+            homes: [RemoteHome(path: long, user: "u"), RemoteHome(path: "/home/v", user: "v")], processes: []))
+        #expect(result.warnings.contains { $0.hasPrefix("skipped home /home/u/d d d") })
+        // Every refused directory is counted, and only the first few named.
+        let named = result.warnings.filter { $0.hasPrefix("skipped session directory /home/u/../../etc/") }
+        #expect(Set(named).count == RemoteDiscovery.maxNamedDirectories)
+        #expect(result.warnings.contains { $0.contains("184 more session directories") })
+        #expect(result.warnings.count == 1 + RemoteDiscovery.maxNamedDirectories + 1)
+        for warning in result.warnings {
+            #expect(warning.unicodeScalars.count <= DisplayText.maxScalars + 100)
+            #expect(!warning.unicodeScalars.contains("\n"))
+        }
     }
 
     /// The Codex enumerator returns real paths, so the mirror root under

@@ -30,29 +30,36 @@ enum RemoteDiscovery {
         /// processes with unreadable open files leaves that tool unread,
         /// but only in its own user's homes: see frozenTools.)
         var unverifiedTools: Set<AgentTool>
-        /// The Codex and Antigravity rows, by their remote id, whose state
-        /// files this snapshot shipped or listed unchanged
+        /// The Codex, Grok and Antigravity rows, by their remote id, whose
+        /// state files this snapshot shipped or listed unchanged
         /// (RemoteStateVouch). Any other row of theirs was drawn from a
         /// mirror copy nothing read this time, and takes no keystrokes.
         var vouched: Set<UUID> = []
         /// Each home's sessions, by tool, as this pass read them, so a home
         /// a later pass cannot look at can keep them (carryingFrozenHomes).
         var byHome: [String: [AgentTool: [AgentSession]]] = [:]
-        /// Homes this pass did not look at because the helper left their
-        /// user's processes out over its budget. Callers keep their
-        /// previous rows, through carryingFrozenHomes, and sync the rest.
+        /// Homes this pass did not look at: because the helper left their
+        /// user's processes out over its budget, or because they share a
+        /// directory in the mirror with another home, so that neither's
+        /// state is only its own (RemoteMirror.sharedHomes). Callers keep
+        /// their previous rows, through carryingFrozenHomes, and sync the
+        /// rest.
         var frozenHomes: Set<String> = []
         /// Per home, the tools this pass did not look at there: Codex or
         /// Antigravity when a process of the home's user named after it
-        /// holds open files the helper could not list. Those tools keep
+        /// holds open files the helper could not list, and OpenCode or one
+        /// of the Kimi family when its state could not be read in full or
+        /// costs more to read than one home may spend. Those tools keep
         /// that home's previous rows, through carryingFrozenHomes, and
         /// every other home and tool syncs, so one account's unreadable
         /// process freezes only its own rows.
         var frozenTools: [String: Set<AgentTool>] = [:]
         /// The owner of the home each row this pass read came from, by the
-        /// row's remote id: the user the snapshot's `homes` names for it.
-        /// Only such a row may take keys or a reply, and only into a
-        /// process that user runs (RemoteMonitorSupervisor.paneTarget).
+        /// row's remote id: the user the snapshot's `homes` names for it,
+        /// in the helper's exact spelling. Only such a row may take keys or
+        /// a reply, and only into a process that user runs
+        /// (RemoteMonitorSupervisor.paneTarget). A home whose owner cannot
+        /// be named (RemoteHome.owner) puts none of its rows here.
         var owners: [UUID: String] = [:]
         /// Every home the snapshot listed, read or not. The record kept for
         /// frozen homes holds these and no others (carryingFrozenHomes).
@@ -157,8 +164,12 @@ enum RemoteDiscovery {
     /// each pass evicts only beneath the roots it scanned, so passes for
     /// this Mac and for every remote home run side by side without
     /// disturbing one another. Safe to run detached.
+    ///
+    /// Homes are read one after another, so every other home waits for what
+    /// one costs. `budgetPerHome` makes each its own (DiscoveryContext.budget).
     nonisolated static func discover(
-        snapshot: RemoteSnapshot, mirror: RemoteMirror, hostID: UUID, hostName: String, now: Date
+        snapshot: RemoteSnapshot, mirror: RemoteMirror, hostID: UUID, hostName: String, now: Date,
+        budgetPerHome: () -> SQLiteSnapshot.Budget = { SQLiteSnapshot.Budget() }
     ) -> Result {
         var warnings: [String] = []
         var unverified: Set<AgentTool> = []
@@ -172,32 +183,46 @@ enum RemoteDiscovery {
         var frozen = Set<String>()
         var frozenTools: [String: Set<AgentTool>] = [:]
         var owners: [UUID: String] = [:]
-        let over = Set(snapshot.processesOver ?? [])
+        // By their bytes, as RemoteProcessRecord.isRun compares names.
+        let over = Set((snapshot.processesOver ?? []).map { Array($0.utf8) })
         let read = RemoteStateVouch.index(snapshot, mirror: mirror)
         let refused = RefusedPaths()
+        let shared = mirror.sharedHomes(in: snapshot)
+        if !shared.isEmpty {
+            let names = snapshot.homes.map(\.path).filter(shared.contains).map { DisplayText.line($0) }
+            warnings.append("homes \(names.prefix(maxNamedHomes).joined(separator: ", "))"
+                + (names.count > maxNamedHomes ? " and \(names.count - maxNamedHomes) more" : "")
+                + " share a directory on this Mac, so none of them is read and their sessions keep "
+                + "their last reading")
+        }
 
         for home in snapshot.homes {
+            guard !shared.contains(home.path) else {
+                frozen.insert(home.path)
+                continue
+            }
             // Its user's processes were left out over the helper's budget,
             // so liveness here was not looked at. Read without them, every
             // session would end; the home keeps its last reading instead,
             // and only this home, so one user cannot freeze the others.
-            if over.contains(home.user) {
-                warnings.append("processes of \(home.user) were not listed, so sessions in "
-                    + "\(home.path) keep their last reading")
+            if over.contains(Array(home.user.utf8)) {
+                warnings.append("processes of \(home.ownerLabel) were not listed, so sessions in "
+                    + "\(DisplayText.line(home.path)) keep their last reading")
                 frozen.insert(home.path)
                 continue
             }
             guard let local = mirror.local(home.path) else {
                 // Its sessions are not missing, only unreadable here, and any
                 // tool could have had some. Syncing would delete them.
-                warnings.append("skipped home \(home.path): it cannot be mapped into the mirror")
+                warnings.append("skipped home \(DisplayText.line(home.path)): "
+                    + "it cannot be mapped into the mirror")
                 unverified = Set(AgentTool.allCases)
                 continue
             }
             // Only the home's own user's processes. A root process sharing
             // a working directory with a session under /home/u must not
             // mark that session alive or lend it a pid.
-            let records = snapshot.processes.filter { $0.user == home.user }
+            let records = snapshot.processes.filter { $0.isRun(by: home.user) }
             let facts = RemoteProcessFacts(
                 processes: records, failed: snapshot.processesFailed, mirror: mirror)
             warnings += facts.unreadablePids.map {
@@ -217,51 +242,73 @@ enum RemoteDiscovery {
                 home: local,
                 processes: facts,
                 // Kimi's index names its session directories by their path
-                // on the host. One the mirror refuses is pointed at a path
-                // that is never a directory, so that session is skipped
-                // rather than read from somewhere it does not live, and the
-                // refusal is reported.
+                // on the host. One the mirror refuses, or one that is not
+                // this home's own state but may be another account's, is
+                // pointed at a path that is never a directory, so that
+                // session is skipped rather than read from somewhere it
+                // does not live, and the refusal is reported.
                 locate: { path in
-                    if let mapped = mirror.local(path) { return mapped }
+                    if let mapped = mirror.local(path, stateOf: local) { return mapped }
                     refused.add(path)
                     return URL(fileURLWithPath: "/dev/null")
                 },
                 screen: { facts.screen(pid: $0) },
                 rolloutsLeftOut: RemoteStateVouch.rolloutsLeftOut(read, home: home.path).compactMap(mirror.local),
-                resolvesPids: true)
-            for (tool, all) in discoverAll(now: now, context: context) where !unread.contains(tool) {
+                resolvesPids: true,
+                budget: budgetPerHome())
+            let discovered = discoverAll(now: now, context: context)
+            for tool in AgentTool.allCases where discovered[tool] == nil {
+                warnings.append("\(tool.rawValue) sessions in \(DisplayText.line(home.path)) keep their "
+                    + "last reading: they could not be read in full within what one home may spend")
+                frozenTools[home.path, default: []].insert(tool)
+            }
+            // What a reader left out it says itself, since what it hands
+            // over is within every cap already.
+            warnings += context.budget.leftOut.map { "\($0) in \(DisplayText.line(home.path))" }
+            for (tool, all) in discovered where !unread.contains(tool) {
                 let sessions = capped(all)
                 if sessions.count < all.count {
                     warnings.append("kept the newest \(sessions.count) of \(all.count) "
-                        + "\(tool.rawValue) sessions in \(home.path)")
+                        + "\(tool.rawValue) sessions in \(DisplayText.line(home.path))")
                 }
-                // What stands behind these rows, where it matters.
-                let state = RemoteMonitorSupervisor.needsStateAfterClick(tool) && !sessions.isEmpty
-                    ? RemoteStateVouch.state(read, home: home.path, tool: tool, sessionOfRollout: { path in
-                        mirror.local(path).flatMap(CodexMonitor.knownSession(ofRollout:))
-                    }) : nil
+                // What stands behind these rows, where it matters. On the
+                // home's clock as well: it is told from every file of the
+                // snapshot, and the home's owner decides how many rows and
+                // files there are and how they are named. With names full of
+                // combining marks this took half a minute. A row the clock
+                // ran out on is not vouched for, and takes no keystrokes.
+                let vouches = context.budget.timed {
+                    RemoteMonitorSupervisor.needsVouch(tool) && !sessions.isEmpty
+                        ? RemoteStateVouch.vouching(
+                            read, home: home.path, tool: tool,
+                            sessionOfRollout: { mirror.local($0).flatMap(CodexMonitor.knownSession(ofRollout:)) },
+                            isOut: { context.budget.isSpent }) : { _ in false }
+                }
                 // Rekeyed per home, because the same local id can sit in
                 // two homes and must still give two rows.
                 let rekeyed = sessions.map {
                     let id = RemoteIdentity.sessionID(hostID: hostID, home: home.path, localID: $0.id)
-                    if state?.vouches($0.id) == true {
-                        vouched.insert(id)
-                    }
-                    owners[id] = home.user
+                    let localID = $0.id
+                    if context.budget.timed({ !context.budget.isSpent && vouches(localID) }) { vouched.insert(id) }
+                    if home.owner != nil { owners[id] = home.user }
                     // Whose session this is goes on the row itself, so the
                     // popover can say so (RemoteRowLabel) and a home not
                     // looked at later keeps only its own rows.
                     var row = $0.withID(id, host: hostName)
                     row.remoteHome = home.path
-                    row.remoteOwner = home.user
+                    row.remoteOwner = home.ownerLabel
                     return row
                 }
                 found[tool, default: []] += rekeyed
                 byHome[home.path, default: [:]][tool, default: []] += rekeyed
             }
         }
-        warnings += refused.paths.map {
-            "skipped session directory \($0): it cannot be mapped into the mirror"
+        warnings += refused.paths.prefix(maxNamedDirectories).map {
+            "skipped session directory \(DisplayText.line($0)): it is not its own home's state"
+        }
+        if refused.paths.count > maxNamedDirectories {
+            warnings.append("skipped \(refused.paths.count - maxNamedDirectories) more session directories "
+                + "that are not their own home's state")
         }
 
         return Result(
@@ -270,6 +317,12 @@ enum RemoteDiscovery {
             vouched: vouched, byHome: byHome, frozenHomes: frozen, frozenTools: frozenTools,
             owners: owners, listedHomes: Set(snapshot.homes.map(\.path)))
     }
+
+    /// How many refused session directories, and how many homes that share
+    /// a directory, one pass names in its warnings. An account's own index
+    /// can name tens of thousands; the rest are counted.
+    nonisolated static let maxNamedDirectories = 16
+    nonisolated static let maxNamedHomes = 8
 
     /// The most rows one tool may contribute from one home. A home's state
     /// directories are its user's to fill, and every row found goes into
@@ -285,18 +338,24 @@ enum RemoteDiscovery {
         return Array(sessions.sorted { $0.lastActivityAt > $1.lastActivityAt }.prefix(limit))
     }
 
+    /// Every tool's sessions under one home. A tool left out was not
+    /// looked at, which is not the same as having none.
     private nonisolated static func discoverAll(
         now: Date, context: DiscoveryContext
     ) -> [AgentTool: [AgentSession]] {
-        [
+        var found: [AgentTool: [AgentSession]] = [
             .claudeCode: ClaudeCodeMonitor.discover(now: now, context: context),
             .codex: CodexMonitor.discover(now: now, context: context),
-            .kimiCode: KimiMonitor.discover(now: now, context: context, tool: .kimiCode),
-            .bearCode: KimiMonitor.discover(now: now, context: context, tool: .bearCode),
-            .openCode: OpenCodeMonitor.discover(now: now, context: context),
             .grokBuild: GrokBuildMonitor.discover(now: now, context: context),
             .antigravity: AntigravityMonitor.discover(now: now, context: context),
         ]
+        // After Antigravity, which they share the home's budget with. An
+        // Antigravity prompt is only ever found in its database, where
+        // theirs arrive through their hooks and OpenCode's plugin.
+        found[.kimiCode] = KimiMonitor.discover(now: now, context: context, tool: .kimiCode)
+        found[.bearCode] = KimiMonitor.discover(now: now, context: context, tool: .bearCode)
+        found[.openCode] = OpenCodeMonitor.discover(now: now, context: context)
+        return found
     }
 
     /// Paths `locate` refused, collected from inside a `@Sendable` closure.

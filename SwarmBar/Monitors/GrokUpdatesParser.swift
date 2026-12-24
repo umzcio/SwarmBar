@@ -10,9 +10,8 @@ import Foundation
 enum GrokUpdatesParser {
     nonisolated static func parse(tail: String) -> SessionStatus? {
         var sawStop = false
-        for raw in tail.split(separator: "\n").reversed() {
-            guard let data = raw.data(using: .utf8),
-                  let line = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+        for raw in lines(of: tail).reversed() {
+            guard let line = StrictJSONObject.parsed(raw) as? [String: Any],
                   let params = line["params"] as? [String: Any]
             else { continue }
             let update = (params["update"] as? [String: Any]) ?? params
@@ -72,40 +71,55 @@ enum GrokUpdatesParser {
     /// or it holds a turn boundary (the stop hook), and then only the calls
     /// after the last boundary are candidates, since a call from a turn
     /// that has ended is not the one a prompt in this turn is about.
+    ///
+    /// Nor may a line be passed over in silence. One this could not read (a
+    /// call nested too deep, a hole in a host's mirror, a line still being
+    /// written) can be the very call being asked about, and a harmless call
+    /// to the same tool beside it then passed for the only one.
     nonisolated static func pendingToolPrompt(
         tail: String, tool: String, callID: String?, fromStart: Bool
     ) -> ApprovalPrompt {
-        var calls: [(id: String?, title: String, rawInput: [String: Any]?)] = []
+        var calls: [(id: String?, title: String, rawInput: NSDictionary?)] = []
         var finished = Set<String>()
         // How many calls came before the last turn boundary, once one is seen.
         var turnStart: Int?
-        for raw in tail.split(separator: "\n") {
-            guard let data = raw.data(using: .utf8),
-                  let line = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                  let params = line["params"] as? [String: Any]
-            else { continue }
+        // Whether a line since then could not be read.
+        var missedLine = false
+        for raw in lines(of: tail) {
+            guard let line = StrictJSONObject.parsed(raw) as? [String: Any] else {
+                missedLine = true
+                continue
+            }
+            guard let params = line["params"] as? [String: Any] else { continue }
             let update = (params["update"] as? [String: Any]) ?? params
             let id = update["toolCallId"] as? String
             switch update["sessionUpdate"] as? String {
             case "tool_call":
+                // Left as parsed: a Swift dictionary can lose one of two
+                // names (StrictJSONObject.arguments).
                 calls.append((id, update["title"] as? String ?? "tool",
-                              update["rawInput"] as? [String: Any]))
+                              update["rawInput"] as? NSDictionary))
             case "tool_call_update":
                 if let id, let status = update["status"] as? String,
                    ["completed", "failed", "cancelled"].contains(status) {
                     finished.insert(id)
                 }
             case "hook_execution":
-                if (update["event_name"] as? String) == "stop" { turnStart = calls.count }
+                if (update["event_name"] as? String) == "stop" {
+                    turnStart = calls.count
+                    missedLine = false
+                }
             default:
                 continue
             }
         }
-        let candidates: [(id: String?, title: String, rawInput: [String: Any]?)]
+        let candidates: [(id: String?, title: String, rawInput: NSDictionary?)]
         if let callID {
             candidates = calls.filter { $0.id == callID }.suffix(1)
+        } else if missedLine {
+            candidates = []
         } else {
-            let examined: ArraySlice<(id: String?, title: String, rawInput: [String: Any]?)>
+            let examined: ArraySlice<(id: String?, title: String, rawInput: NSDictionary?)>
             if fromStart {
                 examined = calls[...]
             } else if let turnStart {
@@ -120,11 +134,15 @@ enum GrokUpdatesParser {
         }
         guard candidates.count == 1, let call = candidates.first else {
             return .unreadable(
-                "SwarmBar cannot tell which \(tool) call Grok is asking about. Review it in the terminal.")
+                "SwarmBar cannot \(missedLine ? "read" : "tell") which \(tool) call Grok is asking about. Review it in the terminal.")
         }
-        guard var input = call.rawInput else {
+        guard let rawInput = call.rawInput else {
             return .unreadable(
                 "Grok has not recorded what this \(tool) call would do. Review it in the terminal.")
+        }
+        guard var input = StrictJSONObject.arguments(rawInput) else {
+            return .unreadable(
+                "SwarmBar cannot read what this \(tool) call would do. Review it in the terminal.")
         }
         // The bare command line is Grok's shell tool's alone, named by the
         // call: a string `command` on any other tool once became the whole
@@ -143,6 +161,13 @@ enum GrokUpdatesParser {
         }
         return ApprovalPrompt(ApprovalPrompt.describe(
             tool: call.title, arguments: input, acting: ActingArguments.grok))
+    }
+
+    /// Split by byte, never by Character: a letter under a megabyte of
+    /// combining marks is one Character, and comparing it with a line break
+    /// costs what `StrictJSONObject.parsed` keeps a line from costing.
+    private nonisolated static func lines(of tail: String) -> [Substring] {
+        tail.utf8.split(separator: UInt8(ascii: "\n")).map { Substring($0) }
     }
 
     /// Grok's shell tool, as its calls name it.

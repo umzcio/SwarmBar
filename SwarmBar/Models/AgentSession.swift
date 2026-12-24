@@ -49,8 +49,15 @@ struct AgentSession: Identifiable, Equatable, Sendable {
     /// user's project, so the row names whose it is (RemoteRowLabel), and
     /// a home that was not looked at keeps only its own rows
     /// (RemoteDiscovery.carryingFrozenHomes).
+    ///
+    /// The home is matched against, so it stays exactly as sent and is
+    /// never shown. The owner is only ever shown, so it is held to one
+    /// bounded line like the row's other text; what is matched against a
+    /// process's user is kept beside the rows (RemoteDiscovery.Result.owners).
     var remoteHome: String?
-    var remoteOwner: String?
+    var remoteOwner: String? {
+        didSet { remoteOwner = DisplayText.line(remoteOwner) }
+    }
 
     /// This session under another id and host. `id` is a constant, so the
     /// copy is rebuilt field by field, and it lives here beside the stored
@@ -106,7 +113,7 @@ struct AgentSession: Identifiable, Equatable, Sendable {
         self.host = host
         self.attentionEventID = attentionEventID
         self.remoteHome = remoteHome
-        self.remoteOwner = remoteOwner
+        self.remoteOwner = DisplayText.line(remoteOwner)
     }
 
     /// What the row's elapsed timer should measure: run length while

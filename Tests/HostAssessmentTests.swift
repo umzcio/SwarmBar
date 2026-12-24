@@ -33,7 +33,114 @@ import Testing
     private static func assess(
         user: ProbeResult?, root: ProbeResult? = nil, failure: HostProblem? = nil, watchAs: WatchAs? = nil
     ) -> HostAssessment {
-        HostAssessment.assess(user: user, root: root, failure: failure, watchAs: watchAs, helperSHA256: appHelper)
+        HostAssessment.assess(user: user, root: root, failure: failure, watchAs: watchAs, helperSHA256: appHelper,
+                              bridges: SetupPlannerTests.bridges)
+    }
+
+    /// Each tool with a bridge: its name on the wire, and where its file is
+    /// in a home.
+    private static let bridged: [(tool: AgentTool, name: String, path: String, text: String)] = [
+        (.claudeCode, "claude", "/.swarmbar/swarmbar-remote-hook.sh", SetupPlannerTests.bridges.claudeHook),
+        (.kimiCode, "kimi", "/.swarmbar/swarmbar-remote-kimi-hook.sh", SetupPlannerTests.bridges.kimiHook),
+        (.bearCode, "bearcode", "/.swarmbar/swarmbar-remote-kimi-hook.sh", SetupPlannerTests.bridges.kimiHook),
+        (.openCode, "opencode", "/.config/opencode/plugins/swarmbar-remote.js", SetupPlannerTests.bridges.openCodePlugin),
+    ]
+
+    /// Only whether a bridge was there was ever judged, so a host set up by
+    /// an older SwarmBar read Ready with that version's plugin or script,
+    /// and no fix to one ever reached it.
+    @Test func anOldBridgeFileNeedsSetupAndSaysWhichTool() throws {
+        for (tool, name, path, text) in Self.bridged {
+            func probe(_ file: ProbeResult.BridgeFile?) -> ProbeResult {
+                var probe = Self.probe(processes: [Self.process(name)], tools: [name], installed: [name])
+                probe.bridges = file.map { ["/home/u": [$0]] }
+                return probe
+            }
+            let there = "/home/u" + path
+            let old = probe(.init(path: there, sha256: String(repeating: "e", count: 64)))
+            #expect(Self.assess(user: old).status == .needsSetup(["\(tool.label) approvals out of date"]))
+            // Setting it up replaces exactly that file, and then it is Ready.
+            let plan = try SetupPlannerTests.plan(old, watchAs: .loginUser)
+            #expect(plan.changes.contains {
+                $0.path == there && $0.isSent && $0.description.hasPrefix("Update the ") && SetupPlannerTests.newText($0) == text
+            })
+            #expect(Self.assess(user: probe(.init(path: there, sha256: SetupPlannerTests.sha(text)))).status == .ready)
+            // Could not read it, or was not told, is not that it is old.
+            #expect(Self.assess(user: probe(.init(path: there, sha256: nil, unreadable: true))).status == .ready)
+            #expect(Self.assess(user: probe(.init(path: there, sha256: nil))).status == .ready)
+            #expect(Self.assess(user: probe(nil)).status == .ready)
+            // Nor is another file's hash this one's.
+            #expect(Self.assess(user: probe(.init(path: there + ".old", sha256: "ab"))).status == .ready)
+            // Without the app's own copies there is nothing to compare with.
+            #expect(HostAssessment.assess(user: old, root: nil, failure: nil, watchAs: nil, bridges: nil).status == .ready)
+        }
+        #expect(HostAssessment.outdatedBridgeReason(.openCode) == "OpenCode approvals out of date")
+    }
+
+    /// In any watched home, beside what else that tool needs elsewhere: not
+    /// set up in one home already covers it, and a config that can't be read
+    /// in one is not a reason to keep quiet about an old file in another.
+    @Test func anOldBridgeFileInOneHomeIsSaidOnceForTheHost() {
+        func probe(_ states: [(home: String, installed: Bool, unknown: Bool, old: Bool)]) -> ProbeResult {
+            let script = "/.swarmbar/swarmbar-remote-hook.sh"
+            var probe = Self.probe(user: "root", sudo: true, homes: states.map(\.home), tools: ["claude"])
+            for state in states {
+                probe.installed[state.home] = state.installed ? ["claude"] : []
+                probe.installedUnknown[state.home] = state.unknown ? ["claude"] : []
+            }
+            probe.bridges = Dictionary(uniqueKeysWithValues: states.map {
+                ($0.home, [.init(path: $0.home + script, sha256: $0.old ? "ab" : SetupPlannerTests.sha(SetupPlannerTests.bridges.claudeHook))])
+            })
+            return probe
+        }
+        func status(_ states: (home: String, installed: Bool, unknown: Bool, old: Bool)...) -> HostAssessment.Status {
+            Self.assess(user: Self.probe(sudo: true), root: probe(states), watchAs: .everyUser).status
+        }
+        let outdated = HostAssessment.outdatedBridgeReason(.claudeCode)
+        #expect(status(("/home/a", true, false, false), ("/home/b", true, false, false)) == .ready)
+        #expect(status(("/home/a", true, false, true), ("/home/b", true, false, true)) == .needsSetup([outdated]))
+        #expect(status(("/home/a", true, false, true), ("/home/b", false, false, false))
+            == .needsSetup([HostAssessment.missingBridgeReason(.claudeCode)]))
+        #expect(status(("/home/a", true, false, true), ("/home/b", false, true, false))
+            == .needsSetup([HostAssessment.unreadableBridgeReason(.claudeCode), outdated]))
+        // A tool that is not in a home needs nothing there, whatever file is.
+        var unused = probe([("/home/a", true, false, true)])
+        unused.tools = ["/home/a": ["codex"]]
+        #expect(Self.assess(user: Self.probe(sudo: true), root: unused, watchAs: .everyUser).status == .ready)
+    }
+
+    /// A root login sees every home, but watched as just root only root's own
+    /// is planned for. Judged on the others too, the host could never read
+    /// Ready: nothing setup offers would have touched what it complained of.
+    @Test func aRootLoginWatchedAsItselfIsJudgedOnItsOwnHome() throws {
+        var root = Self.probe(user: "root", homes: ["/root", "/home/u"])
+        root.tools = ["/root": ["claude"], "/home/u": ["claude", "kimi"]]
+        root.installed = ["/root": ["claude"], "/home/u": []]
+        #expect(Self.assess(user: root, watchAs: .loginUser).status == .ready)
+        #expect(try SetupPlannerTests.plan(root, watchAs: .loginUser).changes.allSatisfy { $0.path.hasPrefix("/root/") })
+        root.installed = ["/root": [], "/home/u": []]
+        #expect(Self.assess(user: root, watchAs: .loginUser).status
+            == .needsSetup([HostAssessment.missingBridgeReason(.claudeCode)]))
+        // Every home still counts where every user is watched.
+        root.installed = ["/root": ["claude"], "/home/u": []]
+        #expect(Self.assess(user: root, root: root, watchAs: .everyUser).status
+            == .needsSetup([HostAssessment.missingBridgeReason(.claudeCode), HostAssessment.missingBridgeReason(.kimiCode),
+                            HelperInstaller.updateNeedsSetupMessage]))
+    }
+
+    /// The helper leaves out a home it refuses (one somebody else can write
+    /// to, say). With no watched home left there was nothing to complain of,
+    /// so the host read Ready and its sessions never showed.
+    @Test func aHostWithNoHomeToWatchIsNeverReady() {
+        let left = HostAssessment.Status.needsSetup([HostAssessment.homesLeftOutReason])
+        let none = Self.probe(homes: [], processes: [Self.process("claude")])
+        #expect(Self.assess(user: none).status == left)
+        #expect(Self.assess(user: none, watchAs: .loginUser).status == left)
+        // A root login that sees every home but its own.
+        let others = Self.probe(user: "root", homes: ["/home/u"], tools: ["claude"], installed: ["claude"])
+        #expect(Self.assess(user: others, watchAs: .loginUser).status == left)
+        let rootView = Self.probe(user: "root", sudo: true, homes: [])
+        #expect(Self.assess(user: Self.probe(sudo: true), root: rootView, watchAs: .everyUser).status == left)
     }
 
     @Test func sudoHostSuggestsEveryUser() {
@@ -94,6 +201,19 @@ import Testing
         let oldRoot = Self.probe(user: "root", homes: ["/root"], selfSHA256: String(repeating: "3", count: 64))
         #expect(Self.assess(user: unreadable, root: oldRoot, watchAs: .everyUser).status
             == .needsSetup([HelperInstaller.updateNeedsSetupMessage]))
+        // A root view that does not say which helper gave it is not known to
+        // come from this one, which always says. The setup command replaces
+        // it, so the host asks for that rather than reading Ready.
+        let silent = Self.probe(user: "root", homes: ["/root"], helper: [.init(path: path, sha256: nil)])
+        #expect(Self.assess(user: unreadable, root: silent, watchAs: .everyUser).status
+            == .needsSetup([HelperInstaller.updateNeedsSetupMessage]))
+        // The hash root reads off the installed file is as good.
+        let listed = Self.probe(user: "root", homes: ["/root"], helper: [.init(path: path, sha256: Self.appHelper)])
+        #expect(Self.assess(user: unreadable, root: listed, watchAs: .everyUser).status == .ready)
+        // Where there is a root view, its word is the one the plan goes by:
+        // told otherwise by the look just before it, the host would ask for a
+        // command that has nothing to do.
+        #expect(Self.assess(user: stale, root: rootView, watchAs: .everyUser).status == .ready)
         // Root's own 700 file cannot be read without sudo. Unknown is not
         // stale, but without a root view the host is still never Ready.
         #expect(Self.assess(user: unreadable, watchAs: .everyUser).status
@@ -348,10 +468,10 @@ import Testing
 
     @Test func runnerArgumentsEndOptionsBeforeTheAlias() {
         #expect(ProbeRunner.userArguments(alias: "devbox")
-            == ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", "devbox", "python3", "-B", "-", "probe"])
+            == ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", "devbox", "python3", "-I", "-B", "-", "probe"])
         #expect(ProbeRunner.rootArguments(alias: "devbox")
             == ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", "devbox",
-                "sudo", "-n", "python3", "-B", "-", "probe"])
+                "sudo", "-n", "python3", "-I", "-B", "-", "probe"])
         #expect(ProbeRunner.narrowRootArguments(alias: "devbox")
             == ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", "devbox",
                 "sudo", "-n", "/usr/local/lib/swarmbar-helper", "probe"])

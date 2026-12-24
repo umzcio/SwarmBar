@@ -71,6 +71,9 @@ struct CompactSessionRow: View {
                 Text(badge)
                     .swarmFont(.meta)
                     .foregroundStyle(.tertiary)
+                    // Middle, so the account and the host both show.
+                    .lineLimit(1)
+                    .truncationMode(.middle)
                     .padding(.horizontal, 4)
                     .padding(.vertical, 1)
                     .background(.quaternary, in: RoundedRectangle(cornerRadius: 3))
@@ -137,12 +140,16 @@ struct CompactSessionRow: View {
             // neither can reach it the row says where to go instead.
             if case .waitingApproval = session.status {
                 if let note = terminalOnlyNote {
+                    // As tall as the buttons it stands in for, so that the
+                    // rows below stay put when those come and go.
                     Text(note)
                         .swarmFont(.meta)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                        .frame(minHeight: 20 * scale)
                 } else if approvesInline {
                     MicroButton(.approve, help: "Approve") { store.approve(session) }
+                        .countsOnceStill(session)
                     MicroButton(.deny, help: "Deny") { store.deny(session) }
                 } else if approvalPrompt?.offersApprove ?? false {
                     MicroButton(.review, help: reviewing ? "Hide request" : "Review request") {
@@ -163,7 +170,13 @@ struct CompactSessionRow: View {
                 MicroButton(.reply, help: "Reply") { store.replyingTo = session.id }
             }
 
+            // The end of the line, so its width is where the buttons stand.
+            // Anything written to the transcript takes it from minutes back
+            // to seconds, and Approve slid to where Deny had been, under a
+            // click meant for Deny.
             ElapsedTimeText(since: session.elapsedAnchor, ago: session.status.timerReadsAgo)
+                .lineLimit(1)
+                .frame(width: session.status.needsAttention ? ElapsedTimeText.slot * scale : nil, alignment: .trailing)
         }
     }
 }

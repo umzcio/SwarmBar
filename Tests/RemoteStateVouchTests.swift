@@ -2,9 +2,9 @@ import Foundation
 import Testing
 @testable import SwarmBar
 
-/// find_01L3jYVKS6aqRMRoN8x741hS: which Codex and Antigravity rows were
-/// drawn from state files the snapshot read, rather than from a copy the
-/// mirror kept because the snapshot omitted or refused them.
+/// find_01L3jYVKS6aqRMRoN8x741hS: which Codex, Grok and Antigravity rows
+/// were drawn from state files the snapshot read, rather than from a copy
+/// the mirror kept because the snapshot omitted or refused them.
 @Suite("Remote state vouching")
 struct RemoteStateVouchTests {
     let hostID = UUID(uuidString: "11111111-2222-4333-8444-555555555555")!
@@ -122,20 +122,27 @@ struct RemoteStateVouchTests {
         let rows = (0..<50).map { _ in UUID() }, left = (0..<40).map { _ in Self.rollout(UUID()) }
         let read = index(files: rows.map { file(Self.rollout($0)) }, omitted: left)
         var asked: [String: Int] = [:]
-        func state(_ session: @escaping (String) -> String?) -> RemoteStateVouch.HomeState {
-            RemoteStateVouch.state(read, home: "/home/u", tool: .codex, sessionOfRollout: {
+        func vouching(isOut: () -> Bool = { false }, _ session: @escaping (String) -> String?) -> (UUID) -> Bool {
+            RemoteStateVouch.vouching(read, home: "/home/u", tool: .codex, sessionOfRollout: {
                 asked[$0, default: 0] += 1
                 return session($0)
-            })
+            }, isOut: isOut)
         }
-        let apart = state { _ in Self.codexLocal.uuidString }
-        #expect(rows.allSatisfy(apart.vouches))
-        #expect(!apart.vouches(Self.codexLocal), "it has no rollout here")
+        let apart = vouching { _ in Self.codexLocal.uuidString }
+        #expect(rows.allSatisfy(apart))
+        #expect(!apart(Self.codexLocal), "it has no rollout here")
         #expect(asked == Dictionary(uniqueKeysWithValues: left.map { ($0, 1) }))
-        let first = state { $0 == left[0] ? rows[0].uuidString : Self.codexLocal.uuidString }
-        #expect(rows.map(first.vouches) == [false] + Array(repeating: true, count: 49))
-        let unknown = state { $0 == left[39] ? nil : Self.codexLocal.uuidString }
-        #expect(!rows.contains(where: unknown.vouches))
+        let first = vouching { $0 == left[0] ? rows[0].uuidString : Self.codexLocal.uuidString }
+        #expect(rows.map(first) == [false] + Array(repeating: true, count: 49))
+        let unknown = vouching { $0 == left[39] ? nil : Self.codexLocal.uuidString }
+        #expect(!rows.contains(where: unknown))
+        // Nor is any row vouched for when there was no time to look at all
+        // of it.
+        for looks in [0, 60, 120] {
+            var left = looks
+            let short = vouching(isOut: { left -= 1; return left < 0 }) { _ in Self.codexLocal.uuidString }
+            #expect(!rows.contains(where: short), "\(looks) looks")
+        }
     }
 
     /// The same through a pass, as time. Five hundred rows beside two
@@ -200,9 +207,43 @@ struct RemoteStateVouchTests {
     }
 
     @Test func otherToolsAreBoundAnotherWay() {
-        for tool in [AgentTool.claudeCode, .kimiCode, .bearCode, .openCode, .grokBuild] {
+        for tool in [AgentTool.claudeCode, .kimiCode, .bearCode, .openCode] {
             #expect(RemoteStateVouch.vouches(index(files: []), home: "/home/u", tool: tool, localID: UUID()))
         }
+    }
+
+    /// Grok's events say a prompt is open and its updates which call that
+    /// is about, so a row told from new events and an older copy of the
+    /// calls shows a command the prompt is not for.
+    @Test func aGrokPromptNeedsEveryFileItIsToldFrom() {
+        let session = "3a9b7c1d-2e4f-4a6b-8c0d-1e2f3a4b5c6d", projects = "/home/u/.grok/sessions/"
+        let active = "/home/u/.grok/active_sessions.json"
+        func files(_ project: String, _ name: String = session) -> [String] {
+            ["summary.json", "events.jsonl", "updates.jsonl"].map { projects + project + "/" + name + "/" + $0 }
+        }
+        func vouches(_ listed: [String], omitted: [String] = [], home: String = "/home/u") -> Bool {
+            RemoteStateVouch.vouches(
+                index(files: listed.map { file($0) }, omitted: omitted), home: home, tool: .grokBuild,
+                localID: UUID(uuidString: session)!)
+        }
+        let all = [active] + files("p")
+        #expect(vouches(all) && vouches(all, home: "/home/u/"))
+        for path in all {
+            let rest = all.filter { $0 != path }
+            #expect(!vouches(rest), "\(path) not listed")
+            #expect(!vouches(rest, omitted: [path]), "\(path) omitted")
+        }
+        // A directory left out above them keeps what was there before.
+        for above in ["/home/u", "/home/u/", "/home/u/.grok", projects + "p", projects + "p/" + session] {
+            #expect(!vouches(all, omitted: [above]), "\(above) omitted")
+        }
+        // Another session's file, or one beside it, says nothing of this one.
+        #expect(vouches(all, omitted: files("p", UUID().uuidString)))
+        #expect(vouches(all, omitted: [projects + "p/" + session + "-2", "/home/u/.gro", "/home/v/.grok"]))
+        // Two directories of its name cannot say which one is asking.
+        #expect(!vouches(all + files("q")))
+        #expect(!vouches(all, omitted: files("q")))
+        #expect(!vouches([active] + files("p", "other")) && !vouches(all, home: "/home/v"))
     }
 
     /// The stream the finding describes: a pending escalation mirrored,

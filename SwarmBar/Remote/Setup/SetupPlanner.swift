@@ -65,6 +65,49 @@ struct SetupPlan: Equatable, Sendable {
     var isPartial: Bool = false
     /// The account that pastes the setup command or the prompt.
     var loginUser: String? = nil
+    /// Nothing is planned for some home that is watched: what the probe said
+    /// of it can't be used (ProbeResult.homesLeftOut), or it lists too much.
+    /// A plan with nothing left to do is then not a host with nothing to do.
+    var homesLeftOut: Bool = false
+    /// For each OpenCode config whose permission rules are still as an
+    /// earlier version of SwarmBar may have sorted them, the change that
+    /// puts them back in its backup's order. OpenCode follows the last rule
+    /// that matches. Kept out of `changes`, since sorted can also be the
+    /// order the person wants: they are told, and `restoringOrder` is their
+    /// say-so.
+    var orderRestores: [PlannedChange] = []
+    /// The configs `changes` lists as a hand edit because only a person can
+    /// put their rules back.
+    var ordersByHand: Set<String> = []
+
+    /// Whether an undo has nothing left to take out, for SwarmBar or for the
+    /// person. A config listed only because its rules are theirs to put back
+    /// holds nothing up: none of SwarmBar is left in it, and the order may be
+    /// the one they want. Listed a second time, it still names a bridge file.
+    var leavesNothingToRemove: Bool {
+        var orders = ordersByHand
+        return changes.allSatisfy { change in
+            change.action == .skipped || (change.action == .byHand && orders.remove(change.path) != nil)
+        }
+    }
+
+    /// This plan with the order put back too. A config it already writes is
+    /// still written once, against one hash, with both in it.
+    func restoringOrder() -> SetupPlan {
+        var plan = self
+        plan.orderRestores = []
+        var sentAt: [String: Int] = [:]
+        for (index, change) in changes.enumerated() where change.isSent { sentAt[change.path] = index }
+        for restore in orderRestores {
+            if let index = sentAt[restore.path] {
+                plan.changes[index].action = restore.action
+                plan.changes[index].description = restore.description
+            } else {
+                plan.changes.append(restore)
+            }
+        }
+        return plan
+    }
 }
 
 /// The three remote bridge files, as this build bundles them.
@@ -72,6 +115,9 @@ struct BundledBridges: Equatable, Sendable {
     var claudeHook: String
     var kimiHook: String
     var openCodePlugin: String
+
+    /// This app's own, read once.
+    static let inApp = load()
 
     static func load(from bundle: Bundle = .main) -> BundledBridges? {
         func text(_ name: String, _ ext: String) -> String? {
@@ -83,6 +129,27 @@ struct BundledBridges: Equatable, Sendable {
               let plugin = text("swarmbar-remote-opencode", "js")
         else { return nil }
         return BundledBridges(claudeHook: claude, kimiHook: kimi, openCodePlugin: plugin)
+    }
+
+    /// Where a tool's bridge file is in a home, nil for one with none.
+    static func path(for tool: AgentTool, home: String) -> String? {
+        switch tool {
+        case .claudeCode: SetupPlanner.claudeScript(home: home)
+        case .kimiCode, .bearCode: SetupPlanner.kimiScript(home: home)
+        case .openCode: SetupPlanner.plugin(home: home)
+        case .codex, .grokBuild, .antigravity: nil
+        }
+    }
+
+    /// The sha256 that file has once this build has set it up.
+    func sha256(for tool: AgentTool) -> String? {
+        let text: String? = switch tool {
+        case .claudeCode: claudeHook
+        case .kimiCode, .bearCode: kimiHook
+        case .openCode: openCodePlugin
+        case .codex, .grokBuild, .antigravity: nil
+        }
+        return text.map { HelperInstaller.sha256(Data($0.utf8)) }
     }
 }
 
@@ -96,26 +163,27 @@ enum SetupPlanner {
         /// The probe listed no home to plan for. Could not look, which must
         /// not plan as nothing to do.
         case noHome(user: String)
-        /// More changes than one plan holds. The host decides how many
-        /// homes and profiles it lists, and the plan, its sheet and both
-        /// artifacts are built on the main actor.
-        case tooManyChanges(Int)
 
         var errorDescription: String? {
             switch self {
             case .noHome(let user): "SwarmBar found no home to set up for \(user)."
-            case .tooManyChanges(let count):
-                "This host would need \(count) changes, more than SwarmBar makes in one setup."
             }
         }
     }
 
     static let absent = "absent"
-    /// The most changes one plan holds, far above an honest host's.
+    /// The most changes one plan holds, far above an honest host's. The host
+    /// decides how many homes and profiles it lists, and the plan, its sheet
+    /// and both artifacts are built on the main actor.
     static let maxChanges = 4096
-    /// Why an OpenCode config is a hand edit: comments a JSON round trip
-    /// would eat, or a plugin list SwarmBar cannot keep as it is.
-    static let openCodeRefusal = "has comments or a plugin list that isn't plain names"
+    /// The most configs and profiles a home is planned with, far above an
+    /// honest one: the helper lists at most 32 profiles of a home, though
+    /// one from before that limit lists them all.
+    static let maxHomeEntries = 256
+
+    /// Why an OpenCode config is a hand edit: comments, which SwarmBar does
+    /// not read, or a plugin list it cannot be sure to change rightly.
+    static let openCodeRefusal = "has comments or a plugin list that isn't plain names, or two plugin lists"
     /// Agent configs can hold provider keys, so a new one is private.
     static let configMode = 0o600
     static let scriptMode = 0o700
@@ -142,18 +210,33 @@ enum SetupPlanner {
     }
 
     /// `loginEUID` and `loginUser` are the euid and name from the login
-    /// user's own probe, the account that will paste the setup command.
-    /// Pass both whenever `probe` is root's view, whose euid and user say
-    /// nothing about who logs in. nil means `probe` is the login user's own.
+    /// user's own probe, the account that will paste the setup command, and
+    /// `loginSudoOK` whether that account has passwordless sudo. Pass all
+    /// three whenever `probe` is root's view, whose own answers say nothing
+    /// about who logs in. nil means `probe` is the login user's own.
+    /// `helperSHA256` is this build's helper, which root's installed copy
+    /// must be; without it, no copy is taken to be current.
     static func plan(
         probe: ProbeResult, watchAs: WatchAs, bundled: BundledBridges, kimiEvents: [String: [String]],
-        loginEUID: Int? = nil, loginUser: String? = nil
+        loginEUID: Int? = nil, loginUser: String? = nil, loginSudoOK: Bool? = nil, helperSHA256: String? = nil
     ) throws -> SetupPlan {
-        let homes = try watchedHomes(probe, watchAs)
-        let owners = fileOwners(probe, homes)
+        let othersView = isOthersView(probe, loginEUID)
+        // Root's view without passwordless sudo is the narrow rule's, so the
+        // helper is installed already, and nothing but this command ever
+        // replaces it: SwarmBar's own push needs that sudo, and the rule only
+        // lets the login run the file. Left out, an old helper kept running
+        // as root with every flaw that has been fixed since.
+        let oldHelper = watchAs == .everyUser && othersView && loginSudoOK != true
+            && !probe.hasRootHelper(helperSHA256)
+        // That helper is also who names the homes, so its naming none is no
+        // reason to keep it.
+        let watched = oldHelper && probe.homes.isEmpty ? [] : try watchedHomes(probe, watchAs)
+        let homes = homesToPlan(watched, probe)
+        let owners = fileOwners(probe, watched)
         var bridges: [Pending] = []
         var configs: [Pending] = []
         var seen = Seen()
+        var planned = 0
 
         for home in homes {
             let firstBridge = bridges.count, firstConfig = configs.count
@@ -281,13 +364,20 @@ enum SetupPlanner {
                     }
                 }
             }
+            // A whole home or none of it, so no config is left without the
+            // file it names.
+            guard bridges.count + configs.count <= maxChanges else {
+                bridges.removeSubrange(firstBridge...)
+                configs.removeSubrange(firstConfig...)
+                break
+            }
+            planned += 1
         }
 
         // Bridge files first, so no config is written before the file it names.
         var paths = Set<String>()
         let uniqueBridges = bridges.filter { paths.insert($0.change.path).inserted }
         var all = uniqueBridges + configs
-        guard all.count <= maxChanges else { throw PlanError.tooManyChanges(all.count) }
         markUnwritablePaths(&all)
         // Never wire a config to a bridge file SwarmBar could not check.
         // By path, as changes turn into hand edits, so the list is walked
@@ -300,22 +390,28 @@ enum SetupPlanner {
             all[index].change.description = "Edit by hand: \(all[index].change.path) would run \(proseQuoted(bridge)), "
                 + "which SwarmBar couldn't check. Sort that file out first, then set this host up again."
         }
-        let narrow = watchAs == .everyUser && !probe.sudoOK && !isOthersView(probe, loginEUID)
+        let narrow = watchAs == .everyUser && !probe.sudoOK && !othersView
         let rootLogin = (loginEUID ?? probe.euid) == 0
         // Root's view names root, never the login user.
         let login = loginUser ?? (loginEUID == nil ? probe.user : nil)
+        let changes = linked(all)
+        // Of the homes this plan covers: the loop above plans them in order.
+        let orders = ruleOrders(probe, Array(homes.prefix(planned)), owners, changes)
         return SetupPlan(
-            changes: linked(all),
-            installHelper: narrow,
+            changes: changes + orders.byHand,
+            installHelper: narrow || oldHelper,
             // A root login has no use for a rule that lets it run its own
             // helper, and needs no sudo to run apply.
             sudoersUser: narrow && !rootLogin ? login : nil,
             watchAs: watchAs,
-            helperDestination: helperDestination(homes: homes, watchAs: watchAs),
+            helperDestination: helperDestination(homes: watched, watchAs: watchAs),
             system: probe.system,
             useSudo: watchAs == .everyUser && !rootLogin,
             isPartial: narrow && !rootLogin,
-            loginUser: login)
+            loginUser: login,
+            homesLeftOut: watched.isEmpty || planned < watched.count || (watchAs == .everyUser && probe.homesLeftOut),
+            orderRestores: orders.restores,
+            ordersByHand: Set(orders.byHand.map(\.path)))
     }
 
     /// The `.remote` uninstall for every config that names a remote bridge,
@@ -325,13 +421,16 @@ enum SetupPlanner {
     static func undoPlan(
         probe: ProbeResult, watchAs: WatchAs, loginEUID: Int? = nil, loginUser: String? = nil
     ) throws -> SetupPlan {
-        let homes = try watchedHomes(probe, watchAs)
-        let owners = fileOwners(probe, homes)
+        let watched = try watchedHomes(probe, watchAs)
+        let homes = homesToPlan(watched, probe)
+        let owners = fileOwners(probe, watched)
         var configs: [Pending] = []
         var removals: [Pending] = []
         var seen = Seen()
+        var planned = 0
 
         for home in homes {
+            let firstConfig = configs.count, firstRemoval = removals.count
             let tools = Set(toolList(probe.tools[home.path]))
             let installed = Set(toolList(probe.installed[home.path]))
             let unknown = Set(toolList(probe.installedUnknown[home.path]))
@@ -382,7 +481,7 @@ enum SetupPlanner {
                     case .openCode: try OpenCodeConfigTransform.uninstall(text, family: .remote)
                     default: TomlHooksTransform.uninstall(text, family: .remote)
                     }
-                    return restoringBackup(undone, backup: file.backupText, tool: tool)
+                    return restoringBackup(undone, of: text, backup: file.backupText, tool: tool)
                 }
                 guard var change else { continue }
                 change.home = home
@@ -404,13 +503,16 @@ enum SetupPlanner {
                     tool: bridge.users.count == 1 ? bridge.users.first : .kimiCode, path: bridge.path,
                     expectSHA256: "", action: .remove, description: "Remove \(bridge.path)", home: home)))
             }
+            guard configs.count + removals.count <= maxChanges else {
+                configs.removeSubrange(firstConfig...)
+                removals.removeSubrange(firstRemoval...)
+                break
+            }
+            planned += 1
         }
         // A bridge file stays while a config that names it needs a hand
         // edit, decided only once every hand edit is known: OpenCode will
         // not start with a plugin entry whose file is gone.
-        guard configs.count + removals.count <= maxChanges else {
-            throw PlanError.tooManyChanges(configs.count + removals.count)
-        }
         markUnwritablePaths(&configs)
         let keep = Set(configs.filter { $0.change.action == .byHand }.compactMap(\.names))
         var paths = Set<String>()
@@ -424,12 +526,18 @@ enum SetupPlanner {
         }
         markUnwritablePaths(&kept)
         let rootLogin = (loginEUID ?? probe.euid) == 0
+        let changes = linked(configs + kept)
+        // Of the homes this plan covers: the loop above plans them in order.
+        let orders = ruleOrders(probe, Array(homes.prefix(planned)), owners, changes)
         return SetupPlan(
-            changes: linked(configs + kept), installHelper: false, sudoersUser: nil, watchAs: watchAs,
-            helperDestination: helperDestination(homes: homes, watchAs: watchAs), system: probe.system,
+            changes: changes + orders.byHand, installHelper: false, sudoersUser: nil, watchAs: watchAs,
+            helperDestination: helperDestination(homes: watched, watchAs: watchAs), system: probe.system,
             useSudo: watchAs == .everyUser && !rootLogin,
             isPartial: watchAs == .everyUser && !probe.sudoOK && !rootLogin && !isOthersView(probe, loginEUID),
-            loginUser: loginUser ?? (loginEUID == nil ? probe.user : nil))
+            loginUser: loginUser ?? (loginEUID == nil ? probe.user : nil),
+            homesLeftOut: planned < watched.count || (watchAs == .everyUser && probe.homesLeftOut),
+            orderRestores: orders.restores,
+            ordersByHand: Set(orders.byHand.map(\.path)))
     }
 
     /// Whether `probe` is another account's view than the login user's:
@@ -595,6 +703,23 @@ enum SetupPlanner {
         return homes
     }
 
+    /// The watched homes a plan is made for, in the order to take them. One
+    /// that lists more than `maxHomeEntries` is left out: its owner chooses
+    /// how many there are, and one account's 4,200 empty profiles once cost
+    /// the host its whole plan, root's helper included. As listed, unless
+    /// they could come to more than a plan holds. Then the smallest go
+    /// first, so that a large one never crowds out the rest, and those there
+    /// was no room for get their turn once these need nothing.
+    private static func homesToPlan(_ watched: [RemoteHome], _ probe: ProbeResult) -> [RemoteHome] {
+        let sized = watched.map { home in
+            (home: home, entries: (probe.configs[home.path]?.count ?? 0) + (probe.claudeDirs?[home.path]?.count ?? 0))
+        }.filter { $0.entries <= maxHomeEntries }
+        // Beside its entries, three bridge files and a config to create for
+        // each of the three tools that have only one.
+        let most = sized.reduce(0) { $0 + $1.entries + 6 }
+        return (most <= maxChanges ? sized : sized.sorted { $0.entries < $1.entries }).map(\.home)
+    }
+
     /// For each (dev, ino) the watched homes share, the home to plan it
     /// from: the first where the probe could read it, since the probe reads
     /// a config only where the home's owner owns it, else the first at all.
@@ -712,15 +837,70 @@ enum SetupPlanner {
                              action: .write(newText: text, mode: configMode), description: description)
     }
 
-    /// The backup's own bytes when they mean exactly what Undo made, which
-    /// is the usual case: nothing else in the file changed since setup. The
-    /// user then gets their file back as they wrote it, rather than a copy
-    /// re-serialized with sorted keys. If anything else changed, the backup
-    /// would undo that too, so Undo's own result stands.
-    static func restoringBackup(_ undone: String, backup: String?, tool: AgentTool) -> String {
+    /// What to do about each OpenCode config whose permission rules are not
+    /// in the order their owner gave them: the change that puts them back,
+    /// or a hand edit where they changed since or the helper does not write.
+    /// One the plan already writes carries that text on, and one it leaves
+    /// to the person for its plugin list can still have its rules put back.
+    private static func ruleOrders(
+        _ probe: ProbeResult, _ homes: [RemoteHome], _ owners: [String: String], _ changes: [PlannedChange]
+    ) -> (restores: [PlannedChange], byHand: [PlannedChange]) {
+        var planned: [String: PlannedChange] = [:]
+        for change in changes where change.isSent { planned[change.path] = change }
+        var restores: [PlannedChange] = []
+        var byHand: [PlannedChange] = []
+        var seen = Seen()
+        for home in homes {
+            let spellings = homeSpellings(home, probe)
+            for file in probe.configs[home.path] ?? [] where file.tool == "opencode" {
+                if let key = Seen.key(file), owners[key] != home.path { continue }
+                guard file.backupText != nil || file.backupUnreadable == true,
+                      let relative = relative(file.path, under: spellings),
+                      changes.count + restores.count + byHand.count < maxChanges, seen.first(file.path, file)
+                else { continue }
+                var text = file.text
+                var description = "Put the permission rules in \(file.path) back in the order they had before SwarmBar"
+                if let change = planned[file.path], case .write(let newText, _) = change.action {
+                    text = newText
+                    description = "\(change.description), and put its permission rules back in the order "
+                        + "they had before SwarmBar"
+                }
+                var order = OpenCodeRuleOrder.of(text, backup: file.backupText)
+                if case .sorted(let restored?) = order {
+                    if let sha = file.sha256, isConfigShape(relative, tool: .openCode), isShellSafe(file.path) {
+                        restores.append(PlannedChange(
+                            tool: .openCode, path: file.path, expectSHA256: sha,
+                            action: .write(newText: restored, mode: configMode), description: description, home: home))
+                        continue
+                    }
+                    order = .sorted(restored: nil)
+                }
+                if let notice = order.notice(proseQuoted(file.path)) {
+                    byHand.append(PlannedChange(
+                        tool: .openCode, path: file.path, expectSHA256: "", action: .byHand,
+                        description: "Edit by hand: \(notice)", home: home))
+                }
+            }
+        }
+        return (restores, byHand)
+    }
+
+    /// The backup's own bytes when they mean exactly what Undo made of
+    /// `text`, which is the usual case: nothing else in the file changed
+    /// since setup. The user then gets their file back as they wrote it,
+    /// rather than a copy re-serialized with sorted keys. If anything else
+    /// changed, the backup would undo that too, so Undo's own result stands.
+    ///
+    /// The order an OpenCode config is written in is part of what it means,
+    /// so no comparison that ignores order may decide that. Undo's result
+    /// is the owner's own bytes already, unless an older version sorted the
+    /// file, and then only an exact copy of what it wrote is unchanged.
+    static func restoringBackup(_ undone: String, of text: String, backup: String?, tool: AgentTool) -> String {
         guard let backup else { return undone }
         switch tool {
-        case .claudeCode, .openCode:
+        case .openCode:
+            guard OpenCodeConfigTransform.isOlderInstall(text, of: backup, family: .remote) else { return undone }
+        case .claudeCode:
             guard let mine = jsonObject(undone), let theirs = jsonObject(backup), mine.isEqual(theirs)
             else { return undone }
         default:

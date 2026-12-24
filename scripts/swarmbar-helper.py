@@ -1,28 +1,49 @@
 #!/bin/sh
 """:"
 # sh reads these lines and python sees one string. The narrow sudo rule has
-# the kernel run this file as root, so the python that runs it is chosen
-# here, before any python can run. On macOS /usr/bin/python3 only launches
-# the python of the selected developer directory, which may be an Xcode a
-# user owns, so root runs the Command Line Tools' own python instead, and
-# only while every file of it, and every directory above it, is root's and
-# writable by nobody else. Each program is named by absolute path: sudo on
-# macOS passes the caller's PATH through. root_python_framework_ok applies
-# the same rule before the sudo rule is installed.
-if [ "$(/usr/bin/id -u)" = 0 ] && [ "$(/usr/bin/uname -s)" = Darwin ]; then
-  f=/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework
-  above="/ /Library /Library/Developer /Library/Developer/CommandLineTools
-    /Library/Developer/CommandLineTools/Library
-    /Library/Developer/CommandLineTools/Library/Frameworks"
-  for d in $above; do
-    [ -z "$(/usr/bin/find "$d" -prune '(' '!' -user 0 -o -perm -0020 -o -perm -0002 ')' -print 2>&1)" ] || f=
-  done
-  if [ -n "$f" ] && [ -d "$f" ] && [ ! -L "$f" ] && [ -x "$f/Versions/Current/bin/python3" ] &&
-      [ -z "$(/usr/bin/find "$f" '(' '!' -user 0 -o '(' '!' -type l '(' -perm -0020 -o -perm -0002 ')' ')' ')' -print 2>&1)" ]; then
-    exec "$f/Versions/Current/bin/python3" -I "$0" "$@"
+# the kernel run this file as root, so the python that runs it, and the
+# environment it runs in, are chosen here, before any python can run. On
+# macOS /usr/bin/python3 only launches the python of the selected developer
+# directory, which may be an Xcode a user owns, so root runs the Command
+# Line Tools' own python instead, and only while every file of it, and every
+# directory above it, is root's and writable by nobody else. Each program is
+# named by absolute path: sudo on macOS passes the caller's PATH through.
+# root_python_framework_ok applies the same rule before the sudo rule is
+# installed.
+#
+# Where sudoers passes the rest of the caller's environment on, that is
+# theirs to choose too, and libraries read it as they load, before any line
+# of python could clear it: OPENSSL_CONF names a file that can name code to
+# load. So root's python starts from an empty environment. It keeps who
+# called sudo and the locale, unless that is a path, which would name a file
+# to load as well (sudo's own test: no "/" and no "%"), and gets a fixed
+# PATH. ROOT_ENVIRONMENT below lists the same names.
+if [ "$(/usr/bin/id -u)" = 0 ]; then
+  p=/usr/bin/python3
+  if [ "$(/usr/bin/uname -s)" = Darwin ]; then
+    f=/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework
+    above="/ /Library /Library/Developer /Library/Developer/CommandLineTools
+      /Library/Developer/CommandLineTools/Library
+      /Library/Developer/CommandLineTools/Library/Frameworks"
+    for d in $above; do
+      [ -z "$(/usr/bin/find "$d" -prune '(' '!' -user 0 -o -perm -0020 -o -perm -0002 ')' -print 2>&1)" ] || f=
+    done
+    if [ -n "$f" ] && [ -d "$f" ] && [ ! -L "$f" ] && [ -x "$f/Versions/Current/bin/python3" ] &&
+        [ -z "$(/usr/bin/find "$f" '(' '!' -user 0 -o '(' '!' -type l '(' -perm -0020 -o -perm -0002 ')' ')' ')' -print 2>&1)" ]; then
+      p="$f/Versions/Current/bin/python3"
+    else
+      echo "swarmbar: no python here that only root can change; install the Command Line Tools (xcode-select --install)" >&2
+      exit 1
+    fi
   fi
-  echo "swarmbar: no python here that only root can change; install the Command Line Tools (xcode-select --install)" >&2
-  exit 1
+  set -- "$p" -I "$0" "$@"
+  for kept in "SUDO_UID=$SUDO_UID" "SUDO_USER=$SUDO_USER" "LANG=$LANG" "LC_ALL=$LC_ALL" "LC_CTYPE=$LC_CTYPE"; do
+    case "$kept" in
+      *=|*/*|*%*) ;;
+      *) set -- "$kept" "$@" ;;
+    esac
+  done
+  exec /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin "$@"
 fi
 exec /usr/bin/python3 -I "$0" "$@"
 ":"""
@@ -59,19 +80,54 @@ import sys
 if sys.argv[1:2] == ["probe"]:
     sys.dont_write_bytecode = True
 
+# `python3 - probe` and `python3 file apply -` start here without -I. Python
+# then looks for every module in the directory it was started in, or the
+# file's own, before its own library. Over ssh the first is the login user's
+# home, sudo stays in it, and a json.py there would be run as root.
+if __name__ == "__main__" and not (sys.flags.isolated or getattr(sys.flags, "safe_path", False)):
+    del sys.path[0]
+
+import os
+
+# All a root helper keeps of the environment it was started with: who called
+# sudo, and the locale. An allowlist, because what any library reads is not
+# this file's to know: a variable left in could choose where root writes
+# (TMPDIR, TEMP, TMP) or what it loads (OPENSSL_CONF). The sh prologue keeps
+# the same names and sets the same PATH.
+ROOT_ENVIRONMENT = ("SUDO_UID", "SUDO_USER", "LANG", "LC_ALL", "LC_CTYPE")
+ROOT_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
+
+
+def drop_callers_environment():
+    """Leaves this process ROOT_ENVIRONMENT and ROOT_PATH. A value holding a
+    "/" or a "%" goes too: a locale named by a path is a file to load."""
+    for name, value in list(os.environ.items()):
+        if name not in ROOT_ENVIRONMENT or "/" in value or "%" in value:
+            del os.environ[name]
+    os.environ["PATH"] = ROOT_PATH
+
+
+# Before anything else is imported. The prologue has already done it for the
+# installed helper, but `sudo python3 -` (the probe) and `sudo python3 file
+# apply -` start here, and hashlib reads OpenSSL's configuration as it loads.
+if __name__ == "__main__" and os.geteuid() == 0:
+    drop_callers_environment()
+
 import base64
 import collections
+import contextlib
 import errno
 import fcntl
 import fnmatch
 import hashlib
+import heapq
 import http.server
 import json
-import os
 import platform
 import queue
 import re
 import select
+import selectors
 import shutil
 import signal
 import socket
@@ -171,7 +227,8 @@ def write_line(obj):
         _OUT.flush()
 
 # Only files touched inside this window are worth shipping. Matches
-# ClaudeCodeMonitor.discoveryWindow on the Mac.
+# ClaudeCodeMonitor.discoveryWindow on the Mac. A Codex rollout that is still
+# open is listed however old it is (held_rollouts).
 DISCOVERY_WINDOW_SECONDS = 8 * 60 * 60
 
 TAIL_BYTES = 64 * 1024
@@ -186,6 +243,13 @@ MAX_TAIL_BYTES = 4 * 1024 * 1024
 # window grows from HEAD_BYTES until it holds a newline.
 HEAD_BYTES = 32 * 1024
 MAX_HEAD_BYTES = 1024 * 1024
+
+# How many of a head's lines are looked at for Claude's first timestamp. It
+# sits on one of the first few records (the 39th at the latest across a
+# thousand and more real transcripts), while a megabyte of a hostile one's
+# holds a million lines. RemoteMirror.headTimestamp reads the same head on
+# the Mac.
+HEAD_LINES_MAX = 256
 
 # A "whole" file over this is listed in `omitted` rather than shipped. These
 # are small JSON indexes and sqlite databases; anything this size is not
@@ -314,11 +378,37 @@ def home_dirs():
     directories it cannot read. Either way a directory is a home only when
     owned_home says so, and that holds for discovery, the probe, the hook
     homes and setup writes alike.
+
+    Each home is listed once, however many names lead to it. A rename that
+    leaves the old name a link to the new gave one account two homes, so
+    most of its sessions were listed twice. And names that differ only in
+    case are one directory on the Mac, which takes two homes there for two
+    accounts and reads neither (RemoteMirror.sharedHomes).
     """
     override = os.environ.get("SWARMBAR_HELPER_HOMES")
     if override:
         return [h for h in override.split(":") if h and os.path.isdir(h)]
-    return [h for h in home_candidates() if owned_home(h)]
+    named = collections.OrderedDict()
+    for path in home_candidates():
+        if owned_home(path):
+            named.setdefault(os.path.realpath(path), []).append(path)
+    return [names[0] if len(names) == 1 else home_name(real, names)
+            for real, names in named.items()]
+
+
+def home_name(real, names):
+    """Which of `names`, all leading to the directory `real`, a home goes
+    by. What its owner's passwd entry says comes first: that is $HOME to
+    their agents, whose own records spell the paths in it so, and the Mac
+    reads a Kimi session only from beneath the home's name. Then the
+    directory's own name, then the first."""
+    given = None
+    try:
+        import pwd
+        given = os.path.normpath(pwd.getpwuid(os.stat(real).st_uid).pw_dir)
+    except (ImportError, KeyError, OSError):
+        pass
+    return next((name for name in (given, real) if name in names), names[0])
 
 
 def inside(path, directory):
@@ -352,7 +442,7 @@ def top_level(home):
     return sorted(names), True
 
 
-def claude_roots(warnings, partial=None):
+def claude_roots(warnings, walks=None, deadline=None):
     """<home>/.claude*/projects, excluding backup directories and second
     names for a root already found.
 
@@ -370,94 +460,202 @@ def claude_roots(warnings, partial=None):
     process's own home may have one) is a second name only when nothing
     in its own home already holds that directory.
 
-    A home whose top level holds more than MAX_ROOT_LISTING names is not
-    looked at for roots; it is appended to `partial` when a list is passed.
+    `walks` holds each home's HomeWalk, and stands in for home_dirs. Every
+    home is looked at here before any is walked, since a second name can
+    lead into any of them, so this has its own share of the time, a home's
+    and in all, the whole of it over by `deadline`. A home not looked at
+    whole is stopped, and the snapshot keeps its mirror as it was.
     """
-    found = []
-    for home in home_dirs():
-        try:
-            entries, whole = top_level(home)
-        except OSError:
-            continue
-        if not whole:
-            # A partial listing may leave out a live root, and a root left
-            # out would read as its sessions having ended, so the home goes
-            # into `partial` and the snapshot keeps its mirror as it was.
-            warnings.append("Claude roots in %s only partly looked at: more than %d entries "
-                            "at its top level" % (home, MAX_ROOT_LISTING))
-            if partial is not None:
-                partial.append(home)
-            continue
-        real_home = os.path.realpath(home)
-        foreign = cross_user(home)
-        # The home's owner chooses how many names warn here, and the Mac
-        # counts every warning, so only a share is named and the rest are
-        # counted.
-        noted = [0]
-
-        def note(message):
-            noted[0] += 1
-            if noted[0] <= MAX_ROOT_WARNINGS_PER_HOME:
-                warnings.append(message)
-        for entry in entries:
-            if not entry.startswith(".claude"):
-                continue
-            if is_backup_name(entry):
-                note("skipped backup-looking root: %s" % os.path.join(home, entry))
-                continue
-            projects = os.path.join(home, entry, "projects")
-            if not os.path.isdir(projects):
-                continue
-            try:
-                resolved = real_path(projects)
-            except OSError:
-                continue
-            at_home = inside(resolved, real_home)
-            if foreign is not None:
-                try:
-                    owner = os.stat(resolved).st_uid
-                except OSError:
-                    continue
-                if not at_home or owner != foreign:
-                    note("skipped root that leads outside its user's own files: %s" % projects)
-                    continue
-            found.append((projects, resolved, at_home))
-        if noted[0] > MAX_ROOT_WARNINGS_PER_HOME:
-            warnings.append("skipped %d more backup-looking or outside roots in %s"
-                            % (noted[0] - MAX_ROOT_WARNINGS_PER_HOME, home))
+    if walks is None:
+        walks = collections.OrderedDict((home, HomeWalk(home)) for home in home_dirs())
+    # A host's only home has all the time there is, as in candidates: one
+    # with many profiles on a slow disk was cut here with nearly all of it
+    # left, and then nothing of the home was listed, on any snapshot.
+    share, total = (ROOT_SECONDS_PER_HOME, ROOT_BUDGET_SECONDS) if len(walks) > 1 \
+        else (FILE_BUDGET_SECONDS, FILE_BUDGET_SECONDS)
+    ends = time.monotonic() + total
+    if deadline is not None:
+        ends = min(ends, deadline)
+    found, said = {}, {}
+    for home in in_turn(walks):
+        said[home] = []
+        with walks[home].turn(min(share, ends - time.monotonic()), share):
+            found[home] = home_claude_roots(home, walks[home], said[home])
+    # In the homes' own order, whichever was looked at first: the Mac logs
+    # the warnings again whenever they change.
+    for home in walks:
+        warnings.extend(said[home])
+    roots = [root for home in walks for root in found[home]]
     # Deduped by realpath, but returned as found: a root symlinked elsewhere
     # still has to mirror under the home it was found in, or its files lose
     # their place relative to that home.
     kept = set()
     seen = set()
-    for projects, resolved, at_home in found:
+    for projects, resolved, at_home in roots:
         if at_home and resolved not in seen:
             seen.add(resolved)
             kept.add(projects)
-    for projects, resolved, at_home in found:
+    for projects, resolved, at_home in roots:
         if not at_home and resolved not in seen:
             seen.add(resolved)
             kept.add(projects)
-    return [projects for projects, _, _ in found if projects in kept]
+    return [projects for projects, _, _ in roots if projects in kept]
+
+
+def home_claude_roots(home, walk, warnings):
+    """[(projects, real path, whether that lies in the home)] for one home.
+    A partial look may leave out a live root, and a root left out would read
+    as its sessions having ended, so it stops the home's walk: past
+    MAX_ROOT_LISTING names at the top level, or past the home's share."""
+    # Before the listing too: once the time for every home is up, listing
+    # each one left would spend the files' time as well, on every snapshot.
+    if not walk.going():
+        return []
+    try:
+        entries, whole = top_level(home)
+    except OSError:
+        return []
+    if not whole:
+        walk.stop("more than %d entries at its top level, the rest not listed" % MAX_ROOT_LISTING)
+        return []
+    # The home's owner chooses how many names warn here, and the Mac counts
+    # every warning, so only a share is named and the rest are counted.
+    noted = [0]
+
+    def note(message):
+        noted[0] += 1
+        if noted[0] <= MAX_ROOT_WARNINGS_PER_HOME:
+            warnings.append(message)
+    found = []
+    for entry in entries:
+        if not entry.startswith(".claude"):
+            continue
+        if is_backup_name(entry):
+            note("skipped backup-looking root: %s" % os.path.join(home, entry))
+            continue
+        if not walk.going():
+            break
+        projects = os.path.join(home, entry, "projects")
+        try:
+            root = claude_root(projects, walk)
+        except NotShipped:
+            note("skipped root that leads outside its user's own files: %s" % projects)
+            continue
+        except OSError as error:
+            # There, but not to be resolved: not looked at, never gone.
+            walk.missed(projects, "resolve", error)
+            continue
+        if root is not None:
+            found.append((projects,) + root)
+    if noted[0] > MAX_ROOT_WARNINGS_PER_HOME:
+        warnings.append("skipped %d more backup-looking or outside roots in %s"
+                        % (noted[0] - MAX_ROOT_WARNINGS_PER_HOME, home))
+    return found
+
+
+def claude_root(projects, walk):
+    """(real path, whether it lies in its home) of a projects directory, or
+    None when there is none. In another user's home it must lie there and be
+    theirs, or this raises NotShipped."""
+    if walk.foreign is None:
+        if not os.path.isdir(projects):
+            return None
+        resolved = real_path(projects)
+        return resolved, inside(resolved, walk.real_home)
+    at, info = walk.find(projects)
+    if not stat_module.S_ISDIR(info.st_mode):
+        return None
+    if info.st_uid != walk.foreign:
+        raise NotShipped(errno.EPERM, "not its home's owner's own")
+    return os.path.join(walk.real_home, *at), True
+
+
+# The most names one path may take to resolve: its own, and those the text of
+# each link on it adds. An honest path takes a few dozen, links and all,
+# while one link's text alone may name two thousand.
+MAX_RESOLVED_NAMES = 256
 
 
 def real_path(path):
-    """os.path.realpath, failing only with OSError. Before Python 3.13 it
-    follows each link in a Python frame of its own, with no limit of the
-    kernel's, so a chain of a thousand links, which any user may build in
-    their own home, raised RecursionError past every handler expecting
-    OSError, and one home failed the snapshot for every user."""
-    try:
-        return os.path.realpath(path)
-    except RecursionError:
-        raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), path)
+    """What os.path.realpath answers, in a bounded number of steps: at most
+    LINK_HOPS_MAX links, as the kernel allows, and MAX_RESOLVED_NAMES
+    names, then ELOOP. Fails only with OSError.
+
+    os.path.realpath bounds neither, and any user may build a chain of
+    links in their own home. Before Python 3.13 it follows each link in a
+    frame of its own, so a chain of a thousand raised RecursionError past
+    every handler expecting OSError; from 3.13 on it follows any number to
+    the end. Either way every name leading into the chain cost all of it.
+
+    As there, a name that is missing or cannot be examined is taken as it
+    stands, so a path to nothing resolves to where it would be. The path
+    is followed wherever it leads; what may be touched in another user's
+    home is HomeWalk.find's to say.
+    """
+    if not path.startswith("/"):
+        path = os.path.join(os.getcwd(), path)
+    current, links, names = "/", 0, path.count("/")
+    pending = path.split("/")[::-1]
+    while pending:
+        if links > LINK_HOPS_MAX or names > MAX_RESOLVED_NAMES:
+            raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), path)
+        name = pending.pop()
+        if name in ("", "."):
+            continue
+        if name == "..":
+            current = os.path.dirname(current)
+            continue
+        current = os.path.join(current, name)
+        try:
+            if not stat_module.S_ISLNK(os.lstat(current).st_mode):
+                continue
+            target = os.readlink(current)
+        except OSError:
+            continue
+        except ValueError:
+            # A null byte, which no file's name holds.
+            raise OSError(errno.EINVAL, os.strerror(errno.EINVAL), path)
+        links += 1
+        names += target.count("/") + 1
+        current = "/" if target.startswith("/") else os.path.dirname(current)
+        pending.extend(target.split("/")[::-1])
+    return current
 
 
 class NotShipped(OSError):
     """A file the snapshot must not read, with the reason."""
 
 
+class LeadsOutside(NotShipped):
+    """A path in another user's home that a link takes out of it."""
+
+    def __init__(self, code=errno.EPERM, reason="leads outside its home"):
+        NotShipped.__init__(self, code, reason)
+
+
+# What a walk keeps of a directory it could not place: what it takes to raise
+# the error again, never the error. One that was raised holds every frame it
+# passed through, the snapshot's own among them with all they have built, in
+# a circle only a full collection frees. Tens of megabytes stayed in memory
+# that way after each reply was sent, and a home of a hundred thousand files
+# where directories belong took half a gigabyte.
+Unplaced = collections.namedtuple("Unplaced", "kind code reason")
+
+
 DIRECTORY_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW
+
+
+def owned_child_fd(directory, name, uid):
+    """A descriptor for `name` in the directory open as `directory`, no
+    link followed, which must be `uid`'s own directory."""
+    fd = os.open(name, DIRECTORY_FLAGS, dir_fd=directory)
+    try:
+        if os.fstat(fd).st_uid != uid:
+            raise NotShipped(errno.EPERM, "not its home's owner's own")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 def owned_dir_fd(real_home, uid, parts):
@@ -471,11 +669,9 @@ def owned_dir_fd(real_home, uid, parts):
         if os.fstat(fd).st_uid != uid:
             raise NotShipped(errno.EPERM, "not its home's owner's own")
         for part in parts:
-            child = os.open(part, DIRECTORY_FLAGS, dir_fd=fd)
+            child = owned_child_fd(fd, part, uid)
             os.close(fd)
             fd = child
-            if os.fstat(fd).st_uid != uid:
-                raise NotShipped(errno.EPERM, "not its home's owner's own")
     except BaseException:
         os.close(fd)
         raise
@@ -483,55 +679,15 @@ def owned_dir_fd(real_home, uid, parts):
 
 
 def shipped_opener(home):
-    """The `opener` every snapshot read of a file in `home` goes through.
-
-    Never blocking: a FIFO swapped in after the stat opens at once and is
-    refused, rather than stalling the one request loop every hook reply
-    waits on. Only a regular file is read.
-
-    In another user's home (cross_user), the file is reached from the home
-    down one component at a time, never following a link, through
-    directories that user owns, and must be their own regular file, all
-    checked on the descriptors actually opened. A link in the home that
-    leads anywhere else, to /etc/shadow or to another user's transcripts,
-    is not read. One leading elsewhere in the same home is: the walk is of
-    the path it resolves to.
-    """
-    foreign = cross_user(home)
-    real_home = os.path.realpath(home)
-
-    def check(fd, kind):
-        info = os.fstat(fd)
-        if kind == "file" and not stat_module.S_ISREG(info.st_mode):
-            raise NotShipped(errno.EINVAL, "not a regular file")
-        if foreign is not None and info.st_uid != foreign:
-            raise NotShipped(errno.EPERM, "not its home's owner's own")
+    """The `opener` for one read of a file in `home`, by the rules the
+    snapshot's own reads follow (HomeWalk.opener)."""
+    walk = HomeWalk(home)
 
     def opener(name, flags):
-        flags |= os.O_NONBLOCK
-        if foreign is None:
-            fd = os.open(name, flags)
-            try:
-                check(fd, "file")
-            except BaseException:
-                os.close(fd)
-                raise
-            return fd
-        resolved = real_path(name)
-        if not inside(resolved, real_home):
-            raise NotShipped(errno.EPERM, "leads outside its home")
-        parts = resolved[len(real_home.rstrip("/")) + 1:].split("/")
-        fd = owned_dir_fd(real_home, foreign, parts[:-1])
         try:
-            leaf = os.open(parts[-1], flags | os.O_NOFOLLOW, dir_fd=fd)
+            return walk.opener(name, flags)
         finally:
-            os.close(fd)
-        try:
-            check(leaf, "file")
-        except BaseException:
-            os.close(leaf)
-            raise
-        return leaf
+            walk.close()
     return opener
 
 
@@ -549,7 +705,17 @@ def whole_lines(data):
     return data
 
 
-def tail_window(path, size, start=TAIL_BYTES, opener=None):
+def metered(handle, count, meter):
+    """handle.read(count), its bytes added to `meter`, a list holding one
+    count, when there is one. What is read costs the home it is read from
+    whether or not any of it ships."""
+    data = handle.read(count)
+    if meter is not None:
+        meter[0] += len(data)
+    return data
+
+
+def tail_window(path, size, start=TAIL_BYTES, opener=None, meter=None):
     """Locates the trailing complete records of a JSONL file.
 
     Starts at `start` bytes and doubles until the window holds at least one
@@ -568,24 +734,28 @@ def tail_window(path, size, start=TAIL_BYTES, opener=None):
     OVERSIZED / INCOMPLETE sentinels when no complete record could be
     obtained. The read stops at `size` so the bytes always agree with the
     stat the caller reports, even while the file is being appended to.
-    `opener` is how the file is opened, as for open() (see shipped_opener).
+    `opener` is how the file is opened, as for open() (see shipped_opener),
+    and `meter` counts what is read (metered): each byte once, since a
+    wider window reads only what lies in front of the one before.
     """
     try:
         with open(path, "rb", opener=opener) as handle:
-            window = start
+            window, held, data = start, size, b""
             while True:
                 offset = size - window if size > window else 0
                 handle.seek(offset)
-                data = handle.read(size - offset)
+                front = metered(handle, held - offset, meter)
+                if data and len(front) < held - offset:
+                    # Cut short meanwhile: the two would not meet.
+                    return None
+                data, held = front + data, offset
+                newline = data.find(b"\n")
                 if offset == 0:
-                    if not whole_lines(data):
-                        return INCOMPLETE
-                    return 0, data, 0
+                    return (0, data, 0) if newline != -1 else INCOMPLETE
                 # The window's first newline ends the partial first record.
                 # Anything after it is whole; nothing after it means one
                 # oversized record fills the window and it has to grow.
-                newline = data.find(b"\n")
-                if newline != -1 and whole_lines(data[newline + 1:]):
+                if newline != -1 and data.find(b"\n", newline + 1) != -1:
                     return offset, data, newline + 1
                 if window >= MAX_TAIL_BYTES:
                     return OVERSIZED
@@ -608,7 +778,7 @@ def tail_of(path, size):
     return whole_lines(data[first:]).decode("utf-8", "replace")
 
 
-def tail_chunk(path, size, start=TAIL_BYTES, opener=None):
+def tail_chunk(path, size, start=TAIL_BYTES, opener=None, meter=None):
     """The tail as one chunk at its true offset: ((offset, bytes), covered).
 
     Unlike tail_of, the chunk runs through `size`, partial last line
@@ -624,7 +794,7 @@ def tail_chunk(path, size, start=TAIL_BYTES, opener=None):
     and the chunk, so a tail reader whose window starts anywhere from
     `covered` on sees the same lines in the mirror as in the file.
     """
-    found = tail_window(path, size, start, opener)
+    found = tail_window(path, size, start, opener, meter)
     if not isinstance(found, tuple):
         return found
     offset, data, first = found
@@ -633,7 +803,7 @@ def tail_chunk(path, size, start=TAIL_BYTES, opener=None):
     return (offset + first, data[first:]), offset
 
 
-def head_chunk(path, size, opener=None):
+def head_chunk(path, size, opener=None, meter=None):
     """The first line, newline included, as (0, bytes).
 
     Grows from HEAD_BYTES the way CodexMonitor.headText does. With no
@@ -646,7 +816,7 @@ def head_chunk(path, size, opener=None):
             window = HEAD_BYTES
             limit = min(size, MAX_HEAD_BYTES)
             while len(data) < limit:
-                piece = handle.read(min(window, limit - len(data)))
+                piece = metered(handle, min(window, limit - len(data)), meter)
                 if not piece:
                     break
                 data += piece
@@ -662,9 +832,13 @@ def head_chunk(path, size, opener=None):
 def has_timestamp(line):
     """Whether a JSONL line is an object with a top-level string timestamp.
 
-    A line nested deeper than the decoder will go raises RecursionError,
-    not ValueError, and is just as malformed: one user's transcript must
-    not fail the whole host's snapshot."""
+    A blank line, or one that does not open an object, is told without the
+    decoder, which is what each line costs. A line nested deeper than the
+    decoder will go raises RecursionError, not ValueError, and is just as
+    malformed: one user's transcript must not fail the whole host's
+    snapshot."""
+    if not line.startswith(b"{"):
+        return False
     try:
         record = loads_untrusted(line.decode("utf-8"))
     except (ValueError, RecursionError):
@@ -672,38 +846,52 @@ def has_timestamp(line):
     return isinstance(record, dict) and isinstance(record.get("timestamp"), str)
 
 
-def stamped_head_chunk(path, size, limit=None, opener=None):
+def stamped_head_chunk(path, size, limit=None, opener=None, meter=None):
     """Claude's head: (0, bytes) from the start through the first complete
     line carrying a top-level timestamp, newline included.
 
     The Mac dates a session from that timestamp when the remote reports no
     birth time, which is always on Linux. A first-line-only head almost
     never has one: most transcripts open with a `last-prompt` record that
-    carries none, and the first timestamp is on the record after it. With
-    no such line within `limit` (MAX_HEAD_BYTES) this ships the first line
-    alone, exactly as head_chunk would.
+    carries none, and the first timestamp is on a record soon after it.
+    With no such line among the first HEAD_LINES_MAX, or within `limit`
+    (MAX_HEAD_BYTES), this ships the first line alone, exactly as head_chunk
+    would. Both caps matter: the file's owner chooses how its bytes split
+    into lines, and looking at every line of a megabyte of short ones took
+    seconds, for each such file, with every other home waiting. Read a
+    piece at a time as head_chunk reads, so a head found early costs no more
+    than it holds.
     """
-    limit = MAX_HEAD_BYTES if limit is None else limit
+    limit = min(size, MAX_HEAD_BYTES if limit is None else limit)
+    data = b""
+    window = HEAD_BYTES
+    start = looked = 0
     try:
         with open(path, "rb", opener=opener) as handle:
-            data = handle.read(min(size, limit))
+            while len(data) < limit and looked < HEAD_LINES_MAX:
+                piece = metered(handle, min(window, limit - len(data)), meter)
+                if not piece:
+                    break
+                data += piece
+                window *= 2
+                while looked < HEAD_LINES_MAX:
+                    newline = data.find(b"\n", start)
+                    if newline == -1:
+                        break
+                    if has_timestamp(data[start:newline]):
+                        return 0, data[:newline + 1]
+                    start = newline + 1
+                    looked += 1
     except OSError:
         return None
-    start = 0
-    while True:
-        newline = data.find(b"\n", start)
-        if newline == -1:
-            break
-        if has_timestamp(data[start:newline]):
-            return 0, data[:newline + 1]
-        start = newline + 1
-    return head_chunk(path, size, opener)
+    first = data.find(b"\n")
+    return 0, data if first == -1 else data[:first + 1]
 
 
-def whole_chunk(path, size, opener=None):
+def whole_chunk(path, size, opener=None, meter=None):
     try:
         with open(path, "rb", opener=opener) as handle:
-            return 0, handle.read(size)
+            return 0, metered(handle, size, meter)
     except OSError:
         return None
 
@@ -784,6 +972,11 @@ SPECS = (
         Spec("opencode", ".local/share/opencode/opencode.db-wal", "whole", False),
         Spec("grok", ".grok/active_sessions.json", "whole", False),
         Spec("grok", ".grok/sessions/*/*/summary.json", "whole", True),
+        # In this order. The first says that a prompt is open, the second
+        # which call it is about, and the press is held to the first as it
+        # was read (grok_events_quiet). A prompt answered between the two
+        # reads leaves its mark past that. Read the other way round, the
+        # next prompt would stand beside the last call.
         Spec("grok", ".grok/sessions/*/*/events.jsonl", "tail", True),
         Spec("grok", ".grok/sessions/*/*/updates.jsonl", "tail", True),
         Spec("grok", ".grok/sessions/*/*/subagents/*", "dir", False),
@@ -810,6 +1003,18 @@ SPECS = (
 # snapshot() replaces it, and only once the response is fully built.
 Shipped = collections.namedtuple("Shipped", "size mtime covered last_newline")
 SHIPPED = {}
+
+# Files read to no purpose, per path: Barren(size, mtime, reason). One with
+# no complete record costs up to MAX_TAIL_BYTES to find that out and ships
+# nothing, so SHIPPED never holds it, and it was read again on every poll.
+# While its size and mtime stand the answer does too. Kept as SHIPPED is,
+# and for no more files than a home may list.
+Barren = collections.namedtuple("Barren", "size mtime reason")
+BARREN = {}
+
+# Each home's place in the order the next snapshot takes them, the lowest
+# first (in_turn, next_place). Like SHIPPED, only snapshot() replaces it.
+PLACE_IN_TURN = {}
 
 
 def ship_decision(prev_size, prev_mtime, size, mtime):
@@ -858,11 +1063,11 @@ def growth_is_mirrored(prev, size, data, start):
     return reader_offset(size, last_break, start) >= prev.covered
 
 
-def growth_chunk(path, start, size, opener=None):
+def growth_chunk(path, start, size, opener=None, meter=None):
     try:
         with open(path, "rb", opener=opener) as handle:
             handle.seek(start)
-            return start, handle.read(size - start)
+            return start, metered(handle, size - start, meter)
     except OSError:
         return None
 
@@ -888,10 +1093,12 @@ def last_newline_in(chunks, fallback):
     return found
 
 
-def file_chunks(spec, path, size, mtime, prev, opener=None):
-    """(reset, [(offset, bytes)], Shipped or None) for one file, or a
-    reason string to omit it. `prev` is SHIPPED's entry, or None. Every
-    read opens the file through `opener` (see shipped_opener)."""
+def file_chunks(spec, path, size, mtime, prev, opener=None, meter=None):
+    """(reset, [(offset, bytes)], Shipped or None) for one file, or what to
+    omit it for: a reason string, or OVERSIZED or INCOMPLETE when it was
+    read for a complete record and holds none. `prev` is SHIPPED's entry,
+    or None. Every read opens the file through `opener` (see
+    shipped_opener) and adds to `meter` (see metered)."""
     if spec.mode == "listing":
         return False, [], None
     if spec.mode == "whole" and size > WHOLE_MAX_BYTES:
@@ -901,26 +1108,28 @@ def file_chunks(spec, path, size, mtime, prev, opener=None):
     if decision == "none":
         return False, [], prev
     if spec.mode == "whole":
-        found = whole_chunk(path, size, opener)
+        found = whole_chunk(path, size, opener, meter)
         return omission_reason(found) or (
             True, [found], Shipped(size, mtime, None, None))
     if decision == "growth":
-        found = growth_chunk(path, prev.size, size, opener)
+        found = growth_chunk(path, prev.size, size, opener, meter)
         reason = omission_reason(found)
         if reason:
             return reason
         if growth_is_mirrored(prev, size, found[1], spec.tail_start):
             return False, [found], Shipped(
                 size, mtime, prev.covered, last_newline_in([found], prev.last_newline))
-    tail = tail_chunk(path, size, spec.tail_start, opener)
+    tail = tail_chunk(path, size, spec.tail_start, opener, meter)
+    if tail in (OVERSIZED, INCOMPLETE):
+        return tail
     reason = omission_reason(tail)
     if reason:
         return reason
     chunk, covered = tail
     chunks = [chunk]
     if spec.mode == "head_tail":
-        head = (stamped_head_chunk(path, size, opener=opener) if spec.stamped_head
-                else head_chunk(path, size, opener))
+        head = (stamped_head_chunk if spec.stamped_head else head_chunk)(
+            path, size, opener=opener, meter=meter)
         reason = omission_reason(head)
         if reason:
             return reason
@@ -934,125 +1143,332 @@ def has_magic(part):
 
 # How many directory entries one snapshot examines in any one home. A real
 # agent tree holds a few thousand; past this the rest of that home's
-# directories are reported as not looked at, and no other home waits.
+# directories are reported as not looked at, and no other home waits. Each
+# is held as a whole path, which its owner can make thousands of characters
+# long, so an entry counts once for every so many its directory's path has.
 MAX_WALK_ENTRIES = 100000
+WALK_ENTRY_PATH = 256
+
+# How many of a home's directories a walk keeps open at once, enough for
+# every agent's own layout.
+MAX_HELD_DIRECTORIES = 8
 
 
 class HomeWalk(object):
-    """How one snapshot looks into one home's directories, and where what
-    it could not look at is recorded (`unreadable`, path -> reason).
+    """How one snapshot looks into one home, and where what it could not
+    look at is recorded (`unreadable`, path -> reason).
 
-    In another user's home (cross_user) that user chooses every name, so a
-    directory is listed, and a file tested for, only at the path it
-    resolves to inside that home, reached one component at a time with no
-    link followed, through directories that user owns (owned_dir_fd), the
-    rule every file read there already follows. A link leading anywhere
-    else is reported as leading outside, the same whatever lies behind it,
-    and nothing behind it is listed or tested. A link elsewhere in the same
-    home is followed, as reads follow it.
+    In another user's home (cross_user) that user chooses every name and
+    where every link leads, so a path there is followed by `find`, never by
+    the kernel: one component at a time from the home's own descriptor,
+    through directories that user owns. A link is read instead of followed.
+    One whose text leads elsewhere in the same home goes on from there, as
+    a dotfiles checkout needs; one whose text leaves the home ends there,
+    before anything it names is touched. A stat alone would mount what an
+    automounter keeps at that path, or wait on a mount that has stalled,
+    and every other home would wait too. So a path that leads outside reads
+    the same whatever lies behind it.
+
+    Where a directory leads is worked out once a snapshot, not once for
+    every name in it, and the directory last looked in stays open for the
+    next name, so whoever makes a walk must `close` it.
+
+    How many looks a home takes, how slow each is and how many fail are its
+    owner's to choose too, so `going` is asked before every one: past the
+    home's share the walk is `stopped`, for the reason that holds, and
+    nothing more of the home is looked at this snapshot.
     """
 
-    def __init__(self, home, unreadable):
-        self.unreadable = unreadable
+    def __init__(self, home):
+        self.home = home.rstrip("/") or "/"
+        self.unreadable = {}
         self.foreign = cross_user(home)
         self.real_home = os.path.realpath(home)
         self.left = MAX_WALK_ENTRIES
+        # When this turn at looking ends and whether that is a full share of
+        # the time, and the most of a share that any turn has used.
+        self.until, self.full, self.used = None, True, 0.0
+        self.stopped = None
+        # Which limit of its own, if any, left some of the home out, and
+        # whether a total ran out where the home's own share had not.
+        self.short, self.cut_off = None, False
+        # The home as spelled and as it really is, by components: a link
+        # may name it either way (/home/u when /home is itself a link).
+        self.spelled = [part for part in self.home.split("/") if part]
+        self.real = [part for part in self.real_home.split("/") if part]
+        # directory -> where it leads, as (components below the home, links
+        # and names that took), or Unplaced.
+        self.places = {self.home: ((), 0, 0)}
+        # The directories `directory` keeps open, each beneath the last.
+        self.held = []
 
-    def resolved_parts(self, path):
-        """The components of where `path` resolves below the home, or None
-        when it resolves outside. Raises OSError when it cannot resolve."""
-        resolved = real_path(path)
-        if resolved == self.real_home:
-            return []
-        if not inside(resolved, self.real_home):
-            return None
-        return resolved[len(self.real_home.rstrip("/")) + 1:].split("/")
+    def close(self):
+        while self.held:
+            os.close(self.held.pop()[1])
 
-    def list(self, directory):
-        """Names in a directory. A directory that is not there is empty;
-        one that is there but cannot be read is recorded, never read as
-        empty. Only as many entries as the walk has left are read, so one
-        directory of any size costs at most the home's budget, and one
-        holding more is recorded as only partly looked at."""
-        if self.left <= 0:
-            self.unreadable[directory] = "over its home's walk budget, not looked at"
-            return []
+    @contextlib.contextmanager
+    def turn(self, seconds, share):
+        """Within it the home may be looked at for `seconds`, which are
+        fewer than its `share` only when the total ends first."""
+        began = time.monotonic()
+        self.until, self.full = began + seconds, seconds >= share
         try:
-            if self.foreign is None:
-                names, whole = self.read_names(directory)
-            else:
-                parts = self.resolved_parts(directory)
-                if parts is None:
-                    self.unreadable[directory] = "leads outside its home"
-                    return []
-                fd = owned_dir_fd(self.real_home, self.foreign, parts)
-                try:
-                    names, whole = self.read_names(fd)
-                finally:
-                    os.close(fd)
-        except OSError as error:
-            if error.errno not in (errno.ENOENT, errno.ENOTDIR):
-                self.unreadable[directory] = "cannot list: %s" % error.strerror
-            return []
-        self.left -= len(names) + 1
-        if not whole:
-            self.unreadable[directory] = "over its home's walk budget, only partly looked at"
-        return sorted(names)
+            yield
+        finally:
+            self.used = max(self.used, (time.monotonic() - began) / share)
+            self.close()
+            # As many as the home has directories, so no home's outlast it.
+            self.places = {self.home: ((), 0, 0)}
 
-    def read_names(self, directory):
-        """(names, whole): at most `left` names from a directory, a path or
-        a descriptor, and whether that was all of them."""
-        names = []
-        with os.scandir(directory) as entries:
-            for entry in entries:
-                if len(names) >= self.left:
-                    return names, False
-                names.append(entry.name)
-        return names, True
+    def going(self):
+        """Whether more of the home may be looked at this snapshot."""
+        if self.stopped is None:
+            if len(self.unreadable) >= MAX_FAILED_LOOKS_PER_HOME:
+                self.stop("%d paths could not be looked at, the rest not listed"
+                          % len(self.unreadable))
+            elif self.until is not None and time.monotonic() >= self.until:
+                self.stop("out of time to look at it, the rest not listed", not self.full)
+        return self.stopped is None
+
+    def stop(self, reason, cut_off=False):
+        """Looks no further into the home, for `reason`: a limit of its
+        own, or with `cut_off` one that all of the homes share."""
+        if self.stopped is None:
+            self.stopped = reason
+            if cut_off:
+                self.cut_off = True
+            else:
+                self.short = self.short or reason
+
+    def directory(self, at):
+        """A descriptor on one of this user's own directories, by its
+        components below the home, each on the way opened from the one
+        above it with no link followed. It and the few above it stay open
+        until another is wanted, so going through a tree opens each of its
+        directories about once. Only a few, however deep the tree goes:
+        descriptors are the whole process's, every home's hooks included."""
+        while self.held and at[:len(self.held[-1][0])] != self.held[-1][0]:
+            os.close(self.held.pop()[1])
+        if not self.held:
+            self.held.append(((), owned_dir_fd(self.real_home, self.foreign, ())))
+        above, fd = self.held[-1]
+        for name in at[len(above):]:
+            above, fd = above + (name,), owned_child_fd(fd, name, self.foreign)
+            self.held.append((above, fd))
+            if len(self.held) > MAX_HELD_DIRECTORIES:
+                os.close(self.held.pop(0)[1])
+        return fd
+
+    def follow(self, place, name):
+        """(components below the home, links, names, lstat result) of where
+        `name` leads in a directory already placed, the links and names
+        counted from the home down. Past LINK_HOPS_MAX links or
+        MAX_RESOLVED_NAMES names it is ELOOP."""
+        at, links, names = place
+        names += 1
+        # How far above the home a ".." has climbed. The way back down is
+        # the home's own real path, so it needs no look at anything.
+        above = 0
+        pending, info = [name], None
+        while pending:
+            part = pending.pop()
+            if part in ("", "."):
+                continue
+            if part == "..":
+                if at:
+                    at, info = at[:-1], None
+                else:
+                    above = min(above + 1, len(self.real))
+                continue
+            if above:
+                if part != self.real[-above]:
+                    raise LeadsOutside()
+                above -= 1
+                continue
+            info = os.stat(part, dir_fd=self.directory(at), follow_symlinks=False)
+            if not stat_module.S_ISLNK(info.st_mode):
+                if pending and not stat_module.S_ISDIR(info.st_mode):
+                    raise OSError(errno.ENOTDIR, os.strerror(errno.ENOTDIR))
+                at += (part,)
+                continue
+            target, info = os.readlink(part, dir_fd=self.directory(at)), None
+            links += 1
+            names += target.count("/") + 1
+            if links > LINK_HOPS_MAX or names > MAX_RESOLVED_NAMES:
+                raise OSError(errno.ELOOP, os.strerror(errno.ELOOP))
+            steps = target.split("/")
+            if target.startswith("/"):
+                at, above = (), len(self.real)
+                # All but the last, which when empty asks for a directory.
+                steps = [step for step in steps[:-1] if step not in ("", ".")] + steps[-1:]
+                if steps[:len(self.spelled)] == self.spelled:
+                    steps, above = steps[len(self.spelled):], 0
+            pending.extend(reversed(steps))
+        if above:
+            raise LeadsOutside()
+        if info is None:
+            info = os.fstat(self.directory(at))
+        return at, links, names, info
+
+    def place(self, directory):
+        """Where a directory leads, as `places` holds it, each directory
+        on the way worked out the first time it is asked for. One that is
+        not to be found, or is no directory, fails the same way every time
+        after, and is never opened to find out."""
+        if directory != self.home and not inside(directory, self.home):
+            raise LeadsOutside()
+        beneath = []
+        while directory not in self.places:
+            directory, name = os.path.split(directory)
+            beneath.append(name)
+        found = self.places[directory]
+        while beneath and not isinstance(found, Unplaced):
+            name = beneath.pop()
+            directory = os.path.join(directory, name)
+            try:
+                at, links, names, info = self.follow(found, name)
+                if not stat_module.S_ISDIR(info.st_mode):
+                    raise OSError(errno.ENOTDIR, os.strerror(errno.ENOTDIR))
+                found = at, links, names
+            except OSError as error:
+                found = Unplaced(type(error), error.errno, error.strerror)
+            self.places[directory] = found
+        if isinstance(found, Unplaced):
+            raise found.kind(found.code, found.reason)
+        return found
+
+    def find(self, path):
+        """(components below the home, lstat result) of where a path in
+        another user's home leads. Raises OSError when it leads out of the
+        home (LeadsOutside), takes too long to follow (ELOOP), passes a
+        directory that is not theirs (NotShipped), or is not there."""
+        if path in self.places:
+            at = self.place(path)[0]
+            return at, os.fstat(self.directory(at))
+        directory, name = os.path.split(path)
+        at, _, _, info = self.follow(self.place(directory), name)
+        return at, info
+
+    def stat(self, path):
+        """os.stat, which in another user's home follows only what `find`
+        does."""
+        return os.stat(path) if self.foreign is None else self.find(path)[1]
+
+    def leads_to(self, path):
+        """The real path of a path in the home, as `stat` may look."""
+        if self.foreign is None:
+            return real_path(path)
+        return os.path.join(self.real_home, *self.find(path)[0])
 
     def holds(self, path):
-        """Whether `path` exists, tested in another user's home only as
-        list() would reach it."""
+        """Whether `path` exists, as `stat` may look."""
         if self.foreign is None:
             return os.path.exists(path)
         try:
-            parts = self.resolved_parts(path)
-        except OSError:
-            return False
-        if not parts:
-            return False
-        try:
-            fd = owned_dir_fd(self.real_home, self.foreign, parts[:-1])
-        except OSError:
-            return False
-        try:
-            os.stat(parts[-1], dir_fd=fd, follow_symlinks=False)
+            self.find(path)
             return True
         except OSError:
             return False
-        finally:
+
+    def opener(self, name, flags):
+        """The `opener` every read of a file here goes through.
+
+        Never blocking: a FIFO swapped in after the stat opens at once and
+        is refused, rather than stalling the one request loop every hook
+        reply waits on. Only a regular file is read, and in another user's
+        home only their own, both checked on the descriptor actually
+        opened, in the directory `find` leads to. A link in the home that
+        leads anywhere else, to /etc/shadow or to another user's
+        transcripts, is not read.
+        """
+        flags |= os.O_NONBLOCK
+        if self.foreign is None:
+            fd = os.open(name, flags)
+        else:
+            at, _ = self.find(name)
+            if not at:
+                raise NotShipped(errno.EINVAL, "not a regular file")
+            fd = os.open(at[-1], flags | os.O_NOFOLLOW, dir_fd=self.directory(at[:-1]))
+        try:
+            info = os.fstat(fd)
+            if not stat_module.S_ISREG(info.st_mode):
+                raise NotShipped(errno.EINVAL, "not a regular file")
+            if self.foreign is not None and info.st_uid != self.foreign:
+                raise NotShipped(errno.EPERM, "not its home's owner's own")
+        except BaseException:
             os.close(fd)
+            raise
+        return fd
+
+    def missed(self, path, doing, error):
+        """Records a path that is there but could not be looked at. One
+        that is simply not there says nothing."""
+        if isinstance(error, LeadsOutside):
+            self.unreadable[path] = error.strerror
+        elif error.errno not in (errno.ENOENT, errno.ENOTDIR):
+            self.unreadable[path] = "cannot %s: %s" % (doing, error.strerror)
+
+    def list(self, directory, directories=False):
+        """Names in a directory, or with `directories` only those of real
+        directories in it, links left out. A directory that is not there is
+        empty; one that is there but cannot be read is recorded, never read
+        as empty. Only as many entries as the walk has left are read, so
+        one directory of any size costs at most the home's budget, and one
+        holding more is recorded as only partly looked at."""
+        if not self.going():
+            return []
+        if self.left <= 0:
+            self.over_budget(directory, "not looked at")
+            return []
+        weight = 1 + len(directory) // WALK_ENTRY_PATH
+        try:
+            names, read, whole = self.read_names(
+                directory if self.foreign is None else self.directory(self.place(directory)[0]),
+                directories, self.left // weight)
+        except OSError as error:
+            self.missed(directory, "list", error)
+            return []
+        self.left -= (read + 1) * weight
+        if not whole and self.stopped is None:
+            self.over_budget(directory, "only partly looked at")
+        return sorted(names)
+
+    def over_budget(self, directory, how):
+        self.short = self.short or "over its home's walk budget"
+        self.unreadable[directory] = "over its home's walk budget, " + how
+
+    def read_names(self, directory, directories, limit):
+        """(names, read, whole): names from a directory, a path or a
+        descriptor, how many entries that read, at most `limit` and no more
+        once the home's time is up, and whether that was all of them.
+        Whether an entry is a directory comes with it, where the file
+        system says so."""
+        names, read = [], 0
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if read >= limit or (read % 256 == 255 and not self.going()):
+                    return names, read, False
+                read += 1
+                if not directories or is_real_directory(entry):
+                    names.append(entry.name)
+        return names, read, True
 
 
-def list_dir(directory, walk):
-    """Names in a directory, as `walk` (a HomeWalk) may list them."""
-    return walk.list(directory)
-
-
-def matching(directory, part, walk):
-    """Entries of `directory` matching one pattern component. Like glob, a
+def matching(directory, part, walk, directories=False):
+    """Entries of `directory` matching one pattern component, as `walk` (a
+    HomeWalk) may list them, only real directories when asked. Like glob, a
     wildcard never matches a hidden name unless the component asks for one."""
     hidden = part.startswith(".")
     return [os.path.join(directory, name)
-            for name in list_dir(directory, walk)
+            for name in walk.list(directory, directories)
             if (hidden or not name.startswith("."))
             and fnmatch.fnmatchcase(name, part)]
 
 
-def is_real_directory(path):
-    """A directory and not a link to one, read without following it."""
+def is_real_directory(entry):
+    """Whether a directory entry is a directory and not a link to one."""
     try:
-        return stat_module.S_ISDIR(os.lstat(path).st_mode)
+        return entry.is_dir(follow_symlinks=False)
     except OSError:
         return False
 
@@ -1065,84 +1481,149 @@ MAX_WALK_DEPTH = 32
 
 
 def subdirectories(directory, walk):
-    """`directory` and every directory beneath it, for "**", in the same
-    depth-first order a recursive walk gives. Symlinked directories are not
-    followed, so a link loop cannot run forever, and are told apart without
-    following them. Iterative and bounded at MAX_WALK_DEPTH: a directory
-    past it is recorded in the walk's `unreadable` and not entered, so it
-    reads as not looked at rather than as empty. The base itself is listed
-    as `walk` allows, so in another user's home a linked base leading out
-    of it walks nothing."""
-    found = []
+    """`directory` and every directory beneath it, for "**", depth first and
+    the last names first: Codex names its directories by date, so whichever
+    budget runs out, it is the oldest that go without. Symlinked directories
+    are not followed, so a link loop cannot run forever, and are told apart
+    without following them. Iterative and bounded at MAX_WALK_DEPTH: a
+    directory past it is recorded in the walk's `unreadable` and not
+    entered, so it reads as not looked at rather than as empty. The base
+    itself is listed as `walk` allows, so in another user's home a linked
+    base leading out of it walks nothing."""
     pending = [(directory, 0)]
-    while pending:
+    while pending and walk.going():
         current, depth = pending.pop()
-        found.append(current)
-        children = [path for path in matching(current, "*", walk) if is_real_directory(path)]
+        yield current
+        children = matching(current, "*", walk, directories=True)
         if children and depth >= MAX_WALK_DEPTH:
             walk.unreadable[current] = "deeper than %d levels, not walked" % MAX_WALK_DEPTH
             continue
-        pending.extend((path, depth + 1) for path in reversed(children))
-    return found
+        pending.extend((path, depth + 1) for path in children)
 
 
 def expand_pattern(base, pattern, walk):
-    """Candidate paths for a glob pattern under `base`.
+    """Candidate paths for a glob pattern under `base`, each as it is
+    found, so a walk stopped on the way has given the first of them.
 
     glob.glob would do, except that it reads a directory it may not open
     as an empty one, and "found nothing" must never look like "could not
     look". This records such directories in the walk's `unreadable`
     instead. Literal components are joined without a check; the caller
     decides, after its own check of where the path leads.
+
+    None comes after the last of each directory listed, since one may take
+    its time and hold nothing that matches: whoever goes through these can
+    turn to something else there too (candidates).
     """
-    paths = [base]
-    for part in pattern.split("/"):
-        following = []
-        for current in paths:
-            if part == "**":
-                following.extend(subdirectories(current, walk))
-            elif has_magic(part):
-                following.extend(matching(current, part, walk))
-            else:
-                following.append(os.path.join(current, part))
-        paths = following
-    return paths
+    part, _, rest = pattern.partition("/")
+    if part == "**":
+        found = subdirectories(base, walk)
+    elif has_magic(part):
+        found = matching(base, part, walk)
+    else:
+        found = [os.path.join(base, part)]
+    for path in found:
+        if not walk.going():
+            return
+        if rest:
+            yield from expand_pattern(path, rest, walk)
+        else:
+            yield path
+    if has_magic(part):
+        yield None
 
 
-def expand(spec, homes, claude_dirs, walks):
-    """(home, path) for every candidate of one spec, in a stable order.
-    `walks` holds each home's HomeWalk.
+def expand(specs, walk, claude_dirs):
+    """(spec, path) for every candidate of one tool's `specs` in one home,
+    in a stable order, as its `walk` may look, None among the paths as in
+    expand_pattern. `claude_dirs` are the home's Claude config dirs.
 
     The expansion runs here, inside the privileged process, never in a
     calling shell that cannot read the homes it names.
     """
-    if spec.pattern.startswith(CLAUDE_PREFIX):
-        rest = spec.pattern[len(CLAUDE_PREFIX):]
-        bases = claude_dirs
-    else:
-        rest = spec.pattern
-        bases = [(home, home) for home in homes]
-    for home, base in bases:
-        # Anything a hostile tree can make the walk raise costs this base
-        # this one pattern, reported as not looked at, never the snapshot.
+    for spec in specs:
+        if spec.pattern.startswith(CLAUDE_PREFIX):
+            rest = spec.pattern[len(CLAUDE_PREFIX):]
+            bases = claude_dirs
+        else:
+            rest = spec.pattern
+            bases = [walk.home]
+        for base in bases:
+            # Anything a hostile tree can make the walk raise costs this
+            # base the rest of this one pattern, reported as not looked at,
+            # never the snapshot.
+            try:
+                for path in expand_pattern(base, rest, walk):
+                    yield spec, path
+            except Exception as error:
+                walk.unreadable[base] = "cannot expand %s: %s" % (rest, type(error).__name__)
+
+
+def in_turn(homes):
+    """`homes` in the order this snapshot takes them.
+
+    The totals keep a snapshot inside the Mac's timeout and its limits, and
+    a few homes that use all their shares can use up a total. Taken in the
+    same order every time, whichever homes came after them would never be
+    looked at again, so the order follows from the last snapshot."""
+    return sorted(homes, key=lambda home: PLACE_IN_TURN.get(home, 0))
+
+
+def next_place(home, used, cut_off):
+    """`home`'s place in the next snapshot's order: the more it `used` of
+    its shares (1 is all of one), in quarters, the later it comes, wearing
+    off by one a snapshot. One that a total `cut_off` had no full turn, so
+    it only moves forward, ahead of every home that had one before long."""
+    waited = PLACE_IN_TURN.get(home, 0) - 1
+    return waited if cut_off else max(min(int(used * 4), 4), waited)
+
+
+def candidates(walks, claude_dirs, deadline):
+    """(spec, home, path) for every candidate of every spec, a home at a
+    time, each for as long as its share of the time lasts and none past
+    `deadline`. The share is there for the other homes, whose keys and
+    replies wait as well, so a host with one home gives it all there is.
+    `claude_dirs` maps each home to its own.
+
+    Of a home's time every tool has an even part, and one with more to look
+    at than fits in it goes on when the others have had theirs. Gone
+    through one after the other, whatever came after a tool that was slow
+    to look through was left out, and the same tools every time. Nor can
+    they take turns from one snapshot to the next: a file not listed is
+    forgotten and ships whole again, so a home that is slow to ship would
+    never have shipped everything."""
+    share = FILE_SECONDS_PER_HOME if len(walks) > 1 else FILE_BUDGET_SECONDS
+    tools = collections.OrderedDict()
+    for spec in SPECS:
+        tools.setdefault(spec.tool, []).append(spec)
+    for home in in_turn(walks):
         walk = walks[home]
-        try:
-            paths = expand_pattern(base, rest, walk)
-        except Exception as error:
-            walk.unreadable[base] = "cannot expand %s: %s" % (rest, type(error).__name__)
-            continue
-        for path in paths:
-            yield home, path
+        with walk.turn(min(share, deadline - time.monotonic()), share):
+            waiting = [expand(specs, walk, claude_dirs.get(home, ())) for specs in tools.values()]
+            while waiting:
+                looking, waiting = waiting, []
+                for index, found in enumerate(looking):
+                    began = time.monotonic()
+                    part = (walk.until - began) / (len(looking) - index)
+                    for spec, path in found:
+                        if path is not None:
+                            yield spec, home, path
+                        # Not after a path the pattern names outright, which
+                        # may be a database with its WAL to come: the further
+                        # apart the two are read, the less they match.
+                        if has_magic(spec.pattern) and time.monotonic() - began >= part:
+                            waiting.append(found)
+                            break
 
 
-def stat_or_note(path, unreadable):
-    """os.stat, or None. A path that is simply gone stays silent; one that
-    exists but cannot be examined is recorded in `unreadable`."""
+def stat_or_note(path, walk):
+    """walk.stat, or None. A path that is simply gone stays silent; one that
+    exists but cannot be examined, or leads out of another user's home, is
+    recorded as not looked at."""
     try:
-        return os.stat(path)
+        return walk.stat(path)
     except OSError as error:
-        if error.errno not in (errno.ENOENT, errno.ENOTDIR):
-            unreadable[path] = "cannot stat: %s" % error.strerror
+        walk.missed(path, "examine", error)
         return None
 
 
@@ -1161,17 +1642,30 @@ def stat_entry(path, info):
     return {"path": path, "mtime": info.st_mtime, "created": created_time(info)}
 
 
-# What one snapshot takes from any one home, and in all. Each home's owner
+# What one snapshot reads from any one home, and in all. Each home's owner
 # decides how much state it holds, and a file over a budget is read whole
 # into memory and then base64 inside one reply line, so without these a few
 # sparse files could grow the root helper by gigabytes and push the reply
-# past the Mac's line cap, failing every user's view of the host. A file
-# left over is omitted, so the Mac keeps what it has, and ships on a later
-# snapshot: anything already shipped costs nothing to list again. One home
-# fits a whole file at WHOLE_MAX_BYTES, and the total fits two such homes.
+# past the Mac's line cap, failing every user's view of the host. It is what
+# is read that counts, whether or not any of it ships: files that end in an
+# omission once cost nothing here and hundreds of megabytes of reading. A
+# file left over is omitted, so the Mac keeps what it has, and ships on a
+# later snapshot: anything already shipped costs nothing to list again. One
+# home fits a whole file at WHOLE_MAX_BYTES, and the total fits two such
+# homes.
 HOME_BYTES_BUDGET = 20 * 1024 * 1024
 SNAPSHOT_BYTES_BUDGET = 48 * 1024 * 1024
 MAX_FILES_PER_HOME = 4096
+# And what holding them costs the Mac. Its mirror is sparse, but its file
+# system allocates and zero-fills the gap before a chunk written less than
+# ZERO_FILL_REACH past what is there, so a file that ships a few hundred
+# bytes, a head and a far-off tail, costs up to that much writing. The Mac
+# bounds the same estimate with the same numbers (RemoteMirror), and a
+# snapshot past them, which one home of sparse files could make every time,
+# was refused whole.
+ZERO_FILL_REACH = 16 * 1024 * 1024
+HOME_FILL_BUDGET = 512 * 1024 * 1024
+SNAPSHOT_FILL_BUDGET = 1536 * 1024 * 1024
 # And the records it lists, per home and in all: each file and each of its
 # chunks, each directory, and each omission or path not looked at. Empty
 # files cost nothing against the byte budgets, and the Mac refuses a
@@ -1184,6 +1678,26 @@ MAX_FILES_PER_HOME = 4096
 # directories and omissions.
 MAX_RECORDS_PER_HOME = 16384
 SNAPSHOT_RECORDS_BUDGET = 131072
+# And the time it takes to look. A home's owner chooses how much there is to
+# look at and how slow each look is, while the Mac waits 30 seconds for a
+# snapshot and then kills the helper, and the next one starts the same work
+# over: one home that could use all of that up blinded the whole host. So
+# looking through the homes' files has a total and each home a share of it.
+# Finding the Claude roots, done for every home before any is walked, has a
+# smaller total and share within the same time. A share is there for the
+# other homes, so a host's only home has all ten seconds for both. Nor does
+# the helper look on in a home where so many paths could not be looked at.
+# Past any of these a home is summarised as one over its records is, and
+# in_turn sees that a total does not fall on the same homes every time.
+FILE_BUDGET_SECONDS = 10
+FILE_SECONDS_PER_HOME = 2.5
+ROOT_BUDGET_SECONDS = 2.5
+ROOT_SECONDS_PER_HOME = 0.5
+MAX_FAILED_LOOKS_PER_HOME = 1024
+# From the start of a snapshot to the end of its files. The processes come
+# first, within limits of their own, and what they leave of this bounds the
+# files as well, since the Mac waits for the two together.
+SNAPSHOT_SECONDS = 22
 # The rest of what the Mac counts is bounded too, since an account sizes
 # each: the names at a home's top level (read for Claude roots), the
 # warnings they raise, agent-named processes (any user may name one so),
@@ -1216,6 +1730,11 @@ LSOF_OUTPUT_MAX = 8 * 1024 * 1024
 PROCESS_CALL_SECONDS = 5
 PROCESS_SECONDS_PER_USER = 4
 PROCESS_BUDGET_SECONDS = 8
+# The whole of it together, from the first ps to the last look. Each stage
+# has a budget of its own, which several users could between them spend one
+# after the other, and the Mac waits 30 seconds for a whole snapshot, files
+# included, before it gives the helper up.
+PROCESSES_SECONDS = 15
 # And the bytes all of that takes in the reply line, which the Mac refuses
 # whole past 256 MB. Counting records is not enough: a path is its owner's
 # to name, up to 4096 bytes, and json_line writes each byte that is not
@@ -1288,65 +1807,120 @@ def path_text(path, reason=None):
     return cost
 
 
+def held_rollouts(processes):
+    """{user: {file name: real paths}} of the Codex rollouts each user's
+    own codex processes hold open.
+
+    A rollout stops being written exactly while its prompt waits, so its
+    age says nothing about whether one does. A subagent that had asked the
+    evening before was left out by age, without a word, and the Mac took
+    its session's one fresh request for the only one: the key that meant
+    yes to it approved the subagent's. One that is still open is listed
+    however old it is. Only the user's own process says so, since anyone
+    may hold a file open that they can read."""
+    held = {}
+    for entry in processes or ():
+        if entry.get("comm") == "codex":
+            names = held.setdefault(entry.get("user"), {})
+            for path in entry.get("open") or ():
+                names.setdefault(os.path.basename(path), set()).add(path)
+    return held
+
+
+def is_held(path, walk, held):
+    """Whether a file is one of those `held` open, a home's share of
+    held_rollouts. Told by name first, since resolving every old rollout a
+    home has kept would cost a look at each."""
+    paths = held.get(os.path.basename(path))
+    try:
+        return bool(paths) and walk.leads_to(path) in paths
+    except OSError:
+        # Perhaps it is: listed, whatever fails about it is said.
+        return True
+
+
 def read_cost(spec, info, prev):
-    """The most a file's chunks can hold this snapshot: nothing when it is
-    unchanged since it last shipped, its size when shipped whole, and at
-    most a head and the widest tail otherwise."""
+    """The most a file can take to read this snapshot: nothing when it is
+    unchanged since it last shipped or too large to ship, its size when
+    shipped whole, and the widest tail, with a head where one ships,
+    otherwise. Growth read and then found not to be enough comes on top."""
     if spec.mode == "listing":
         return 0
     if ship_decision(prev.size if prev else None, prev.mtime if prev else None,
                      info.st_size, info.st_mtime) == "none":
         return 0
     if spec.mode == "whole":
-        return info.st_size
-    return min(info.st_size, MAX_TAIL_BYTES + MAX_HEAD_BYTES)
+        return info.st_size if info.st_size <= WHOLE_MAX_BYTES else 0
+    head = min(info.st_size, MAX_HEAD_BYTES) if spec.mode == "head_tail" else 0
+    return min(info.st_size, MAX_TAIL_BYTES) + head
 
 
-def manifest(now, warnings, shipped_before):
+def fill_cost(spec, info, prev):
+    """The most a file's gap can be this snapshot, before it is read: one
+    that ships fresh, all of it past the first tail window, is a gap up to
+    ZERO_FILL_REACH ahead of its tail."""
+    if spec.mode not in ("tail", "head_tail") or info.st_size <= spec.tail_start \
+            or ship_decision(prev.size if prev else None, prev.mtime if prev else None,
+                             info.st_size, info.st_mtime) != "fresh":
+        return 0
+    return min(info.st_size, ZERO_FILL_REACH)
+
+
+def fill_estimate(chunks):
+    """What the Mac may have to fill to write a fresh file's chunks, by the
+    sum RemoteMirror.estimatedFill makes: each gap before one, in offset
+    order, up to ZERO_FILL_REACH. Growth lands where the mirror ends, so it
+    opens none."""
+    end = fill = 0
+    for offset, data in sorted(chunks, key=lambda chunk: chunk[0]):
+        fill += min(max(offset - end, 0), ZERO_FILL_REACH)
+        end = max(end, offset + len(data))
+    return fill
+
+
+def manifest(now, warnings, shipped_before, barren=None, turns=None, held=None, until=None):
     """files, dirs, omitted, and the SHIPPED map to commit if the snapshot
-    that asked for them completes. It never touches SHIPPED itself."""
-    homes = home_dirs()
-    partial = []
-    claude_dirs = [(os.path.dirname(os.path.dirname(projects)),
-                    os.path.dirname(projects))
-                   for projects in claude_roots(warnings, partial)]
+    that asked for them completes. It never touches SHIPPED itself. `barren`
+    and `turns`, when given, are filled with the BARREN and PLACE_IN_TURN
+    to commit beside it. `held` is each home's part of held_rollouts, and
+    `until` the time by which the looking must be over, whatever is left of
+    its own budget."""
+    held = held or {}
+    deadline = time.monotonic() + FILE_BUDGET_SECONDS
+    if until is not None:
+        deadline = min(deadline, until)
+    # What could not be looked at stays with each home's walk, so it counts
+    # against its own home.
+    walks = collections.OrderedDict((home, HomeWalk(home)) for home in home_dirs())
+    spelled = dict((walk.home, home) for home, walk in walks.items())
+    claude_dirs = {}
+    for projects in claude_roots(warnings, walks, deadline):
+        directory = os.path.dirname(projects)
+        claude_dirs.setdefault(spelled[os.path.dirname(directory)], []).append(directory)
     files, dirs, omitted = [], {}, []
-    # Paths not looked at, per home, so each counts against its own home.
-    unreadable = {}
     seen = set()
     shipped = {}
-    spent, listed, spent_total = collections.Counter(), collections.Counter(), 0
-    records, records_total, summarised = collections.Counter(), 0, []
+    listed = collections.Counter()
+    # What a file costs, against each home's share and the total: used[what]
+    # is counted by home, and by None for all of them.
+    budgets = {"byte": (HOME_BYTES_BUDGET, SNAPSHOT_BYTES_BUDGET),
+               "fill": (HOME_FILL_BUDGET, SNAPSHOT_FILL_BUDGET)}
+    used = dict((what, collections.Counter()) for what in budgets)
+    records, records_total = collections.Counter(), 0
     texts, text_total = collections.Counter(), 0
-    openers, foreign, walks = {}, {}, {}
-    for home in homes:
-        openers[home] = shipped_opener(home)
-        walks[home] = HomeWalk(home, unreadable.setdefault(home, {}))
-        if cross_user(home) is not None:
-            foreign[home] = os.path.realpath(home)
-    for home, _ in claude_dirs:
-        walks.setdefault(home, HomeWalk(home, unreadable.setdefault(home, {})))
-    # A home only partly looked at for Claude roots lists nothing this
-    # snapshot and is summarised as one omission of itself, which keeps
-    # its whole mirror as it was.
-    for home in partial:
-        if home not in summarised:
-            summarised.append(home)
-            walks.setdefault(home, HomeWalk(home, unreadable.setdefault(home, {}))).left = 0
 
     def take(home, count, text):
         """Whether `home` may list `count` more records, taking `text`
-        bytes of the reply line. The first refusal summarises the home and
-        stops its walk: nothing more of it is listed this snapshot."""
+        bytes of the reply line. The first refusal stops its walk: nothing
+        more of it is listed this snapshot."""
         nonlocal records_total, text_total
-        if home in summarised:
+        if walks[home].stopped:
             return False
-        if records[home] + count > MAX_RECORDS_PER_HOME \
-                or records_total + count > SNAPSHOT_RECORDS_BUDGET \
-                or texts[home] + text > MAX_TEXT_BYTES_PER_HOME \
+        own = records[home] + count > MAX_RECORDS_PER_HOME \
+            or texts[home] + text > MAX_TEXT_BYTES_PER_HOME
+        if own or records_total + count > SNAPSHOT_RECORDS_BUDGET \
                 or text_total + text > SNAPSHOT_TEXT_BUDGET:
-            summarised.append(home)
-            walks[home].left = 0
+            walks[home].stop("over its home's record budget, the rest not listed", not own)
             return False
         records[home] += count
         records_total += count
@@ -1359,29 +1933,31 @@ def manifest(now, warnings, shipped_before):
         if take(home, 1, path_text(path, reason)):
             omitted.append({"path": path, "reason": reason})
 
-    for spec in SPECS:
-        for home, path in expand(spec, homes, claude_dirs, walks):
-            if path in seen or home in summarised:
+    def fits(home, path, what, amount):
+        """Whether `amount` more fits the budget for `what`. A file that
+        does not is omitted, for a later snapshot to ship."""
+        share, total = budgets[what]
+        own = used[what][home] + amount > share
+        if not amount or not (own or used[what][None] + amount > total):
+            return True
+        walks[home].cut_off = walks[home].cut_off or not own
+        omit(home, path, "over this snapshot's %s budget, ships later" % what)
+        return False
+
+    def spend(home, what, amount):
+        used[what][home] += amount
+        used[what][None] += amount
+
+    with contextlib.closing(candidates(walks, claude_dirs, deadline)) as looks:
+        for spec, home, path in looks:
+            walk = walks[home]
+            if path in seen or path in walk.unreadable:
                 continue
             # Another user's link out of their home is never followed, not
             # even to stat or to learn whether its target exists: what it
             # leads to is not theirs to show, so it reads the same whatever
-            # is there.
-            #
-            # This check and the gate below run on names the home's owner
-            # chose, so whatever they raise is that one path's, recorded as
-            # not looked at, never the snapshot's.
-            try:
-                leads_out = home in foreign and not inside(real_path(path), foreign[home])
-            except OSError as error:
-                seen.add(path)
-                unreadable[home][path] = "cannot resolve: %s" % error.strerror
-                continue
-            if leads_out:
-                seen.add(path)
-                omit(home, path, "leads outside its home")
-                continue
-            info = stat_or_note(path, unreadable[home])
+            # is there (HomeWalk.find).
+            info = stat_or_note(path, walk)
             if info is None:
                 continue
             is_dir = stat_module.S_ISDIR(info.st_mode)
@@ -1389,12 +1965,16 @@ def manifest(now, warnings, shipped_before):
                 continue
             if not is_dir and not stat_module.S_ISREG(info.st_mode):
                 continue
-            if spec.windowed and now - info.st_mtime >= DISCOVERY_WINDOW_SECONDS:
+            if spec.windowed and now - info.st_mtime >= DISCOVERY_WINDOW_SECONDS \
+                    and not is_held(path, walk, held.get(home, {})):
                 continue
+            # The gate runs on names the home's owner chose, so whatever it
+            # raises is that one path's, recorded as not looked at, never
+            # the snapshot's.
             try:
-                gated = spec.gate is not None and not spec.gate(path, walks[home])
+                gated = spec.gate is not None and not spec.gate(path, walk)
             except Exception as error:
-                unreadable[home][path] = "cannot examine: %s" % type(error).__name__
+                walk.unreadable[path] = "cannot examine: %s" % type(error).__name__
                 continue
             if gated:
                 continue
@@ -1410,23 +1990,38 @@ def manifest(now, warnings, shipped_before):
                     continue
                 dirs[path] = stat_entry(path, info)
             else:
-                cost = read_cost(spec, info, shipped_before.get(path))
                 if listed[home] >= MAX_FILES_PER_HOME:
+                    walk.short = walk.short or "over its home's file budget"
                     omit(home, path, "over its home's file budget")
                     continue
-                if cost and (spent[home] + cost > HOME_BYTES_BUDGET
-                             or spent_total + cost > SNAPSHOT_BYTES_BUDGET):
-                    omit(home, path, "over this snapshot's byte budget, ships later")
+                # Counted however it ends, or files that all end in an
+                # omission would never reach the limit.
+                listed[home] += 1
+                known = BARREN.get(path)
+                if known is not None \
+                        and (known.size, known.mtime) == (info.st_size, info.st_mtime):
+                    omit(home, path, known.reason)
+                    if barren is not None:
+                        barren[path] = known
+                    continue
+                prev = shipped_before.get(path)
+                if not fits(home, path, "byte", read_cost(spec, info, prev)) \
+                        or not fits(home, path, "fill", fill_cost(spec, info, prev)):
                     continue
                 # One file's failure is that file's omission, never the
                 # snapshot's: a user who can plant a file must not be able
                 # to blind the host for everyone.
+                meter = [0]
                 try:
                     result = file_chunks(spec, path, info.st_size, info.st_mtime,
-                                         shipped_before.get(path),
-                                         openers.get(home) or shipped_opener(home))
+                                         prev, walk.opener, meter)
                 except Exception as error:
                     result = "cannot read: %s" % type(error).__name__
+                spend(home, "byte", meter[0])
+                if result in (OVERSIZED, INCOMPLETE):
+                    result = omission_reason(result)
+                    if barren is not None:
+                        barren[path] = Barren(info.st_size, info.st_mtime, result)
                 # Omitting the file says nothing about the session, which is
                 # recoverable on the next poll. Shipping it empty would wipe
                 # the Mac's copy and delete its row, which is not.
@@ -1434,13 +2029,14 @@ def manifest(now, warnings, shipped_before):
                     omit(home, path, result)
                     continue
                 reset, chunks, record = result
+                # Growth that had to ship fresh after all opens a gap too.
+                fill = fill_estimate(chunks) if reset else 0
+                if not fits(home, path, "fill", fill):
+                    continue
                 if not take(home, 1 + len(chunks),
                             path_text(path) + CHUNK_TEXT_OVERHEAD * len(chunks)):
                     continue
-                taken = sum(len(data) for _, data in chunks)
-                spent[home] += taken
-                spent_total += taken
-                listed[home] += 1
+                spend(home, "fill", fill)
                 item = stat_entry(path, info)
                 item.update({
                     "size": info.st_size,
@@ -1454,22 +2050,48 @@ def manifest(now, warnings, shipped_before):
             for parent in ancestors(home, path):
                 if parent in dirs:
                     continue
-                parent_info = stat_or_note(parent, unreadable[home])
+                parent_info = stat_or_note(parent, walk)
                 if parent_info is not None:
                     if not take(home, 1, path_text(parent)):
                         break
                     dirs[parent] = stat_entry(parent, parent_info)
     notes = []
-    for home, table in unreadable.items():
-        for path in sorted(table):
-            if not take(home, 1, path_text(path, table[path])):
+    for home, walk in walks.items():
+        for path in sorted(walk.unreadable):
+            reason = walk.unreadable[path]
+            if not take(home, 1, path_text(path, reason)):
                 break
-            notes.append({"path": path, "reason": table[path]})
+            notes.append({"path": path, "reason": reason})
     omitted.extend(sorted(notes, key=lambda note: note["path"]))
-    # One record for all the rest of each home over its share, outside the
-    # share: there is one per home, and the homes are root's to make.
-    omitted.extend({"path": home, "reason": "over its home's record budget, the rest not listed"}
-                   for home in summarised)
+    # One record for all the rest of each home that was stopped, outside its
+    # share: there is one per home, and the homes are root's to make. It
+    # keeps the home's whole mirror as it was: could not look, not nothing
+    # there.
+    omitted.extend({"path": home, "reason": walk.stopped}
+                   for home, walk in walks.items() if walk.stopped)
+    # The Mac keeps what it has of whatever is omitted and says nothing of
+    # it, so these are the one word a person can find about rows that are
+    # old or missing. A home with more than a limit of its own allows is
+    # named, and so is a host's only home, which has every total to itself.
+    # Which of several a total leaves out changes every time, and the Mac
+    # logs all of the warnings again whenever one does, so those are not.
+    takes_turns = False
+    for home, walk in walks.items():
+        short = walk.short or (walk.stopped if len(walks) == 1 else None)
+        if short:
+            warnings.append("home %s only partly looked at, so its rows may be out of date: %s"
+                            % (home, short))
+        elif walk.stopped:
+            takes_turns = True
+    if takes_turns:
+        warnings.append("not every home fits in one snapshot, so they take turns and their rows "
+                        "may be out of date")
+    if turns is not None:
+        for home, walk in walks.items():
+            most = max([walk.used, records[home] / MAX_RECORDS_PER_HOME,
+                        texts[home] / MAX_TEXT_BYTES_PER_HOME]
+                       + [used[what][home] / budgets[what][0] for what in budgets])
+            turns[home] = next_place(home, most, walk.cut_off)
     return files, [dirs[path] for path in sorted(dirs)], omitted, shipped
 
 
@@ -1524,6 +2146,174 @@ def home_owner(home):
     return user, uid, gid
 
 
+# How long a child that was killed is waited for. The kill works at once on
+# any ordinary child, so one still there after this may stay for good.
+REAP_SECONDS = 1
+# Children of one user and one program that may be left behind like that at
+# once. Past it no more are started until one of them has gone.
+MAX_UNREAPED = 2
+# What a child may print on either stream when its caller names no limit.
+CHILD_OUTPUT_MAX = 8 * 1024 * 1024
+
+# The children left behind, by (uid, program).
+_UNREAPED = {}
+_UNREAPED_LOCK = threading.Lock()
+
+
+class ChildrenStuck(subprocess.SubprocessError):
+    """Nothing runs: the child never got as far as its program, or earlier
+    children like it never went away and no more are started."""
+
+
+class OutputTooLarge(subprocess.SubprocessError):
+    pass
+
+
+def unreaped(key):
+    """How many children under `key` were killed and are still there.
+    Whoever's have ended by now are reaped on the way, so each is reaped
+    soon after it can be and nothing ever waits for one."""
+    with _UNREAPED_LOCK:
+        for each in list(_UNREAPED):
+            _UNREAPED[each] = [child for child in _UNREAPED[each] if child.poll() is None]
+            if not _UNREAPED[each]:
+                del _UNREAPED[each]
+        return len(_UNREAPED.get(key, ()))
+
+
+def check_unreaped(key):
+    """Raises ChildrenStuck when `key` has MAX_UNREAPED children left."""
+    if unreaped(key) >= MAX_UNREAPED:
+        raise ChildrenStuck("earlier %s processes for uid %s never ended" % (key[1], key[0]))
+
+
+def kill_child(proc, key, group=False):
+    """Kills a child, with the whole process group when it leads one, and
+    waits REAP_SECONDS for it to be gone.
+
+    SIGKILL is no promise of that. A child that runs as another user is
+    theirs to hold up: one they trace stays a zombie only they can release,
+    and one reading a file off their own FUSE filesystem cannot die before
+    that filesystem answers. A wait with no limit would hand them the
+    thread doing the waiting, and the request loop every user shares with
+    it. So past the limit the child is left to be reaped later (unreaped),
+    and counted, so that retries never pile up."""
+    if group:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=REAP_SECONDS)
+    except subprocess.TimeoutExpired:
+        with _UNREAPED_LOCK:
+            _UNREAPED.setdefault(key, []).append(proc)
+
+
+class LateStart(object):
+    """A child whose start has not come back, kept where children that
+    cannot be reaped are (unreaped): it is gone once the start has ended
+    and so has whatever it started."""
+
+    def __init__(self, child, thread):
+        self.child = child
+        self.thread = thread
+
+    def poll(self):
+        if self.thread.is_alive():
+            return None
+        if not self.child.pid:
+            return -1
+        try:
+            self.child.kill()
+        except OSError:
+            pass
+        return self.child.poll()
+
+
+def start_child(argv, seconds, key, **options):
+    """subprocess.Popen(argv, **options), or ChildrenStuck when the child has
+    not reached its program in `seconds`.
+
+    Popen itself waits, with no limit, until it has. A child started as
+    another user already has their uid by then, so they can stop it on the
+    way, or have the program, or the interpreter its first line names, load
+    from a filesystem of their own that never answers. Such a start
+    therefore runs on a thread. One that is late is killed, which ends it
+    unless it cannot die yet, and then it is left behind like any child
+    that cannot be reaped.
+
+    It also gets a session of its own, whatever the caller asked for. A
+    process may open the terminal of the session it is in, whatever its
+    uid, and the setup command runs this helper in a terminal, so a child
+    left in that session is one its user can take over to type into the
+    shell of whoever ran the command, often root's.
+
+    Descriptors in `pass_fds` are this call's from here on, and closed once
+    the start is over. A caller that closed one while a late start was still
+    on its way would have that child inherit whatever had been given the
+    same number by then, which may be another user's."""
+    passed = options.get("pass_fds", ())
+    if options.get("user") is None:
+        try:
+            return subprocess.Popen(argv, **options)
+        finally:
+            for fd in passed:
+                os.close(fd)
+    options["start_new_session"] = True
+    # Made before it is started, so its pid can be read while it is.
+    child = subprocess.Popen.__new__(subprocess.Popen)
+    child.pid = None
+    failed = []
+
+    def start():
+        try:
+            child.__init__(argv, **options)
+        except BaseException as error:
+            failed.append(error)
+        finally:
+            for fd in passed:
+                os.close(fd)
+    thread = threading.Thread(target=start, name="swarmbar-start")
+    thread.daemon = True
+    try:
+        thread.start()
+    except RuntimeError as error:
+        for fd in passed:
+            os.close(fd)
+        raise ChildrenStuck("cannot start %s: %s" % (key[1], error))
+    thread.join(max(seconds, 0))
+    late = thread.is_alive()
+    if late:
+        if child.pid:
+            try:
+                os.kill(child.pid, signal.SIGKILL)
+            except OSError:
+                pass
+        thread.join(REAP_SECONDS)
+    if thread.is_alive():
+        with _UNREAPED_LOCK:
+            _UNREAPED.setdefault(key, []).append(LateStart(child, thread))
+    elif failed:
+        raise failed[0]
+    elif late:
+        close_pipes(child)
+        kill_child(child, key)
+    if late:
+        raise ChildrenStuck("%s did not start" % key[1])
+    return child
+
+
+def close_pipes(proc):
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        if stream is not None:
+            stream.close()
+
+
 def run_command(argv, timeout=5, input=None, **options):
     """The one place the helper starts a subprocess (ps, tmux, lsof, kimi
     doctor, visudo).
@@ -1537,159 +2327,150 @@ def run_command(argv, timeout=5, input=None, **options):
     to its server, which may be any user's. A child holding it could read
     requests meant for the helper, and every byte it read would be lost.
     `options` go to subprocess as they are: env, cwd, and user, group and
-    extra_groups to run as someone other than root. With
-    start_new_session, a timeout kills the child's whole process group,
-    since a wrapper script that execs node can leave a grandchild running
-    after its own pid is gone.
+    extra_groups to run as someone other than root, which always comes with
+    start_new_session (start_child). With that, a timeout kills the child's
+    whole process group, since a wrapper script that execs node can leave a
+    grandchild running after its own pid is gone.
 
     A grandchild can also leave the group with setsid, as a daemonizing
-    tool does, and killpg never reaches it. With an `env` given, every
-    descendant inherits a marker of this call's own, and whatever still
-    carries it once the call is over is killed, whether the call finished
-    or timed out. Such a grandchild may also hold the output pipes open,
-    so reading what is left after a timeout is bounded too: the call
-    returns either way, never waiting on a process it did not start.
+    tool does, and killpg never reaches it. With start_new_session and an
+    `env` given, every descendant inherits a marker of this call's own, and
+    whatever still carries it once the call is over is killed, whether the
+    call finished or timed out, unless `sweep` is false. Such a grandchild
+    may also hold the output pipes open, so they are closed after a timeout
+    rather than read out: the call returns either way, never waiting on a
+    process it did not start.
 
-    `output_limit` (bytes) is for a child whose output is someone else's to
-    choose, as a tmux client's is its server's: it is killed, and
-    OutputTooLarge raised, once either stream passes it, `input` or not.
+    `output_limit` (bytes, CHILD_OUTPUT_MAX unless given) bounds each output
+    stream, which may be someone else's to choose, as a tmux client's is its
+    server's: past it the child is killed and OutputTooLarge raised.
+    `line_limit` (bytes) cuts every line to that as it is read, for a
+    listing whose lines are as long as other people make them, and
+    `output_limit` then bounds what is kept.
+
+    A child that was killed and still does not go is not waited for beyond
+    REAP_SECONDS (kill_child), nor one that never reaches its program
+    (start_child), and once MAX_UNREAPED of them are left, ChildrenStuck is
+    raised instead of starting another. They are counted against the user
+    the child runs as, or against `charge`, the uid whose process it was
+    asked about, since that is who can hold it up.
     """
-    limit = options.pop("output_limit", None)
-    if limit is not None and not options.get("start_new_session"):
-        return run_bounded(argv, timeout, limit, options, input)
-    if not options.get("start_new_session"):
-        if input is None:
-            options = dict(options, stdin=subprocess.DEVNULL)
-        return subprocess.run(
-            argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
-            input=input, **options
-        )
+    limits = options.pop("output_limit", CHILD_OUTPUT_MAX), options.pop("line_limit", None)
+    sweep = options.pop("sweep", True)
+    charge = options.pop("charge", None)
+    runs_as = options.get("user", os.geteuid())
+    key = (runs_as if charge is None else charge, os.path.basename(argv[0]))
+    check_unreaped(key)
+    own_group = bool(options.get("start_new_session")) or options.get("user") is not None
     marker = None
-    if options.get("env") is not None:
+    if own_group and sweep and options.get("env") is not None:
         marker = os.urandom(8).hex()
-        options = dict(options, env=dict(options["env"], **{RUN_MARKER: marker}))
+        options["env"] = dict(options["env"], **{RUN_MARKER: marker})
+    began = time.monotonic()
+    proc = start_child(argv, timeout, key,
+                       stdin=subprocess.DEVNULL if input is None else subprocess.PIPE,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options)
     try:
-        with subprocess.Popen(argv, stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options) as proc:
-            try:
-                out, err = proc.communicate(input, timeout=timeout)
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except OSError:
-                    proc.kill()
-                if marker is not None:
-                    kill_marked(marker)
-                try:
-                    proc.communicate(timeout=DRAIN_SECONDS)
-                except subprocess.TimeoutExpired:
-                    # Something outside the group still holds a pipe.
-                    for stream in (proc.stdout, proc.stderr):
-                        if stream is not None:
-                            stream.close()
-                    proc.kill()
-                    proc.wait()
-                raise
-            return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+        out, err = read_child(proc, argv, began, timeout, limits, input)
+    except BaseException:
+        kill_child(proc, key, group=own_group)
+        raise
     finally:
+        close_pipes(proc)
         if marker is not None:
-            kill_marked(marker)
+            kill_marked(marker, runs_as)
+    return subprocess.CompletedProcess(argv, proc.returncode, out, err)
 
 
-class OutputTooLarge(subprocess.SubprocessError):
-    pass
+def cut_lines(data, begun, limit):
+    """(kept, begun): `data`, the next bytes of a stream, with every line in
+    it cut to `limit` bytes, and how much of its last line has been kept so
+    far. `begun` is that count for the line `data` carries on."""
+    lines = data.split(b"\n")
+    kept = [lines[0][:max(limit - begun, 0)]] + [line[:limit] for line in lines[1:]]
+    return b"\n".join(kept), len(kept[-1]) + (begun if len(lines) == 1 else 0)
 
 
-def run_bounded(argv, timeout, limit, options, input=None):
-    """run_command for a child whose output is not trusted: read as it
-    comes, never more than `limit` bytes a stream, and never past
-    `timeout`. Either one kills the child; nothing is ever buffered
-    beyond the limit, however fast it writes. `input` is written to its
+def read_child(proc, argv, began, timeout, limits, input):
+    """(stdout, stderr) of a child that is not trusted with either: read as
+    they come, never more kept of one than `limits` allows (run_command's
+    output_limit and line_limit), and never past `timeout` seconds after
+    `began`, by when it must also have ended. `input` is written to its
     stdin alongside, without blocking, so a child that prints instead of
     reading cannot hold the write up either."""
-    with subprocess.Popen(argv, stdin=subprocess.DEVNULL if input is None else subprocess.PIPE,
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options) as proc:
-        buffers = {proc.stdout: bytearray(), proc.stderr: bytearray()}
-        streams = list(buffers)
-        writers, pending = [], memoryview(input or b"")
-        if input is not None:
-            if pending:
-                os.set_blocking(proc.stdin.fileno(), False)
-                writers.append(proc.stdin)
-            else:
-                proc.stdin.close()
-        deadline = time.monotonic() + timeout
-        try:
-            while streams or writers:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise subprocess.TimeoutExpired(argv, timeout)
-                ready, writable, _ = select.select(streams, writers, [], remaining)
-                if writable:
+    limit, line_limit = limits
+    buffers = {proc.stdout: bytearray(), proc.stderr: bytearray()}
+    begun = dict.fromkeys(buffers, 0)
+    pending = memoryview(input or b"")
+    deadline = began + timeout
+    # poll, not select: select fails outright on a descriptor past 1024.
+    with selectors.PollSelector() as streams:
+        for stream in buffers:
+            streams.register(stream, selectors.EVENT_READ)
+        if pending:
+            os.set_blocking(proc.stdin.fileno(), False)
+            streams.register(proc.stdin, selectors.EVENT_WRITE)
+        elif input is not None:
+            proc.stdin.close()
+        while streams.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(argv, timeout)
+            for ready, _ in streams.select(remaining):
+                stream = ready.fileobj
+                if stream is proc.stdin:
                     try:
-                        pending = pending[os.write(proc.stdin.fileno(), pending[:64 * 1024]):]
+                        pending = pending[os.write(stream.fileno(), pending[:64 * 1024]):]
                     except BlockingIOError:
                         pass
                     except BrokenPipeError:
                         # The child stopped reading; what it says decides.
                         pending = pending[:0]
                     if not pending:
-                        proc.stdin.close()
-                        writers = []
-                for stream in ready:
-                    data = os.read(stream.fileno(), 64 * 1024)
-                    if not data:
-                        streams.remove(stream)
-                        continue
-                    buffers[stream].extend(data)
-                    if len(buffers[stream]) > limit:
-                        raise OutputTooLarge("more than %d bytes of output" % limit)
-            proc.wait(timeout=max(deadline - time.monotonic(), 0.01))
-        except BaseException:
-            proc.kill()
-            proc.wait()
-            raise
-        return subprocess.CompletedProcess(argv, proc.returncode, bytes(buffers[proc.stdout]),
-                                           bytes(buffers[proc.stderr]))
+                        streams.unregister(stream)
+                        stream.close()
+                    continue
+                data = os.read(stream.fileno(), 64 * 1024)
+                if not data:
+                    streams.unregister(stream)
+                    continue
+                if line_limit is not None:
+                    data, begun[stream] = cut_lines(data, begun[stream], line_limit)
+                buffers[stream].extend(data)
+                if len(buffers[stream]) > limit:
+                    raise OutputTooLarge("more than %d bytes of output" % limit)
+    proc.wait(timeout=max(deadline - time.monotonic(), 0.01))
+    return bytes(buffers[proc.stdout]), bytes(buffers[proc.stderr])
 
 
 # The environment variable run_command marks a call's descendants with.
 RUN_MARKER = "SWARMBAR_RUN"
-# How long a timed-out call waits for its output pipes after the kill.
-DRAIN_SECONDS = 2
 
 
-def kill_marked(marker):
-    """SIGKILLs every process whose environment carries this run_command
-    call's marker. The marker is random per call, so only its descendants
-    can carry it. Linux reads it from /proc; elsewhere ps -E is asked,
-    which shows it only where the system lets it, so on Darwin this is a
-    best effort."""
+# How long looking for a call's leftovers may take, and what is read of one
+# process's environment.
+SWEEP_SECONDS = 5
+ENVIRON_MAX = 1024 * 1024
+
+
+def kill_marked(marker, uid):
+    """SIGKILLs every process of `uid`, the user a run_command call ran as,
+    whose environment carries that call's marker. The marker is random per
+    call, so only its descendants can carry it. Linux reads it from /proc;
+    elsewhere ps -E is asked, which shows it only where the system lets it,
+    so on Darwin this is a best effort. Only that user's processes are
+    looked at, and whatever they do to the look costs only its time."""
     needle = ("%s=%s" % (RUN_MARKER, marker)).encode("ascii")
     pids = []
     if os.path.isdir("/proc/self"):
-        try:
-            entries = os.listdir("/proc")
-        except OSError:
-            entries = []
-        for entry in entries:
-            if not entry.isdigit():
-                continue
-            try:
-                with open("/proc/%s/environ" % entry, "rb") as handle:
-                    environ = handle.read()
-            except OSError:
-                continue
-            if needle in environ.split(b"\0"):
-                pids.append(int(entry))
+        pids = look_for((uid, "environment"), lambda: marked_in_proc(needle, uid), SWEEP_SECONDS) or []
     else:
         try:
-            listing = subprocess.run(["ps", "-E", "-ww", "-axo", "pid=,command="],
-                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                     stderr=subprocess.DEVNULL, timeout=5).stdout
+            listing = run_command(["ps", "-x", "-E", "-ww", "-o", "pid=,command=", "-u", str(uid)],
+                                  timeout=SWEEP_SECONDS, charge=uid).stdout
         except (OSError, subprocess.SubprocessError):
             listing = b""
-        for line in listing.splitlines():
+        for line in listing.split(b"\n"):
             fields = line.split()
             if fields and fields[0].isdigit() and needle in fields[1:]:
                 pids.append(int(fields[0]))
@@ -1702,8 +2483,100 @@ def kill_marked(marker):
             pass
 
 
-def process_cwd(pid, timeout=5):
-    """Portable enough for both fleets. /proc is Linux only."""
+def marked_in_proc(needle, uid):
+    """The pids of `uid`'s processes whose environment holds `needle`. One
+    that made itself undumpable belongs to root in /proc, so root's are
+    looked at as well."""
+    found = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            if os.stat("/proc/" + entry).st_uid in (uid, 0) \
+                    and needle in proc_bytes(int(entry), "environ", ENVIRON_MAX).split(b"\0"):
+                found.append(int(entry))
+        except OSError:
+            continue
+    return found
+
+
+# Looks still running past their time, by (uid of the processes looked at,
+# what was read).
+_LATE = {}
+_LATE_LOCK = threading.Lock()
+
+
+def late_looks(key):
+    """How many looks under `key` ran out of time and are still running."""
+    with _LATE_LOCK:
+        for each in list(_LATE):
+            _LATE[each] = [thread for thread in _LATE[each] if thread.is_alive()]
+            if not _LATE[each]:
+                del _LATE[each]
+        return len(_LATE.get(key, ()))
+
+
+def look_for(key, work, seconds):
+    """work(), a read through /proc of the processes of one user, or None
+    when it raised, did not finish in `seconds`, or could not be begun.
+
+    A process's arguments and environment are read out of its own memory,
+    which its user can arrange not to have at hand, and unlike a child a
+    read in this process cannot be killed. So it runs on a thread, and
+    while one that ran out of time is stuck no other is started under its
+    `key`, that user and what is read: those are processes that could not
+    be looked at, and nobody else waits. Only a late one counts. Hooks are
+    decided side by side, and beside a snapshot, so another that is merely
+    under way must not stand for one that is stuck."""
+    result = []
+
+    def run():
+        try:
+            result.append(work())
+        except Exception:
+            pass
+    if late_looks(key):
+        return None
+    thread = threading.Thread(target=run, name="swarmbar-look")
+    thread.daemon = True
+    try:
+        thread.start()
+    except RuntimeError:
+        return None
+    thread.join(max(seconds, 0))
+    if thread.is_alive():
+        with _LATE_LOCK:
+            _LATE.setdefault(key, []).append(thread)
+    return result[0] if result else None
+
+
+def proc_bytes(pid, name, limit):
+    """The first `limit` bytes of /proc/<pid>/<name>. Linux only."""
+    fd = os.open("/proc/%d/%s" % (pid, name), os.O_RDONLY)
+    try:
+        return os.read(fd, limit)
+    finally:
+        os.close(fd)
+
+
+def proc_link(pid, name):
+    """Where the link /proc/<pid>/<name> leads, as text. Linux only."""
+    return os.readlink("/proc/%d/%s" % (pid, name))
+
+
+def proc_names(pid, name, limit):
+    """bounded_names of the directory /proc/<pid>/<name>. Linux only."""
+    return bounded_names("/proc/%d/%s" % (pid, name), limit)
+
+
+# What reading a process in /proc says when it has ended, or when this user
+# is not shown it (hidepid): there is no such process to be seen.
+NOT_THERE = (errno.ENOENT, errno.ESRCH, errno.EACCES, errno.EPERM)
+
+
+def process_cwd(pid, timeout=5, uid=None):
+    """Portable enough for both fleets. /proc is Linux only. `uid` is the
+    process's own user, whom an lsof that never ends is counted against."""
     if platform.system() != "Darwin":
         try:
             return os.readlink("/proc/%d/cwd" % pid)
@@ -1712,11 +2585,12 @@ def process_cwd(pid, timeout=5):
     try:
         out = run_command(
             ["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"], timeout=timeout,
-            output_limit=LSOF_OUTPUT_MAX,
+            output_limit=LSOF_OUTPUT_MAX, charge=uid,
         ).stdout.decode("utf-8", "replace")
     except (OSError, subprocess.SubprocessError):
         return ""
-    for line in out.splitlines():
+    # As parse_ps: a line ends at a newline and nowhere else.
+    for line in out.split("\n"):
         if line.startswith("n"):
             return line[1:]
     return ""
@@ -1757,19 +2631,23 @@ def user_for(uid, printed):
 
 
 def parse_ps(text):
-    """Rows of `ps -axo pid=,ppid=,uid=,user=,tty=,comm=,args=`, args kept whole.
+    """Rows of `ps -o pid=,ppid=,uid=,user=,tty=,comm=,args=`, args kept whole.
 
     The first six fields never contain whitespace except that comm might
     (a Linux kernel thread name, say), so this splits on the first six runs
     and treats everything after as args. A comm with a space therefore bleeds
     its tail into args; no agent's comm has one. comm may be a full path on
-    Darwin, so only its basename is kept. A tty of ? or ?? means none. The
-    user comes from the uid, and the printed name is only the fallback. The
-    uid is kept for matching a process to a tmux server's owner and is never
-    shipped.
+    Darwin, so only its basename is kept, and what was printed as "raw". A
+    tty of ? or ?? means none. The user comes from the uid, and the printed
+    name is only the fallback. The uid is kept for matching a process to a
+    tmux server's owner and is never shipped.
+
+    Rows end at a newline and nowhere else. str.splitlines also breaks at
+    characters ps prints as they are (U+2028 is one), and a process's user
+    chooses its arguments, so it let anyone write rows of their own.
     """
     rows = []
-    for line in text.splitlines():
+    for line in text.split("\n"):
         parts = line.split(None, 6)
         if len(parts) < 6:
             continue
@@ -1777,23 +2655,253 @@ def parse_ps(text):
             pid, ppid, uid = int(parts[0]), int(parts[1]), int(parts[2])
         except ValueError:
             continue
-        tty = parts[4]
         rows.append({
             "pid": pid, "ppid": ppid, "uid": uid, "user": user_for(uid, parts[3]),
-            "tty": "" if tty in ("?", "??", "-") else tty,
+            "tty": terminal_name(parts[4]), "raw": parts[5],
             "comm": parts[5].split("/")[-1],
             "args": parts[6].strip() if len(parts) > 6 else "",
         })
     return rows
 
 
+def terminal_name(printed):
+    return "" if printed in ("?", "??", "-") else printed
+
+
+# The process table is asked for without anybody's arguments. ps prints
+# every process's, up to 128 KB each on Linux and 1 MB on Darwin, their users
+# choose how long they are, and children share their parent's, so a few
+# thousand idle processes of any local account made every listing cost this
+# process gigabytes. Its rows are short and it is read under limits: a row
+# is cut to TABLE_LINE_MAX, a user is listed up to MAX_ROWS_PER_USER and all
+# of them to MAX_ROWS, the largest left out first.
+TABLE_SECONDS = 10
+TABLE_LINE_MAX = 512
+TABLE_BYTES_MAX = 64 * 1024 * 1024
+MAX_ROWS_PER_USER = 16384
+MAX_ROWS = 131072
+
+# One process: its place in the listing, and what the table says of it.
+# `comm` is Linux's; Darwin's table has none (process_table).
+Listed = collections.namedtuple("Listed", "at pid ppid uid tty comm")
+
+
+class TableUnread(Exception):
+    """The process table could not be read, with the reason."""
+
+
+class ProcessTable(object):
+    """`rows`: {uid: [Listed]}, by the real uid, the user who started them.
+    `names`: {uid: user name as ps printed it, which may be cut}. `crowded`:
+    the uids with more processes than are listed, none of whose are in
+    `rows`."""
+
+    def __init__(self):
+        self.rows = {}
+        self.names = {}
+        self.crowded = set()
+
+    def leave_out(self, uid):
+        self.crowded.add(uid)
+        return len(self.rows.pop(uid))
+
+
+def process_table():
+    """Every process on the host, from one ps that asks for no arguments,
+    nor for anything else its user may write that ps prints as it is.
+    Raises TableUnread.
+
+    Linux's comm is short and printed with its control characters replaced.
+    It goes last, where a space in it cannot shift another field. On Darwin
+    comm is argv[0], as long as its process makes it, and ucomm the name of
+    the file that runs, printed with any line break in it: a program named
+    for the purpose got a second row, which could give anybody's process
+    another parent or user. So no name is asked for there. Agents are told
+    by their arguments (agent_rows), and what else needs a name asks for it
+    apart from all this (pids_named)."""
+    columns = "pid=,ppid=,uid=,ruid=,user=,tty="
+    if platform.system() != "Darwin":
+        columns += ",comm="
+    try:
+        # -axo is portable; GNU long flags are not, nor is its user:64= width.
+        done = run_command(["ps", "-axo", columns], timeout=TABLE_SECONDS,
+                           line_limit=TABLE_LINE_MAX, output_limit=TABLE_BYTES_MAX)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise TableUnread("ps failed: %s" % error)
+    if done.returncode != 0:
+        raise TableUnread("ps exited %d: %s" % (
+            done.returncode, done.stderr[:WORDS_MAX].decode("utf-8", "replace").strip()))
+    table, total = ProcessTable(), 0
+    for at, line in enumerate(done.stdout.split(b"\n")):
+        parts = line.decode("utf-8", "replace").split(None, 6)
+        if len(parts) < 6:
+            continue
+        try:
+            pid, ppid, uid, ruid = [int(part) for part in parts[:4]]
+        except ValueError:
+            continue
+        table.names.setdefault(uid, parts[4])
+        if ruid in table.crowded:
+            continue
+        mine = table.rows.setdefault(ruid, [])
+        mine.append(Listed(at, pid, ppid, uid, terminal_name(parts[5]),
+                           parts[6].strip().split("/")[-1] if len(parts) > 6 else ""))
+        total += 1
+        if len(mine) > MAX_ROWS_PER_USER:
+            total -= table.leave_out(ruid)
+        elif total > MAX_ROWS:
+            total -= table.leave_out(max(table.rows, key=lambda each: len(table.rows[each])))
+    if not table.names and done.stdout.strip():
+        # A real ps always lists at least itself. Output nothing parses is a
+        # failure, not "no agents".
+        raise TableUnread("ps output could not be parsed")
+    return table
+
+
+def pids_named(table, wanted, seconds):
+    """The pids whose program goes by a name `wanted` says yes to, by
+    `table` or, on Darwin, by a listing of its own, given `seconds`. None
+    when that could not be read.
+
+    Darwin's names are their users' to choose, line breaks and all (see
+    process_table), so one may claim a name for any pid. What is found is
+    therefore only where to look, or how many there seem to be, and a pid
+    is left out only when no row gives it a wanted name."""
+    if platform.system() != "Darwin":
+        return set(each.pid for listed in table.rows.values() for each in listed if wanted(each.comm))
+    try:
+        done = run_command(["ps", "-axo", "pid=,ucomm="], timeout=max(seconds, 0.01),
+                           line_limit=TABLE_LINE_MAX, output_limit=TABLE_BYTES_MAX)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode != 0:
+        return None
+    rows = [line.split(None, 1) for line in done.stdout.decode("utf-8", "replace").split("\n")]
+    return set(int(row[0]) for row in rows
+               if len(row) == 2 and row[0].isdigit() and wanted(row[1].strip()))
+
+
+# What is read of one process's arguments: its program's path and, for
+# BearCode, its script's, with room for the options before it. No agent is
+# named by anything further on.
+ARGS_MAX = 4096
+# Processes whose arguments are read at a time, so what is held of them is
+# never more than this many. Not fewer: on Darwin each ps looks through
+# every process on the host, however few it is asked about.
+ARGS_BATCH = 256
+# What reading them may take, at a time, for one user and for all. ps is
+# not what is slow on Darwin: the arguments are, and those are their user's.
+ARGS_CALL_SECONDS = 2
+ARGS_SECONDS_PER_USER = 3
+ARGS_BUDGET_SECONDS = 6
+
+
+def arguments(uid, pids, seconds):
+    """{pid: arguments} for these processes of `uid`, joined by spaces as ps
+    prints them and cut to ARGS_MAX bytes. One that has ended is left out,
+    and None is all of them when they could not be read in `seconds`."""
+    if seconds <= 0:
+        return None
+    if platform.system() != "Darwin":
+        return look_for((uid, "arguments"), lambda: dict((pid, proc_arguments(pid)) for pid in pids),
+                        seconds)
+    try:
+        done = run_command(["ps", "-ww", "-o", "pid=,args=", "-p", ",".join(str(pid) for pid in pids)],
+                           timeout=seconds, line_limit=ARGS_MAX, charge=uid)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    # ps exits 1, and says nothing, when none of them is left.
+    if done.returncode != 0 and (done.stdout or done.stderr):
+        return None
+    found = {}
+    for line in done.stdout.split(b"\n"):
+        parts = line.decode("utf-8", "replace").split(None, 1)
+        if parts and parts[0].isdigit():
+            found[int(parts[0])] = parts[1].strip() if len(parts) > 1 else ""
+    return found
+
+
+def proc_arguments(pid):
+    """arguments() for one process, from /proc; "" when it has none. It may
+    never come back, so it is only ever called through look_for."""
+    try:
+        data = proc_bytes(pid, "cmdline", ARGS_MAX)
+    except OSError as error:
+        if error.errno in NOT_THERE:
+            return ""
+        raise
+    return data.rstrip(b"\0").replace(b"\0", b" ").decode("utf-8", "replace").strip()
+
+
+def agent_rows(uid, user_name, batch, seconds):
+    """([(place, row)], left out): the agents among `batch`, some of one
+    user's own processes, and how many more are named like one but were
+    started by another user (real_uids). None when their arguments could not
+    be read in `seconds`. `user_name` is asked only once there is one: an
+    account may have processes under thousands of uids, and looking up a
+    name may be a round trip to another host."""
+    args = arguments(uid, [each.pid for each in batch], seconds)
+    if args is None:
+        return None
+    named = []
+    for each in batch:
+        row = {"pid": each.pid, "ppid": each.ppid, "uid": uid, "tty": each.tty,
+               "comm": each.comm, "args": args.get(each.pid, "")}
+        name = agent_name(row)
+        if name:
+            row.update(comm=name, user=user_name(uid))
+            named.append((each.at, row))
+    started_by = real_uids([row["pid"] for _, row in named])
+    mine = [(at, row) for at, row in named if started_by.get(row["pid"], uid) == uid]
+    return mine, len(named) - len(mine)
+
+
+def find_agents(listed, user_name, seconds, first=()):
+    """({uid: [(place, row)]}, left out) for `listed`, {uid: [Listed]}: the
+    agents among each user's own processes, None for a user whose arguments
+    could not be read in time (`seconds` for everybody), and agent_rows'
+    count of the rest.
+
+    Every process is asked, since an agent may run under any program's name:
+    one that renamed itself, one started by a path, BearCode as a bare node.
+    Only an agent's arguments are kept, and no more agents of a user than
+    one past their share, which is enough to say they are over it.
+
+    A batch at a time, and always the user who has taken the least time so
+    far (those in `first` before anybody else, and then whoever has fewer
+    processes). Arguments that are slow to read so spend their own user's
+    time, and everybody quicker is done before it adds up."""
+    found, borrowed = {}, 0
+    deadline = time.monotonic() + seconds
+    waiting = [(uid not in first, 0.0, len(mine), uid) for uid, mine in listed.items()]
+    heapq.heapify(waiting)
+    read = dict.fromkeys(listed, 0)
+    while waiting:
+        later, spent, size, uid = heapq.heappop(waiting)
+        agents = found.setdefault(uid, [])
+        batch = listed[uid][read[uid]:read[uid] + ARGS_BATCH]
+        if not batch or len(agents) > MAX_AGENT_PROCESSES_PER_USER:
+            continue
+        began = time.monotonic()
+        rows = agent_rows(uid, user_name, batch,
+                          min(ARGS_CALL_SECONDS, ARGS_SECONDS_PER_USER - spent, deadline - began))
+        if rows is None:
+            found[uid] = None
+            continue
+        agents += rows[0]
+        borrowed += rows[1]
+        read[uid] += ARGS_BATCH
+        heapq.heappush(waiting, (later, spent + time.monotonic() - began, size, uid))
+    return found, borrowed
+
+
 def agent_name(row):
     """The agent a ps row is, or None.
 
-    On Darwin `comm` is a full path truncated to 16 characters
-    (/Users/u/.local/), so its basename can be garbage and an agent started by
-    absolute path would silently vanish from the table. When comm's basename
-    is not an agent, argv[0] (the first token of args) is tried instead.
+    On Darwin `comm` is a full path, cut to 16 characters (/Users/u/.local/)
+    unless it is the last column, so its basename can be garbage and an agent
+    started by absolute path would silently vanish. When comm's basename is
+    not an agent, argv[0] (the first token of args) is tried instead.
     BearCode is a bare node process and is recognised by its script path.
     """
     if row["comm"] in AGENT_COMMANDS:
@@ -2064,6 +3172,11 @@ def tmux_command(socket_path, uid, args, input=None, timeout=5):
     # What comes back is the server's to choose, and any user can run one
     # that streams without end, load-buffer's paste or not.
     options["output_limit"] = TMUX_OUTPUT_MAX
+    # Its server may have the client run a program, so it never shares this
+    # process's session, or the terminal that session may have. What it runs
+    # is the server's own user's and not hunted for (sweep): that would read
+    # every process of theirs on every call.
+    options.update(start_new_session=True, sweep=False)
     try:
         return run_command(argv, timeout=timeout, **options)
     except (OSError, subprocess.SubprocessError):
@@ -2087,7 +3200,7 @@ TMUX_OUTPUT_MAX = 1024 * 1024
 PID_DIGITS_MAX = 10
 
 
-def tmux_panes(uids=None, only=None, skipped=None):
+def tmux_panes(uids=None, only=None, skipped=None, seconds=TMUX_PANES_BUDGET_SECONDS):
     """(pane pid, server owner uid) -> {"socket", "id"} across every server
     this process may contact.
 
@@ -2102,12 +3215,15 @@ def tmux_panes(uids=None, only=None, skipped=None):
     processes_failed.
 
     `uids`, when given, limits it to servers of those users, the only ones
-    pane_for could match, and `only` to the one server at that socket.
+    pane_for could match, and `only` to the one server at that socket, whose
+    panes then carry the "tty" they are as well, and as "typed" how many
+    panes what is typed there goes to: every one of the window while its
+    synchronize-panes is on.
     Servers are taken a round at a time, each user's first (its "default"
-    first) before anyone's second, within the budgets above, so one user's
-    silent sockets cannot use up the time before another user's server is
-    reached. A server not contacted is appended to `skipped`, so it reads
-    as not looked at rather than as having no panes.
+    first) before anyone's second, within the budgets above and `seconds`
+    in all, so one user's silent sockets cannot use up the time before
+    another user's server is reached. A server not contacted is appended to
+    `skipped`, so it reads as not looked at rather than as having no panes.
     """
     wanted = os.path.realpath(only) if only is not None else None
     by_uid = collections.OrderedDict()
@@ -2122,8 +3238,11 @@ def tmux_panes(uids=None, only=None, skipped=None):
         by_uid.setdefault(uid, []).append(socket_path)
     for paths in by_uid.values():
         paths.sort(key=lambda path: (os.path.basename(path) != "default", path))
+    asked = ["#{pane_id}", "#{pane_pid}"]
+    if only is not None:
+        asked += ["#{pane_tty}", "#{?pane_synchronized,#{window_panes},1}"]
     panes = {}
-    deadline = time.monotonic() + TMUX_PANES_BUDGET_SECONDS
+    deadline = time.monotonic() + seconds
     rounds = max([len(paths) for paths in by_uid.values()] or [0])
     for index in range(rounds):
         for uid, paths in by_uid.items():
@@ -2136,38 +3255,70 @@ def tmux_panes(uids=None, only=None, skipped=None):
                     skipped.append(socket_path)
                 continue
             done = tmux_command(socket_path, uid,
-                                ["list-panes", "-a", "-F", "#{pane_id} #{pane_pid}"],
+                                ["list-panes", "-a", "-F", " ".join(asked)],
                                 timeout=min(TMUX_LIST_SECONDS, remaining))
             if done is None or done.returncode != 0:
                 continue
             for line in done.stdout.decode("utf-8", "replace").splitlines():
                 fields = line.split()
-                if len(fields) != 2 or len(fields[1]) > PID_DIGITS_MAX:
+                if len(fields) != len(asked) or len(fields[1]) > PID_DIGITS_MAX:
                     continue
                 try:
                     key = (int(fields[1]), uid)
                 except ValueError:
                     continue
+                pane = {"socket": socket_path, "id": fields[0]}
+                if only is not None:
+                    pane.update(tty=fields[2], typed=fields[3])
                 # The first server to claim a pid keeps it.
-                panes.setdefault(key, {"socket": socket_path, "id": fields[0]})
+                panes.setdefault(key, pane)
     return panes
 
 
-def pane_for(pid, parents, panes, uid):
-    """The pane an agent lives in, found by walking up its parents, from a
-    server owned by the agent's own uid only.
+def pane_leader(pid, parents, panes, uid):
+    """The process some pane of `panes` was started with, `pid` itself or
+    the nearest one above it, or None. Only panes of a server owned by the
+    agent's own uid count.
 
     Bounded so a ppid cycle (or a pathological chain) terminates.
     """
     current = pid
     for _ in range(ANCESTRY_LIMIT):
-        found = panes.get((current, uid))
-        if found is not None:
-            return found
+        if (current, uid) in panes:
+            return current
         current = parents.get(current)
         if current is None:
             return None
     return None
+
+
+def pane_for(pid, parents, panes, uid):
+    """The pane an agent lives in, found by walking up its parents."""
+    return panes.get((pane_leader(pid, parents, panes, uid), uid))
+
+
+def keys_could_reach(row, agents, parents, terminal):
+    """Whether what is typed at `terminal`, its pane's, could be for this
+    agent. False where a press is refused whenever it comes
+    (target_still_there), as far as the table tells: the agent is a server,
+    or is on another terminal or none. A DIRECTORY_AGENTS one may stand for
+    another of its name above it (stands_for), so any of those will do.
+    `agents` is {pid: row} of every agent. "" for `terminal` is one that is
+    not known.
+
+    A row whose process names a pane is offered Approve, Deny and Reply, and
+    a refused Approve shows nothing. So one that could never take a key says
+    from the start that it is answered in its terminal."""
+    pid = row["pid"]
+    for _ in range(ANCESTRY_LIMIT):
+        each = agents.get(pid)
+        if each is not None and (each["comm"], each["uid"]) == (row["comm"], row["uid"]) \
+                and each["tty"] and terminal in ("", each["tty"]) and not is_server(each):
+            return True
+        if row["comm"] not in DIRECTORY_AGENTS or pid not in parents:
+            return False
+        pid = parents[pid]
+    return False
 
 
 PROC_FD = "/proc/%d/fd"
@@ -2196,11 +3347,12 @@ def proc_fd_links(pid, limit=None):
     return links
 
 
-def held_files(comm, pid, limit=None, timeout=5):
+def held_files(comm, pid, limit=None, timeout=5, uid=None):
     """(paths, status, read) for files a codex or agy process holds open:
     status "read", "failed" when the read itself failed, so a failure never
     reads as "holds nothing", or "over" when the process holds more than
-    `limit` descriptors; `read` is how many descriptors were read.
+    `limit` descriptors; `read` is how many descriptors were read. `uid` is
+    as for process_cwd.
     """
     if comm == "codex":
         def wanted(path):
@@ -2213,7 +3365,7 @@ def held_files(comm, pid, limit=None, timeout=5):
     if platform.system() == "Darwin":
         try:
             out = run_command(["lsof", "-n", "-P", "-a", "-p", str(pid), "-Fn"],
-                              timeout=timeout, output_limit=LSOF_OUTPUT_MAX)
+                              timeout=timeout, output_limit=LSOF_OUTPUT_MAX, charge=uid)
         except OutputTooLarge:
             return [], "over", 0
         except (OSError, subprocess.SubprocessError):
@@ -2221,7 +3373,8 @@ def held_files(comm, pid, limit=None, timeout=5):
         if out.returncode != 0 and not out.stdout.strip():
             return [], "failed", 0
         text = out.stdout.decode("utf-8", "replace")
-        links = [line[1:] for line in text.splitlines() if line.startswith("n")]
+        # As parse_ps: a line ends at a newline and nowhere else.
+        links = [line[1:] for line in text.split("\n") if line.startswith("n")]
     else:
         links = proc_fd_links(pid, limit)
         if links is None:
@@ -2249,8 +3402,7 @@ def process_start(pid):
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return None
     try:
-        with open("/proc/%d/stat" % pid, "rb") as handle:
-            data = handle.read(4096)
+        data = proc_bytes(pid, "stat", 4096)
     except OSError:
         data = None
     if data is not None:
@@ -2320,8 +3472,7 @@ def real_uids(pids):
     if platform.system() != "Darwin":
         for pid in pids:
             try:
-                with open("/proc/%d/status" % pid, "rb") as handle:
-                    status = handle.read(16384)
+                status = proc_bytes(pid, "status", 16384)
             except OSError:
                 continue
             for line in status.split(b"\n"):
@@ -2332,7 +3483,7 @@ def real_uids(pids):
         return found
     try:
         done = run_command(["ps", "-o", "pid=,ruid=", "-p", ",".join(str(pid) for pid in pids)],
-                           timeout=15)
+                           timeout=PROCESS_CALL_SECONDS)
     except (OSError, subprocess.SubprocessError):
         return found
     for line in done.stdout.decode("utf-8", "replace").splitlines():
@@ -2342,11 +3493,14 @@ def real_uids(pids):
     return found
 
 
-def agent_processes(warnings, screens=True, over=None, owners=None):
-    """Live agent processes. `ps -axo` is portable; GNU long flags are not.
+def agent_processes(warnings, screens=True, over=None, owners=None, first=()):
+    """Live agent processes.
 
-    `screens` False leaves out the pane captures and the "screen" field,
-    which the probe has no use for and which cost a tmux call per agy.
+    `screens` False is for the probe. It leaves out the pane captures and
+    the "screen" field, which cost a tmux call per agy, and names the pane
+    of every process in one, since what is counted there is who is outside
+    tmux. Otherwise a process names its pane only where keys_could_reach
+    says that keys typed there could be for it.
 
     Any user may name a process after an agent, so a user with more than
     MAX_AGENT_PROCESSES_PER_USER, or whose processes no longer fit in
@@ -2355,11 +3509,14 @@ def agent_processes(warnings, screens=True, over=None, owners=None):
     no agent running. Users are fitted smallest first, so one cannot crowd
     out the rest.
 
-    A process is charged to the uid ps prints, which is the effective one,
-    so a process whose real uid differs (a set-uid program, which anyone
-    may start under an agent's name, as often as they like) is not listed
-    at all: charged to root, it pushed root's own agents out. No agent runs
-    set-uid; sudo and su set both.
+    So has a user with more processes of any kind than are looked at
+    (process_table), or whose arguments could not be read in the time they
+    are given: only theirs are left out.
+
+    ps prints the effective user, so a process whose real uid differs (a
+    set-uid program, which anyone may start under an agent's name, as often
+    as they like) is not listed at all: charged to root, it pushed root's
+    own agents out. No agent runs set-uid; sudo and su set both.
 
     `owners`, when given, is the uids owning the snapshot's homes, the only
     users whose processes the Mac reads. Processes under any other uid (an
@@ -2367,78 +3524,80 @@ def agent_processes(warnings, screens=True, over=None, owners=None):
     not looked at or listed: fitted after the owners only by count, they
     still spent the descriptor, open-file, time and byte totals as equals.
     Those other users are counted in one warning rather than named in
-    `over`, which is about homes."""
+    `over`, which is about homes. `first` is for a caller that names no
+    owners, as the probe, which counts everybody's agents: the uids looked
+    at before anyone else."""
+    stop = time.monotonic() + PROCESSES_SECONDS
     try:
-        completed = run_command(
-            # uid= alongside user=: both GNU and BSD ps take it, and GNU's
-            # user:64= width syntax is not portable. parse_ps relies on
-            # this exact field order.
-            ["ps", "-axo", "pid=,ppid=,uid=,user=,tty=,comm=,args="], timeout=15,
-        )
-    except (OSError, subprocess.SubprocessError) as error:
-        warnings.append("ps failed: %s" % error)
+        table = process_table()
+    except TableUnread as error:
+        warnings.append(str(error))
         return None
-    if completed.returncode != 0:
-        warnings.append("ps exited %d: %s" % (
-            completed.returncode,
-            completed.stderr.decode("utf-8", "replace").strip(),
-        ))
-        return None
-
-    text = completed.stdout.decode("utf-8", "replace")
-    rows = parse_ps(text)
-    if not rows and text.strip():
-        # A real ps always lists at least itself. Output nothing parses is a
-        # failure, not "no agents".
-        warnings.append("ps output could not be parsed")
-        return None
-    agents = []
-    for row in rows:
-        name = agent_name(row)
-        if name:
-            row["comm"] = name
-            agents.append(row)
-    started_by = real_uids([row["pid"] for row in agents])
-    borrowed = [row for row in agents if started_by.get(row["pid"], row["uid"]) != row["uid"]]
-    if borrowed:
-        warnings.append("%d agent-named processes not listed: started by another user than "
-                        "the one they run as" % len(borrowed))
-        agents = [row for row in agents if started_by.get(row["pid"], row["uid"]) == row["uid"]]
-    by_user = collections.OrderedDict()
-    for row in agents:
-        by_user.setdefault(row["uid"], []).append(row)
 
     def homeless(uid):
         return owners is not None and uid not in owners
-    fitted, kept, strangers = 0, [], 0
-    for uid, mine in sorted(by_user.items(), key=lambda item: len(item[1])):
-        if homeless(uid):
+
+    names = {}
+
+    def user_name(uid):
+        if uid not in names:
+            names[uid] = user_for(uid, table.names.get(uid, str(uid)))
+        return names[uid]
+
+    def not_listed(uid, why):
+        user = user_name(uid)
+        warnings.append("agent processes of %s not listed: %s" % (user, why))
+        if over is not None:
+            over.append(user)
+    for uid in sorted(table.crowded):
+        if not homeless(uid):
+            not_listed(uid, "too many processes to look at")
+    # Only to count those that are not looked at, so names will do.
+    named = pids_named(table, lambda name: name in AGENT_COMMANDS,
+                       min(ARGS_CALL_SECONDS, stop - time.monotonic())) or ()
+    own, borrowed, strangers = {}, 0, 0
+    for uid, listed in table.rows.items():
+        borrowed += sum(1 for each in listed if each.uid != uid and each.pid in named)
+        if not homeless(uid):
+            own[uid] = [each for each in listed if each.uid == uid]
+        elif any(each.uid == uid and each.pid in named for each in listed):
             strangers += 1
-            continue
+    by_user, more = find_agents(own, user_name,
+                                min(ARGS_BUDGET_SECONDS, stop - time.monotonic()), first)
+    borrowed += more
+    for uid in sorted(uid for uid in by_user if by_user[uid] is None):
+        not_listed(uid, "out of time to read their arguments")
+        del by_user[uid]
+    if borrowed:
+        warnings.append("%d agent-named processes not listed: started by another user than "
+                        "the one they run as" % borrowed)
+    fitted, kept = 0, []
+    for uid, mine in sorted(by_user.items(), key=lambda item: (item[0] not in first, len(item[1]))):
         if len(mine) > MAX_AGENT_PROCESSES_PER_USER or fitted + len(mine) > MAX_AGENT_PROCESSES:
-            warnings.append("agent processes of %s not listed: %d is over the budget"
-                            % (mine[0]["user"], len(mine)))
-            if over is not None:
-                over.append(mine[0]["user"])
+            not_listed(uid, "%d is over the budget" % len(mine))
             continue
         fitted += len(mine)
         kept.append(uid)
-    listed_users = set(kept)
-    agents = [row for row in agents if row["uid"] in listed_users]
+    # In the order ps listed them.
+    agents = [row for _, row in sorted((entry for uid in kept for entry in by_user[uid]),
+                                       key=lambda entry: entry[0])]
     skipped = []
-    panes = tmux_panes(uids=set(row["uid"] for row in agents), skipped=skipped) \
+    panes = tmux_panes(uids=set(row["uid"] for row in agents), skipped=skipped,
+                       seconds=min(TMUX_PANES_BUDGET_SECONDS, stop - time.monotonic())) \
         if agents else {}
     if skipped:
         warnings.append("%d tmux servers not contacted (over the per-user or time budget): %s"
                         % (len(skipped), ", ".join(skipped[:5])))
-    parents = dict((row["pid"], row["ppid"]) for row in rows)
+    everyone = dict((each.pid, each) for listed in table.rows.values() for each in listed)
+    parents = dict((pid, each.ppid) for pid, each in everyone.items())
+    listed_agents = dict((row["pid"], row) for row in agents)
     # The open files listed and the descriptors read, per user and in all.
     # One process may hold any number of descriptors on matching paths, so
     # past a share its list reads as open_failed (unknown), never as
     # holding nothing.
     open_used, fds_used, fds_total = collections.Counter(), collections.Counter(), [0]
     spent = collections.Counter()
-    deadline = time.monotonic() + PROCESS_BUDGET_SECONDS
+    deadline = min(time.monotonic() + PROCESS_BUDGET_SECONDS, stop)
 
     def left(uid, began=None):
         """What `uid` has left, counting the look begun at `began` so far:
@@ -2455,7 +3614,9 @@ def agent_processes(warnings, screens=True, over=None, owners=None):
 
         def call_timeout():
             return min(PROCESS_CALL_SECONDS, left(uid, began))
-        pane = pane_for(pid, parents, panes, uid)
+        leader = pane_leader(pid, parents, panes, uid)
+        pane = panes.get((leader, uid))
+        terminal = everyone[leader].tty if leader in everyone else ""
         entry = dict(row)
         del entry["uid"]
         limit = min(MAX_FDS_PER_PROCESS, MAX_FDS_PER_USER - fds_used[uid],
@@ -2464,7 +3625,7 @@ def agent_processes(warnings, screens=True, over=None, owners=None):
             paths, status, read = [], "spent", 0
         else:
             paths, status, read = held_files(row["comm"], pid, limit=max(limit, 0),
-                                             timeout=max(call_timeout(), 0.01))
+                                             timeout=max(call_timeout(), 0.01), uid=uid)
         fds_used[uid] += read
         fds_total[0] += read
         if status == "read":
@@ -2486,8 +3647,8 @@ def agent_processes(warnings, screens=True, over=None, owners=None):
             entry["open_failed"] = True
         timeout = call_timeout()
         entry.update({
-            "cwd": process_cwd(pid, timeout=timeout) if timeout > 0 else "",
-            "pane": pane,
+            "cwd": process_cwd(pid, timeout=timeout, uid=uid) if timeout > 0 else "",
+            "pane": pane if not screens or keys_could_reach(row, listed_agents, parents, terminal) else None,
             "open": paths,
         })
         if row["comm"] in KIMI_AGENTS:
@@ -2594,21 +3755,29 @@ def fit_process_text(processes, warnings, over):
 
 
 def snapshot():
-    now = time.time()
+    now, began = time.time(), time.monotonic()
     warnings = []
     home_omitted = []
     homes = home_entries(warnings, home_omitted)
-    files, dirs, omitted, shipped = manifest(now, warnings, SHIPPED)
-    # An unlistable home can also surface from the manifest's own walk, so
-    # each path is reported once.
-    named = set(item["path"] for item in home_omitted)
-    omitted = home_omitted + [item for item in omitted if item["path"] not in named]
     over = []
     # The uids owning the homes listed, whose processes are fitted first.
     owners = set(uid for uid in (home_owner(home["path"])[1] for home in homes)
                  if uid is not None)
+    # Before the files, since which rollouts are listed follows from which
+    # are open. With no table they are listed by age alone, and the Mac,
+    # told so, takes no keys.
     processes = agent_processes(warnings, over=over, owners=owners)
+    held = held_rollouts(processes)
     processes = fit_process_text(processes, warnings, over)
+    barren, turns = {}, {}
+    files, dirs, omitted, shipped = manifest(
+        now, warnings, SHIPPED, barren, turns,
+        dict((home["path"], held.get(home["user"], {})) for home in homes),
+        began + SNAPSHOT_SECONDS)
+    # An unlistable home can also surface from the manifest's own walk, so
+    # each path is reported once.
+    named = set(item["path"] for item in home_omitted)
+    omitted = home_omitted + [item for item in omitted if item["path"] not in named]
     # Every warning is a record the Mac counts. The sources are each
     # bounded, and this bounds their sum, and each one's bytes.
     if len(warnings) > MAX_WARNINGS:
@@ -2643,8 +3812,9 @@ def snapshot():
     # Last, after everything that can raise. A snapshot that fails never
     # reaches the Mac, so it must not count its chunks as shipped either, or
     # the next one would send growth on top of bytes the mirror never got.
-    SHIPPED.clear()
-    SHIPPED.update(shipped)
+    for memory, after in ((SHIPPED, shipped), (BARREN, barren), (PLACE_IN_TURN, turns)):
+        memory.clear()
+        memory.update(after)
     return payload
 
 
@@ -2775,8 +3945,9 @@ def fit_config_text(entries, budget):
             continue
         cut += 1
         entry["text"] = None
-        if "backup_text" in entry:
+        if entry.get("backup_text") is not None:
             entry["backup_text"] = None
+            entry["backup_unreadable"] = True
     return used, cut
 
 
@@ -2896,6 +4067,8 @@ def home_configs(home, warnings):
     """The agent config files in a home that exist, each once by realpath.
 
     Each readable one carries backup_text: its .backup-swarmbar, if any.
+    One that is there and could not be read adds "backup_unreadable": true,
+    or the Mac would take it for a config that never had one.
 
     One that exists but cannot be read is still listed, with a null hash
     and text and a warning: dropping it would make the plan create a file
@@ -2959,6 +4132,8 @@ def home_configs(home, warnings):
                     text = None
             entry["sha256"], entry["text"] = digest[0], text
             entry["backup_text"] = config_backup_text(home, resolved, uid)
+            if entry["backup_text"] is None and lookup_state(resolved + BACKUP_SUFFIX) != "absent":
+                entry["backup_unreadable"] = True
             configs.append(entry)
     return configs
 
@@ -3222,7 +4397,7 @@ def sudo_ok():
 def probe():
     """What the setup wizard needs to know about a host, read-only.
 
-    It runs as `python3 -B - probe` with this file on stdin, before the
+    It runs as `python3 -I -B - probe` with this file on stdin, before the
     helper is installed anywhere, and as `/usr/local/lib/swarmbar-helper
     probe` under the narrow sudo rule for the view of every user. It writes nothing and starts nothing that
     outlives it: no hook homes, sockets, ~/.swarmbar or writer thread.
@@ -3230,7 +4405,10 @@ def probe():
     warnings = []
     homes = home_entries(warnings)
     paths = [home["path"] for home in homes]
-    processes = agent_processes(warnings, screens=False)
+    # Everybody's, since the login user is told what they would not see, but
+    # those with a home here before any system account's.
+    processes = agent_processes(warnings, screens=False,
+                                first=set(home_owner(path)[1] for path in paths))
     try:
         import pwd
         user = pwd.getpwuid(os.geteuid()).pw_name
@@ -3742,42 +4920,400 @@ def pane_text(pane, timeout=5):
     return done.stdout.decode("utf-8", "replace")
 
 
+# A terminal as tmux names a pane's (#{pane_tty}): Linux's, then Darwin's.
+TERMINAL_PATH = re.compile(r"^/dev/(pts/|ttys)[0-9]{1,7}$")
+# What a press may spend on its terminal's processes, and how many of them
+# there may be. Both are the pane's own user's to use up.
+TERMINAL_SECONDS = 5
+MAX_ON_TERMINAL = 1024
+# The states ps gives a process that is running or waiting for something:
+# R and S everywhere, D on Linux, I and U on Darwin. Anything else is
+# stopped, ended or not known.
+RUNNING_STATES = ("R", "S", "D", "I", "U")
+
+
+def on_terminal(terminal, uid, seconds):
+    """{pid: row} for the processes whose controlling terminal this is, each
+    with its pid, ppid, uid, pgid, tpgid (the terminal's foreground group),
+    sess, stat, comm and args, and for an agent `input`, what its standard
+    input is (open_descriptors), and `reads` (reads_terminal). None when
+    they could not be looked at. Nothing else on the host is asked about, so
+    what other users run cannot make a press late. `uid` is the pane's
+    owner, whom looking at them is charged to."""
+    if not isinstance(terminal, str) or not TERMINAL_PATH.match(terminal):
+        return None
+    deadline = time.monotonic() + seconds
+    columns = "pid=,ppid=,uid=,pgid=,tpgid=,sess=,stat="
+    if platform.system() != "Darwin":
+        # As in process_table: Darwin's could be more than a name.
+        columns += ",comm="
+    try:
+        done = run_command(["ps", "-o", columns, "-t", terminal], timeout=seconds,
+                           line_limit=TABLE_LINE_MAX)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode != 0:
+        return None
+    rows = {}
+    for line in done.stdout.split(b"\n"):
+        parts = line.decode("utf-8", "replace").split(None, 7)
+        try:
+            pid, ppid, owner, pgid, tpgid = [int(part) for part in parts[:5]]
+        except ValueError:
+            continue
+        if len(parts) < 7:
+            return None
+        rows[pid] = {"pid": pid, "ppid": ppid, "uid": owner, "pgid": pgid, "tpgid": tpgid,
+                     "sess": parts[5], "stat": parts[6],
+                     "comm": parts[7].strip().split("/")[-1] if len(parts) > 7 else ""}
+    if len(rows) > MAX_ON_TERMINAL:
+        return None
+    pids = sorted(rows)
+    for start in range(0, len(pids), ARGS_BATCH):
+        args = arguments(uid, pids[start:start + ARGS_BATCH], deadline - time.monotonic())
+        if args is None:
+            return None
+        for pid in pids[start:start + ARGS_BATCH]:
+            rows[pid]["args"] = args.get(pid, "")
+    agents = [pid for pid in pids if agent_name(rows[pid])]
+    held = open_descriptors(agents, uid, deadline - time.monotonic())
+    for pid in agents:
+        mine = held.get(pid)
+        rows[pid].update(input=mine.get(0, (None, ""))[0] if mine else None,
+                         reads=reads_terminal(mine, terminal))
+    return rows
+
+
+# The most of one descriptor's /proc/<pid>/fdinfo that is read. Its flags
+# come second.
+FDINFO_MAX = 256
+
+
+def open_descriptors(pids, uid, seconds):
+    """{pid: {number: (path, access)}} for these processes of `uid`: every
+    descriptor each holds, by the path it was opened under, or which pipe or
+    socket it is ("pipe:..." and "socket:..."), and for a terminal how: "r",
+    "w" or "u" for both. One whose descriptors could not all be read is left
+    out."""
+    if not pids or seconds <= 0:
+        return {}
+    if platform.system() != "Darwin":
+        found, deadline = {}, time.monotonic() + seconds
+        for pid in pids:
+            if time.monotonic() >= deadline:
+                break
+            try:
+                held = proc_descriptors(pid)
+            except (OSError, ValueError):
+                continue
+            if held is not None:
+                found[pid] = held
+        return found
+    try:
+        # One look for all of them. It exits 1 when one has ended, and what
+        # it says of the rest still stands. It escapes a line break in a
+        # path, so no file's name can add to it.
+        done = run_command(["lsof", "-n", "-P", "-a", "-p", ",".join(str(pid) for pid in pids),
+                            "-d", "0-1048575", "-Fpfatdn"], timeout=seconds, charge=uid)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    found, mine, fields = {}, {}, {}
+    for line in done.stdout.decode("utf-8", "replace").split("\n"):
+        kind, value = line[:1], line[1:]
+        if kind == "p" and value.isdigit():
+            mine = found[int(value)] = {}
+        elif kind == "f":
+            fields = {"f": value}
+        elif kind and kind != "n":
+            fields[kind] = value
+        elif kind and fields.get("f", "").isdigit():
+            # The name comes last. A pipe has none once its other end is
+            # gone, but always a device, which is the pipe.
+            family = {"PIPE": "pipe:", "FIFO": "pipe:", "unix": "socket:"}.get(fields.get("t"))
+            mine[int(fields["f"])] = (family + fields.get("d", "") if family else value,
+                                      fields.get("a", "").strip() or "u")
+    return found
+
+
+def proc_descriptors(pid):
+    """open_descriptors for one process, from /proc, or None when it holds
+    more than MAX_FDS_PER_PROCESS."""
+    numbers, whole = proc_names(pid, "fd", MAX_FDS_PER_PROCESS)
+    if not whole:
+        return None
+    held = {}
+    for number in numbers:
+        try:
+            path, access = proc_link(pid, "fd/" + number), ""
+            if path == "/dev/tty" or TERMINAL_PATH.match(path):
+                info = proc_bytes(pid, "fdinfo/" + number, FDINFO_MAX)
+                flags = [line.split()[1] for line in info.split(b"\n") if line.startswith(b"flags:")]
+                # The low two bits: O_RDONLY, O_WRONLY, O_RDWR.
+                access = "rwuu"[int(flags[0], 8) & 3] if flags else "u"
+        except FileNotFoundError:
+            # Closed since they were listed.
+            continue
+        held[int(number)] = path, access
+    return held
+
+
+def passed_on(path):
+    """Whether this standard input, when a process and its child share it,
+    shows that the one handed it to the other: the terminal does, and one
+    and the same pipe or socket. Two of them given /dev/null do not."""
+    return bool(path) and path != "/dev/null" and path not in ("pipe:", "socket:")
+
+
+def reads_terminal(held, terminal):
+    """Whether a process takes what is typed at `terminal`, its own, by what
+    it holds open (open_descriptors). None when that cannot be told.
+
+    One that has the terminal as its standard input does. With its input
+    piped in, an agent opens the terminal by itself for the keyboard, as
+    /dev/tty, and holds that for as long as it runs. One that only prints
+    there may hold the terminal a second time as well: Node and Bun open it
+    again, by its name and for both ways, for an output or error that leads
+    to it. So a descriptor like that says nothing beside such an output, and
+    without one it is a doubt."""
+    if held is None:
+        return None
+    ours = (terminal, "/dev/tty")
+    path = held.get(0, (None, ""))[0]
+    if path in ours:
+        return True
+    others = [each for number, each in held.items() if number > 2 and each[0] in ours and each[1] != "w"]
+    if any(each != (terminal, "u") for each in others):
+        return True
+    if path is None or path != "/dev/null" and not path.startswith(("pipe:", "socket:")):
+        return None
+    prints = any(held.get(number, ("", ""))[0] in ours for number in (1, 2))
+    return False if prints or not others else None
+
+
+# How each agent is started when it is there for another program, or answers
+# once and ends, rather than to talk to a person: an agent often runs
+# another as its MCP server. From each tool's own help, and only what says so
+# plainly. The first words after the program and its own options.
+SERVER_WORDS = {
+    "codex": ("mcp-server", "app-server", "exec-server", "exec", "e", "proto"),
+    "claude": ("mcp serve", "-p", "--print", "--input-format"),
+    "kimi": ("acp", "-p", "--prompt"),
+    "kimi-code": ("acp", "-p", "--prompt"),
+    "bearcode": ("acp", "-p", "--prompt"),
+    "opencode": ("serve", "acp", "run"),
+    "grok": ("agent", "-p", "--single", "--prompt-file", "--prompt-json"),
+    "agy": ("acp", "server", "-p", "--print", "--prompt", "--input-format"),
+}
+# The options of each that take the next word as their value, from the same
+# help. Not one whose value may hold spaces, as a prompt does or a pattern
+# like Bash(mkdir -p *): where it ends cannot be told, since arguments are
+# shown with only spaces between them. An option that is not here leaves its
+# value to be read as the start of a prompt, so as no server.
+KIMI_VALUE_OPTIONS = ("-S --session -r --resume -m --model --output-format --skills-dir --agent "
+                      "--agent-file --add-dir --environment --environment-cwd --worktree-base")
+VALUE_OPTIONS = {
+    "codex": "-c --config --enable --disable --remote --remote-auth-token-env --env -i --image -m --model "
+             "--local-provider -p --profile -s --sandbox -C --cd --add-dir -a --ask-for-approval",
+    "claude": "--add-dir --agent --append-system-prompt-file --betas --debug-file --effort --fallback-model "
+              "--file --max-budget-usd --max-turns --mcp-config --model --output-format --permission-mode "
+              "--permission-prompt-tool --plugin-dir -r --resume --session-id --setting-sources --settings "
+              "--system-prompt-file --tools",
+    "kimi": KIMI_VALUE_OPTIONS,
+    "kimi-code": KIMI_VALUE_OPTIONS,
+    "bearcode": KIMI_VALUE_OPTIONS,
+    "opencode": "--server --port --hostname -s --session -m --model --agent --log-level",
+    "grok": "--add-dir --agent --cwd --debug-file --leader-socket -m --model --max-turns --output-format "
+            "--permission-mode -r --resume --reasoning-effort --effort -s --session-id --sandbox "
+            "--system-prompt-file --tools --worktree-ref",
+    "agy": "--add-dir --agent --conversation --effort --hub-port --log-file --mode --model --output-format "
+           "--print-timeout --project -r --resume --settings",
+}
+
+
+def is_server(row):
+    """Whether an agent's arguments say it is there for another program
+    (SERVER_WORDS), whichever options of its own come before that. One that
+    renamed itself says nothing."""
+    name, words = agent_name(row), row["args"].split()
+    program = next((index for index, word in enumerate(words)
+                    if word.split("/")[-1] == name or word.endswith(BEARCODE_ARGS)), None)
+    words = words[program + 1:] if program is not None else []
+    valued = VALUE_OPTIONS.get(name, "").split()
+    while words:
+        # --print=x says what --print x does.
+        said = [words[0].split("=", 1)[0]] + words[1:]
+        if any(said[:len(known.split())] == known.split() for known in SERVER_WORDS.get(name, ())):
+            return True
+        if not words[0].startswith("-") or words[0] == "--":
+            return False
+        value = words[0] in valued and len(words) > 1 and not words[1].startswith("-")
+        words = words[2 if value else 1:]
+    return False
+
+
+# A launcher starts its agent as soon as it runs itself. One agent that
+# starts another has been talked to first.
+LAUNCH_SECONDS = 5
+# What a tool's launcher may be a script for. No agent is a shell script,
+# but one may be node's.
+SHELLS = ("sh", "bash", "dash", "zsh", "ksh", "fish")
+SCRIPT_RUNNERS = SHELLS + ("node", "bun")
+
+
+def script_runner(row, name):
+    """What runs the script this process is, when the script goes by `name`,
+    as a tool's own launchers do: "bash" for "/bin/bash /home/a/bin/codex",
+    "node" for "node /x/codex.js". None for anything else."""
+    words = row["args"].split()
+    runner, words = os.path.basename(words[0]) if words else "", words[1:]
+    # "#!/bin/sh -e" puts an option first. Not one with a c in it, which
+    # may be the -c that runs a command: an agent's own tools use that.
+    while runner in SHELLS and words and words[0].startswith("-") and "c" not in words[0]:
+        words = words[1:]
+    named = words and os.path.splitext(os.path.basename(words[0]))[0] == name
+    return runner if named and runner in SCRIPT_RUNNERS else None
+
+
+def launched(parent, child, rows):
+    """Whether `parent` is only what `child`, an agent of the same name, was
+    started by, so that the two are one session: an npm shim or a wrapper
+    script goes by its tool's name too. The child must be its own, directly
+    or through others in `rows`, the same user's, and in the same process
+    group.
+
+    A shell script of that name is no agent, whatever it did first and
+    however long that took. Anything else may be the agent itself, which can
+    start another. So it must have acted as a launcher does: started the
+    child right after itself, with its own standard input, and through
+    nothing but the tool's own scripts, if through anything. One agent's
+    tools start another by a shell's -c or with other input, and what a
+    model reads can have it do that within seconds."""
+    if child["uid"] != parent["uid"] or child["pgid"] != parent["pgid"] \
+            or not descends(child, parent["pid"], rows):
+        return False
+    name = agent_name(parent)
+    if script_runner(parent, name) in SHELLS:
+        return True
+    between = child["ppid"]
+    while between != parent["pid"]:
+        if script_runner(rows[between], name) is None:
+            return False
+        between = rows[between]["ppid"]
+    if child["input"] != parent["input"] or not passed_on(child["input"]):
+        return False
+    began, followed = process_started_at(parent["pid"]), process_started_at(child["pid"])
+    return began is not None and followed is not None and 0 <= followed - began <= LAUNCH_SECONDS
+
+
+def descends(row, pid, rows):
+    """Whether `row` was started by process `pid`, directly or through others
+    in `rows`."""
+    for _ in range(ANCESTRY_LIMIT):
+        if row is None:
+            return False
+        if row["ppid"] == pid:
+            return True
+        row = rows.get(row["ppid"])
+    return False
+
+
+# The agents whose sessions the Mac matches to a process by its name and
+# working directory alone, taking the newest. Every other row names the one
+# process that has its session, from a record of the tool's or a file it
+# holds, and stands for no other. For Codex that is as a rule not the one on
+# the terminal: since 0.157 its sessions run in a server in the background,
+# one for all of a home's, and the program that started it may be showing
+# any of them.
+DIRECTORY_AGENTS = KIMI_AGENTS + ("opencode",)
+
+
+def stands_for(pid, comm, rows, uid, deadline):
+    """The process on the terminal (`rows`) that a DIRECTORY_AGENTS row means
+    by `pid`: that one, or, when the newest of the name is something its
+    agent started, the nearest one above it of the same name that reads the
+    terminal. OpenCode starts its background service in the project's
+    directory, off the terminal, and runs its language servers with its own
+    program. None when there is none, or `pid` is not `uid`'s `comm`."""
+    for step in range(ANCESTRY_LIMIT):
+        try:
+            row = rows.get(pid) or process_row(pid, deadline - time.monotonic(), uid)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        same = row is not None and agent_name(row) == comm and row["uid"] == uid
+        if row is None or step == 0 and not same:
+            return None
+        if same and pid in rows and row["reads"] is not False:
+            return row
+        pid = row["ppid"]
+    return None
+
+
+def is_no_rival(other, target, rows):
+    """Whether another agent on the target's terminal is proved not to be the
+    one that would take what is typed there.
+
+    Either it holds nothing open that it could read the terminal by, and
+    says it is a server or is the target's own worker, the same program
+    started by it. Without one of those it may only not have opened the
+    terminal yet. Or the two are one agent and its launcher. Anything less
+    and the prompt on the screen may be its."""
+    same = agent_name(other) == agent_name(target)
+    if other["reads"] is False and (is_server(other) or same and descends(other, target["pid"], rows)):
+        return True
+    return same and (launched(other, target, rows) or launched(target, other, rows))
+
+
 def target_still_there(pid, comm, pane):
-    """Whether `pid` is still the agent `comm`, running in `pane`.
+    """Whether what is typed into `pane` now goes to `pid`, still the agent
+    `comm`, and to no other agent.
 
     Read fresh at press time. A pane the Mac learned from a snapshot can be
     seconds old by the time a key goes to it: the agent may have exited and
     left a shell, its pid may belong to something else, or the pane may have
-    been reused. Any doubt, a failed ps included, reads as changed, so a key
-    only ever lands where the Mac believes it does.
+    been reused. Nor is being in the pane enough. An agent suspended, or put
+    in the background, leaves the pane to the shell or to another agent
+    started after it, and one agent can start another in the same pane; a
+    key for one then answers the other's prompt, which nobody was shown. So
+    the target must be running, in the foreground group of the pane's own
+    terminal, reading that terminal, and alone among agents there but for
+    the ones proved to take no keys (is_no_rival). And what is typed into
+    the pane must go to no other pane as well. Any doubt, a failed ps
+    included, reads as changed.
     """
-    try:
-        completed = run_command(
-            ["ps", "-axo", "pid=,ppid=,uid=,user=,tty=,comm=,args="], timeout=15,
-        )
-    except (OSError, subprocess.SubprocessError):
+    uid, deadline = pane.get("uid"), time.monotonic() + TERMINAL_SECONDS
+    # Only the pane's own server can confirm it, so only it is contacted.
+    panes = tmux_panes(uids={uid}, only=pane.get("socket", ""))
+    ways = set((entry["tty"], entry["typed"]) for entry in panes.values() if entry["id"] == pane.get("id"))
+    if len(ways) != 1:
         return False
-    if completed.returncode != 0:
+    terminal, typed = ways.pop()
+    if typed != "1":
         return False
-    rows = parse_ps(completed.stdout.decode("utf-8", "replace"))
-    row = None
-    for candidate in rows:
-        if candidate["pid"] == pid:
-            row = candidate
-            break
+    rows = on_terminal(terminal, uid, deadline - time.monotonic())
+    if not rows:
+        return False
+    row = stands_for(pid, comm, rows, uid, deadline) if comm in DIRECTORY_AGENTS else rows.get(pid)
     if row is None or agent_name(row) != comm:
         return False
     # The pane's server must be the agent's own user's, the same rule the
     # snapshot applies, or another user's server could take its keys.
-    if row["uid"] != pane.get("uid"):
+    if row["uid"] != uid:
         return False
-    parents = dict((r["pid"], r["ppid"]) for r in rows)
-    # Only the pane's own server can confirm it, so only it is contacted.
-    found = pane_for(pid, parents,
-                     tmux_panes(uids={row["uid"]}, only=pane.get("socket", "")), row["uid"])
-    if found is None or found.get("id") != pane.get("id"):
+    # One session has a terminal at a time, so any other shown for it is on
+    # another terminal of the same number, as a container has its own pts/0.
+    rows = dict((each["pid"], each) for each in rows.values() if each["sess"] == row["sess"])
+    found = pane_for(row["pid"], dict((each["pid"], each["ppid"]) for each in rows.values()),
+                     panes, uid)
+    if found is None or found.get("id") != pane.get("id") \
+            or os.path.realpath(found.get("socket", "")) != os.path.realpath(pane.get("socket", "")):
         return False
-    return os.path.realpath(found.get("socket", "")) == os.path.realpath(pane.get("socket", ""))
+    if row["stat"][:1] not in RUNNING_STATES or row["pgid"] <= 0 or row["pgid"] != row["tpgid"]:
+        return False
+    if is_server(row) or row["reads"] is not True:
+        return False
+    return all(is_no_rival(other, row, rows) for other in rows.values()
+               if other["pid"] != row["pid"] and agent_name(other)
+               and other["stat"][:1] not in ("Z", "X"))
 
 
 def target_refusal(request, pane, malformed):
@@ -3816,7 +5352,8 @@ def handle_tmux(request):
 
     keys and paste may carry `pid` (int) and `comm` (str), always together.
     With them the target is re-read before anything is sent, and a pid that
-    is gone, is another agent, or no longer sits in this pane answers
+    is gone, is another agent, no longer sits in this pane, or is not the
+    one agent the pane's input goes to (target_still_there) answers
     "changed". A malformed pair answers "bad keys" for keys and "bad target"
     for paste.
 
@@ -4849,9 +6386,8 @@ def peer_chain(sock):
 
     Each name is resolved the way the process table resolves one, so an
     agent started by absolute path on Darwin, whose comm is truncated, still
-    reads as the agent. Anything else keeps its raw comm. One ps lists the
-    whole table, so the walk costs one subprocess however deep it goes. Any
-    failure is an empty list, which is never held. Tests replace this.
+    reads as the agent. Anything else keeps its raw comm. Any failure is an
+    empty list, which is never held. Tests replace this.
     """
     return [process_label(row) for _, row in peer_walk(sock)]
 
@@ -4911,15 +6447,10 @@ def home_agent(agent, uid):
     if agent is None or isinstance(uid, bool) or not isinstance(uid, int):
         return None
     try:
-        done = run_command(["ps", "-o", "pid=,ppid=,uid=,user=,tty=,comm=,args=",
-                            "-p", str(agent["pid"])], timeout=PEER_PS_TIMEOUT)
+        row = process_row(agent["pid"], PEER_PS_TIMEOUT, uid)
     except (OSError, subprocess.SubprocessError):
         return None
-    if done.returncode != 0:
-        return None
-    rows = [row for row in parse_ps(done.stdout.decode("utf-8", "replace"))
-            if row["pid"] == agent["pid"]]
-    if len(rows) != 1 or rows[0]["uid"] != uid or agent_name(rows[0]) != agent["name"]:
+    if row is None or row["uid"] != uid or agent_name(row) != agent["name"]:
         return None
     if process_start(agent["pid"]) != agent["start"]:
         return None
@@ -4928,38 +6459,66 @@ def home_agent(agent, uid):
 
 def peer_walk(sock):
     """[(pid, row)] for the peer of a Unix socket and its ancestors, nearest
-    first and at most PEER_DEPTH of them, each row as `ps` printed it
-    (ppid, raw comm, comm basename, args). One ps lists the whole table.
-    Any failure is an empty list."""
+    first and at most PEER_DEPTH of them, each a process_row. Only these are
+    asked for, one after another, so how many processes the host runs, and
+    how long anybody makes their arguments, cannot make a decision late.
+    An empty list when any of them could not be looked at: a chain cut
+    short could leave out the Grok further up, which must never be held."""
     pid = peer_pid(sock)
     if not pid:
         return []
+    deadline = time.monotonic() + PEER_PS_TIMEOUT
+    walk, seen, uid = [], set(), peer_uid(sock)
     try:
-        done = run_command(["ps", "-axo", "pid=,ppid=,comm=,args="],
-                           timeout=PEER_PS_TIMEOUT)
+        while pid > 0 and pid not in seen and len(walk) < PEER_DEPTH:
+            row = process_row(pid, deadline - time.monotonic(), uid)
+            if row is None:
+                break
+            seen.add(pid)
+            walk.append((pid, row))
+            pid = row["ppid"]
     except (OSError, subprocess.SubprocessError):
         return []
-    if done.returncode != 0:
-        return []
-    table = {}
-    for line in done.stdout.decode("utf-8", "replace").splitlines():
-        parts = line.split(None, 3)
-        if len(parts) < 3:
-            continue
-        try:
-            row_pid, ppid = int(parts[0]), int(parts[1])
-        except ValueError:
-            continue
-        table[row_pid] = {"ppid": ppid, "raw": parts[2], "comm": parts[2].split("/")[-1],
-                          "args": parts[3].strip() if len(parts) > 3 else ""}
-    walk = []
-    seen = set()
-    current = pid
-    while current in table and current not in seen and len(walk) < PEER_DEPTH:
-        seen.add(current)
-        walk.append((current, table[current]))
-        current = table[current]["ppid"]
     return walk
+
+
+def process_row(pid, seconds, charge):
+    """One process as parse_ps gives it (pid, ppid, uid, raw, comm, args cut
+    to ARGS_MAX), or None when there is no such process to be seen. Raises
+    OSError or SubprocessError when it could not be looked at in `seconds`.
+    `charge` is the user a ps that never ends is counted against. On Linux
+    a read of its arguments that never ends counts against whoever started
+    the process."""
+    if seconds <= 0:
+        raise subprocess.TimeoutExpired("ps", seconds)
+    if platform.system() != "Darwin":
+        try:
+            stat = proc_bytes(pid, "stat", 4096)
+            status = proc_bytes(pid, "status", 16384)
+        except OSError as error:
+            if error.errno in NOT_THERE:
+                return None
+            raise
+        # comm sits in parentheses and may hold spaces or a ")" itself.
+        raw = stat[stat.find(b"(") + 1:stat.rfind(b")")].decode("utf-8", "replace")
+        uids = [line.split() for line in status.split(b"\n") if line.startswith(b"Uid:")]
+        try:
+            # Real, effective, saved, fs. ps prints the effective one.
+            ppid, started_by, uid = (int(stat[stat.rfind(b")") + 1:].split()[1]),
+                                     int(uids[0][1]), int(uids[0][2]))
+        except (IndexError, ValueError):
+            raise subprocess.SubprocessError("/proc did not describe process %d" % pid)
+        args = look_for((started_by, "process"), lambda: proc_arguments(pid), seconds)
+        if args is None:
+            raise subprocess.SubprocessError("could not read the arguments of process %d" % pid)
+        return {"pid": pid, "ppid": ppid, "uid": uid, "raw": raw, "comm": raw.split("/")[-1],
+                "args": args}
+    done = run_command(["ps", "-ww", "-o", "pid=,ppid=,uid=,user=,tty=,comm=,args=", "-p", str(pid)],
+                       timeout=seconds, line_limit=ARGS_MAX, charge=charge)
+    rows = [row for row in parse_ps(done.stdout.decode("utf-8", "replace")) if row["pid"] == pid]
+    if done.returncode != 0 and (done.stdout or done.stderr) or len(rows) > 1:
+        raise subprocess.SubprocessError("ps did not describe process %d" % pid)
+    return rows[0] if rows else None
 
 
 def process_label(row):
@@ -5032,6 +6591,20 @@ def error_text(error):
     return getattr(error, "strerror", None) or str(error)
 
 
+# The most of somebody else's words that is passed on.
+WORDS_MAX = 1000
+
+
+def inert(text):
+    """`text` as it may be shown to a person, on a terminal above all: cut
+    to WORDS_MAX characters, and every one that is not printable (ESC and
+    the other controls, line breaks, the marks that reorder text) spelled
+    out as its escape, so it can be read but does nothing."""
+    shown = "".join(c if c.isprintable() else c.encode("unicode_escape").decode("ascii")
+                    for c in text[:WORDS_MAX])
+    return shown + ("..." if len(text) > WORDS_MAX else "")
+
+
 def supplementary_groups(user, gid):
     """The owner's groups, always passed to the child: left out, it would
     keep root's."""
@@ -5046,22 +6619,28 @@ def supplementary_groups(user, gid):
     return groups[:max(limit, 1)]
 
 
+# What step children are counted as when they cannot be reaped (kill_child).
+STEP_NAME = "step"
+
+
 def spawn_step(owner, kind, directory, child):
     """A step child: STEP_SOURCE run with `kind`, as the owner when this is
-    root (uid, gid and the owner's groups, always all three), umask 177, no
-    environment to speak of and nothing on stdio. `child` is its end of the
-    socketpair."""
+    root (uid, gid and the owner's groups, always all three), in a session
+    of its own, umask 177, no environment to speak of and nothing on stdio.
+    `child` is its end of the socketpair."""
+    user, uid, gid = owner
     ids = {}
     if os.geteuid() == 0:
-        user, uid, gid = owner
         ids = {"user": uid, "group": gid, "extra_groups": supplementary_groups(user, gid)}
-    return subprocess.Popen(
-        [sys.executable, "-I", "-S", "-c", STEP_SOURCE, kind, directory,
-         str(child.fileno())],
+    # A copy, since start_child closes what it passes on in its own time.
+    passed = os.dup(child.fileno())
+    return start_child(
+        [sys.executable, "-I", "-S", "-c", STEP_SOURCE, kind, directory, str(passed)],
+        USER_STEP_SECONDS, (uid, STEP_NAME),
         umask=0o177, cwd="/", env={"PATH": "/usr/bin:/bin"},
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL, pass_fds=(child.fileno(),), close_fds=True,
-        **ids)
+        stderr=subprocess.DEVNULL, pass_fds=(passed,), close_fds=True,
+        start_new_session=True, **ids)
 
 
 # What each step hands back, slot by slot: "dir" and "file" are the
@@ -5098,6 +6677,15 @@ def step_fds_fit(kind, fds, uid):
     return True
 
 
+def end_step(proc, key):
+    """A step child that has answered has nothing left to do, so it ends by
+    itself or is killed. Neither is waited for without limit."""
+    try:
+        proc.wait(timeout=REAP_SECONDS)
+    except subprocess.TimeoutExpired:
+        kill_child(proc, key)
+
+
 def run_as_user(owner, kind, directory):
     """Runs one step ("prepare", "bind", "connect" or "clear") as the home's owner
     and returns the descriptors it produced.
@@ -5117,6 +6705,11 @@ def run_as_user(owner, kind, directory):
             return STEP_BY_KIND[kind](directory, _UMASK_LOCK)
         except StepError as error:
             raise HookHomeError(str(error))
+    key = (uid, STEP_NAME)
+    try:
+        check_unreaped(key)
+    except ChildrenStuck as error:
+        raise HookHomeError(str(error))
     parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         try:
@@ -5128,23 +6721,20 @@ def run_as_user(owner, kind, directory):
         try:
             parent.settimeout(USER_STEP_SECONDS)
             data, fds, _, _ = socket.recv_fds(parent, 4096, 8)
-        except (socket.timeout, OSError) as error:
-            proc.kill()
-            proc.wait()
+        except BaseException as error:
+            kill_child(proc, key)
+            if not isinstance(error, OSError):
+                raise
             raise HookHomeError("step did not finish: %s" % error_text(error))
     finally:
         parent.close()
-    try:
-        proc.wait(USER_STEP_SECONDS)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
+    end_step(proc, key)
     if data != b"ok" or not step_fds_fit(kind, fds, uid):
         for fd in fds:
             os.close(fd)
         if data == b"ok":
             raise HookHomeError("step answered with descriptors it does not make")
-        raise HookHomeError(data.decode("utf-8", "replace")[len("error:"):] or "step failed")
+        raise HookHomeError(inert(data.decode("utf-8", "replace")[len("error:"):]) or "step failed")
     return fds
 
 
@@ -5239,6 +6829,11 @@ def run_file_step(owner, kind, job):
             return _STEPS["FILE_BY_KIND"][kind](job)
         except Exception as error:
             return {"ok": False, "error": error_text(error)}
+    key = (uid, STEP_NAME)
+    try:
+        check_unreaped(key)
+    except ChildrenStuck as error:
+        return {"ok": False, "error": "cannot start a write as the owner: %s" % error}
     parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         try:
@@ -5268,27 +6863,43 @@ def run_file_step(owner, kind, job):
                 if size > FILE_REPLY_MAX:
                     raise OSError(errno.EMSGSIZE, "reply too long")
                 chunks.append(chunk)
-        except (socket.timeout, OSError) as error:
-            proc.kill()
-            proc.wait()
+        except BaseException as error:
+            kill_child(proc, key)
+            if not isinstance(error, OSError):
+                raise
             return {"ok": False, "error": "write did not finish: %s" % error_text(error)}
     finally:
         parent.close()
-    try:
-        proc.wait(FILE_STEP_SECONDS)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
+    end_step(proc, key)
     reply = b"".join(chunks)
+    if reply.startswith(b"error:"):
+        return {"ok": False, "error": inert(reply[len("error:"):].decode("utf-8", "replace"))}
+    return file_reply(kind, job, reply) or {"ok": False, "error": "write step failed"}
+
+
+def file_reply(kind, job, reply):
+    """A file step child's answer, when it is one the step here could have
+    given (STEP_SOURCE's file_write and file_remove), else None. The child
+    runs as the home's owner, who may take it over where same-uid attach is
+    allowed, so its answer is their word: only the known fields are passed
+    on, each of its own type, the backup only where one is ever made, and
+    an error's text inert."""
     try:
-        result = json.loads(reply.decode("utf-8"))
-    except ValueError:
-        text = reply.decode("utf-8", "replace")
-        return {"ok": False, "error": text[len("error:"):] if text.startswith("error:")
-                else "write step failed"}
+        result = loads_untrusted(reply.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return None
     if not isinstance(result, dict):
-        return {"ok": False, "error": "write step failed"}
-    return result
+        return None
+    if result.get("ok") is False and isinstance(result.get("error"), str):
+        return {"ok": False, "error": inert(result["error"])}
+    if result.get("ok") is not True:
+        return None
+    if kind == "remove" and isinstance(result.get("removed"), bool):
+        return {"ok": True, "removed": result["removed"]}
+    if kind == "write" and result.get("written") is True \
+            and result.get("backup", "") in (None, "%s%s" % (job.get("target"), BACKUP_SUFFIX)):
+        return {"ok": True, "written": True, "backup": result["backup"]}
+    return None
 
 
 def write_file(request):
@@ -5479,6 +7090,59 @@ def doctor_identity(home, executable, found=None):
     return {"user": uid, "group": gid, "extra_groups": supplementary_groups(user, gid)}
 
 
+def same_entry(info, other):
+    return (info.st_dev, info.st_ino) == (other.st_dev, other.st_ino)
+
+
+def kimi_probe_home(readable):
+    """A new directory holding the probe config and nothing else, for doctor
+    to be pointed at, as its path. `readable` lets another user's doctor
+    read it: the config names a bogus event and nothing more, so there is
+    nothing in it to keep private. Raises OSError.
+
+    Root writes here, so once the directory is made it is only ever reached
+    through a descriptor, opened without following a link; the config is
+    created in it, never opened; and both get their modes through their
+    descriptors. Whoever could rename either, or put a link in its place,
+    then changes nothing outside. A directory of root's own moved into its
+    place would still be opened up to everyone, so it must also be as it
+    was made, empty and owned by whoever made the config. And if either
+    name no longer leads to what was made, doctor is not run on it."""
+    path = tempfile.mkdtemp(prefix="swarmbar-kimi-")
+    directory, config = os.open(path, DIRECTORY_FLAGS), None
+    try:
+        made = os.fstat(directory)
+        if os.listdir(directory):
+            raise OSError(errno.EPERM, "the directory made for it was replaced")
+        config = os.open("config.toml", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                         0o600, dir_fd=directory)
+        with os.fdopen(config, "w") as handle:
+            handle.write(KIMI_PROBE_CONFIG)
+            handle.flush()
+            if os.fstat(config).st_uid != made.st_uid:
+                raise OSError(errno.EPERM, "the directory made for it was replaced")
+            if readable:
+                os.fchmod(config, 0o644)
+                os.fchmod(directory, 0o755)
+            if not same_entry(os.fstat(config), os.stat("config.toml", dir_fd=directory,
+                                                        follow_symlinks=False)) \
+                    or not same_entry(made, os.lstat(path)):
+                raise OSError(errno.EPERM, "the directory made for it was replaced")
+    except BaseException:
+        # Only the entry made here goes, and the directory only once it is
+        # empty: what is in one that was put in its place is not this one's.
+        try:
+            if config is not None:
+                os.unlink("config.toml", dir_fd=directory)
+            os.rmdir(path)
+        except OSError:
+            pass
+        raise
+    finally:
+        os.close(directory)
+    return path
+
+
 def kimi_events(request):
     """{binary, home}: the hook event names that build accepts, asked as
     the owner of the home being configured, as {"events": [...]}, or
@@ -5503,16 +7167,11 @@ def kimi_events(request):
     ids = doctor_identity(home, executable, found)
     if ids is None:
         return {"events": None, "error": "will not run %s for %s" % (executable, home)}
-    temp = tempfile.mkdtemp(prefix="swarmbar-kimi-")
     try:
-        config = os.path.join(temp, "config.toml")
-        with open(config, "w") as handle:
-            handle.write(KIMI_PROBE_CONFIG)
-        if ids:
-            # Its owner must read the config. It names a bogus event and
-            # nothing else, so there is nothing in it to keep private.
-            os.chmod(temp, 0o755)
-            os.chmod(config, 0o644)
+        temp = kimi_probe_home(readable=bool(ids))
+    except OSError as error:
+        return {"events": None, "error": "cannot make a config for doctor: %s" % error_text(error)}
+    try:
         real_home = os.path.realpath(home)
         if ids:
             # Never root's PATH for another user: the system's, then the
@@ -6368,6 +8027,8 @@ class HookRelay(object):
                     warnings.append("hook socket for %s: %s" % (home, hub.error))
                 continue
             hub = HookHome(self, home)
+            # Whose steps are being waited for, for refresh_hooks to name.
+            self.setting_up = home
             try:
                 hub.start()
             except Exception as error:
@@ -6375,6 +8036,8 @@ class HookRelay(object):
                 hub.release()
                 warnings.append("hook socket unavailable for %s: %s" % (home, error))
                 continue
+            finally:
+                self.setting_up = None
             with self.lock:
                 if self.closed:
                     hub.close()
@@ -6464,6 +8127,24 @@ def trusted_root_path(candidates=ROOT_PATH_CANDIDATES):
                     if real_directory(directory) and root_only_path(directory))
 
 
+def root_temporary_directory(candidates=("/tmp", "/var/tmp")):
+    """The first of `candidates` where root may make a file that nobody else
+    can rename or replace: root's own directory, reached through directories
+    only root can change, and sticky if others may write in it. None when
+    there is none."""
+    for path in candidates:
+        try:
+            real = os.path.realpath(path)
+            info = os.stat(real)
+        except OSError:
+            continue
+        if stat_module.S_ISDIR(info.st_mode) and info.st_uid == 0 \
+                and (info.st_mode & stat_module.S_ISVTX or only_owner_can_write(info)) \
+                and root_only_path(os.path.dirname(real)):
+            return real
+    return None
+
+
 def pin_root_path():
     """Replaces PATH with trusted_root_path() when this runs as root, before
     anything starts a program. Under sudo the caller's PATH can arrive
@@ -6471,17 +8152,18 @@ def pin_root_path():
     visudo, and whatever those start) would otherwise be the caller's
     choice of program, run as root.
 
-    The rest of what the helper reads from its environment goes too: the
-    SWARMBAR_HELPER_* test overrides, which name homes outright with no
-    owned_home check, and TMUX_TMPDIR, which names where servers are
-    looked for. A sudoers that passes the caller's environment would hand
-    every one of them to root."""
+    Everything else the caller's environment could choose goes too
+    (drop_callers_environment). That takes the SWARMBAR_HELPER_* test
+    overrides, which name homes outright with no owned_home check, and
+    TMUX_TMPDIR, which names where servers are looked for. Temporary files
+    go where only root can move them, never where a variable, or the
+    working directory python falls back on, would put them."""
     if os.geteuid() != 0:
         return
+    drop_callers_environment()
     os.environ["PATH"] = trusted_root_path() or "/usr/bin:/bin"
-    for name in list(os.environ):
-        if name.startswith("SWARMBAR_HELPER_") or name == "TMUX_TMPDIR":
-            del os.environ[name]
+    # Root's own directory on every system, if one it may not write in.
+    tempfile.tempdir = root_temporary_directory() or "/"
 
 
 def fsync_directory(directory):
@@ -6778,33 +8460,53 @@ def other_watchers():
     return max(locked, listed)
 
 
+# The name of the root helper's file, in the 15 bytes Linux keeps of one.
+HELPER_COMM = os.path.basename(HELPER_PATHS[0])[:15]
+
+
+def may_be_python(name):
+    """Whether a program of this name may be python running a helper. macOS
+    shows a framework build as ".../Python.app/Contents/MacOS/Python". A
+    file whose first line names python itself, as the root helper's did
+    until 0.1.19, is on Linux called after the file instead."""
+    return name.lower().startswith("python") or name == HELPER_COMM
+
+
 def processes_running_a_helper():
-    """The process table half of other_watchers."""
+    """The process table half of other_watchers. Only the arguments of what
+    may be python are read. None also when a user who may run a helper,
+    root or anyone with a home here, has processes that could not be looked
+    at."""
     try:
-        done = run_command(["ps", "-axo", "pid=,args="], timeout=15)
-    except (OSError, subprocess.SubprocessError):
+        table = process_table()
+    except TableUnread:
         return None
-    if done.returncode != 0:
+    matter = {0, os.geteuid()} | set(home_owner(home)[1] for home in home_dirs())
+    named = pids_named(table, may_be_python, TABLE_SECONDS)
+    if named is None or table.crowded & matter:
         return None
-    count = 0
-    for line in done.stdout.decode("utf-8", "replace").splitlines():
-        parts = line.split()
-        if len(parts) < 2:
-            continue
-        try:
-            pid = int(parts[0])
-        except ValueError:
-            continue
-        args = parts[1:]
-        # macOS shows a framework build as ".../Python.app/Contents/MacOS/Python".
-        if pid == os.getpid() or not os.path.basename(args[0]).lower().startswith("python"):
-            continue
-        for index, arg in enumerate(args):
-            if arg == HELPER_PATHS[0] or arg.endswith("/" + USER_HELPER):
-                if not set(args[index + 1:index + 2]) & {"probe", "apply"}:
-                    count += 1
+    count, deadline = 0, time.monotonic() + ARGS_BUDGET_SECONDS
+    for uid, listed in sorted(table.rows.items(), key=lambda item: (item[0] not in matter, len(item[1]))):
+        pythons = [each.pid for each in listed if each.pid in named and each.pid != os.getpid()]
+        for start in range(0, len(pythons), ARGS_BATCH):
+            found = arguments(uid, pythons[start:start + ARGS_BATCH],
+                              min(ARGS_SECONDS_PER_USER, deadline - time.monotonic()))
+            if found is None:
+                if uid in matter:
+                    return None
                 break
+            count += sum(1 for args in found.values() if runs_a_helper(args.split()))
     return count
+
+
+def runs_a_helper(args):
+    """Whether these arguments are python serving from an installed copy."""
+    if not args or not os.path.basename(args[0]).lower().startswith("python"):
+        return False
+    for index, arg in enumerate(args):
+        if arg == HELPER_PATHS[0] or arg.endswith("/" + USER_HELPER):
+            return not set(args[index + 1:index + 2]) & {"probe", "apply"}
+    return False
 
 
 def remove_own_helper():
@@ -6885,13 +8587,20 @@ def uninstall(relay):
     Mac watching, and it uses every one of these files. The relay is closed
     first and stays closed, so no later snapshot binds a socket again. The
     helper itself keeps serving until its Mac hangs up, so that Mac never
-    sees an early exit to reconnect and reinstall over."""
+    sees an early exit to reconnect and reinstall over.
+
+    The Mac stops watching the host whatever the answer, so one home's
+    owner holding up a step costs only that home its cleanup."""
     others = other_watchers()
     if others is None:
         return {"ok": False, "error": "cannot tell whether another Mac is watching"}
     if others:
         return {"ok": True, "shared": True, "removed": [], "kept": []}
     relay.close()
+    # A refresh may be in the middle of setting one home up. The relay being
+    # closed, it goes on to no other, and takes down what it made there; so
+    # behind the cleanup it could put back only that home's files.
+    unsettled = None if settle_refresh(relay, SETTLE_SECONDS) else getattr(relay, "setting_up", None)
     removed, kept = [], []
     # First, so a login user's ~/.swarmbar, which holds it, can empty.
     path, reason = remove_own_helper()
@@ -6913,6 +8622,9 @@ def uninstall(relay):
             continue
         owner = home_owner(home)
         if only is not None and owner[1] != only:
+            continue
+        if home == unsettled:
+            kept.append({"path": directory, "reason": "its hook sockets are still being set up"})
             continue
         try:
             run_as_user(owner, "clear", directory)
@@ -6946,17 +8658,20 @@ def apply_operation(operation, source):
 
 def describe_operation(operation, result):
     """One line for a person reading the terminal: what ran, on what, and
-    how it went."""
-    kind = operation.get("op")
-    subject = operation.get("path") or operation.get("dest") or operation.get("user") or ""
-    label = ("%s %s" % (kind, subject)).strip()
+    how it went. Every word in it is shown inert, and only if it is text. A
+    home's owner has a say in most of them: in what the step run as them
+    answers, and in the path, since they name their own profiles."""
+    def words(value):
+        return inert(value) if isinstance(value, str) else ""
+    subject = operation.get("path") or operation.get("dest") or operation.get("user")
+    label = ("%s %s" % (words(operation.get("op")), words(subject))).strip()
     if result.get("ok"):
-        if result.get("backup"):
-            return "ok: %s (backup at %s)" % (label, result["backup"])
+        if words(result.get("backup")):
+            return "ok: %s (backup at %s)" % (label, words(result["backup"]))
         if result.get("removed") is False:
             return "ok: %s (already gone)" % label
         return "ok: %s" % label
-    return "failed: %s: %s" % (label, result.get("error", "unknown error"))
+    return "failed: %s: %s" % (label, words(result.get("error")) or "unknown error")
 
 
 def decode_operations(blob):
@@ -7018,6 +8733,10 @@ def apply_main(args, stdin=None):
     sit in the process list, where on Linux every local account can read
     it, for as long as sudo waits for a password and apply runs. `apply
     <blob>` still works for a command an older SwarmBar printed."""
+    if hasattr(sys.stdout, "reconfigure"):
+        # A character this terminal's encoding lacks is escaped like any
+        # other that cannot be shown, not an error halfway through.
+        sys.stdout.reconfigure(errors="backslashreplace")
     if narrow_rule_run():
         sys.stdout.write("failed: %s\n" % NARROW_RULE_REFUSAL["error"])
         sys.stdout.flush()
@@ -7062,11 +8781,11 @@ def main(stdin=None, stdout=None):
     _OUT = stdout if stdout is not None else sys.stdout
     hold_watch_lock()
     relay = HookRelay()
-    try:
-        relay.refresh()
-    except Exception:
-        # Hook homes are checked again on every snapshot, which reports why.
-        pass
+    # Started, not waited for: the Mac's first request must not depend on
+    # how long any one home's owner makes setting up their sockets take.
+    # The first snapshot waits for it as every later one does, and reports
+    # what went wrong.
+    refresh_hooks(relay, 0)
     try:
         serve_requests(stdin, relay)
     finally:
@@ -7074,13 +8793,67 @@ def main(stdin=None, stdout=None):
         # the sockets and lock go with them, so the agent falls back to its
         # own prompt and the next helper can take over.
         relay.close()
+        settle_refresh(relay, REAP_SECONDS)
 
 
-def refresh_hooks(relay):
+# How long a snapshot waits for hook sockets to be set up. Every home's take
+# a moment between them. A home whose owner holds its steps up costs the
+# whole wait on every snapshot, so it is short: what is not done by then is
+# done behind it, and the next snapshot says how it went.
+REFRESH_SECONDS = 3
+# How long removing a host waits for it: more than a step that is never
+# answered takes, and well inside the 30 seconds the Mac gives the whole.
+SETTLE_SECONDS = 10
+
+
+def refresh_hooks(relay, seconds=None):
+    """relay.refresh() on a thread of its own, waited for at most `seconds`
+    (REFRESH_SECONDS unless given), and its warnings. One still running then
+    carries on, and the next call waits for that one before it starts
+    another, so whatever a home does to its own set-up, requests go on
+    being answered and no two refreshes ever run at once.
+
+    What one that outlasted its call had to say is said by the next call
+    that finds it done, and meanwhile the home it is waiting for is named.
+    One owner can make every refresh outlast its call, and would otherwise
+    hide what is wrong in every other home, and that it is theirs."""
+    deadline = time.monotonic() + (REFRESH_SECONDS if seconds is None else seconds)
+    if not settle_refresh(relay, deadline - time.monotonic()):
+        return [still_refreshing(relay)]
+    warnings, said = getattr(relay, "unsaid", []), []
+    relay.unsaid = said
+
+    def refresh():
+        try:
+            said.extend(relay.refresh())
+        except Exception as error:
+            said.append("hook relay: %s" % error)
+    thread = threading.Thread(target=refresh, name="swarmbar-refresh")
+    thread.daemon = True
     try:
-        return relay.refresh()
-    except Exception as error:
-        return ["hook relay: %s" % error]
+        thread.start()
+    except RuntimeError as error:
+        return warnings + ["hook relay: %s" % error]
+    relay.refreshing = thread
+    if not settle_refresh(relay, deadline - time.monotonic()):
+        return warnings + [still_refreshing(relay)]
+    relay.unsaid = []
+    return warnings + [each for each in said if each not in warnings]
+
+
+def still_refreshing(relay):
+    home = getattr(relay, "setting_up", None)
+    return "hook sockets are still being set up" + (", waiting for %s" % home if home else "")
+
+
+def settle_refresh(relay, seconds):
+    """Waits at most `seconds` for a refresh of `relay` that is running.
+    True when none is any longer."""
+    running = getattr(relay, "refreshing", None)
+    if running is None:
+        return True
+    running.join(max(seconds, 0))
+    return not running.is_alive()
 
 
 def serve_requests(stdin, relay):

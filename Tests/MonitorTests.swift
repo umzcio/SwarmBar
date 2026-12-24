@@ -2320,7 +2320,7 @@ struct SQLiteUntrustedFileTests {
                 db, "\(endless) i FROM n LIMIT \(SQLiteSnapshot.maxRows * 2)", -1, &statement, nil) == SQLITE_OK
             else { return nil }
             defer { sqlite3_finalize(statement) }
-            var cursor = SQLiteSnapshot.Cursor()
+            var cursor = SQLiteSnapshot.Cursor(SQLiteSnapshot.Budget())
             while SQLiteSnapshot.nextRow(statement, &cursor) {}
             return cursor
         }
@@ -2332,7 +2332,7 @@ struct SQLiteUntrustedFileTests {
                 db, "\(endless) zeroblob(15000000) FROM n LIMIT 10", -1, &statement, nil) == SQLITE_OK
             else { return nil }
             defer { sqlite3_finalize(statement) }
-            var cursor = SQLiteSnapshot.Cursor()
+            var cursor = SQLiteSnapshot.Cursor(SQLiteSnapshot.Budget())
             while SQLiteSnapshot.nextRow(statement, &cursor) {}
             return cursor
         }

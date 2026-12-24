@@ -349,6 +349,10 @@ final class HookServer: ApprovalResponding {
                 let id = context.rowID(StableID.uuid(for: raw))
                 cancelPending(sessionID: id)
                 store.clearHookOverride(sessionID: id)
+                // Not at the next poll: until then the row went on asking,
+                // with its buttons gone, and a host that asked and replied
+                // in turn kept it changing height over everyone below it.
+                leaveApproval(sessionID: id)
             }
             context.release()
             return
@@ -622,12 +626,15 @@ final class HookServer: ApprovalResponding {
     /// onto a directory, and a relayed id is the remote host's to choose,
     /// so one holding a slash or a dot component could reach outside the
     /// mirror. Such an id is no tool's, and above all not Claude's, so it is
-    /// never held.
+    /// never held. Neither is one longer than any file's name: looking for
+    /// a quarter of a megabyte of near matches in an index the same account
+    /// wrote kept every other hook from that host waiting for minutes.
     nonisolated static func originTool(
         rawSessionID: String,
         home: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> AgentTool? {
-        guard !rawSessionID.isEmpty, !rawSessionID.contains("/"), !rawSessionID.contains("\0"),
+        guard !rawSessionID.isEmpty, rawSessionID.utf8.count <= Int(NAME_MAX),
+              !rawSessionID.contains("/"), !rawSessionID.contains("\0"),
               rawSessionID != ".", rawSessionID != ".."
         else { return nil }
         if rawSessionID.hasPrefix("session_") {
@@ -649,7 +656,7 @@ final class HookServer: ApprovalResponding {
         let grokRoot = home.appendingPathComponent(".grok")
         let active = grokRoot.appendingPathComponent("active_sessions.json")
         if let data = BoundedRead.data(of: active),
-           let entries = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]],
+           let entries = StrictJSONObject.parsed(data) as? [[String: Any]],
            entries.contains(where: { ($0["session_id"] as? String) == rawSessionID }) {
             return .grokBuild
         }
@@ -676,7 +683,7 @@ final class HookServer: ApprovalResponding {
             return
         }
         let sessionID = context.rowID(StableID.uuid(for: rawSessionID))
-        let prompt = Self.openCodePrompt(body)
+        let prompt = Self.openCodePrompt(body, onHost: context.host != nil)
         let holding = mayHold(.openCodePlugin, .openCode, context)
         // As for Claude: a request nobody holds must not replace a held
         // row's text, and a held one that cannot be shown ends the hold it
@@ -733,10 +740,20 @@ final class HookServer: ApprovalResponding {
     /// Everything a held PermissionRequest allows, for the row to show
     /// before Approve: the whole command for Bash, the questions for the
     /// question tool, and for anything else the tool's name and every
-    /// argument it was called with, full paths and URLs included.
+    /// argument it was called with, full paths and URLs included. A call
+    /// whose arguments cannot all be shown (`StrictJSONObject.arguments`) is
+    /// unreadable, so it is not held and the row offers the terminal; one
+    /// with no arguments is its name.
     nonisolated static func approvalPrompt(_ body: [String: Any]) -> ApprovalPrompt {
         let toolName = (body["tool_name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "tool"
-        let input = body["tool_input"] as? [String: Any] ?? [:]
+        var input: [String: Any] = [:]
+        if let given = body["tool_input"], !(given is NSNull) {
+            guard let arguments = StrictJSONObject.arguments(given) else {
+                return .unreadable(
+                    "SwarmBar cannot read what this \(toolName) call would do. Review it in the terminal.")
+            }
+            input = arguments
+        }
         if toolName == "Bash", let command = input["command"] as? String {
             // The description, timeout and background flag change nothing
             // about what runs. Anything else might, and is shown after the
@@ -762,7 +779,7 @@ final class HookServer: ApprovalResponding {
 
     /// What Approve on an OpenCode request releases: the tool call the
     /// permission gates, from the call's own input, which the plugin sends
-    /// as `call: {tool, input}`. For a shell call that is the whole
+    /// as `call: {sessionID, tool, input}`. For a shell call that is the whole
     /// command and anything else that changes what runs; for any other
     /// tool, its name and every argument.
     ///
@@ -772,15 +789,30 @@ final class HookServer: ApprovalResponding {
     /// expansions, and a generic tool asks with "*". Metadata is the tool's
     /// own summary, and bash sends none. A row built from either showed a
     /// part as the whole, and Approve released the rest. A request without
-    /// the call (an older plugin, or one that could not find it) is
-    /// unreadable, so it is not held and the row offers the terminal.
-    nonisolated static func openCodePrompt(_ body: [String: Any]) -> ApprovalPrompt {
+    /// the call (an older plugin, or one that could not find it), or whose
+    /// arguments cannot all be shown, is unreadable, so it is not held and
+    /// the row offers the terminal.
+    ///
+    /// So is one whose call does not say it is the asking session's own.
+    /// An id means one call only within its session, and the plugin once
+    /// looked calls up by id alone, so a request came with whichever
+    /// session's call had used the id last. OpenCode keeps the plugin it
+    /// started with, and a host the one last installed there, so that one
+    /// can still be running.
+    nonisolated static func openCodePrompt(_ body: [String: Any], onHost: Bool = false) -> ApprovalPrompt {
         guard let call = body["call"] as? [String: Any],
               let tool = (call["tool"] as? String).flatMap({ $0.isEmpty ? nil : $0 }),
-              var input = call["input"] as? [String: Any]
+              var input = StrictJSONObject.arguments(call["input"])
         else {
             return .unreadable(
                 "SwarmBar cannot read the exact call OpenCode is asking about. Review it in the terminal.")
+        }
+        guard call["sessionID"] as? String == body["sessionID"] as? String else {
+            return .unreadable(onHost
+                ? "This host has SwarmBar's older OpenCode plugin. Review this in the terminal, "
+                    + "then set the host up again and restart OpenCode."
+                : "OpenCode is still running SwarmBar's older plugin. Review this in the terminal, "
+                    + "then restart OpenCode to answer from here.")
         }
         // Taken out of the arguments only once it is known to be a string:
         // removeValue runs before the cast, so removing first dropped an

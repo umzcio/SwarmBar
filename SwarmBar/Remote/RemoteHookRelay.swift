@@ -12,7 +12,7 @@ struct RemoteHookOrigin: Sendable {
     let home: String
     /// That home's place in the mirror, where its Grok and Kimi state can be
     /// read to tell whose session this is. Nil when the mirror refuses the
-    /// path.
+    /// path, or holds another home at the same place (RemoteMirror.home).
     let mirrorHome: URL?
     /// The process names from the bridge up through its ancestors, as the
     /// helper read them off the socket's peer.
@@ -41,9 +41,10 @@ struct RemoteHookOrigin: Sendable {
     /// PermissionRequest, which is the only process that session's keys
     /// may go to. Nil for every other event, and from an older helper.
     var agent: RemoteProcessBinding.Agent? = nil
-    /// The account that owns `home`, as the newest snapshot's `homes` names
-    /// it, so a row the hook creates says whose it is from the start. Nil
-    /// before any snapshot, and for a home that snapshot did not list.
+    /// The account that owns `home`, as discovery's rows name it from the
+    /// newest snapshot (RemoteHome.ownerLabel), so a row the hook creates
+    /// says whose it is from the start. Nil before any snapshot, and for a
+    /// home that snapshot did not list.
     var owner: String? = nil
 }
 
@@ -83,8 +84,8 @@ final class RemoteHookRelay {
     /// Told when the helper process exits, so what the Mac learned from it
     /// (which pane each agent sits in) is dropped with the holds.
     private let onHelperExited: @MainActor () -> Void
-    /// The owner of a home by its path on the host, from the newest
-    /// snapshot. Never from the event, which the host writes.
+    /// What to call the owner of a home, by its path on the host, from the
+    /// newest snapshot. Never from the event, which the host writes.
     private let ownerOf: @MainActor (String) -> String?
     /// The newest helper process known to have exited. Its events, and any
     /// older one's, can still be draining from the old reader, and a hold
@@ -108,7 +109,9 @@ final class RemoteHookRelay {
                 onHelperExited?()
             },
             ownerOf: { [weak connection] home in
-                connection?.lastSnapshot?.homes.first { $0.path == home }?.user
+                // By bytes: a String equals another spelled with its accents
+                // composed differently, which on the host is another home.
+                connection?.lastSnapshot?.homes.first { $0.path.utf8.elementsEqual(home.utf8) }?.ownerLabel
             })
     }
 
@@ -158,12 +161,12 @@ final class RemoteHookRelay {
         _ event: HelperEvent, mirror: RemoteMirror
     ) async -> RemoteHookOrigin.Attribution? {
         guard event.name == "hook",
-              let object = (try? JSONSerialization.jsonObject(with: event.payload)) as? [String: Any],
+              let object = StrictJSONObject.parsed(event.payload) as? [String: Any],
               let home = object["home"] as? String,
               let body = object["body"] as? [String: Any],
               let raw = body["session_id"] as? String
         else { return nil }
-        let tool = mirror.local(home).flatMap { HookServer.originTool(rawSessionID: raw, home: $0) }
+        let tool = mirror.home(home).flatMap { HookServer.originTool(rawSessionID: raw, home: $0) }
         return RemoteHookOrigin.Attribution(rawSessionID: raw, tool: tool)
     }
 
@@ -176,9 +179,12 @@ final class RemoteHookRelay {
         }
         // From a process already gone: whatever it held is gone too.
         if event.generation != 0 && event.generation <= exitedGeneration { return }
-        guard let object = (try? JSONSerialization.jsonObject(with: event.payload)) as? [String: Any],
+        guard let object = StrictJSONObject.parsed(event.payload) as? [String: Any],
               let rid = object["rid"] as? String
-        else { return }
+        else {
+            letGo(event)
+            return
+        }
         switch event.name {
         case "hook":
             relay(object, rid: rid, attribution: attribution)
@@ -187,6 +193,19 @@ final class RemoteHookRelay {
         default:
             break
         }
+    }
+
+    /// Answers {} to a request the helper is holding whose body was not
+    /// read: one account wrote it, and read whole it could have ended the
+    /// app or stalled every host's hooks. The envelope around it is the
+    /// helper's own, so the agent still gets to show its own prompt now
+    /// rather than once the hold runs out.
+    private func letGo(_ event: HelperEvent) {
+        struct Envelope: Decodable { let rid: String, held: Bool }
+        guard let envelope = try? JSONDecoder().decode(Envelope.self, from: event.payload), envelope.held
+        else { return }
+        let replier = replier
+        Task { try? await replier.sendHookReply(rid: envelope.rid, body: .object([:])) }
     }
 
     private func relay(
@@ -216,7 +235,7 @@ final class RemoteHookRelay {
         }
         let origin = RemoteHookOrigin(
             hostID: hostID, hostName: hostName, home: home,
-            mirrorHome: mirror.local(home),
+            mirrorHome: mirror.home(home),
             peer: object["peer"] as? [String] ?? [],
             approvalsOff: approvalsOff(),
             attribution: attribution,

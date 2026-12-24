@@ -31,9 +31,11 @@ enum AntigravityConversation {
 
     /// Past this a step's metadata is not read at all: the step counts as a
     /// call SwarmBar cannot read, and the row offers the terminal. A file
-    /// write carries the file in its arguments, so this is generous, but a
-    /// remote host can ship far more than any real step holds.
-    nonisolated static let maxMetadataBytes = 8 << 20
+    /// write carries the file in its arguments, so this is several times
+    /// what a model writes in one call, but a remote host can ship far more
+    /// than any real step holds, and a click waits while it is read: up to
+    /// some two tenths of a second for this much.
+    nonisolated static let maxMetadataBytes = 2 << 20
 
     /// A step that has not settled. Two very different things arrive here.
     ///
@@ -65,8 +67,11 @@ enum AntigravityConversation {
         /// which is the blue waiting row. A tool that asks "which of these
         /// three files did you mean" must not be presented as if a wrong
         /// tap could approve a command.
+        ///
+        /// Only an option as short as those two is compared with them (see
+        /// BoundedRead.name): the model writes the options.
         var isApproval: Bool {
-            let lowered = Set(options.map { $0.lowercased() })
+            let lowered = Set(options.compactMap { BoundedRead.name($0, maxBytes: 16)?.lowercased() })
             return lowered.contains("approve") && lowered.contains("deny")
         }
 
@@ -83,32 +88,55 @@ enum AntigravityConversation {
     /// The newest unsettled step, or nil when every step has settled. Nil
     /// is also what an unreadable database gives, which is correct: no
     /// evidence of a prompt must never become a prompt.
+    ///
+    /// One read on a small budget of its own, for a click that is waiting
+    /// on it. One that runs out of time is nil too, and answers nothing.
     nonisolated static func pending(dbPath: String) -> Pending? {
-        guard FileManager.default.fileExists(atPath: dbPath) else { return nil }
-        return SQLiteSnapshot.read(dbPath: dbPath, tables: ["steps"]) { db -> Pending?? in
-            let sql = """
-                SELECT metadata FROM steps
-                WHERE status <> \(doneStatus)
-                ORDER BY idx DESC
-                """
+        look(dbPath: dbPath, budget: SQLiteSnapshot.Budget(seconds: SQLiteSnapshot.pressTimeBudget)).value ?? nil
+    }
+
+    /// The same on the budget of a pass, saying what came of it: a database
+    /// given up for what it costs says nothing about what is waiting.
+    nonisolated static func look(
+        dbPath: String, budget: SQLiteSnapshot.Budget
+    ) -> SQLiteSnapshot.Outcome<Pending?> {
+        guard FileManager.default.fileExists(atPath: dbPath) else { return .value(nil) }
+        return SQLiteSnapshot.outcome(dbPath: dbPath, tables: ["steps"], budget: budget) { db -> Pending?? in
+            // Put in order here, not by SQLite, which copies every row
+            // whole to sort it wherever no index already has.
+            let sql = "SELECT idx, metadata FROM steps WHERE status <> \(doneStatus)"
             var statement: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
-                // Distinct from "no pending step": the outer optional stays
-                // nil so SQLiteSnapshot retries against a copy.
-                return nil
+                // No such table, in a database only just made, is no
+                // pending step. Anything else is distinct from that: the
+                // outer optional stays nil so SQLiteSnapshot retries
+                // against a copy.
+                return sqlite3_errcode(db) == SQLITE_ERROR ? .some(nil) : nil
             }
             defer { sqlite3_finalize(statement) }
-            var blobs: [Data] = []
-            var cursor = SQLiteSnapshot.Cursor()
+            var steps: [(index: Int64, metadata: Data)] = []
+            var isWhole = true
+            var cursor = SQLiteSnapshot.Cursor(budget)
             while SQLiteSnapshot.nextRow(statement, &cursor) {
-                guard let bytes = sqlite3_column_blob(statement, 0) else {
-                    blobs.append(Data())
-                    continue
+                guard cursor.bytes <= maxMetadataBytes else {
+                    isWhole = false
+                    break
                 }
-                blobs.append(Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, 0))))
+                let metadata = sqlite3_column_blob(statement, 1).map {
+                    Data(bytes: $0, count: Int(sqlite3_column_bytes(statement, 1)))
+                }
+                steps.append((sqlite3_column_int64(statement, 0), metadata ?? Data()))
             }
-            return .some(pending(inMetadata: blobs))
-        } ?? nil
+            // The steps that were read say nothing of the ones that were
+            // not, so neither a failed step nor a cap may pass for the end
+            // of the table: one call then reads as the only one waiting.
+            // Nor are they worth parsing once the budget is gone.
+            guard !cursor.hasFailed, !budget.isOver else { return nil }
+            let newestFirst = steps.sorted { $0.index > $1.index }.map(\.metadata)
+            let found = pending(inMetadata: newestFirst)
+            guard isWhole, !cursor.isCut else { return .some(unreadableCall(summary: found?.summary)) }
+            return .some(found)
+        }
     }
 
     /// What a run of unsettled steps, newest first, says is waiting.
@@ -266,7 +294,7 @@ enum AntigravityConversation {
         }
         return ApprovalPrompt(ApprovalPrompt.describe(
             tool: call.tool ?? "Tool call", arguments: arguments,
-            acting: ActingArguments.antigravity))
+            acting: ActingArguments.antigravity, ignoringCase: true))
     }
 
     typealias Frame = (tool: String?, arguments: [String: Any])
@@ -292,7 +320,8 @@ enum AntigravityConversation {
     /// `}` opens an object, which must parse. An empty one is ignored:
     /// agy's own binary tails carry `{}`. A second object ends the scan,
     /// since two already make the call ambiguous; an opening that does not
-    /// parse ends it too, which keeps the work linear.
+    /// parse ends it too, which keeps the work linear. So does one that is
+    /// not safe to parse (BoundedRead.isSafeToParse).
     nonisolated static func argumentObjects(in bytes: [UInt8]) -> [Frame]? {
         guard bytes.count <= maxMetadataBytes else { return nil }
         var found: [Frame] = []
@@ -304,7 +333,7 @@ enum AntigravityConversation {
             }
             if let header = frameHeader(in: bytes, before: index) {
                 let end = index + header.length
-                guard end <= bytes.count,
+                guard end <= bytes.count, BoundedRead.isSafeToParse(bytes[index..<end]),
                       let object = strictObject(bytes[index..<end])
                 else { return nil }
                 found.append((header.tool, object))
@@ -316,19 +345,21 @@ enum AntigravityConversation {
             while next < bytes.count, [0x20, 0x09, 0x0A, 0x0D].contains(bytes[next]) {
                 next += 1
             }
-            guard next < bytes.count,
-                  bytes[next] == UInt8(ascii: "\"") || bytes[next] == UInt8(ascii: "}")
-            else {
+            if next < bytes.count, bytes[next] == UInt8(ascii: "}") {
+                // Empty, and told without parsing it: there can be a
+                // million of them.
+                index = next + 1
+                continue
+            }
+            guard next < bytes.count, bytes[next] == UInt8(ascii: "\"") else {
                 index += 1
                 continue
             }
-            guard let end = objectEnd(in: bytes, from: index),
+            guard let end = objectEnd(in: bytes, from: index), BoundedRead.isSafeToParse(bytes[index..<end]),
                   let object = strictObject(bytes[index..<end])
             else { return nil }
-            if !object.isEmpty {
-                found.append((nil, object))
-                if found.count > 1 { return found }
-            }
+            found.append((nil, object))
+            if found.count > 1 { return found }
             index = end
         }
         return found
@@ -401,9 +432,16 @@ enum AntigravityConversation {
 
     /// The bytes as exactly one JSON object, read with the key rules, or
     /// nil: invalid UTF-8, anything after the object, or a repeated key.
+    ///
+    /// Two spellings of a key that differ only in letter case are a repeat
+    /// here, at every depth. agy keeps the arguments as the model wrote
+    /// them and decodes them itself, in Go, whose decoder matches a field's
+    /// name whatever its case and lets the last value win. A decoy
+    /// `CommandLine` once stood as the command while the `commandline`
+    /// beside it, the one agy may run, was listed below as if ignored.
     private nonisolated static func strictObject(_ slice: ArraySlice<UInt8>) -> [String: Any]? {
         guard let text = String(bytes: slice, encoding: .utf8),
-              let parsed = StrictJSONObject.parse(in: text, from: text.startIndex),
+              let parsed = StrictJSONObject.parse(in: text, from: text.startIndex, ignoringCase: true),
               parsed.end == text.unicodeScalars.endIndex
         else { return nil }
         return parsed.object
@@ -419,12 +457,13 @@ enum AntigravityConversation {
 /// same on every gate. So the press goes ahead only when the conversation's
 /// newest unsettled step, read again now, is the very call the row showed,
 /// and the screen ends in agy's own selector rather than a list the model
-/// wrote.
+/// wrote. A call the row could not read is never the call it showed: two
+/// such rows read alike whatever is behind them.
 enum AntigravityAnswerCheck {
     nonisolated static func mayAnswer(
         shown: ApprovalPrompt, screen: String, pending: AntigravityConversation.Pending?
     ) -> Bool {
-        guard TuiPromptLayout.endsInAgyGate(screen),
+        guard shown.offersApprove, TuiPromptLayout.endsInAgyGate(screen),
               let pending, pending.prompt == shown
         else { return false }
         return pending.question == nil || pending.isApproval

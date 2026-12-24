@@ -17,6 +17,12 @@ struct RemoteHost: Codable, Identifiable, Equatable, Sendable {
     var watchAs: WatchAs
     /// Tools whose Approve and Deny buttons are withheld for this host.
     var approvalsOff: Set<AgentTool>
+    /// Of a host watched as the login user, whether root's helper is on it,
+    /// and perhaps the sudo rule that runs it. True if it was watched as
+    /// every user before or a look found the helper there, false if a look
+    /// found none, nil until one said. Kept with the host, because changing
+    /// the pick takes neither away and the login user's helper can't say.
+    var rootHelper: Bool? = nil
 
     init(id: UUID = UUID(), alias: String, displayName: String? = nil, isEnabled: Bool = true,
          watchAs: WatchAs = .everyUser, approvalsOff: Set<AgentTool> = []) {
@@ -38,6 +44,7 @@ struct RemoteHost: Codable, Identifiable, Equatable, Sendable {
         isEnabled = try c.decode(Bool.self, forKey: .isEnabled)
         watchAs = try c.decodeIfPresent(WatchAs.self, forKey: .watchAs) ?? .everyUser
         approvalsOff = try c.decodeIfPresent(Set<AgentTool>.self, forKey: .approvalsOff) ?? []
+        rootHelper = try c.decodeIfPresent(Bool.self, forKey: .rootHelper)
     }
 
     static func defaultDisplayName(for alias: String) -> String {

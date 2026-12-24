@@ -161,8 +161,8 @@ private struct WizardHostRow: View {
                 case .ready:
                     summary(assessment.summary)
                     if model.pill(for: row) == .partial, let context = model.watchContext(for: row.id),
-                       let hidden = WizardCopy.hiddenLine(context) {
-                        Text(verbatim: "Just \(context.loginUser) · \(hidden)")
+                       let partial = WizardCopy.partialLine(context) {
+                        Text(verbatim: partial)
                             .wizardMuted()
                     }
                 }
