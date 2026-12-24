@@ -241,6 +241,11 @@ private final class Watcher {
     }
 
     func restart() throws { try mirror.reset() }
+    /// Another monitor takes over, with the store as it is.
+    func startOver() throws {
+        try restart()
+        (byHome, since) = ([:], [:])
+    }
     func remove() { try? mirror.reset() }
 
     static func id(_ session: UUID, in home: String = "/home/u") -> UUID {
@@ -348,6 +353,32 @@ struct RemoteUnseenTests {
         host.homes.insert(RemoteHome(path: "/home/u", user: "u"), at: 0)
         try watcher.poll(host.snapshot(omitting: ["/home/u"]), at: start + 30)
         #expect(watcher.store.sessions.map(\.remoteHome) == ["/home/v"])
+    }
+
+    /// A monitor that has just started has read nothing yet, and the rows of
+    /// the one before it are still up.
+    @Test("the rows that are up stand for the reading a new monitor lacks, those of each home for its own")
+    func rowsAlreadyUp() throws {
+        let start = Date.now, watcher = Watcher()
+        defer { watcher.remove() }
+        var host = host(at: start)
+        host.files[transcript(Self.two, in: "/home/v")] = (works, start)
+        try watcher.poll(host.snapshot(), at: start)
+        let before = Dictionary(uniqueKeysWithValues: watcher.store.sessions.map { ($0.id, $0) })
+        #expect(before.count == 4)
+
+        host.restart()
+        try watcher.startOver()
+        // The other home is read, and one of its sessions is over.
+        host.files[transcript(Self.two, in: "/home/v")] = nil
+        for poll in 1...2 {
+            try watcher.poll(
+                host.snapshot(omitting: ["/home/u"], reached: [transcript(Self.one)]), at: start + 10 * Double(poll))
+            #expect(watcher.store.sessions.count == 3)
+            #expect(watcher.isRead(Self.one) && watcher.isRead(Self.one, in: "/home/v"))
+            #expect(watcher.row(Self.two) == before[Watcher.id(Self.two)] && !watcher.isRead(Self.two))
+        }
+        #expect(watcher.alerts.count == 2)
     }
 
     /// The snapshot that leaves a home's files out still lists its processes.
@@ -576,8 +607,10 @@ struct RemoteUnseenTests {
             _ tool: AgentTool, without path: String, now: SessionStatus = working, was: SessionStatus,
             wasAlive: Bool = true, at date: Date = start, alive: Bool = true, running: [RemoteProcessRecord]? = nil
         ) -> Bool {
-            unseen(["/home/u/" + path], processes: running ?? agents)[tool]?
-                .isCutShort(row(tool, now, at: date, alive: alive), after: row(tool, was, alive: wasAlive)) ?? false
+            let found = row(tool, now, at: date, alive: alive), earlier = row(tool, was, alive: wasAlive)
+            let kept = unseen(["/home/u/" + path], processes: running ?? agents)[tool]?
+                .kept(of: [earlier], beside: [found], now: start)
+            return kept?.cutShort == [earlier.id: earlier]
         }
         let grok = ".grok/sessions/p/c1/", agy = ".gemini/antigravity-cli/", kimi = ".kimi-code/sessions/wd/c1/"
         #expect(isCutShort(.grokBuild, without: grok + "events.jsonl", was: prompt))
@@ -723,7 +756,7 @@ struct RemoteUnseenTests {
             RemoteProcessFacts(
                 processes: running.map { process($0.0, $0.1, cwd: $0.2, started: start) }, failed: false,
                 mirror: RemoteMirror(root: URL(fileURLWithPath: "/nowhere")))
-                .hasEnded(AgentSession(
+                .hasEnded(tool)(AgentSession(
                     tool: tool, projectName: "demo", projectPath: path.map(URL.workingDirectory), status: .idle, pid: pid,
                     processAlive: alive))
         }

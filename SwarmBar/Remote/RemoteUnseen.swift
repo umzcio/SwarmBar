@@ -131,22 +131,24 @@ struct RemoteUnseen: Sendable {
         return found
     }
 
-    /// What to keep of `earlier`, the rows of the tool in the home as last
-    /// read, beside `found`, those a pass read now: the ones it may only have
-    /// missed, and by id the ones that say more than what it found. Not one
-    /// quiet for as long as discovery follows any, which would not have been
-    /// found in any case.
+    /// What to keep of `earlier`, the rows of the one tool in the home as
+    /// last read, beside `found`, those a pass read now: the ones it may only
+    /// have missed, and by id the ones that say more than what it found. Not
+    /// one quiet for as long as discovery follows any, which would not have
+    /// been found in any case.
     nonisolated func kept(
         of earlier: [AgentSession], beside found: [AgentSession], now: Date
     ) -> (missed: [AgentSession], cutShort: [UUID: AgentSession]) {
+        guard let tool = earlier.first?.tool else { return ([], [:]) }
+        let hasEnded = processes.hasEnded(tool)
         let read = Dictionary(found.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var missed: [AgentSession] = [], cutShort: [UUID: AgentSession] = [:]
         for row in earlier {
-            if let now = read[row.id] {
-                if isCutShort(now, after: row) { cutShort[row.id] = row }
+            if let latest = read[row.id] {
+                if !hasEnded(row), isCutShort(latest, after: row) { cutShort[row.id] = row }
             } else if mayHideRows || rows[row.id] != nil,
                       now.timeIntervalSince(row.lastActivityAt) < ClaudeCodeMonitor.discoveryWindow {
-                missed.append(standing(row))
+                missed.append(standing(row, hasEnded: hasEnded(row)))
             }
         }
         return (missed, cutShort)
@@ -159,9 +161,8 @@ struct RemoteUnseen: Sendable {
     ///
     /// What is newer than the earlier reading stands all the same, and so
     /// does one that asks something: that much was there to be read.
-    nonisolated func isCutShort(_ found: AgentSession, after earlier: AgentSession) -> Bool {
-        guard earlier.processAlive, !processes.hasEnded(earlier), !found.status.needsAttention,
-              found.lastActivityAt <= earlier.lastActivityAt
+    private nonisolated func isCutShort(_ found: AgentSession, after earlier: AgentSession) -> Bool {
+        guard earlier.processAlive, !found.status.needsAttention, found.lastActivityAt <= earlier.lastActivityAt
         else { return false }
         let told: Told? = switch earlier.status {
         case .waitingApproval: .approval
@@ -175,10 +176,10 @@ struct RemoteUnseen: Sendable {
     /// `row` as it stands while its session is out of sight. One whose
     /// process is gone is over, whatever it was doing, and there is no more
     /// to wait for.
-    private nonisolated func standing(_ row: AgentSession) -> AgentSession {
+    private nonisolated func standing(_ row: AgentSession, hasEnded: Bool) -> AgentSession {
         // Every Antigravity conversation that is open makes a row, seen or
         // not, by the lock its process holds.
-        guard processes.hasEnded(row) || row.tool == .antigravity && row.processAlive else { return row }
+        guard hasEnded || row.tool == .antigravity && row.processAlive else { return row }
         var row = row
         row.processAlive = false
         row.pid = nil

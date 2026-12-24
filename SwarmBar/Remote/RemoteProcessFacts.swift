@@ -62,16 +62,16 @@ struct RemoteProcessFacts: ProcessFacts {
         processes.contains { $0.pid == pid && names.contains($0.comm) }
     }
 
-    /// Whether the process that ran `row` when it was last read has gone. By
-    /// its pid, or for a tool whose sessions are only matched by directory,
-    /// by there being none of it left there. False when nothing says.
-    nonisolated func hasEnded(_ row: AgentSession) -> Bool {
-        guard row.processAlive else { return false }
+    /// Whether the process that ran a row of `tool` when it was last read
+    /// has gone. By its pid, or for a tool whose sessions are only matched by
+    /// directory, by there being none of it left there. False when nothing
+    /// says. The table is gone through once, however many rows are asked of.
+    nonisolated func hasEnded(_ tool: AgentTool) -> (AgentSession) -> Bool {
         let working: [String: Int]
-        switch row.tool {
+        switch tool {
         case .claudeCode, .codex, .grokBuild, .antigravity:
-            guard let pid = row.pid else { return false }
-            return !processes.contains { $0.pid == Int(pid) && ProbeResult.tool(forProcess: $0.comm) == row.tool }
+            let running = Set(processes.filter { ProbeResult.tool(forProcess: $0.comm) == tool }.map(\.pid))
+            return { row in row.processAlive && row.pid.map { !running.contains(Int($0)) } ?? false }
         case .kimiCode:
             working = directoryCounts(processNames: KimiMonitor.processNames)
         case .bearCode:
@@ -80,7 +80,7 @@ struct RemoteProcessFacts: ProcessFacts {
         case .openCode:
             working = directoryCounts(processNames: [OpenCodeMonitor.processName])
         }
-        return row.projectPath.map { working[$0.path] == nil } ?? false
+        return { row in row.processAlive && row.projectPath.map { working[$0.path] == nil } ?? false }
     }
 
     nonisolated func directoryCounts(processNames: [String]) -> [String: Int] {

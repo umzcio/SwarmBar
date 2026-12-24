@@ -115,6 +115,7 @@ enum RemoteDiscovery {
     ) -> (sessions: [AgentTool: [AgentSession]], byHome: [String: [AgentTool: [AgentSession]]],
           read: [UUID: String], since: [UUID: Date]) {
         var carried: [UUID: Date] = [:]
+        lazy var stored = Dictionary(grouping: existing, by: \.remoteHome)
         /// Whether a row nobody read this time stands once more.
         func stands(_ row: AgentSession, for limit: TimeInterval = maxCarried) -> Bool {
             let first = since[row.id] ?? now
@@ -151,7 +152,7 @@ enum RemoteDiscovery {
             for (tool, unseen) in result.unseen[home] ?? [:]
             where !notRead.contains(tool) && !result.unverifiedTools.contains(tool) {
                 let found = entry[tool] ?? []
-                let earlier = previous[home]?[tool] ?? existing.filter { $0.tool == tool && $0.remoteHome == home }
+                let earlier = previous[home]?[tool] ?? (stored[home] ?? []).filter { $0.tool == tool }
                 let (missed, cutShort) = unseen.kept(of: earlier, beside: found, now: now)
                 let beside = capped(missed, limit: max(0, maxSessionsPerToolAndHome - found.count)).filter { stands($0) }
                 let instead = cutShort.filter { stands($0.value, for: maxCarriedOverPart) }
