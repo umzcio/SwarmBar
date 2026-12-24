@@ -1819,10 +1819,11 @@ class FakeTable(object):
     """A process table, written as `ps -o pid=,ppid=,uid=,user=,tty=,comm=,args=`
     prints one, that answers a `ps` command line, or a read of /proc, with
     just what it asked for. `facts` adds to a pid's row, or replaces, what
-    those columns do not hold: ruid, pgid, tpgid, sess, stat, lstart, stdin,
-    ucomm.
-    Left out, every process leads its own group, the newest one on a
-    terminal is in front, and all of them read their terminal."""
+    those columns do not hold: ruid, pgid, tpgid, sess, stat, lstart, ucomm,
+    stdin, and in fds the descriptors past that, {number: (path, "r", "w" or
+    "u" for both), or None for closed}. Left out, every process leads its
+    own group, the newest one on a terminal is in front, and all of them
+    read their terminal and print to it."""
 
     def __init__(self, text, facts=None):
         self.text = text
@@ -1874,6 +1875,9 @@ class FakeTable(object):
         row = self.find(pid)
         if row is None:
             raise FileNotFoundError(2, "No such file or directory")
+        if name.startswith("fdinfo/"):
+            how = self.held(pid)[int(name[len("fdinfo/"):])][1]
+            return ("pos:\t0\nflags:\t010%d00%d\nmnt_id:\t25\n" % (4, "rwu".index(how))).encode()[:limit]
         data = {
             "cmdline": lambda: row["args"].replace(" ", "\0") + "\0",
             "stat": lambda: "%s (%s) %s %s %s %s 34818 %s 0 %s" % (
@@ -1884,27 +1888,54 @@ class FakeTable(object):
         }[name]()
         return data.encode("utf-8")[:limit]
 
+    def held(self, pid):
+        """{number: (path, how)} of what a process holds open. No standard
+        input stands for one that cannot be read."""
+        row = self.find(pid)
+        if row is None:
+            raise FileNotFoundError(2, "No such file or directory")
+        terminal = "/dev/null" if row["tty"].startswith("?") else "/dev/" + row["tty"]
+        held = {0: (row["stdin"], "u") if row["stdin"] else None, 1: (terminal, "u"), 2: (terminal, "u")}
+        held.update(row.get("fds", {}))
+        return dict((number, each) for number, each in held.items() if each)
+
     def lsof(self, argv):
-        """(output, exit status) of `lsof -p <pid> -d 0`."""
-        row = self.find(argv[argv.index("-p") + 1])
-        if row is None or not row["stdin"]:
-            return "", 1
-        kind = "PIPE" if row["stdin"].startswith("pipe:") else \
-            "unix" if row["stdin"].startswith("socket:") else "CHR"
-        name = row["stdin"] if kind == "CHR" else "->0x1"
-        return "p%s\nf0\nt%s\nn%s\n" % (row["pid"], kind, name), 0
+        """(output, exit status) of `lsof -p <pids> -d <first>-<last> -Fpfatn`."""
+        first, _, last = argv[argv.index("-d") + 1].partition("-")
+        lines, code = [], 0
+        for pid in argv[argv.index("-p") + 1].split(","):
+            if self.find(pid) is None:
+                code = 1
+                continue
+            lines.append("p" + pid)
+            for number, (path, how) in sorted(self.held(pid).items()):
+                if not int(first) <= number <= int(last or first):
+                    continue
+                kind = "PIPE" if path.startswith("pipe:") else "unix" if path.startswith("socket:") \
+                    else "CHR" if path.startswith("/dev/") else "REG"
+                named = kind in ("CHR", "REG")
+                lines += ["f%d" % number, "a" + (how if named else " "), "t" + kind,
+                          "n" + (path if named else "->0x1")]
+        return "".join(line + "\n" for line in lines), code
+
+    def proc_names(self, pid, name, limit):
+        assert name == "fd", name
+        names = sorted(str(number) for number in self.held(pid))
+        return names[:limit], len(names) <= limit
 
     def proc_link(self, pid, name):
-        row = self.find(pid)
-        if row is None or not row[name.replace("fd/0", "stdin")]:
+        held = self.held(pid)
+        number = int(name[len("fd/"):])
+        if number not in held:
             raise FileNotFoundError(2, "No such file or directory")
-        return row[name.replace("fd/0", "stdin")]
+        return held[number][0]
 
 
 def on_linux(table):
     """Patches the helper to run as on Linux, /proc being `table`'s."""
     return Together(mock.patch.object(helper.platform, "system", return_value="Linux"),
                     mock.patch.object(helper, "proc_bytes", table.proc_bytes),
+                    mock.patch.object(helper, "proc_names", table.proc_names),
                     mock.patch.object(helper, "proc_link", table.proc_link))
 
 
@@ -3103,6 +3134,7 @@ class TmuxCommandTests(unittest.TestCase):
     def call(self, request, recorder):
         with mock.patch.object(helper, "run_command", recorder), \
                 mock.patch.object(helper, "proc_bytes", recorder.table.proc_bytes), \
+                mock.patch.object(helper, "proc_names", recorder.table.proc_names), \
                 mock.patch.object(helper, "proc_link", recorder.table.proc_link), \
                 mock.patch.object(helper.time, "sleep"):
             return helper.handle_tmux(request)
@@ -3958,6 +3990,61 @@ class PaneInputTests(unittest.TestCase):
                                                   "stdin": "pipe:[12]"}}
             self.assertFalse(self.press(table, facts, (700, target)), args)
 
+    # Ways a process with its input piped in can hold the terminal and read
+    # what is typed there: opened by itself as /dev/tty, or by name to read.
+    READERS = ({3: ("/dev/tty", "u")}, {11: ("/dev/tty", "r")}, {4: ("/dev/pts/2", "r")},
+               {1: ("pipe:[5]", "w"), 2: ("pipe:[6]", "w"), 9: ("/dev/tty", "r")})
+    # And ways to hold it only to print there. Node and Bun open it again by
+    # name, for both ways, for whichever of their outputs is the terminal.
+    PRINTERS = ({}, {4: ("/dev/pts/2", "u")}, {4: ("/dev/pts/2", "w")}, {7: ("/dev/tty", "w")},
+                {1: ("pipe:[5]", "w"), 11: ("/dev/pts/2", "u")}, {5: ("/dev/pts/9", "r")},
+                {1: ("pipe:[5]", "w"), 2: ("pipe:[6]", "w")}, {1: None, 2: None, 8: ("/home/a/log", "u")})
+
+    def test_an_agent_whose_input_is_piped_in_takes_keys_only_if_it_reads_them(self):
+        # As `cat notes | claude` does: it opens the terminal for the
+        # keyboard. One that did not would leave what is typed for the shell.
+        for stdin in ("pipe:[4]", "/dev/null", "/home/a/notes"):
+            for fds in self.READERS:
+                facts = {700: {"stdin": stdin, "fds": fds}}
+                self.assertTrue(self.press(self.agent(700, "claude"), facts, (700, "claude")), (stdin, fds))
+                # A server says it is one, whatever it holds.
+                self.assertFalse(self.press(self.agent(700, "claude", "claude -p hi"), facts, (700, "claude")))
+            for fds in self.PRINTERS:
+                self.assertFalse(self.press(self.agent(700, "claude"), {700: {"stdin": stdin, "fds": fds}},
+                                            (700, "claude")), (stdin, fds))
+
+    def test_a_child_that_reads_the_terminal_by_itself_is_a_rival(self):
+        # Its standard input is a pipe, and what is typed still goes to it.
+        # So the same tool started by the target, and even one that says it
+        # is a server, is no worker of the target's while it holds that.
+        for name, args in (("claude", "claude --resume x"), ("codex", "codex"), ("opencode", "opencode"),
+                           ("claude", "claude mcp serve")):
+            table = (self.agent(700, name) + "  705 700 %d a pts/2 sh sh -c x\n" % self.ME
+                     + self.agent(710, name, args, ppid=705))
+            group = {"pgid": "700", "tpgid": "700", "stat": "S+"}
+
+            def facts(fds):
+                return {700: group, 705: group, 710: dict(group, stdin="pipe:[12]", fds=fds)}
+            for fds in self.READERS + ({1: None, 2: None, 4: ("/dev/pts/2", "u")},):
+                self.assertFalse(self.press(table, facts(fds), (700, name)), (args, fds))
+            for fds in self.PRINTERS:
+                self.assertTrue(self.press(table, facts(fds), (700, name)), (args, fds))
+
+    def test_one_look_says_what_all_of_them_hold(self):
+        # An agent may have a dozen workers. Asked about one at a time, a
+        # press would take their number in seconds on a busy Mac.
+        table = self.SHELL + self.agent(700, "opencode") + "".join(
+            self.agent(pid, "opencode", "/x/opencode /y/worker.js", ppid=700) for pid in range(710, 740))
+        facts = dict((pid, {"pgid": "700", "tpgid": "700", "stat": "S+", "stdin": "pipe:[1]"})
+                     for pid in range(710, 740))
+        facts[700] = {"tpgid": "700"}
+        recorder = TmuxRecorder(ps=table, panes={self.SOCKET: "%3 610\n"}, facts=facts)
+        with on_darwin(), mock.patch.object(helper, "run_command", recorder), \
+                mock.patch.object(helper, "tmux_socket", return_value=[(self.SOCKET, self.ME)]):
+            self.assertTrue(helper.target_still_there(
+                700, "opencode", {"socket": self.SOCKET, "id": "%3", "uid": self.ME}))
+        self.assertEqual(len([call for call in recorder.calls if call[0] == "lsof"]), 1)
+
     def test_an_agents_own_workers_do_not_take_its_keys_away(self):
         # OpenCode runs its language servers with its own program, and those
         # may run more. The same name, started by it, and no terminal.
@@ -4105,6 +4192,21 @@ class PaneInputTests(unittest.TestCase):
         with mock.patch.object(helper, "MAX_ON_TERMINAL", 2):
             for system, patched in on_each_system(table_of):
                 self.assertFalse(pressed(system, patched), system)
+        # Not every descriptor read, or not in time, is not knowing: the one
+        # that reads the keyboard may be among the rest.
+        with on_linux(table_of):
+            for limit, expected in ((2, False), (3, True)):
+                with mock.patch.object(helper, "MAX_FDS_PER_PROCESS", limit):
+                    self.assertIs(pressed("Linux", Together()), expected)
+            clock = [1000.0]
+
+            def slow(pid, name, limit):
+                clock[0] += helper.TERMINAL_SECONDS
+                return table_of.proc_names(pid, name, limit)
+            with mock.patch.object(helper, "proc_names", slow), \
+                    mock.patch.object(helper.time, "monotonic", lambda: clock[0]):
+                self.assertFalse(pressed("Linux", Together()))
+            self.assertLessEqual(clock[0], 1000 + 2 * helper.TERMINAL_SECONDS)
 
 
 # A pane's own processes, for real: a session that has a terminal, a shell's
@@ -4679,6 +4781,7 @@ class TmuxBudgetTests(unittest.TestCase):
                                   side_effect=lambda path, uids: [s for s in sockets
                                                                   if s[0] == path and s[1] in uids]), \
                 mock.patch.object(helper, "proc_bytes", table.proc_bytes), \
+                mock.patch.object(helper, "proc_names", table.proc_names), \
                 mock.patch.object(helper, "proc_link", table.proc_link), \
                 mock.patch.object(helper, "run_command", run):
             self.assertTrue(helper.target_still_there(

@@ -2002,6 +2002,11 @@ def proc_link(pid, name):
     return os.readlink("/proc/%d/%s" % (pid, name))
 
 
+def proc_names(pid, name, limit):
+    """bounded_names of the directory /proc/<pid>/<name>. Linux only."""
+    return bounded_names("/proc/%d/%s" % (pid, name), limit)
+
+
 # What reading a process in /proc says when it has ended, or when this user
 # is not shown it (hidepid): there is no such process to be seen.
 NOT_THERE = (errno.ENOENT, errno.ESRCH, errno.EACCES, errno.EPERM)
@@ -4312,10 +4317,11 @@ RUNNING_STATES = ("R", "S", "D", "I", "U")
 def on_terminal(terminal, uid, seconds):
     """{pid: row} for the processes whose controlling terminal this is, each
     with its pid, ppid, uid, pgid, tpgid (the terminal's foreground group),
-    sess, stat, comm and args, or None when they could not be looked at.
-    Nothing else on the host is asked about, so what other users run cannot
-    make a press late. `uid` is the pane's owner, whom reading their
-    arguments is charged to."""
+    sess, stat, comm and args, and for an agent `input`, what its standard
+    input is (open_descriptors), and `reads` (reads_terminal). None when
+    they could not be looked at. Nothing else on the host is asked about, so
+    what other users run cannot make a press late. `uid` is the pane's
+    owner, whom looking at them is charged to."""
     if not isinstance(terminal, str) or not TERMINAL_PATH.match(terminal):
         return None
     deadline = time.monotonic() + seconds
@@ -4351,31 +4357,105 @@ def on_terminal(terminal, uid, seconds):
             return None
         for pid in pids[start:start + ARGS_BATCH]:
             rows[pid]["args"] = args.get(pid, "")
+    agents = [pid for pid in pids if agent_name(rows[pid])]
+    held = open_descriptors(agents, uid, deadline - time.monotonic())
+    for pid in agents:
+        mine = held.get(pid)
+        rows[pid].update(input=mine.get(0, (None, ""))[0] if mine else None,
+                         reads=reads_terminal(mine, terminal))
     return rows
 
 
-def standard_input(pid, uid, seconds):
-    """What a process of `uid` has as its standard input: a terminal's path,
-    "" when that is plainly not one (a pipe, a socket, /dev/null), or None
-    when it cannot be told."""
+# The most of one descriptor's /proc/<pid>/fdinfo that is read. Its flags
+# come second.
+FDINFO_MAX = 256
+
+
+def open_descriptors(pids, uid, seconds):
+    """{pid: {number: (path, access)}} for these processes of `uid`: every
+    descriptor each holds, by the path it was opened under, "" for a pipe or
+    a socket, and for a terminal how: "r", "w" or "u" for both. One whose
+    descriptors could not all be read is left out."""
+    if not pids or seconds <= 0:
+        return {}
     if platform.system() != "Darwin":
+        found, deadline = {}, time.monotonic() + seconds
+        for pid in pids:
+            if time.monotonic() >= deadline:
+                break
+            try:
+                held = proc_descriptors(pid)
+            except (OSError, ValueError):
+                continue
+            if held is not None:
+                found[pid] = held
+        return found
+    try:
+        # One look for all of them. It exits 1 when one has ended, and what
+        # it says of the rest still stands. It escapes a line break in a
+        # path, so no file's name can add to it.
+        done = run_command(["lsof", "-n", "-P", "-a", "-p", ",".join(str(pid) for pid in pids),
+                            "-d", "0-1048575", "-Fpfatn"], timeout=seconds, charge=uid)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    found, mine, number, fields = {}, {}, None, {}
+    for line in done.stdout.decode("utf-8", "replace").split("\n"):
+        kind, value = line[:1], line[1:]
+        if kind == "p":
+            mine = found[int(value)] = {}
+        elif kind == "f":
+            number, fields = int(value), {}
+        elif kind in ("a", "t"):
+            fields[kind] = value
+        elif kind == "n":
+            # The last of each. A blank access is one lsof does not know.
+            plain = fields.get("t") in ("PIPE", "FIFO", "unix")
+            mine[number] = "" if plain else value, fields.get("a", "").strip() or "u"
+    return found
+
+
+def proc_descriptors(pid):
+    """open_descriptors for one process, from /proc, or None when it holds
+    more than MAX_FDS_PER_PROCESS."""
+    numbers, whole = proc_names(pid, "fd", MAX_FDS_PER_PROCESS)
+    if not whole:
+        return None
+    held = {}
+    for number in numbers:
         try:
-            path = proc_link(pid, "fd/0")
-        except OSError:
-            return None
-        plain = path.startswith(("pipe:[", "socket:["))
-    else:
-        try:
-            done = run_command(["lsof", "-n", "-P", "-a", "-p", str(pid), "-d", "0", "-Fftn"],
-                               timeout=max(seconds, 0.01), charge=uid)
-        except (OSError, subprocess.SubprocessError):
-            return None
-        fields = dict((line[:1], line[1:]) for line in done.stdout.decode("utf-8", "replace").split("\n"))
-        path = fields.get("n", "")
-        plain = fields.get("t") in ("PIPE", "FIFO", "unix")
-    if plain or path == "/dev/null":
-        return ""
-    return path if path == "/dev/tty" or TERMINAL_PATH.match(path) else None
+            path, access = proc_link(pid, "fd/" + number), ""
+            if path == "/dev/tty" or TERMINAL_PATH.match(path):
+                info = proc_bytes(pid, "fdinfo/" + number, FDINFO_MAX)
+                flags = [line.split()[1] for line in info.split(b"\n") if line.startswith(b"flags:")]
+                access = "rwuu"[int(flags[0], 8) & os.O_ACCMODE] if flags else "u"
+        except FileNotFoundError:
+            # Closed since they were listed.
+            continue
+        held[int(number)] = ("" if path.startswith(("pipe:[", "socket:[")) else path, access)
+    return held
+
+
+def reads_terminal(held, terminal):
+    """Whether a process takes what is typed at `terminal`, its own, by what
+    it holds open (open_descriptors). None when that cannot be told.
+
+    One whose standard input the terminal is does. With its input piped in,
+    an agent opens the terminal by itself for the keyboard, as /dev/tty, and
+    holds that for as long as it runs. One that only prints there may hold
+    more of it than its standard output and error: Node and Bun open the
+    terminal again, by its name and for both ways, for whichever of the two
+    it is. So that says nothing beside one of those, and is a doubt without."""
+    if held is None:
+        return None
+    ours = (terminal, "/dev/tty")
+    path = held.get(0, (None, ""))[0]
+    if path in ours:
+        return True
+    others = [each for number, each in held.items() if number > 2 and each[0] in ours and each[1] != "w"]
+    if any(each != (terminal, "u") for each in others):
+        return True
+    prints = any(held.get(number, ("", ""))[0] in ours for number in (1, 2))
+    return False if path in ("", "/dev/null") and (prints or not others) else None
 
 
 # How each agent is started when it is there for another program, or answers
@@ -4458,25 +4538,24 @@ def stands_for(pid, comm, rows, uid, deadline):
         same = row is not None and agent_name(row) == comm and row["uid"] == uid
         if row is None or step == 0 and not same:
             return None
-        if same and pid in rows \
-                and standard_input(pid, uid, deadline - time.monotonic()) != "":
+        if same and pid in rows and row["reads"] is not False:
             return row
         pid = row["ppid"]
     return None
 
 
-def is_no_rival(other, target, rows, deadline):
+def is_no_rival(other, target, rows):
     """Whether another agent on the target's terminal is proved not to be the
     one that would take what is typed there.
 
-    Either it does not read the terminal: its standard input is no terminal,
-    and it says it is a server, or it is the target's own worker, the same
-    program started by it. Without one of those, an agent whose input is
-    piped in may open the terminal by itself. Or the two are one agent and
-    its launcher. Anything less and the prompt on the screen may be its."""
+    Either it holds nothing open that it could read the terminal by, and
+    says it is a server or is the target's own worker, the same program
+    started by it. Without one of those it may only not have opened the
+    terminal yet. Or the two are one agent and its launcher. Anything less
+    and the prompt on the screen may be its."""
     same = agent_name(other) == agent_name(target)
-    if standard_input(other["pid"], target["uid"], deadline - time.monotonic()) == "":
-        return is_server(other) or same and descends(other, target["pid"], rows)
+    if other["reads"] is False and (is_server(other) or same and descends(other, target["pid"], rows)):
+        return True
     return same and (launched(other, target) or launched(target, other))
 
 
@@ -4523,10 +4602,9 @@ def target_still_there(pid, comm, pane):
         return False
     if row["stat"][:1] not in RUNNING_STATES or row["pgid"] <= 0 or row["pgid"] != row["tpgid"]:
         return False
-    if is_server(row) or standard_input(row["pid"], uid, deadline - time.monotonic()) \
-            not in (terminal, "/dev/tty"):
+    if is_server(row) or row["reads"] is not True:
         return False
-    return all(is_no_rival(other, row, rows, deadline) for other in rows.values()
+    return all(is_no_rival(other, row, rows) for other in rows.values()
                if other["pid"] != row["pid"] and agent_name(other)
                and other["stat"][:1] not in ("Z", "X"))
 
