@@ -4492,12 +4492,13 @@ def reads_terminal(held, terminal):
     """Whether a process takes what is typed at `terminal`, its own, by what
     it holds open (open_descriptors). None when that cannot be told.
 
-    One whose standard input the terminal is does. With its input piped in,
-    an agent opens the terminal by itself for the keyboard, as /dev/tty, and
-    holds that for as long as it runs. One that only prints there may hold
-    more of it than its standard output and error: Node and Bun open the
-    terminal again, by its name and for both ways, for whichever of the two
-    it is. So that says nothing beside one of those, and is a doubt without."""
+    One that has the terminal as its standard input does. With its input
+    piped in, an agent opens the terminal by itself for the keyboard, as
+    /dev/tty, and holds that for as long as it runs. One that only prints
+    there may hold the terminal a second time as well: Node and Bun open it
+    again, by its name and for both ways, for an output or error that leads
+    to it. So a descriptor like that says nothing beside such an output, and
+    without one it is a doubt."""
     if held is None:
         return None
     ours = (terminal, "/dev/tty")
@@ -4600,8 +4601,9 @@ def script_runner(row, name):
 def launched(parent, child, rows):
     """Whether `parent` is only what `child`, an agent of the same name, was
     started by, so that the two are one session: an npm shim or a wrapper
-    script goes by its tool's name too. The child of its own, directly or
-    through others in `rows`, the same user's and in the same process group.
+    script goes by its tool's name too. The child must be its own, directly
+    or through others in `rows`, the same user's, and in the same process
+    group.
 
     A shell script of that name is no agent, whatever it did first and
     however long that took. Anything else may be the agent itself, which can
