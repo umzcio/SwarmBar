@@ -419,6 +419,27 @@ struct HelperChannelTests {
         await channel.shutdown()
     }
 
+    /// What answers a ping may still fail everything that matters, so an
+    /// answer says the host can be reached and no more than that.
+    @Test("good answers between failures leave the backoff growing, until a whole poll is done",
+          .enabled(if: pythonAvailable))
+    func goodAnswersDoNotClearTheBackoff() async throws {
+        let channel = SSHChannel(launch: try scriptedHelper(), log: { _ in })
+        var backoffs: [Int] = []
+        for _ in 0..<7 {
+            _ = try await channel.request("quick")
+            #expect(await channel.reachability == .reachable)
+            await #expect(throws: SSHChannelError.self) { _ = try await channel.snapshot() }
+            backoffs.append(await channel.currentBackoff)
+        }
+        #expect(backoffs == [2, 4, 8, 16, 32, 60, 60])
+        _ = try await channel.request("quick")
+        #expect(await channel.currentBackoff == 60)
+        await channel.notePollCompleted()
+        #expect(await channel.currentBackoff == 1)
+        await channel.shutdown()
+    }
+
     @Test("a helper that streams without a newline is torn down with no request waiting",
           .enabled(if: pythonAvailable))
     func endlessLineIsCutOff() async throws {

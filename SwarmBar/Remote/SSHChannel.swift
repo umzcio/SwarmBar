@@ -484,11 +484,9 @@ actor SSHChannel {
         timeout: Duration = .seconds(30)
     ) async throws -> Data {
         let reply = try await exchange(command, arguments, timeout: timeout)
-        // Only `ok: true` is health. A helper that answers every request
-        // with an error is alive but not working, and counting its answers
-        // as success would pin the backoff low and keep the reinstall that
-        // waits for the cap from ever firing.
-        if reply.ok { noteSuccess(generation: reply.generation) }
+        // Only `ok: true` is an answer worth the name. A helper that meets
+        // every request with an error is alive but not working.
+        if reply.ok { noteAnswered(generation: reply.generation) }
         return reply.line
     }
 
@@ -510,7 +508,7 @@ actor SSHChannel {
             noteFailure(String(describing: failure))
             throw failure
         }
-        noteSuccess(generation: reply.generation)
+        noteAnswered(generation: reply.generation)
         return decoded
     }
 
@@ -566,13 +564,24 @@ actor SSHChannel {
     /// Requests written and not yet answered.
     var waitingRequests: Int { pending.count }
 
-    /// The helper answered properly, so the host is healthy. Ignored for a
-    /// process that has since been torn down or replaced, whose answer says
-    /// nothing about the one running now.
-    private func noteSuccess(generation: Int) {
+    /// The helper answered properly, so the host can be reached. That is
+    /// all it proves, and it leaves the failures counted: every poll opens
+    /// with a ping, and clearing them there made each snapshot the mirror
+    /// refused the first failure all over again, so a host that never once
+    /// completed a poll was asked for everything every two seconds. Ignored
+    /// for a process that has since been torn down or replaced, whose
+    /// answer says nothing about the one running now.
+    private func noteAnswered(generation: Int) {
         guard generation == self.generation, process != nil else { return }
-        failures = 0
         reachability = .reachable
+    }
+
+    /// A whole poll went through: answered, applied to the mirror and synced
+    /// to the rows. The one thing that ends a run of failures, so the next
+    /// one starts from a short wait again and anything less keeps backing
+    /// off toward the cap, where the reinstall is.
+    func notePollCompleted() {
+        failures = 0
     }
 
     /// Stops the helper on purpose. Every waiting request fails with
