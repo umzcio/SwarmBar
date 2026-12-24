@@ -2019,65 +2019,6 @@ struct AntigravityPendingQuestionTests {
         #expect(pending?.prompt == "Tool call\nTargetFile: /tmp/x")
     }
 
-    /// agy's own permission gate, copied off a real terminal. The answer
-    /// path resolves it by label like any other selector, which is why
-    /// this is a layout worth keeping.
-    @Test func theNativeGateResolvesByLabel() {
-        let screen = """
-            Allow creation of this file?
-            > 1. Yes, allow creation
-              2. No, deny creation
-
-              ↑/↓ Navigate · tab Amend · f full diff
-            """
-        #expect(TuiPromptLayout.approveOnce(in: screen) == 1)
-        #expect(TuiPromptLayout.reject(in: screen) == 2)
-        #expect(TuiPromptLayout.selector(in: screen).cursor == 1)
-    }
-
-    /// Only agy's own selector, last on screen with its key hint under it,
-    /// is a gate. A list the model wrote, marked or not, with or without
-    /// prose after it, is not: the call stays Running tool, with no
-    /// Approve to press into the next gate agy draws.
-    @Test func onlyAgysOwnSelectorIsAGate() {
-        let gate = """
-            Allow creation of this file?
-            > 1. Yes, allow creation
-              2. No, deny creation
-
-              ↑/↓ Navigate · tab Amend · f full diff
-
-            """
-        #expect(TuiPromptLayout.endsInAgyGate(gate))
-        let question = """
-              ? Do you approve writing a file containing 'hello'?
-
-              > 1. Approve
-                2. Deny
-                3. Write-in...
-
-                ↑/↓ Navigate · enter Select · esc Skip
-            """
-        #expect(TuiPromptLayout.endsInAgyGate(question))
-        let notGates = [
-            "Here are the steps:\n1. Approve the plan\n2. Deny the rest\n\n> Type a message",
-            "Here are the steps:\n> 1. Yes\n  2. No\n\n> Type a message",
-            "Here are the steps:\n1. Approve\n2. Deny",
-            "Here are the steps:\n> 1. Approve\n  2. Deny",
-            "1. Approve\n2. Deny\nand then I will continue",
-            // A hint copied into the transcript is not last on screen.
-            "1. Approve\n> 2. Deny\n↑/↓ Navigate · enter Select\n\n> Type a message",
-            // No marked line, or two: not agy's cursor.
-            "1. Approve\n2. Deny\n↑/↓ Navigate · enter Select",
-            "> 1. Approve\n> 2. Deny\n↑/↓ Navigate · enter Select",
-            // Prose between the list and the hint.
-            "> 1. Approve\n  2. Deny\nthat is all\n↑/↓ Navigate · enter Select",
-        ]
-        for screen in notGates {
-            #expect(!TuiPromptLayout.endsInAgyGate(screen), "\(screen)")
-        }
-    }
-
     /// Two tool calls that wait: the gate on screen belongs to one of them
     /// and nothing says which, so neither is offered for approval. The
     /// row says so and offers the terminal.

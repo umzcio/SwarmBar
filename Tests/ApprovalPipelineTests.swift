@@ -124,9 +124,10 @@ struct KeyScriptTests {
     }
 }
 
-/// The read-and-press scripts. The label and the marked line come off the
-/// terminal, which means the agent wrote them, so they reach osascript as
-/// arguments and are never part of the script's source.
+/// The script that reads and presses a digit (PromptScriptTests has the one
+/// for a whole prompt). The label and the panel come off the terminal, which
+/// means the agent wrote them, so they reach osascript as arguments and are
+/// never part of the script's source.
 @MainActor
 struct AnswerScriptTests {
     @Test func theDigitScriptTakesTheTtyAndLabelAsArguments() {
@@ -258,29 +259,6 @@ struct AnswerScriptTests {
         let none = try label(at: 3, in: "no options here", wanted: "Reject")
         #expect(none.shown == "<none>")
         #expect(!none.matches)
-    }
-
-    /// The walk confirms its target by the whole line drawn for it, which
-    /// carries the number, so the presses still lead there.
-    @Test func theWalkTargetIsTheLineDrawnForThatOption() {
-        let grok = """
-              ┃  1 (○) Yes, and don't ask again
-              ┃  2 (●) Yes, proceed
-              ┃  3 (○) No, reject (type to add feedback)
-              ┃  4 (○) Never allow: touch /tmp/example
-            """
-        #expect(TuiPromptLayout.drawnLine(
-            of: .init(number: 3, label: "No, reject (type to add feedback)"), in: grok)
-            == "┃  3 (○) No, reject (type to add feedback)")
-        let agy = """
-              > 1. Approve
-                2. Deny
-
-                ↑/↓ Navigate · enter Select · esc Skip
-            """
-        #expect(TuiPromptLayout.drawnLine(of: .init(number: 2, label: "Deny"), in: agy) == "2. Deny")
-        #expect(TuiPromptLayout.drawnLine(of: .init(number: 3, label: "Deny"), in: agy) == nil)
-        #expect(TuiPromptLayout.drawnLine(of: .init(number: 2, label: "deny"), in: agy) == nil)
     }
 }
 

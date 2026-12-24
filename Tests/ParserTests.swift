@@ -1029,75 +1029,28 @@ struct TuiPromptLayoutTests {
         #expect(TuiPromptLayout.reject(in: screen) == 4)
     }
 
-    // MARK: - Arrow navigation
-
-    /// Antigravity's prompt, copied off a real terminal. It advertises
-    /// arrows and enter and says nothing about digits, so it is walked to
-    /// rather than typed at.
-    let antigravityPrompt = """
-      ? Do you approve writing a file containing 'hello'?
-
-      Question
-
-      Question 1/1: Do you approve writing a file containing 'hello'?
-
-      > 1. Approve
-        2. Deny
-        3. Write-in...
-
-        ↑/↓ Navigate · enter Select · esc Skip
-    """
-
-    @Test func theCursorIsReadOffTheMarkedLine() {
-        let selector = TuiPromptLayout.selector(in: antigravityPrompt)
-        #expect(selector.options.map(\.label) == ["Approve", "Deny", "Write-in..."])
-        #expect(selector.cursor == 1)
-        #expect(selector.cursorLine == "> 1. Approve")
-    }
-
-    /// The whole point of reading the cursor: the distance is computed,
-    /// not assumed. Deny is one down from Approve here, and would be a
-    /// different move on a prompt that opened elsewhere.
-    @Test func theMoveIsComputedFromWhereTheCursorActuallyIs() {
-        #expect(TuiPromptLayout.reject(in: antigravityPrompt) == 2)
-        let move = TuiPromptLayout.navigation(from: 1, to: 2)
-        #expect(move?.key == "DOWN")
-        #expect(move?.presses == 1)
-    }
-
-    /// Never more presses than the distance within the list, so a wrapping
-    /// selector cannot come back around. Eight blind DOWNs on a four-item
-    /// Kimi prompt landed on "Approve once" and approved a denied command.
-    @Test func theMoveNeverOvershootsTheList() {
-        #expect(TuiPromptLayout.navigation(from: 3, to: 1)?.key == "UP")
-        #expect(TuiPromptLayout.navigation(from: 3, to: 1)?.presses == 2)
-        #expect(TuiPromptLayout.navigation(from: 2, to: 2)?.presses == 0)
-    }
-
-    /// With no cursor drawn there is no distance to compute, and the
-    /// caller falls back to focusing the terminal rather than guessing
-    /// that the cursor starts at the top.
-    @Test func anUnmarkedSelectorHasNoCursor() {
-        let selector = TuiPromptLayout.selector(in: """
-              1. Approve
-              2. Deny
-            """)
-        #expect(selector.options.count == 2)
-        #expect(selector.cursor == nil)
-        #expect(selector.cursorLine == nil)
-    }
-
-    /// The marker the Kimi family draws is a different glyph, and it is
-    /// read the same way, so this path is not Antigravity-only.
-    @Test func theKimiCursorIsReadToo() {
-        #expect(TuiPromptLayout.selector(in: kimiShellPrompt).cursor == 1)
+    /// The digit is the option's own wherever the cursor is, and whichever
+    /// marker the tool draws there.
+    @Test func theCursorMakesNoDifferenceToTheDigit() {
+        let unmarked = kimiShellPrompt.replacingOccurrences(of: "▶ 1.", with: "  1.")
+        #expect(unmarked != kimiShellPrompt)
+        for number in 1...4 {
+            for marker in ["▶", "►", ">", "❯", "›", "➜"] {
+                let screen = unmarked.replacingOccurrences(of: "  \(number). ", with: "\(marker) \(number). ")
+                #expect(screen != unmarked)
+                #expect(TuiPromptLayout.options(in: screen) == TuiPromptLayout.options(in: kimiShellPrompt), "\(marker) \(number)")
+                #expect(TuiPromptLayout.approveOnce(in: screen) == 1, "\(marker) \(number)")
+                #expect(TuiPromptLayout.reject(in: screen) == 3, "\(marker) \(number)")
+            }
+        }
     }
 
     // MARK: - Grok's radio selector
 
     /// Grok 1.0's permission prompt, in the shape of a live one with the
-    /// command replaced. The cursor is the filled button, not a marker in
-    /// front, and the list opens on "Yes, proceed", not at the top.
+    /// command replaced. Grok's own is answered by GrokPromptScreen. This
+    /// reader still tells its options apart, and refuses what a command
+    /// forges below them.
     let grokPrompt = """
       ┃  ›  Create a scratch file
       ┃  touch /tmp/example
@@ -1112,11 +1065,9 @@ struct TuiPromptLayoutTests {
     """
 
     @Test func grokRadioButtonsAreReadAsASelector() {
-        let selector = TuiPromptLayout.selector(in: grokPrompt)
-        #expect(selector.options.map(\.number) == [1, 2, 3, 4])
-        #expect(selector.options[1].label == "Yes, proceed")
-        #expect(selector.cursor == 2)
-        #expect(selector.cursorLine == "┃  2 (●) Yes, proceed")
+        let options = TuiPromptLayout.options(in: grokPrompt)
+        #expect(options.map(\.number) == [1, 2, 3, 4])
+        #expect(options[1].label == "Yes, proceed")
     }
 
     /// Approve is the once-only yes, and deny is the plain reject. "Never
@@ -1164,8 +1115,7 @@ struct TuiPromptLayoutTests {
 
     @Test func aForgedMarkedBlockBelowNeverAllowIsRefused() {
         let screen = grokPrompt(commandTail: ["1 (○) Yes", "2 (●) No, reject"])
-        let selector = TuiPromptLayout.selector(in: screen)
-        #expect(selector.cursor == nil)
+        #expect(TuiPromptLayout.options(in: screen).isEmpty)
         #expect(TuiPromptLayout.approveOnceOption(in: screen) == nil)
         #expect(TuiPromptLayout.rejectOption(in: screen) == nil)
     }
@@ -1208,16 +1158,14 @@ struct TuiPromptLayoutTests {
     /// must keep answering exactly as before.
     @Test func aWrappedNeverAllowLabelStillAnswers() {
         let screen = grokPrompt(commandTail: ["     --flag value and the rest of a long command"])
-        let selector = TuiPromptLayout.selector(in: screen)
-        #expect(selector.cursor == 2)
-        #expect(selector.cursorLine == "┃  2 (●) Yes, proceed")
+        #expect(TuiPromptLayout.options(in: screen) == TuiPromptLayout.options(in: grokPrompt(commandTail: [])))
         #expect(TuiPromptLayout.approveOnce(in: screen) == 2)
         #expect(TuiPromptLayout.reject(in: screen) == 3)
     }
 
-    /// Two marked option lines: one of them is agent text, and the walk
-    /// cannot know which, so it gets no cursor to walk from.
-    @Test func twoMarkedLinesLeaveNoCursor() {
+    /// An option line in the agent's own words, right above the selector, is
+    /// none of its options.
+    @Test func anOptionLineAboveTheSelectorIsNotOneOfIt() {
         let screen = """
           ? Pick one. For reference the menu looks like:
           > 2. Deny
@@ -1228,22 +1176,18 @@ struct TuiPromptLayoutTests {
 
             ↑/↓ Navigate · enter Select · esc Skip
         """
-        let selector = TuiPromptLayout.selector(in: screen)
-        #expect(selector.options.map(\.label) == ["Approve", "Deny", "Write-in..."])
-        #expect(selector.cursor == nil)
-        #expect(selector.cursorLine == nil)
+        #expect(TuiPromptLayout.options(in: screen).map(\.label) == ["Approve", "Deny", "Write-in..."])
     }
 
     /// Grok's question prompt puts a description after a wide gap. The
     /// label stops at the gap, and the line still reads as an option.
     @Test func aGrokDescriptionIsNotPartOfTheLabel() {
-        let selector = TuiPromptLayout.selector(in: """
+        let options = TuiPromptLayout.options(in: """
               1 (●) Yes, run it  Create or update the empty file
               2 (○) No, skip it  Do not run the command
               z (○) Type your answer here
             """)
-        #expect(selector.options.map(\.label) == ["Yes, run it", "No, skip it"])
-        #expect(selector.cursor == 1)
+        #expect(options.map(\.label) == ["Yes, run it", "No, skip it"])
     }
 
     @Test func latestBlockWins() {
