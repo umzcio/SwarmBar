@@ -38,24 +38,25 @@ import Foundation
 /// nothing here is lenient: a gate drawn any other way is refused.
 ///
 /// The screen alone never proves a request whole. agy leaves out what it
-/// cannot draw and marks none of it, so two requests can look the same:
+/// cannot draw and marks none of it, so two requests can look the same. As
+/// far as its code tells, what can be missing is:
 ///
-/// - the rest of a row, from the first character with no room left for it.
-///   Unless the terminal offers better, agy adds up the parts of an emoji,
-///   and one of enough parts has room nowhere, so a request can end at any
-///   column.
+/// - whatever a row has no room for. A new file's path is not wrapped, so
+///   behind enough spaces it can go on unseen. And unless the terminal
+///   offers better, agy adds up the parts of an emoji, so one of enough
+///   parts fits nowhere and ends its row at any column.
 /// - what a carriage return goes back over, control sequences and the text
-///   in them, characters that take no room, spaces at the end of a line and
-///   a line break at the end of a file.
+///   in them, characters that take no room, spaces at the end of a line,
+///   and how a line or a file ends.
 /// - the first rows of a frame taller than the terminal. The last ones of a
 ///   long question or path can spell a whole frame, rule and all, and leave
 ///   only that on the screen.
 /// - the arguments no gate names, such as the directory a command runs in.
 /// - which conversation is the one open in the terminal.
 ///
-/// So the caller reads the conversation's database after the screen as well
-/// as before it, and presses only if the same one step still waits, for the
-/// same request.
+/// So the caller settles it from agy's own files, and presses only if this
+/// conversation is the open one and its database, read after the screen as
+/// well as before it, has the same one step waiting for the same request.
 enum AgyPromptScreen {
     /// What the conversation's waiting step asks about, from its database.
     enum Request: Equatable, Sendable {
@@ -245,7 +246,9 @@ enum AgyPromptScreen {
         }
     }
 
-    /// agy's own reason for asking about a file, which it draws below it.
+    /// agy's own reason for asking about a file, which it draws below it. A
+    /// path can end in a line that reads the same, one more thing the caller
+    /// settles.
     private nonisolated static let outsideWorkspace = "Reason: outside workspace"
 
     // MARK: - Reading the frame
@@ -396,11 +399,11 @@ enum AgyPromptScreen {
 
     // MARK: - Rows
 
-    /// Whether `row` ends far enough from the terminal's edge not to be the
-    /// start of a longer one. agy does not wrap a path, wraps an address by
-    /// its characters and not by their width, and marks no row it cuts. A
-    /// character of two columns that no longer fits leaves the last column
-    /// blank, so ending one short of the edge says nothing yet.
+    /// Whether the terminal's edge cannot have cut into the text `row` ends
+    /// with. agy does not wrap a path, wraps an address by its characters
+    /// and not by their width, and marks no row it cuts. A character of two
+    /// columns that no longer fits leaves the last column blank, so ending
+    /// one short of the edge says nothing yet.
     private nonisolated static func clearsEdge(_ row: String, of gate: Gate) -> Bool {
         widest(row) < gate.columns - 1
     }
