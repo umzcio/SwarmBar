@@ -130,6 +130,11 @@ struct DiscoveryContext: Sendable {
     /// (CodexMonitor.knownSession), whether or not they make a row: the ones
     /// a host's snapshot left out. None on this Mac.
     var rolloutsLeftOut: [URL] = []
+    /// Whether the caller's look at a host left something out at this path,
+    /// relative to `home`: the file or directory itself, one above it, or,
+    /// for a directory, something right in it. What is there is then older
+    /// than the rest, or less than there was. Never on this Mac.
+    var isLeftOut: @Sendable (String) -> Bool = { _ in false }
     /// Whether discovery should look up a pid for tools with no session to
     /// pid registry (Kimi, BearCode, OpenCode). That lookup costs a pgrep
     /// and an lsof per live session, and locally nothing reads `pid` from
