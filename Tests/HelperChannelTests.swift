@@ -595,6 +595,24 @@ struct HelperChannelTests {
         await channel.shutdown()
     }
 
+    @Test("a reply line over the ceiling fails its request rather than being decoded",
+          .enabled(if: pythonAvailable))
+    func oversizedReplyFailsTheRequest() async throws {
+        let channel = SSHChannel(launch: try scriptedHelper(), stdoutLimit: 64 * 1024)
+        _ = try await channel.request("bigline", ["size": .int(1024)])
+        await #expect {
+            _ = try await channel.request("bigline", ["size": .int(256 * 1024)], timeout: .seconds(10))
+        } throws: { error in
+            guard case SSHChannelError.closed = error else { return false }
+            return true
+        }
+        guard case .unreachable = await channel.reachability else {
+            Issue.record("a helper past the stdout ceiling must leave the host unreachable")
+            return
+        }
+        await channel.shutdown()
+    }
+
     /// Ten megabytes, a small part of what a line may be, and over two
     /// hundred to decode. The host pays for neither.
     @Test("a reply holding more values than a helper sends is refused before it is decoded",
