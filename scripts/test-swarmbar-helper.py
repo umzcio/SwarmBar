@@ -6602,7 +6602,7 @@ class TmuxOwnerTests(unittest.TestCase):
             if "list-panes" in argv:
                 return completed(argv, 0, (panes or {}).get(argv[2], ""))
             if "capture-pane" in argv:
-                return completed(argv, 0, "screen")
+                return completed(argv, 0, ("80 0\n" if "display-message" in argv else "") + "screen")
             return completed(argv, 0, "")
         return run, calls
 
@@ -6654,7 +6654,7 @@ class TmuxOwnerTests(unittest.TestCase):
                 mock.patch.object(helper, "run_command", run), \
                 mock.patch.object(helper.time, "sleep"):
             self.assertEqual(helper.handle_tmux({"cmd": "capture", "pane": pane}),
-                             {"text": "screen"})
+                             {"text": "screen", "columns": 80, "in_mode": False})
             self.assertEqual(helper.handle_tmux({"cmd": "keys", "pane": pane, "keys": ["1"],
                                                  "expect": []}), {"sent": True})
             self.assertEqual(helper.handle_tmux({"cmd": "paste", "pane": pane, "text": "x"}),
