@@ -108,7 +108,7 @@ final class GrokSessions {
     static let passBytes = 4 << 20
     private static let window = 4 << 10
     /// How far down subagents are looked for. Grok lists those of a subagent
-    /// with the session a person opened as well.
+    /// with the session a person opened, and not with the subagent.
     private static let maxNesting = 16
 
     /// Every session's directory, by the project it was started in.

@@ -644,10 +644,13 @@ struct GrokSharedTerminalTests {
     /// person opened, and would be found where its parent listed it.
     @Test func aSubagentIsFoundWhereverItRuns() throws {
         let gate = Lines.asks(at: 50_000), done = [Lines.ended(at: 52_000)]
-        let elsewhere = GrokTree(sessions: [
-            GrokTree.asking(subagents: [GrokTree.child: "running"]), Self.child(project: "elsewhere", events: gate),
-        ])
-        #expect(try elsewhere.read().all(Self.behindSubagent))
+        // One that is not found may be asking, so only a quiet one tells.
+        for (events, prompt) in [(gate, Self.behindSubagent), (done, Self.shown)] {
+            let elsewhere = GrokTree(sessions: [
+                GrokTree.asking(subagents: [GrokTree.child: "running"]), Self.child(project: "elsewhere", events: events),
+            ])
+            #expect(try elsewhere.read().all(prompt))
+        }
         let listedAtTheTop = GrokTree(sessions: [
             GrokTree.asking(subagents: [GrokTree.child: "completed", GrokTree.inner: "running"]),
             Self.child(events: done), Self.child(GrokTree.inner, events: gate),
