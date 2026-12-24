@@ -82,6 +82,38 @@ def too_deep_under(*heads):
     return resolve
 
 
+class CountedReads(object):
+    """Stands in for open(), adding up the bytes read of each path, whatever
+    became of them."""
+
+    def __init__(self):
+        self.read = {}
+        self.real = open
+
+    def __call__(self, path, *args, **kwargs):
+        handle, counts = self.real(path, *args, **kwargs), self.read
+
+        class Counted(object):
+            def __enter__(self):
+                handle.__enter__()
+                return self
+
+            def __exit__(self, *info):
+                return handle.__exit__(*info)
+
+            def __getattr__(self, name):
+                return getattr(handle, name)
+
+            def read(self, *args):
+                data = handle.read(*args)
+                counts[path] = counts.get(path, 0) + len(data)
+                return data
+        return Counted()
+
+    def total(self, under=""):
+        return sum(count for path, count in self.read.items() if str(path).startswith(under))
+
+
 class TailOfTests(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="swarmbar-helper-test-")
@@ -330,6 +362,48 @@ class ManifestTests(unittest.TestCase):
         # Within a cap that reaches it, the same file runs to the stamp.
         self.assertEqual(helper.stamped_head_chunk(path, size)[1], content.encode("utf-8"))
 
+    def test_a_head_of_minimal_lines_costs_a_few_looks_not_a_million(self):
+        # Every line of a head was decoded until one carried a timestamp,
+        # and a home's owner chooses how the bytes split into lines: a
+        # megabyte of empty ones took seconds of a snapshot, for each file.
+        size = helper.MAX_HEAD_BYTES
+        for line, decodes in ((b"\n", 0), (b"[]\n", 0), (b" {}\n", 0),
+                              (b"{}\n", helper.HEAD_LINES_MAX)):
+            path = self.put(".claude/projects/-p/minimal.jsonl", line * (size // len(line)))
+            decoded, reads = [], CountedReads()
+            real = helper.loads_untrusted
+            with mock.patch.object(helper, "loads_untrusted",
+                                   lambda text: decoded.append(text) or real(text)), \
+                    mock.patch("builtins.open", reads):
+                found = helper.stamped_head_chunk(path, os.stat(path).st_size)
+            self.assertEqual(found, (0, line), line)
+            self.assertLessEqual(len(decoded), decodes, line)
+            # Nor is the rest of a head read once the looking is over.
+            self.assertLessEqual(reads.total(), helper.HEAD_BYTES, line)
+
+    def test_a_stamp_past_the_line_cap_leaves_the_first_line(self):
+        # The cap is far past any transcript seen: the stamp is on one of
+        # the first few records, after a prompt, a mode and a snapshot.
+        self.assertGreaterEqual(helper.HEAD_LINES_MAX, 64)
+        plain = record('{"type":"mode"}')
+        for before, reached in ((helper.HEAD_LINES_MAX - 1, True), (helper.HEAD_LINES_MAX, False)):
+            path = self.put(".claude/projects/-p/late.jsonl", plain * before + self.STAMPED)
+            head = helper.stamped_head_chunk(path, os.stat(path).st_size)[1].decode("utf-8")
+            self.assertEqual(head, plain * before + self.STAMPED if reached else plain)
+
+    def test_a_stamp_behind_a_large_record_is_still_found(self):
+        # A pasted prompt makes the first stamped record hundreds of KB.
+        big = record('{"type":"user","text":"%s","timestamp":"2026-10-01T10:00:00.000Z"}'
+                     % ("x" * 600000))
+        path = self.put(".claude/projects/-p/pasted.jsonl", self.LAST_PROMPT + big + self.STAMPED)
+        self.assertEqual(helper.stamped_head_chunk(path, os.stat(path).st_size),
+                         (0, (self.LAST_PROMPT + big).encode("utf-8")))
+
+    def test_a_head_without_a_newline_ships_as_read(self):
+        path = self.put(".claude/projects/-p/endless.jsonl", '{"a":"' + "x" * 100000)
+        self.assertEqual(helper.stamped_head_chunk(path, os.stat(path).st_size),
+                         (0, self.read(path)))
+
     def test_codex_head_stays_the_first_line(self):
         first = record('{"type":"session_meta","payload":{"cwd":"/home/u/demo"}}')
         path = self.put(".codex/sessions/2026/10/22/rollout-stamped.jsonl",
@@ -394,6 +468,13 @@ class ManifestTests(unittest.TestCase):
         snap = helper.snapshot()
         self.assertTrue(snap["ok"])
         # No line carries a timestamp, so the head is the first line alone.
+        self.assertEqual(decode_chunks(self.entry(snap, path))[0], (0, nested.encode("utf-8")))
+        # The same inside an object, which is one the decoder is given.
+        nested = '{"a":' + "[" * 100000 + "\n"
+        self.assertFalse(helper.has_timestamp(nested.encode("utf-8")))
+        path = self.put(".claude/projects/-home-u-demo/nested2.jsonl", nested + content)
+        snap = helper.snapshot()
+        self.assertTrue(snap["ok"])
         self.assertEqual(decode_chunks(self.entry(snap, path))[0], (0, nested.encode("utf-8")))
 
     def test_one_file_that_fails_is_omitted_and_the_rest_ship(self):

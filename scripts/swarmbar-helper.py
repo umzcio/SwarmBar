@@ -187,6 +187,13 @@ MAX_TAIL_BYTES = 4 * 1024 * 1024
 HEAD_BYTES = 32 * 1024
 MAX_HEAD_BYTES = 1024 * 1024
 
+# How many of a head's lines are looked at for Claude's first timestamp. It
+# sits on one of the first few records (the 39th at the latest across a
+# thousand and more real transcripts), while a megabyte of a hostile one's
+# holds a million lines. RemoteMirror.headTimestamp reads the same head on
+# the Mac.
+HEAD_LINES_MAX = 256
+
 # A "whole" file over this is listed in `omitted` rather than shipped. These
 # are small JSON indexes and sqlite databases; anything this size is not
 # what the Mac's monitor expects, and re-shipping it on every change would
@@ -662,9 +669,13 @@ def head_chunk(path, size, opener=None):
 def has_timestamp(line):
     """Whether a JSONL line is an object with a top-level string timestamp.
 
-    A line nested deeper than the decoder will go raises RecursionError,
-    not ValueError, and is just as malformed: one user's transcript must
-    not fail the whole host's snapshot."""
+    A blank line, or one that does not open an object, is told without the
+    decoder, which is what each line costs. A line nested deeper than the
+    decoder will go raises RecursionError, not ValueError, and is just as
+    malformed: one user's transcript must not fail the whole host's
+    snapshot."""
+    if not line.startswith(b"{"):
+        return False
     try:
         record = loads_untrusted(line.decode("utf-8"))
     except (ValueError, RecursionError):
@@ -679,25 +690,39 @@ def stamped_head_chunk(path, size, limit=None, opener=None):
     The Mac dates a session from that timestamp when the remote reports no
     birth time, which is always on Linux. A first-line-only head almost
     never has one: most transcripts open with a `last-prompt` record that
-    carries none, and the first timestamp is on the record after it. With
-    no such line within `limit` (MAX_HEAD_BYTES) this ships the first line
-    alone, exactly as head_chunk would.
+    carries none, and the first timestamp is on a record soon after it.
+    With no such line among the first HEAD_LINES_MAX, or within `limit`
+    (MAX_HEAD_BYTES), this ships the first line alone, exactly as head_chunk
+    would. Both caps matter: the file's owner chooses how its bytes split
+    into lines, and looking at every line of a megabyte of short ones took
+    seconds, for each such file, with every other home waiting. Read a
+    piece at a time as head_chunk reads, so a head found early costs no more
+    than it holds.
     """
-    limit = MAX_HEAD_BYTES if limit is None else limit
+    limit = min(size, MAX_HEAD_BYTES if limit is None else limit)
+    data = b""
+    window = HEAD_BYTES
+    start = looked = 0
     try:
         with open(path, "rb", opener=opener) as handle:
-            data = handle.read(min(size, limit))
+            while len(data) < limit and looked < HEAD_LINES_MAX:
+                piece = handle.read(min(window, limit - len(data)))
+                if not piece:
+                    break
+                data += piece
+                window *= 2
+                while looked < HEAD_LINES_MAX:
+                    newline = data.find(b"\n", start)
+                    if newline == -1:
+                        break
+                    if has_timestamp(data[start:newline]):
+                        return 0, data[:newline + 1]
+                    start = newline + 1
+                    looked += 1
     except OSError:
         return None
-    start = 0
-    while True:
-        newline = data.find(b"\n", start)
-        if newline == -1:
-            break
-        if has_timestamp(data[start:newline]):
-            return 0, data[:newline + 1]
-        start = newline + 1
-    return head_chunk(path, size, opener)
+    first = data.find(b"\n")
+    return 0, data if first == -1 else data[:first + 1]
 
 
 def whole_chunk(path, size, opener=None):
