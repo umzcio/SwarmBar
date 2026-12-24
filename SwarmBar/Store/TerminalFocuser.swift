@@ -1638,7 +1638,8 @@ enum TerminalFocuser {
     nonisolated static func scriptInvocation(_ script: String, arguments: [String]) -> ScriptInvocation {
         guard !arguments.isEmpty else { return ScriptInvocation(arguments: ["-"], input: script) }
         let values = arguments.map { value in
-            let mark = value.unicodeScalars.first.map(["\u{FEFF}", "\u{FFFE}"].contains) == true ? "\u{FEFF}" : ""
+            let first = value.unicodeScalars.first?.value
+            let mark = first == 0xFEFF || first == 0xFFFE ? "\u{FEFF}" : ""
             return "my swarmbarText(\"\((mark + value).unicodeScalars.map { String($0.value) }.joined(separator: ","))\")"
         }
         let wrapped = """
