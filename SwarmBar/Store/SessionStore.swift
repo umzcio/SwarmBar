@@ -157,8 +157,7 @@ final class SessionStore {
         var places: [UUID: Int] = [:]
         for (place, row) in attentionShown.enumerated() { places[row.id] = place }
         func place(_ session: AgentSession) -> Int {
-            guard let place = places[session.id],
-                  attentionShown[place].status == session.status || keysSentStatus(session.id) == session.status
+            guard let place = places[session.id], attentionShown[place].asks == asked(by: session)
             else { return attentionShown.count }
             return place
         }
@@ -360,8 +359,22 @@ final class SessionStore {
     /// left the row offering Approve under the same text until the next
     /// poll, and a second click then approved whatever prompt the agent
     /// had drawn next. A prompt with no event id is matched by its text.
-    @ObservationIgnored private var answeredPrompts:
-        [UUID: (eventID: String?, prompt: ApprovalPrompt, allow: Bool, tool: AgentTool)] = [:]
+    @ObservationIgnored private var answeredPrompts: [UUID: GivenAnswer] = [:]
+
+    /// An answer given on a row, and what the row shows in the request's
+    /// place until the session moves past it.
+    private struct GivenAnswer {
+        let eventID: String?
+        let prompt: ApprovalPrompt
+        let status: SessionStatus
+        /// When the request and its buttons come back, for an answer that
+        /// never went out. Nil for one that did.
+        var until: Date?
+    }
+
+    /// How long a row says why an answer was not sent. Until the next poll
+    /// would be some seconds at most, too short to read a sentence in.
+    static let refusalShown: TimeInterval = 15
 
     /// How long a request must have been on its row, unchanged and in one
     /// place, before Approve is honoured for it. A held request answered by
@@ -396,10 +409,18 @@ final class SessionStore {
         var at: Date
     }
 
-    /// Needs you as it last stood: which rows, in what order, showing what.
+    /// What a row in Needs you asks, whatever it says meanwhile about an
+    /// answer to it: the row keeps its place while that is shown and when
+    /// the request itself comes back.
+    private func asked(by session: AgentSession) -> SessionStatus {
+        guard let answer = answeredPrompts[session.id], answer.status == session.status else { return session.status }
+        return .waitingApproval(command: answer.prompt)
+    }
+
+    /// Needs you as it last stood: which rows, in what order, asking what.
     /// That section is the first in the popover, so together with the rows'
     /// own heights (`noteRowsMoved`) this is everything above a row.
-    @ObservationIgnored private var attentionShown: [(id: UUID, status: SessionStatus)] = []
+    @ObservationIgnored private var attentionShown: [(id: UUID, asks: SessionStatus)] = []
 
     private func noteApprovalsShown() {
         let now = clock()
@@ -425,7 +446,7 @@ final class SessionStore {
             shown[session.id] = last
         }
         if approvalShownAt != shown { approvalShownAt = shown }
-        attentionShown = rows.map { ($0.id, $0.status) }
+        attentionShown = rows.map { ($0.id, asked(by: $0)) }
     }
 
     /// The row `row` and every one under it, or all of them when it is nil,
@@ -487,8 +508,40 @@ final class SessionStore {
               case .waitingApproval(let prompt) = session.status,
               answered == nil || answered == prompt
         else { return }
-        answeredPrompts[sessionID] = (session.attentionEventID, prompt, allow, session.tool)
-        noteKeysSent(sessionID)
+        show(.waitingApproval(command: .unreadable(Self.keysSentReason(allow: allow, tool: session.tool))),
+             for: prompt, on: session)
+    }
+
+    /// Shows what became of an answer on the row it was given on. The answer
+    /// took a moment, so only while the row still asks the same question: a
+    /// poll that has seen the request settle knows better than this does, and
+    /// one that has taken its place was not answered.
+    func noteAnswer(_ outcome: AnswerOutcome, to session: AgentSession, allow: Bool) {
+        guard case .waitingApproval(let answered) = session.status,
+              let current = sessions.first(where: { $0.id == session.id }),
+              case .waitingApproval(let prompt) = current.status, prompt == answered
+        else { return }
+        switch outcome {
+        case .confirmed:
+            show(statusAfterAnswer(prompt, allow: allow), for: prompt, on: current)
+        case .sent:
+            noteKeysAnswered(session.id, allow: allow, answered: prompt)
+        case .unconfirmed(let why):
+            show(.waitingApproval(command: .unreadable(why)), for: prompt, on: current)
+        case .refused(let why):
+            show(.waitingApproval(command: .unreadable(why)), for: prompt, on: current,
+                 until: clock() + Self.refusalShown)
+        case .notSent:
+            break
+        }
+    }
+
+    private func show(
+        _ status: SessionStatus, for prompt: ApprovalPrompt, on session: AgentSession, until: Date? = nil
+    ) {
+        answeredPrompts[session.id] = GivenAnswer(
+            eventID: session.attentionEventID, prompt: prompt, status: status, until: until)
+        update(id: session.id) { $0.status = status }
     }
 
     /// What a row whose answer went out by keystroke says until the
@@ -504,30 +557,20 @@ final class SessionStore {
             : "Deny was sent to the terminal. If \(tool.label) is still asking, answer it in the terminal."
     }
 
-    /// The status of a row whose prompt was answered by keystroke.
-    private func keysSentStatus(_ id: UUID) -> SessionStatus? {
-        answeredPrompts[id].map {
-            .waitingApproval(command: .unreadable(Self.keysSentReason(allow: $0.allow, tool: $0.tool)))
-        }
-    }
-
-    private func noteKeysSent(_ id: UUID) {
-        guard let status = keysSentStatus(id) else { return }
-        update(id: id) { $0.status = status }
-    }
-
     private func holdAnsweredPrompts() {
         for (id, answered) in answeredPrompts {
             guard let session = sessions.first(where: { $0.id == id }),
                   case .waitingApproval(let prompt) = session.status,
                   answered.eventID.map({ $0 == session.attentionEventID })
-                    ?? (session.attentionEventID == nil && prompt == answered.prompt)
+                    ?? (session.attentionEventID == nil && prompt == answered.prompt),
+                  answered.until.map({ clock() < $0 }) ?? true
             else {
-                // The prompt settled, or a different one is asking.
+                // The prompt settled, a different one is asking, or the
+                // person has been told why this one was not answered.
                 answeredPrompts.removeValue(forKey: id)
                 continue
             }
-            noteKeysSent(id)
+            update(id: id) { $0.status = answered.status }
         }
     }
 
@@ -1104,11 +1147,11 @@ final class SessionStore {
     /// The row after an answer was delivered, by a held reply or by keys
     /// a helper confirmed it pressed.
     private func noteAnswered(_ id: UUID, command: ApprovalPrompt, allow: Bool) {
-        update(id: id) {
-            $0.status = allow
-                ? .runningTool(activity: running(command))
-                : .working(activity: "Rethinking after deny…")
-        }
+        update(id: id) { $0.status = statusAfterAnswer(command, allow: allow) }
+    }
+
+    private func statusAfterAnswer(_ command: ApprovalPrompt, allow: Bool) -> SessionStatus {
+        allow ? .runningTool(activity: running(command)) : .working(activity: "Rethinking after deny…")
     }
 
     /// A remote answer's keys landed. The answer took a round trip, so the
