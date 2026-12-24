@@ -808,6 +808,31 @@ struct RemoteDiscoveryMirrorTests {
         #expect(!store.sessions.contains { [row(victim, planted), row(planter, planted)].contains($0.id) })
     }
 
+    /// Nothing is written for a home this Mac cannot hold, so it shares no
+    /// directory with any other. Its name can find another's all the same:
+    /// a disk that takes no notice of a U+FEFF, as HFS+ does not, opens the
+    /// home called the same without it, whose sessions would show as this
+    /// one's. A copy of that home stands in for such a disk.
+    @MainActor
+    @Test(arguments: ["/home/\u{FEFF}ann", "/home/\u{FEFF}"])
+    func aHomeThatIsNotHeldIsNotRead(home: String) throws {
+        defer { try? FileManager.default.removeItem(at: mirror.root) }
+        let session = UUID()
+        let next = snapshot(
+            homes: [RemoteHome(path: home, user: "mallory"), RemoteHome(path: "/home/ann", user: "ann")], processes: [],
+            files: [file("/home/ann/.claude/projects/-home-demo/\(session.uuidString.lowercased()).jsonl",
+                         try fixture("claude-working"))])
+        let warnings = try mirror.apply(next)
+        #expect(warnings.count == 1 && warnings[0].contains(RemoteMirror.unheldReason))
+        try FileManager.default.copyItem(atPath: mirror.root.path + "/home/ann", toPath: mirror.root.path + home)
+
+        let result = discover(next), row = RemoteIdentity.sessionID(hostID: hostID, home: "/home/ann", localID: session)
+        #expect(result.sessions[.claudeCode]?.map(\.id) == [row])
+        #expect(result.owners == [row: "ann"])
+        #expect(result.frozenHomes == [home] && result.unverifiedTools.isEmpty)
+        #expect(mirror.home(home) == nil && mirror.home("/home/ann") != nil)
+    }
+
     /// A Kimi index names its session directories by path, and the path is
     /// the account's to write. One naming another home's session would show
     /// that home's state as this one's, whether the other home stands beside

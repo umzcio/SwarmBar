@@ -265,6 +265,12 @@ enum RemoteDiscovery {
                 unverified = Set(AgentTool.allCases)
                 continue
             }
+            // One the mirror could not hold, and said so, is not looked at
+            // (RemoteMirror.home).
+            guard mirror.holds(local) else {
+                frozen.insert(home.path)
+                continue
+            }
             // Only the home's own user's processes. A root process sharing
             // a working directory with a session under /home/u must not
             // mark that session alive or lend it a pid.

@@ -321,10 +321,14 @@ struct RemoteMirror: Sendable {
     }
 
     /// Where a home's own state is in the mirror, or nil for one that has
-    /// none to read: a path that does not map, or a home the newest
-    /// snapshot listed beside another it shares a directory with here.
+    /// none to read: a path that does not map, a home the newest snapshot
+    /// listed beside another it shares a directory with here, or one that
+    /// this Mac cannot hold. Nothing is written for that one, and what its
+    /// name finds may be another's: a disk that takes no notice of a U+FEFF
+    /// opens the home called the same without it.
     func home(_ remotePath: String) -> URL? {
-        notes.current.sharedHomes.contains(remotePath) ? nil : local(remotePath)
+        guard !notes.current.sharedHomes.contains(remotePath), let url = local(remotePath), holds(url) else { return nil }
+        return url
     }
 
     /// How many of a head's lines are looked at for its first timestamp, as
