@@ -6,13 +6,14 @@ import Foundation
 /// Mac.
 ///
 /// Since 0.157 a plain `codex` runs its sessions in one server per Codex
-/// home, a process with no terminal. That server holds the rollout open, so
-/// looking for the session's terminal finds nothing to type into, and
-/// Approve reached nobody. The server takes answers itself: a second client
-/// that joins the session is sent the request that waits, with its exact
-/// command and folder, and answers it by its number. What a screen shows
-/// does not come into it, so two waiting prompts, one the terminal has
-/// dropped, and a suspended or closed terminal are all answered right.
+/// home, a process with no terminal, and an earlier one does where somebody
+/// started such a server. That server holds the rollout open, so looking for
+/// the session's terminal finds nothing to type into, and Approve reached
+/// nobody. The server takes answers itself: a second client that joins the
+/// session is sent the request that waits, with its exact command and
+/// folder, and answers it by its number. What a screen shows does not come
+/// into it, so two waiting prompts, one the terminal has dropped, and a
+/// suspended or closed terminal are all answered right.
 ///
 /// The server checks nothing about an answer. Everything is checked here,
 /// and a check that cannot be made ends it. Three of the server's habits
@@ -29,8 +30,9 @@ import Foundation
 ///   work going. So the server is asked first whether it waits.
 ///
 /// Connect, answer, leave. It never starts, stops or updates a server. It
-/// was tried on the real 0.157, 0.167, 0.179 and 0.180, and what a later
-/// server says that it does not know ends in a refusal, not a guess.
+/// was tried on the real 0.150, 0.155, 0.157, 0.167, 0.179 and 0.180, and
+/// what a later server says that it does not know ends in a refusal, not a
+/// guess.
 ///
 /// Network.framework cannot do this: its WebSocket gives up on a `.unix`
 /// endpoint before it sends a byte. Hence a plain socket and the little of
@@ -567,18 +569,24 @@ enum CodexServer {
     /// that user's own, and leaves a link to it in the home. The socket is
     /// named after the link: the hash of the link's own path with every link
     /// before it followed. So a link that points anywhere else, at another
-    /// home's server included, is not the one Codex made.
+    /// home's server included, is not the one Codex made. Before 0.156 there
+    /// was no link: the socket itself was there.
     private static func locate(home: String, base: String) throws(Stop) -> Place {
         let real = try followed(home)
         let link = try followed(real + "/app-server-control") + "/app-server-control.sock"
-        var owner = stat(), folder = stat(), socket = stat()
+        var owner = stat(), folder = stat()
         guard stat(real, &owner) == 0 else { throw .failed(errno) }
 
         var target = [UInt8](repeating: 0, count: Int(PATH_MAX))
         let length = readlink(link, &target, target.count)
         guard length >= 0 else {
             let code = errno
-            throw code == EINVAL ? .refused(Reason.misplaced) : .failed(code)
+            guard code == EINVAL else { throw .failed(code) }
+            // No link, so the socket itself, of a server from before 0.156.
+            // One that was killed, or whose Mac restarted, leaves it in the
+            // home for good, and whether anyone still listens only connecting
+            // tells.
+            return Place(socket: try ownSocket(link, of: owner.st_uid), owner: owner.st_uid, home: real)
         }
         let name = SHA256.hash(data: Data(link.utf8)).map { String(format: "%02x", $0) }.joined()
         let root = try followed(base)
@@ -601,11 +609,15 @@ enum CodexServer {
         guard folder.st_mode & S_IFMT == S_IFDIR, folder.st_mode & 0o777 == 0o700,
               folder.st_uid == owner.st_uid
         else { throw .refused(Reason.misplaced) }
-        guard lstat(path, &socket) == 0 else { throw .failed(errno) }
-        guard socket.st_mode & S_IFMT == S_IFSOCK, socket.st_uid == owner.st_uid else {
-            throw .refused(Reason.misplaced)
-        }
-        return Place(socket: path, owner: owner.st_uid, home: real)
+        return Place(socket: try ownSocket(path, of: owner.st_uid), owner: owner.st_uid, home: real)
+    }
+
+    /// `path`, if a socket of the home's owner is there.
+    private static func ownSocket(_ path: String, of owner: uid_t) throws(Stop) -> String {
+        var found = stat()
+        guard lstat(path, &found) == 0 else { throw .failed(errno) }
+        guard found.st_mode & S_IFMT == S_IFSOCK, found.st_uid == owner else { throw .refused(Reason.misplaced) }
+        return path
     }
 
     /// Whether a look says that nothing called `name` is in `folder`. A folder
@@ -716,7 +728,7 @@ enum CodexServer {
             address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
             let bytes = Array(path.utf8)
             guard bytes.count < MemoryLayout.size(ofValue: address.sun_path) else {
-                throw .refused(Reason.misplaced)
+                throw .refused(Reason.unchecked)
             }
             withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: bytes) }
             let result = withUnsafePointer(to: &address) {

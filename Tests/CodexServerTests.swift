@@ -295,14 +295,17 @@ private struct Layout: Sendable {
     /// Stands in for /tmp.
     let base: String
     let home: String
+    /// As Codex did it before 0.156, with the socket in the home itself.
+    let older: Bool
     var control: String { home + "/app-server-control" }
     var link: String { control + "/app-server-control.sock" }
     var folder: String { base + "/codex-daemon-\(getuid())" }
     var socket: String {
-        folder + "/" + SHA256.hash(data: Data(link.utf8)).map { String(format: "%02x", $0) }.joined()
+        older ? link : folder + "/" + SHA256.hash(data: Data(link.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
-    init(base: String? = nil, home: String = "home") throws {
+    init(base: String? = nil, home: String = "home", older: Bool = false) throws {
+        self.older = older
         if let base {
             self.base = base
         } else {
@@ -314,6 +317,7 @@ private struct Layout: Sendable {
         let files = FileManager.default
         let mine: [FileAttributeKey: Any] = [.posixPermissions: 0o700]
         try files.createDirectory(atPath: control, withIntermediateDirectories: true, attributes: mine)
+        guard !older else { return }
         try files.createDirectory(atPath: folder, withIntermediateDirectories: true, attributes: mine)
         try files.createSymbolicLink(atPath: link, withDestinationPath: socket)
     }
@@ -1472,6 +1476,59 @@ struct CodexServerTests {
         try FileManager.default.removeItem(atPath: layout.home)
         #expect(outcome(layout) == none)
         #expect(CodexServer.answer(layout.request(), allow: false) == none)
+        // A socket in the home itself outlives its server, and the Mac's next
+        // start, and Codex clears it away only to start another. A person may
+        // have opened the folder up since.
+        let older = try Layout(older: true)
+        defer { older.remove() }
+        close(try Layout.bind(older.socket))
+        #expect(outcome(older) == none)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: older.control)
+        #expect(outcome(older) == none)
+        // The form the app calls.
+        #expect(CodexServer.answer(older.request(), allow: true) == none)
+    }
+
+    /// A plain `codex` of before 0.156 joins a server that runs, so its
+    /// sessions have no terminal to be answered in either, and nor has one of
+    /// today's that finds an old server still running. All that is checked of
+    /// a later server is checked of it.
+    @Test func aServerFromBeforeTheLinkIsAnsweredWhereItIs() throws {
+        for (allow, ended) in [(true, Said.ended("completed")), (false, Said.turnEnded("interrupted"))] {
+            let codex = try FakeCodex(layout: Layout(older: true)) { visitor in
+                var play = FakeCodex.Play()
+                play.answered = { try $0.send(Said.resolved(), ended) }
+                try visitor.serve(play)
+            }
+            #expect(codex.answer(allow: allow) == .answered)
+            #expect(codex.finish().answers
+                == ["{\"id\":7,\"result\":{\"decision\":\"\(allow ? "accept" : "cancel")\"}}"])
+        }
+        var elsewhere = FakeCodex.Play(), another = FakeCodex.Play()
+        elsewhere.reads = [Said.session(["type": "notLoaded"])]
+        another.asks = [Said.asks(["cwd": "/"])]
+        for (play, expected) in [(elsewhere, Outcome.notServed(Reason.notLoaded)), (another, .refused(Reason.different))] {
+            let codex = try FakeCodex(layout: Layout(older: true)) { try $0.serve(play) }
+            #expect(codex.answer() == expected)
+            #expect(codex.finish().answers.isEmpty)
+        }
+        // Another home's, by its folder linked to or by its socket moved
+        // here, says whose it is.
+        for byLink in [true, false] {
+            let files = FileManager.default
+            let codex = try FakeCodex(layout: Layout(home: "other", older: true))
+            let mine = try Layout(base: codex.layout.base, home: "mine", older: true)
+            if byLink {
+                try files.removeItem(atPath: mine.control)
+                try files.createSymbolicLink(atPath: mine.control, withDestinationPath: codex.layout.control)
+            } else {
+                #expect(rename(codex.layout.socket, mine.socket) == 0)
+            }
+            #expect(codex.answer(mine.request()) == .refused(Reason.misplaced), "\(byLink)")
+            let visit = codex.finish()
+            #expect(visit.connected)
+            #expect(visit.messages.count == 1)
+        }
     }
 
     /// A server that is killed leaves its link behind. In a home that was
@@ -1562,13 +1619,17 @@ struct CodexServerTests {
                 try files.removeItem(atPath: layout.link)
                 try files.createSymbolicLink(atPath: layout.link, withDestinationPath: other.socket)
             }),
-            ("a socket where the link should be", { layout in
-                try files.removeItem(atPath: layout.link)
-                close(try Layout.bind(layout.link))
-            }),
             ("a file where the link should be", { layout in
                 try files.removeItem(atPath: layout.link)
                 #expect(files.createFile(atPath: layout.link, contents: nil))
+            }),
+            ("a pipe where the link should be", { layout in
+                try files.removeItem(atPath: layout.link)
+                #expect(mkfifo(layout.link, 0o600) == 0)
+            }),
+            ("a folder where the link should be", { layout in
+                try files.removeItem(atPath: layout.link)
+                try files.createDirectory(atPath: layout.link, withIntermediateDirectories: false)
             }),
             ("a relative link", { layout in
                 try files.removeItem(atPath: layout.link)
@@ -1616,12 +1677,25 @@ struct CodexServerTests {
         try files.setAttributes([.posixPermissions: 0], ofItemAtPath: closed.base)
         #expect(outcome(mine, base: closed.base) == .refused(Reason.misplaced))
         try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: closed.base)
+        // A socket in the home itself, or one by a path longer than any
+        // socket's may be, which its server knew by a shorter one.
+        let older = try FakeCodex(layout: Layout(older: true))
+        try files.setAttributes([.posixPermissions: 0], ofItemAtPath: older.layout.control)
+        #expect(older.answer() == .refused(Reason.unchecked))
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: older.layout.control)
+        #expect(!older.finish().connected)
+        let long = try Layout(home: String(repeating: "h", count: 80), older: true)
+        defer { long.remove() }
+        try files.createSymbolicLink(atPath: long.base + "/short", withDestinationPath: long.control)
+        close(try Layout.bind(long.base + "/short/app-server-control.sock"))
+        #expect(files.fileExists(atPath: long.socket))
+        #expect(outcome(long) == .refused(Reason.unchecked))
     }
 
     /// The process at the other end must be the home's owner's own.
     @Test func aStrangerOnTheSocketIsToldNothing() throws {
-        for stranger in [getuid() + 1, nil] as [uid_t?] {
-            let codex = try FakeCodex { _ = try $0.read() }
+        for (stranger, older) in [(getuid() + 1, false), (nil, false), (getuid() + 1, true), (nil, true)] as [(uid_t?, Bool)] {
+            let codex = try FakeCodex(layout: Layout(older: older)) { _ = try $0.read() }
             #expect(codex.answer(peerOwner: { _ in stranger }) == .refused(Reason.misplaced))
             let visit = codex.finish()
             #expect(visit.connected)
