@@ -3848,6 +3848,61 @@ class PaneInputTests(unittest.TestCase):
         facts[711]["stdin"] = "/dev/pts/2"
         self.assertFalse(self.press(table, facts, (700, "opencode")))
 
+    def test_a_worker_the_row_names_stands_for_its_agent(self):
+        # OpenCode's and the Kimi family's rows carry the newest process of
+        # that name in their directory. OpenCode runs its language servers
+        # with its own program, so that can be one of those.
+        table = (self.agent(700, "opencode")
+                 + self.agent(710, "opencode", "/x/opencode run /y/pyright.js --stdio", ppid=700)
+                 + self.agent(711, "opencode", "/x/opencode /y/worker.js", ppid=710))
+        worker = {"pgid": "700", "tpgid": "700", "stat": "S+", "stdin": "pipe:[12]"}
+        facts = {700: {"tpgid": "700"}, 710: dict(worker), 711: dict(worker)}
+        for pid in (700, 710, 711):
+            self.assertTrue(self.press(table, facts, (pid, "opencode")), pid)
+        # Its agent is then held to all of it: in front, and alone.
+        for spoil in ({"stat": "T"}, {"tpgid": "610", "stat": "S"}, {"stdin": "/dev/pts/9"}):
+            spoiled = dict(facts)
+            spoiled[700] = dict(facts[700], **spoil)
+            self.assertFalse(self.press(table, spoiled, (711, "opencode")), spoil)
+        self.assertFalse(self.press(table + self.agent(720, "claude"), facts, (711, "opencode")))
+        # With no agent of that name above it on the terminal, it is alone
+        # with nobody to stand for.
+        self.assertFalse(self.press(table.replace("710 700", "710 610"), facts, (711, "opencode")))
+        # Every other tool's row names its own process, by a record or a
+        # file it holds, so a child that reads no terminal is a session of
+        # its own, and the prompt in the pane is another's.
+        for name in ("claude", "codex", "grok", "agy"):
+            table = self.agent(700, name) + self.agent(710, name, name + " --input-format stream-json",
+                                                      ppid=700)
+            self.assertFalse(self.press(table, {700: facts[700], 710: worker}, (710, name)), name)
+            self.assertTrue(self.press(table, {700: facts[700], 710: worker}, (700, name)), name)
+
+    def test_a_service_the_row_names_stands_for_the_agent_that_started_it(self):
+        # OpenCode 2's TUI starts its background service from the project's
+        # directory and off its terminal, so there that is the newest
+        # process of the name.
+        service = "  720 700 %d a ? opencode opencode serve --service\n" % self.ME
+        table = self.agent(700, "opencode") + service
+        facts = {700: {"tpgid": "700"}, 720: {"stdin": "/dev/null", "stat": "Ss", "tpgid": "-1", "sess": "720"}}
+        self.assertTrue(self.press(table, facts, (720, "opencode")))
+        # Still only into an agent in front and alone.
+        for spoil in ({"stat": "T"}, {"tpgid": "610", "stat": "S"}):
+            self.assertFalse(self.press(table, {700: dict(facts[700], **spoil), 720: facts[720]},
+                                        (720, "opencode")), spoil)
+        self.assertFalse(self.press(table + self.agent(730, "codex"), facts, (720, "opencode")))
+        # The TUI that started it has gone, and another program has the pane,
+        # or another agent, or it is somebody else's.
+        for other in (service.replace("720 700", "720 1"), service.replace("720 700", "720 610")):
+            self.assertFalse(self.press(self.agent(700, "opencode") + other, facts, (720, "opencode")))
+        self.assertFalse(self.press(self.agent(700, "claude") + service, facts, (720, "opencode")))
+        self.assertFalse(self.press(self.agent(700, "opencode") + service.replace(
+            " %d a ?" % self.ME, " %d a ?" % (self.ME + 1)), facts, (720, "opencode")))
+        # Under another name, or for a tool whose rows name their own process.
+        self.assertFalse(self.press(table, facts, (720, "kimi")))
+        for name in ("claude", "codex", "grok", "agy"):
+            table = self.agent(700, name) + service.replace("opencode opencode", "%s %s" % (name, name))
+            self.assertFalse(self.press(table, facts, (720, name)), name)
+
     def test_a_server_takes_no_keys_itself(self):
         # It can have a session and so a row, and its pane is the pane of
         # the agent that started it: the keys would answer that one.

@@ -4384,6 +4384,34 @@ def descends(row, pid, rows):
     return False
 
 
+# The agents whose sessions the Mac matches to a process by its name and
+# working directory alone, taking the newest. Every other row names its
+# session's own process, from a record of the tool's or a file it holds.
+DIRECTORY_AGENTS = KIMI_AGENTS + ("opencode",)
+
+
+def stands_for(pid, comm, rows, uid, deadline):
+    """The process on the terminal (`rows`) that a DIRECTORY_AGENTS row means
+    by `pid`: that one, or, when the newest of the name is something its
+    agent started, the nearest one above it of the same name that reads the
+    terminal. OpenCode starts its background service in the project's
+    directory, off the terminal, and runs its language servers with its own
+    program. None when there is none, or `pid` is not `uid`'s `comm`."""
+    for step in range(ANCESTRY_LIMIT):
+        try:
+            row = rows.get(pid) or process_row(pid, deadline - time.monotonic(), uid)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        same = row is not None and agent_name(row) == comm and row["uid"] == uid
+        if row is None or step == 0 and not same:
+            return None
+        if same and pid in rows \
+                and standard_input(pid, uid, deadline - time.monotonic()) != "":
+            return row
+        pid = row["ppid"]
+    return None
+
+
 def is_no_rival(other, target, rows, deadline):
     """Whether another agent on the target's terminal is proved not to be the
     one that would take what is typed there.
@@ -4423,7 +4451,9 @@ def target_still_there(pid, comm, pane):
         return False
     terminal = terminals.pop()
     rows = on_terminal(terminal, uid, deadline - time.monotonic())
-    row = rows.get(pid) if rows else None
+    if not rows:
+        return False
+    row = stands_for(pid, comm, rows, uid, deadline) if comm in DIRECTORY_AGENTS else rows.get(pid)
     if row is None or agent_name(row) != comm:
         return False
     # The pane's server must be the agent's own user's, the same rule the
@@ -4433,17 +4463,19 @@ def target_still_there(pid, comm, pane):
     # One session has a terminal at a time, so any other shown for it is on
     # another terminal of the same number, as a container has its own pts/0.
     rows = dict((each["pid"], each) for each in rows.values() if each["sess"] == row["sess"])
-    found = pane_for(pid, dict((each["pid"], each["ppid"]) for each in rows.values()), panes, uid)
+    found = pane_for(row["pid"], dict((each["pid"], each["ppid"]) for each in rows.values()),
+                     panes, uid)
     if found is None or found.get("id") != pane.get("id") \
             or os.path.realpath(found.get("socket", "")) != os.path.realpath(pane.get("socket", "")):
         return False
     if row["stat"][:1] not in RUNNING_STATES or row["pgid"] <= 0 or row["pgid"] != row["tpgid"]:
         return False
-    if is_server(row) \
-            or standard_input(pid, uid, deadline - time.monotonic()) not in (terminal, "/dev/tty"):
+    if is_server(row) or standard_input(row["pid"], uid, deadline - time.monotonic()) \
+            not in (terminal, "/dev/tty"):
         return False
     return all(is_no_rival(other, row, rows, deadline) for other in rows.values()
-               if other["pid"] != pid and agent_name(other) and other["stat"][:1] not in ("Z", "X"))
+               if other["pid"] != row["pid"] and agent_name(other)
+               and other["stat"][:1] not in ("Z", "X"))
 
 
 def target_refusal(request, pane, malformed):
