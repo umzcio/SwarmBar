@@ -127,9 +127,9 @@ enum SetupCommand {
 
     /// The changes to carry when `fits` says not all of them can be. They
     /// are taken home by home, root's and the login user's own first and
-    /// then the smallest, and one there is no room for is passed over, so
-    /// what one account keeps in its home never costs another its changes.
-    /// Whatever is left is offered again once these are made.
+    /// then the smallest, and one there is no room for is passed over, so a
+    /// home with too much in it costs itself its place and not the homes
+    /// around it. Whatever is left is offered again once these are made.
     ///
     /// Asking can mean packing them all, so it is asked of twice as many at a
     /// time for as long as they fit, then of half as many until it is down
