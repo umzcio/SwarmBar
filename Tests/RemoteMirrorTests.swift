@@ -926,6 +926,164 @@ struct RemoteMirrorTests {
         #expect(!index.listed.contains(tooDeep))
     }
 
+    // MARK: Names Foundation does not give back as they are
+
+    /// Everything on disk in the mirror, whoever put it there, by lists that
+    /// give every name as it is.
+    private func onDisk(_ mirror: RemoteMirror) -> (entries: Int, bytes: Int) {
+        var found = (entries: 0, bytes: 0)
+        for case let url as URL in FileManager.default.enumerator(at: mirror.root, includingPropertiesForKeys: nil)! {
+            var info = stat()
+            guard lstat(url.path, &info) == 0 else { continue }
+            found.entries += 1
+            found.bytes += Int(info.st_blocks) * 512
+        }
+        return found
+    }
+
+    /// Foundation lists such a name without its first character, and one that
+    /// is nothing else as an empty one. What the host put under the first
+    /// kind was neither counted nor ever swept, a new file for every poll,
+    /// and a directory of the second kind was entered again from inside
+    /// itself until the stack ran out, which ended the app.
+    @Test("a name that opens with U+FEFF costs its own record, whatever it is part of", arguments: [
+        "\u{FEFF}", "\u{FEFF}x", "\u{FEFF}\u{FEFF}", "\u{FEFF}\u{301}x",
+    ])
+    func namesOpeningWithAMarkAreRefused(name: String) async throws {
+        let mirror = makeMirror()
+        defer { try? mirror.reset() }
+        let other = "/home/v/.claude/projects/p/s.jsonl", kept = "/home/u/.codex/sessions/a\(name)b/rollout-k.jsonl"
+        var text = ""
+        for poll in 0..<4 {
+            let line = "{}\n", grown = file(
+                other, size: text.utf8.count + line.utf8.count, reset: poll == 0, chunks: [(text.utf8.count, line)])
+            text += line
+            let odd = ["/home/u/.codex/sessions/\(name)/rollout-\(poll).jsonl", "/home/u/.codex/sessions/\(name)\(poll)"]
+            // What a home over the helper's limits says of itself, with the
+            // rest of it left as it was.
+            let next = snapshot(
+                homes: ["/home/u", "/home/v"],
+                files: [grown] + (poll % 2 == 0 ? odd.map { file($0, size: 9_000, chunks: [(0, String(repeating: "x", count: 9_000))]) } : [])
+                    + (poll == 0 ? [file(kept, size: 3, chunks: [(0, "{}\n")])] : []),
+                dirs: [RemoteDirRecord(path: "/home/u/.codex/sessions/\(name)", mtime: 1_792_000_000, created: nil)],
+                omitted: poll == 0 ? [] : [RemoteOmission(path: "/home/u", reason: "synthetic")])
+            // On the pool the monitor applies on, whose stack is the small one.
+            let warnings = try await Task.detached { try mirror.apply(next) }.value
+            #expect(warnings.count { $0.contains(RemoteMirror.unheldReason) } == (poll % 2 == 0 ? 3 : 1))
+            #expect(try bytes(try #require(mirror.local(other))) == Data(text.utf8))
+            #expect(try bytes(try #require(mirror.local(kept))) == Data("{}\n".utf8), "poll \(poll)")
+            let index = RemoteStateVouch.index(next, mirror: mirror)
+            #expect(index.listed == (poll == 0 ? [other, kept] : [other]))
+            if poll % 2 == 0 { #expect(index.omitted.isSuperset(of: odd)) }
+            let usage = mirror.usage(), disk = onDisk(mirror)
+            #expect(usage.entries == disk.entries && usage.bytes == disk.bytes, "poll \(poll): \(usage), on disk \(disk)")
+            // home, u, .codex, sessions, a..b and its file, v's file and what
+            // it is in.
+            #expect(disk.entries == 11)
+        }
+    }
+
+    /// The mirror takes none in, and must not depend on it: what stands in
+    /// it already, from whatever source, is counted once and swept like
+    /// anything else.
+    @Test("an entry of any name already in the mirror is counted, and goes when its home is read")
+    func anyEntryIsCountedAndSwept() async throws {
+        let mirror = makeMirror()
+        defer { try? mirror.reset() }
+        let mine = "/home/u/.codex/sessions/rollout-m.jsonl"
+        let first = snapshot(files: [file(mine, size: 3, chunks: [(0, "{}\n")])])
+        try mirror.apply(first)
+        let sessions = try #require(mirror.local("/home/u/.codex/sessions")).path
+        // Two that would lead back to where they are, one inside another, each
+        // beside a sibling.
+        for directory in ["\u{FEFF}", "\u{FEFF}/\u{FEFF}", "\u{FEFF}/s", "s", "\u{FEFF}s"] {
+            #expect(mkdir(sessions + "/" + directory, 0o700) == 0)
+        }
+        for name in ["\u{FEFF}/\u{FEFF}/f", "\u{FEFF}f", "\u{200B}", "\u{FEFF}s/\u{2060}f"] {
+            let descriptor = open(sessions + "/" + name, O_CREAT | O_WRONLY, 0o600)
+            #expect(descriptor >= 0)
+            close(descriptor)
+        }
+        let left = snapshot(files: [], omitted: [RemoteOmission(path: "/home/u", reason: "synthetic")])
+        _ = try await Task.detached { try mirror.apply(left) }.value
+        #expect(mirror.usage().entries == 14)
+        #expect(onDisk(mirror).entries == 14)
+        _ = try await Task.detached {
+            try mirror.apply(self.snapshot(files: [self.file(mine, size: 3, reset: false, chunks: [])]))
+        }.value
+        #expect(mirror.usage().entries == 5)
+        #expect(onDisk(mirror).entries == 5)
+        #expect(try bytes(try #require(mirror.local(mine))) == Data("{}\n".utf8))
+    }
+
+    /// Whatever runs an apply has half a megabyte of stack or less, and how
+    /// deep a tree goes must not decide whether that is enough. This one is
+    /// as deep as a path can name, far past what the mirror itself makes.
+    @Test("no tree in the mirror is too deep for a small stack")
+    func deepTreesNeedNoStack() throws {
+        let mirror = makeMirror()
+        defer { try? mirror.reset() }
+        let mine = "/home/u/.codex/sessions/rollout-m.jsonl"
+        try mirror.apply(snapshot(files: [file(mine, size: 3, chunks: [(0, "{}\n")])]))
+        var directory = try #require(mirror.local("/home/u/.codex/sessions")).path
+        var levels = 0
+        while directory.utf8.count + 2 < Int(PATH_MAX), mkdir(directory + "/d", 0o700) == 0 {
+            directory += "/d"
+            levels += 1
+        }
+        #expect(levels > 300)
+        let left = snapshot(files: [], omitted: [RemoteOmission(path: "/home/u", reason: "synthetic")])
+        let listed = snapshot(files: [file(mine, size: 3, reset: false, chunks: [])])
+        let failure = Mutex<(any Error)?>(nil), done = DispatchSemaphore(value: 0)
+        let thread = Thread {
+            do {
+                try mirror.apply(left)
+                try mirror.apply(listed)
+            } catch {
+                failure.withLock { $0 = error }
+            }
+            done.signal()
+        }
+        thread.stackSize = 128 << 10
+        thread.start()
+        done.wait()
+        #expect(failure.withLock { $0 } == nil)
+        #expect(onDisk(mirror).entries == 5)
+    }
+
+    /// Every kind of character Foundation might drop, fold or respell, alone,
+    /// first and last in a name. All 126,167 names there are to make this way
+    /// were tried once; this is those that have shown up odd in some list or
+    /// could, by what they are.
+    @Test("the names in a directory are given as the file system has them")
+    func namesAreGivenAsTheyAre() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mirror-names-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var made = Set<[UInt8]>()
+        for value in UInt32(1)...0x1FFFF {
+            guard let scalar = Unicode.Scalar(value), scalar != "/" else { continue }
+            let properties = scalar.properties
+            let isOdd = properties.isDefaultIgnorableCodePoint || properties.generalCategory == .format
+                || properties.generalCategory == .control || properties.isWhitespace || value % 997 == 0
+            guard isOdd, properties.generalCategory != .unassigned else { continue }
+            for name in ["\(scalar)", "\(scalar)z", "a\(scalar)"] {
+                // Only what is new: another spelling of an entry is that entry.
+                let descriptor = open(directory.path + "/" + name, O_CREAT | O_EXCL | O_WRONLY, 0o600)
+                guard descriptor >= 0 else { continue }
+                close(descriptor)
+                made.insert(Array(name.utf8))
+            }
+        }
+        #expect(made.count > 700)
+        let names = try RemoteMirror.names(in: directory.path)
+        #expect(names.count == made.count)
+        #expect(Set(names.map { Array($0.utf8) }) == made)
+        // Not there is not the same as empty.
+        #expect(throws: (any Error).self) { try RemoteMirror.names(in: directory.path + "/none") }
+    }
+
     @Test("the sweep keeps an ancestor spelled precomposed in one snapshot and decomposed in the next")
     func sweepKeepsCanonicallyEqualAncestors() throws {
         let mirror = makeMirror()
