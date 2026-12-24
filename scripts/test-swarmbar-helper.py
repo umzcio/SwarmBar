@@ -1868,8 +1868,10 @@ class SnapshotTimeTests(unittest.TestCase):
         helper.SHIPPED.clear()
         with self.slowed("file_chunks", [slow], 0.5):
             snap, took = self.snapshot()
-        self.assertLessEqual(took, helper.FILE_BUDGET_SECONDS + 1)
-        self.assertLess(took, self.MAC_SECONDS / 2)
+        # Its share and no more, though the total is far from used up: keys
+        # and replies for every other home wait while it is looked at.
+        self.assertLessEqual(took, helper.FILE_SECONDS_PER_HOME + 0.5)
+        self.assertLess(helper.FILE_BUDGET_SECONDS, self.MAC_SECONDS / 2)
         self.assertIn("time", self.reason(snap, slow))
         self.assertEqual(self.listed(snap, other), whole)
         # What was reached is listed, so the home gets further each time.

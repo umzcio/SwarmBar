@@ -1463,15 +1463,13 @@ def next_place(home, used, cut_off):
 def candidates(walks, claude_dirs, deadline):
     """(spec, home, path) for every candidate of every spec, a home at a
     time, each for as long as its share of the time lasts and none past
-    `deadline`. What a home's share leaves over is the next home's, and the
-    last may use all there is. `claude_dirs` maps each home to its own."""
-    waiting = in_turn(walks)
-    while waiting:
-        left = deadline - time.monotonic()
-        seconds = min(max(FILE_SECONDS_PER_HOME, left / len(waiting)), left)
-        home = waiting.pop(0)
+    `deadline`. The share is there for the other homes, whose keys and
+    replies wait as well, so a host with one home gives it all there is.
+    `claude_dirs` maps each home to its own."""
+    share = FILE_SECONDS_PER_HOME if len(walks) > 1 else FILE_BUDGET_SECONDS
+    for home in in_turn(walks):
         walk = walks[home]
-        with walk.turn(seconds, FILE_SECONDS_PER_HOME):
+        with walk.turn(min(share, deadline - time.monotonic()), share):
             for spec in SPECS:
                 for path in expand(spec, walk, claude_dirs.get(home, ())):
                     if not walk.going():
@@ -1545,13 +1543,12 @@ SNAPSHOT_RECORDS_BUDGET = 131072
 # look at and how slow each look is, while the Mac waits 30 seconds for a
 # snapshot and then kills the helper, and the next one starts the same work
 # over: one home that could use all of that up blinded the whole host. So
-# looking through the homes' files has a total and each home a share of it,
-# or an equal part of what is left when that is more. Finding the Claude
-# roots, done for every home before any is walked, has a smaller total and
-# share within the same time. Nor does the helper look on in a home where so
-# many paths could not be looked at. Past any of these a home is summarised
-# as one over its records is, and in_turn sees that a total does not fall on
-# the same homes every time.
+# looking through the homes' files has a total and each home a share of it.
+# Finding the Claude roots, done for every home before any is walked, has a
+# smaller total and share within the same time. Nor does the helper look on
+# in a home where so many paths could not be looked at. Past any of these a
+# home is summarised as one over its records is, and in_turn sees that a
+# total does not fall on the same homes every time.
 FILE_BUDGET_SECONDS = 10
 FILE_SECONDS_PER_HOME = 2.5
 ROOT_BUDGET_SECONDS = 2.5
