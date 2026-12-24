@@ -61,7 +61,7 @@ struct CodexNoProcesses: ProcessFacts {
     func isAlive(_ pid: Int) -> Bool { false }
     func directoryCounts(processNames: [String]) -> [String: Int] { [:] }
     func directoryCounts(processName: String, orCommandPattern: String) -> [String: Int] { [:] }
-    func codexPidsBySessionSuffix(sessionsRoot: String) -> [String: Int] { [:] }
+    func codexPidsBySessionSuffix(sessionsRoot: String) -> [String: Int]? { [:] }
     func heldFiles(processName: String, inDirectory: String) -> [String: Int] { [:] }
     func cwd(pid: Int) -> String? { nil }
     func pid(processNames: [String], cwd: String) -> Int? { nil }
@@ -1799,7 +1799,7 @@ struct CodexSubagentTests {
         func isAlive(_ pid: Int) -> Bool { false }
         func directoryCounts(processNames: [String]) -> [String: Int] { [:] }
         func directoryCounts(processName: String, orCommandPattern: String) -> [String: Int] { [:] }
-        func codexPidsBySessionSuffix(sessionsRoot: String) -> [String: Int] { [:] }
+        func codexPidsBySessionSuffix(sessionsRoot: String) -> [String: Int]? { [:] }
         func heldFiles(processName: String, inDirectory: String) -> [String: Int] { [:] }
         func cwd(pid: Int) -> String? { nil }
         func pid(processNames: [String], cwd: String) -> Int? { nil }
@@ -2034,6 +2034,36 @@ struct CodexHeadWindowTests {
     @Test func aMuchLargerMetaLineStillParses() throws {
         let head = CodexMonitor.headText(of: try rollout(firstLineBytes: 300_000))
         #expect(CodexSessionParser.meta(head: head).cwd == "/tmp/proj")
+    }
+
+    /// Codex writes a rollout's own session_meta first, and a fork's
+    /// rollout goes on with a copy of its parent's. Taking the first one
+    /// found anywhere named a thread whose own line could not be read as one
+    /// of the parent's session, and took it out of its own.
+    @Test func onlyTheFirstLineSpeaksForTheRollout() {
+        let own = #"{"type":"session_meta","payload":{"cwd":"/tmp/own","session_id":"own"}}"#
+        let copied = #"{"type":"session_meta","payload":{"cwd":"/tmp/parent","session_id":"parent","thread_source":"subagent"}}"#
+        let both = CodexSessionParser.meta(head: own + "\n" + copied + "\n")
+        #expect(both.cwd == "/tmp/own")
+        #expect(both.sessionId == "own")
+        #expect(!CodexSessionParser.isSubagent(head: own + "\n" + copied + "\n"))
+        for unread in [String(own.dropLast(3)), "1", #"{"type":"event_msg","payload":{"type":"x"}}"#] {
+            let head = unread + "\n" + copied + "\n", meta = CodexSessionParser.meta(head: head)
+            #expect(meta.cwd == nil && meta.sessionId == nil, "\(unread)")
+            #expect(!CodexSessionParser.isSubagent(head: head), "\(unread)")
+        }
+    }
+
+    /// Behind a rollout's first bytes a remote mirror can hold megabytes of
+    /// nothing. No record runs through that, so it ends the look.
+    @Test func aHoleEndsTheHead() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rollout-\(UUID().uuidString).jsonl")
+        defer { try? FileManager.default.removeItem(at: url) }
+        var bytes = Data(#"{"type":"session_meta""#.utf8)
+        bytes.append(Data(count: 300_000))
+        try bytes.write(to: url)
+        #expect(CodexMonitor.headText(of: url).utf8.count == 32 << 10)
     }
 
     /// A file with no newline must not be read without bound.

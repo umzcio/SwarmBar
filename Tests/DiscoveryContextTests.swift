@@ -17,7 +17,7 @@ private struct FakeFacts: ProcessFacts {
     func isAlive(_ pid: Int) -> Bool { alive.contains(pid) }
     func directoryCounts(processNames: [String]) -> [String: Int] { counts }
     func directoryCounts(processName: String, orCommandPattern: String) -> [String: Int] { counts }
-    func codexPidsBySessionSuffix(sessionsRoot: String) -> [String: Int] {
+    func codexPidsBySessionSuffix(sessionsRoot: String) -> [String: Int]? {
         guard let codex, codex.sessionsRoot == sessionsRoot else { return [:] }
         return codex.pids
     }

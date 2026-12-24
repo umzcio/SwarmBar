@@ -33,16 +33,20 @@ enum CodexSessionParser {
         case .none:
             break
         }
-        for raw in tail.split(separator: "\n").reversed() {
-            guard let data = raw.data(using: .utf8),
-                  let line = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+        for raw in CodexRecord.lines(of: tail).reversed() {
+            guard let line = CodexRecord.parse(raw),
                   let type = line["type"] as? String,
                   let payload = line["payload"] as? [String: Any]
             else { continue }
-            let age = (line["timestamp"] as? String)
-                .flatMap { ClaudeSessionParser.date($0) }
-                .map { now.timeIntervalSince($0) }
-            let stale = (age ?? 0) > staleAfter
+            // Worked out only for the record that gives the status. Reading
+            // the time a record was written takes ten times as long as the
+            // record, and a window can hold thousands that say nothing.
+            var stale: Bool {
+                let age = (line["timestamp"] as? String)
+                    .flatMap { ClaudeSessionParser.date($0) }
+                    .map { now.timeIntervalSince($0) }
+                return (age ?? 0) > staleAfter
+            }
 
             func result(_ status: SessionStatus) -> ParsedStatus {
                 ParsedStatus(status: status, cwd: nil,
@@ -114,8 +118,7 @@ enum CodexSessionParser {
     /// /permissions: `user` asks the person, `auto_review` has Codex's own
     /// reviewer approve or reject every escalation without asking anyone.
     static func reviewer(inTurnContext raw: Substring) -> String? {
-        guard let data = raw.data(using: .utf8),
-              let line = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+        guard let line = CodexRecord.parse(raw),
               line["type"] as? String == "turn_context",
               let payload = line["payload"] as? [String: Any]
         else { return nil }
@@ -324,16 +327,14 @@ enum CodexSessionParser {
             result.wholeTurn = true
             result.turnEnded = false
         }
-        for raw in tail.split(separator: "\n") {
+        for raw in CodexRecord.lines(of: tail) {
             if raw.utf8.contains(0) {
                 result.wholeTurn = false
                 result.unparsed += 1
                 result.turnEnded = false
                 continue
             }
-            guard let data = raw.data(using: .utf8),
-                  let line = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-            else {
+            guard let line = CodexRecord.parse(raw) else {
                 result.unparsed += 1
                 result.turnEnded = false
                 continue
@@ -415,8 +416,7 @@ enum CodexSessionParser {
     /// The cell a code-mode `wait` call names.
     private static func waitedCell(_ payload: [String: Any]) -> String? {
         guard let input = payload["arguments"] as? String,
-              let data = input.data(using: .utf8),
-              let arguments = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+              let arguments = CodexRecord.parse(input[...])
         else { return nil }
         if let cell = arguments["cell_id"] as? String { return cell }
         if let cell = arguments["cell_id"] as? Int { return String(cell) }
@@ -667,10 +667,26 @@ enum CodexSessionParser {
         return true
     }
 
-    /// The first line of a rollout file is session_meta with cwd and id.
-    static func meta(head: String) -> (cwd: String?, sessionId: String?) {
-        let payload = metaPayload(head: head)
-        return (payload?["cwd"] as? String, payload?["session_id"] as? String)
+    /// The first line of a rollout file is session_meta with cwd and id,
+    /// and what `isSubagent` reads.
+    ///
+    /// Only that line is read. A session_meta further on is another
+    /// thread's, copied in with the history a fork starts from. And looking
+    /// for one in every line of a head left what a head costs to whoever
+    /// wrote it: one of two-byte lines took two hundred times what a real
+    /// one does, for each such rollout at every poll it grew in.
+    ///
+    /// Split as bytes. The line runs to some 25 KB and is read for every
+    /// rollout that changed, and as text finding its end took longer than
+    /// everything else a head takes together.
+    static func meta(head: String) -> (cwd: String?, sessionId: String?, isSubagent: Bool) {
+        guard let first = head.utf8.split(separator: UInt8(ascii: "\n"), maxSplits: 1).first,
+              let line = CodexRecord.parse(Substring(first)),
+              line["type"] as? String == "session_meta",
+              let payload = line["payload"] as? [String: Any]
+        else { return (nil, nil, false) }
+        return (payload["cwd"] as? String, payload["session_id"] as? String,
+                payload["thread_source"] as? String == "subagent")
     }
 
     /// Whether this rollout belongs to a subagent rather than to the
@@ -686,18 +702,6 @@ enum CodexSessionParser {
     /// absent field means "not known to be a subagent", and treating it as
     /// one would silently hide genuine sessions.
     static func isSubagent(head: String) -> Bool {
-        metaPayload(head: head)?["thread_source"] as? String == "subagent"
-    }
-
-    private static func metaPayload(head: String) -> [String: Any]? {
-        for raw in head.split(separator: "\n") {
-            guard let data = raw.data(using: .utf8),
-                  let line = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                  line["type"] as? String == "session_meta",
-                  let payload = line["payload"] as? [String: Any]
-            else { continue }
-            return payload
-        }
-        return nil
+        meta(head: head).isSubagent
     }
 }

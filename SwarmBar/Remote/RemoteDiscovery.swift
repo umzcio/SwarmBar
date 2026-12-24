@@ -253,6 +253,7 @@ enum RemoteDiscovery {
                     return URL(fileURLWithPath: "/dev/null")
                 },
                 screen: { facts.screen(pid: $0) },
+                rolloutsLeftOut: RemoteStateVouch.rolloutsLeftOut(read, home: home.path).compactMap(mirror.local),
                 resolvesPids: true,
                 budget: budgetPerHome())
             let discovered = discoverAll(now: now, context: context)
@@ -264,37 +265,31 @@ enum RemoteDiscovery {
             // What a reader left out it says itself, since what it hands
             // over is within every cap already.
             warnings += context.budget.leftOut.map { "\($0) in \(DisplayText.line(home.path))" }
-            // On the home's clock as well. A row is held against every file
-            // of the snapshot, and the home's owner makes both by the
-            // hundred: with the files named in combining marks this took
-            // half a minute. A row the clock ran out on is not vouched for,
-            // and takes no keystrokes.
-            func vouches(for localID: UUID, tool: AgentTool, sessionOfRollout: (String) -> String?) -> Bool {
-                context.budget.timed {
-                    !context.budget.isSpent && RemoteStateVouch.vouches(
-                        read, home: home.path, tool: tool, localID: localID, sessionOfRollout: sessionOfRollout)
-                }
-            }
             for (tool, all) in discovered where !unread.contains(tool) {
                 let sessions = capped(all)
                 if sessions.count < all.count {
                     warnings.append("kept the newest \(sessions.count) of \(all.count) "
                         + "\(tool.rawValue) sessions in \(DisplayText.line(home.path))")
                 }
-                let grok = tool == .grokBuild && !sessions.isEmpty
-                    ? RemoteStateVouch.grokSessions(read, home: home.path) : []
+                // What stands behind these rows, where it matters. On the
+                // home's clock as well: it is told from every file of the
+                // snapshot, and the home's owner decides how many rows and
+                // files there are and how they are named. With names full of
+                // combining marks this took half a minute. A row the clock
+                // ran out on is not vouched for, and takes no keystrokes.
+                let vouches = context.budget.timed {
+                    RemoteMonitorSupervisor.needsVouch(tool) && !sessions.isEmpty
+                        ? RemoteStateVouch.vouching(
+                            read, home: home.path, tool: tool,
+                            sessionOfRollout: { mirror.local($0).flatMap(CodexMonitor.knownSession(ofRollout:)) },
+                            isOut: { context.budget.isSpent }) : { _ in false }
+                }
                 // Rekeyed per home, because the same local id can sit in
                 // two homes and must still give two rows.
                 let rekeyed = sessions.map {
                     let id = RemoteIdentity.sessionID(hostID: hostID, home: home.path, localID: $0.id)
-                    let isRead = tool == .grokBuild
-                        ? grok.contains($0.id)
-                        : RemoteMonitorSupervisor.needsVouch(tool) && vouches(
-                            for: $0.id, tool: tool,
-                            sessionOfRollout: { path in
-                                mirror.local(path).flatMap(CodexMonitor.sessionID(ofRollout:))
-                            })
-                    if isRead { vouched.insert(id) }
+                    let localID = $0.id
+                    if context.budget.timed({ !context.budget.isSpent && vouches(localID) }) { vouched.insert(id) }
                     if home.owner != nil { owners[id] = home.user }
                     // Whose session this is goes on the row itself, so the
                     // popover can say so (RemoteRowLabel) and a home not

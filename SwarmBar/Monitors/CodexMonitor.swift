@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 /// Codex CLI: sessions live at ~/.codex/sessions/YYYY/MM/DD/
 /// rollout-<timestamp>-<uuid>.jsonl. The first line (session_meta) carries
@@ -16,13 +17,24 @@ struct CodexMonitor: SessionMonitor {
         let isSubagent: Bool
     }
 
+    /// A rollout as the walk of a pass found it. Size and date are the
+    /// version the caches keep it by.
+    private struct Rollout {
+        let file: URL
+        let size: Int
+        let modified: Date
+        let created: Date?
+    }
+
     /// Caches only the raw tail text, never the parsed SessionStatus:
     /// CodexSessionParser.parse takes `now` and downgrades to idle once a
     /// line goes stale (staleAfter), so a cached parse would freeze that
-    /// time-dependent verdict. Re-parsing a cached tail is cheap.
+    /// time-dependent verdict (`readings` keeps the ones that have none).
     /// Internal rather than private so a test can show eviction reaches
-    /// the scanned root under its real path.
-    nonisolated static let tailCache = TailCache<String>()
+    /// the scanned root under its real path. A nil kept here says the file
+    /// was read and holds no complete record in reach, so that finding out
+    /// is not paid for again at every poll.
+    nonisolated static let tailCache = TailCache<String?>()
 
     /// The head only carries session_meta (cwd, session id, and whether the
     /// rollout belongs to a subagent), a pure function of the file's bytes
@@ -67,65 +79,246 @@ struct CodexMonitor: SessionMonitor {
     /// and a code-mode cell that yielded before the text read began may
     /// still be running and asking. So it is offered for approval only when
     /// CodexCellLedger, which reads the whole file, finds no cell running;
-    /// otherwise the row says it cannot tell. `cells` is the byte budget of
-    /// the pass this read belongs to.
+    /// otherwise the row says it cannot tell.
+    ///
+    /// `budget` is what the pass this read belongs to may still read. Nil
+    /// when nothing in reach says anything of the session, or the budget ran
+    /// out before that was known.
     nonisolated static func parsedStatus(
         of file: URL, tail: String, fromStart: Bool = false, now: Date,
-        cells: CodexCellLedger.Budget = CodexCellLedger.Budget()
+        budget: CodexCellLedger.Budget = CodexCellLedger.Budget()
     ) -> ParsedStatus? {
-        guard let parsed = textStatus(of: file, tail: tail, fromStart: fromStart, now: now) else { return nil }
+        guard let read = try? textStatus(
+            of: file, tail: tail, fromStart: fromStart, now: now, budget: budget).status
+        else { return nil }
+        return weighingCells(read, of: file, budget: budget)
+    }
+
+    nonisolated static let earlierCellReason =
+        "A Codex script started earlier in this session may still be running and asking, and SwarmBar cannot tell which request is on screen. Review it in the terminal."
+
+    /// `parsed`, its request no longer exact when a cell of the rollout may
+    /// be running.
+    private nonisolated static func weighingCells(
+        _ parsed: ParsedStatus, of file: URL, budget: CodexCellLedger.Budget
+    ) -> ParsedStatus {
         guard case .waitingApproval(let prompt) = parsed.status, prompt.offersApprove,
-              CodexCellLedger.mayHaveRunningCell(file, budget: cells)
+              CodexCellLedger.mayHaveRunningCell(file, budget: budget)
         else { return parsed }
         return ParsedStatus(
             status: .waitingApproval(command: .unreadable(earlierCellReason)),
             cwd: parsed.cwd, attentionEventID: parsed.attentionEventID)
     }
 
-    nonisolated static let earlierCellReason =
-        "A Codex script started earlier in this session may still be running and asking, and SwarmBar cannot tell which request is on screen. Review it in the terminal."
+    /// The pass's budget ran out before the rollout was read far enough,
+    /// which says nothing of it.
+    private struct NotRead: Error {}
 
-    /// `parsedStatus` from the rollout's text alone.
+    /// `parsedStatus` from the rollout's text alone, and whether all it
+    /// takes was read. A wider read that was needed and not made leaves what
+    /// the tail says of a waiting request, which is that it cannot tell.
     private nonisolated static func textStatus(
-        of file: URL, tail: String, fromStart: Bool, now: Date
-    ) -> ParsedStatus? {
+        of file: URL, tail: String, fromStart: Bool, now: Date, budget: CodexCellLedger.Budget
+    ) throws -> (status: ParsedStatus?, whole: Bool) {
+        guard budget.hasTime else { throw NotRead() }
         if let parsed = CodexSessionParser.parseDetails(tail: tail, now: now, fromStart: fromStart) {
-            if CodexSessionParser.needsEarlierText(tail: tail, fromStart: fromStart),
-               let wider = ClaudeCodeMonitor.tailText(of: file, startingAt: ClaudeCodeMonitor.maxTailBytes),
-               let widerParsed = CodexSessionParser.parseDetails(
-                   tail: wider.text, now: now, fromStart: wider.fromStart) {
-                return reviewed(widerParsed, of: file, tail: wider.text, fromStart: wider.fromStart, now: now)
+            var whole = true
+            if case .waitingApproval = parsed.status,
+               CodexSessionParser.needsEarlierText(tail: tail, fromStart: fromStart) {
+                do {
+                    if let wider = try text(of: file, startingAt: ClaudeCodeMonitor.maxTailBytes, budget: budget),
+                       let widerParsed = CodexSessionParser.parseDetails(
+                           tail: wider.text, now: now, fromStart: wider.fromStart) {
+                        return (try reviewed(
+                            widerParsed, of: file, tail: wider.text, fromStart: wider.fromStart, now: now,
+                            budget: budget), true)
+                    }
+                } catch {
+                    whole = false
+                }
             }
-            return reviewed(parsed, of: file, tail: tail, fromStart: fromStart, now: now)
+            return (try reviewed(parsed, of: file, tail: tail, fromStart: fromStart, now: now, budget: budget), whole)
         }
         for start in [1 << 20, ClaudeCodeMonitor.maxTailBytes] {
-            guard let wider = ClaudeCodeMonitor.tailText(of: file, startingAt: start),
+            guard let wider = try text(of: file, startingAt: start, budget: budget),
                   let parsed = CodexSessionParser.parseDetails(
                       tail: wider.text, now: now, fromStart: wider.fromStart)
             else { continue }
-            return reviewed(parsed, of: file, tail: wider.text, fromStart: wider.fromStart, now: now)
+            return (try reviewed(
+                parsed, of: file, tail: wider.text, fromStart: wider.fromStart, now: now, budget: budget), true)
         }
-        return nil
+        return (nil, true)
     }
+
+    /// The end of a rollout, from a window of `start` bytes up, or nil when
+    /// it holds no complete record in reach. Every window over `free` bytes
+    /// comes out of the pass's budget before it is read, and none is read
+    /// once the pass is out of time. Foundation's copies of the windows go
+    /// with each read, rather than piling up to the budget's size by the end
+    /// of the pass.
+    fileprivate nonisolated static func text(
+        of file: URL, startingAt start: Int, budget: CodexCellLedger.Budget, free: Int = 0
+    ) throws -> (text: String, fromStart: Bool)? {
+        guard budget.hasTime else { throw NotRead() }
+        return try autoreleasepool {
+            try ClaudeCodeMonitor.tailText(of: file, startingAt: start) { bytes in
+                try pay(bytes, from: budget, free: free)
+            }.map { read in
+                newestRecords(in: read.text).map { ($0, false) } ?? read
+            }
+        }
+    }
+
+    /// Less than any record of Codex's own takes: the time, the type and the
+    /// braces of an empty one come to over seventy bytes.
+    nonisolated static let minRecordBytes = 64
+
+    /// The end of `text` when it holds more records than a real rollout has
+    /// room for in as many bytes, or nil when it does not.
+    ///
+    /// What a window costs to go through is in its records as much as in its
+    /// bytes, and whoever owns a home writes those. One rollout whose last
+    /// 4 MB were lines of a byte each held every poll of its host for fifteen
+    /// seconds, without ever changing. Cut here, such a window is simply a
+    /// shorter one, and says as little of what came before it.
+    private nonisolated static func newestRecords(in text: String) -> String? {
+        let most = max(text.utf8.count, ClaudeCodeMonitor.tailBytes) / minRecordBytes
+        let start = text.utf8.withContiguousStorageIfAvailable { bytes -> Int in
+            let raw = UnsafeRawBufferPointer(bytes)
+            func newline(from index: Int) -> Int? {
+                CodexCellLedger.index(of: UInt8(ascii: "\n"), in: raw, from: index)
+            }
+            var records = 0, at = 0
+            while let end = newline(from: at) { (records, at) = (records + 1, end + 1) }
+            at = 0
+            while records > most, let end = newline(from: at) { (records, at) = (records - 1, end + 1) }
+            return at
+        }
+        guard let start, start > 0 else { return nil }
+        return String(Substring(text.utf8.dropFirst(start)))
+    }
+
+    /// Pays for one window of a read, or throws when the pass has nothing
+    /// left for it. Up to `free` bytes cost only time.
+    private nonisolated static func pay(_ bytes: Int, from budget: CodexCellLedger.Budget, free: Int) throws {
+        guard bytes <= free ? budget.hasTime : budget.take(bytes) else { throw NotRead() }
+    }
+
+    /// The usual tail as `tailCache` keeps it: nil for a file with no
+    /// complete record in reach. One that was not read, for want of budget or
+    /// because it could not be opened, throws and is kept by nobody. Kept as
+    /// a nil it lost the session its row until the file changed, and a
+    /// rollout does not change while its prompt waits.
+    ///
+    /// Its first window is free, since every rollout has one; the longer
+    /// ones that a record bigger than that takes are not, or a home of files
+    /// that are each one endless record would cost 8 MB apiece.
+    fileprivate nonisolated static func tail(of file: URL, budget: CodexCellLedger.Budget) throws -> String? {
+        let first = ClaudeCodeMonitor.tailBytes
+        return try text(of: file, startingAt: first, budget: budget, free: first)?.text
+    }
+
+    /// What a pass made of one version of a rollout.
+    private struct Reading: Sendable {
+        let size: Int
+        let modified: Date
+        /// Nil when nothing in reach says anything of the session.
+        let status: ParsedStatus?
+        /// Whether that version will never read otherwise: all it takes was
+        /// read, and the status is not one that goes idle with time.
+        let holds: Bool
+    }
+
+    /// Each rollout as a pass last read it, by path, for one that does not
+    /// get to read it again, or need not. A rollout does not change while its
+    /// prompt waits, and what it takes to read the request, up to 4 MB, was
+    /// read and parsed at every poll for as long as it did.
+    private nonisolated static let readings = Mutex<[String: Reading]>([:])
+
+    /// What a row says of `rollout`, or nil when it makes none.
+    private nonisolated static func status(
+        of rollout: Rollout, now: Date, budget: CodexCellLedger.Budget
+    ) -> ParsedStatus? {
+        let path = rollout.file.path
+        let last = readings.withLock { $0[path] }
+        if let last, last.holds, last.size == rollout.size, last.modified == rollout.modified { return last.status }
+        do {
+            let read = try autoreleasepool {
+                try cachedTail(of: rollout, budget: budget).map {
+                    try textStatus(of: rollout.file, tail: $0, fromStart: false, now: now, budget: budget)
+                } ?? (status: nil, whole: true)
+            }
+            let ages = switch read.status?.status {
+            case .working, .runningTool, .waitingInput, .idle: true
+            case .waitingApproval, .done, nil: false
+            }
+            readings.withLock {
+                $0[path] = Reading(
+                    size: rollout.size, modified: rollout.modified, status: read.status, holds: read.whole && !ages)
+            }
+            return read.status
+        } catch {
+            return unread(rollout, last: last?.status, because: error, now: now)
+        }
+    }
+
+    /// What a row says when its rollout was not read, for want of budget or
+    /// because the file could not be: what it said when it was last read,
+    /// aged as the parser ages it, but with no request to approve, since
+    /// another may have taken its place.
+    ///
+    /// One never read claims nothing. Saying it waits on an approval would
+    /// tell the person so for a session Codex's own reviewer answers. Nor is
+    /// it left out, which would delete the row and what the store remembers
+    /// of its alerts, and of an answer already sent. A later pass reads it.
+    /// Only a file that cannot be read and never was has no row.
+    private nonisolated static func unread(
+        _ rollout: Rollout, last: ParsedStatus?, because error: any Error, now: Date
+    ) -> ParsedStatus? {
+        let stale = now.timeIntervalSince(rollout.modified) > CodexSessionParser.staleAfter
+        guard let last else {
+            guard error is NotRead else { return nil }
+            return ParsedStatus(status: stale ? .idle : .working(activity: unreadActivity), cwd: nil)
+        }
+        switch last.status {
+        case .waitingApproval(let prompt) where prompt.offersApprove:
+            return ParsedStatus(
+                status: .waitingApproval(command: .unreadable(notReadAgainReason)),
+                cwd: nil, attentionEventID: last.attentionEventID)
+        case .waitingApproval, .done, .idle:
+            return last
+        case .working, .runningTool, .waitingInput:
+            return stale ? ParsedStatus(status: .idle, cwd: nil) : last
+        }
+    }
+
+    nonisolated static let unreadActivity = "Still reading this session…"
+    nonisolated static let notReadAgainReason =
+        "SwarmBar has not read this session again yet, so it cannot tell whether this request is still on screen. Review it in the terminal."
 
     /// A Codex prompt re-read with the session's reviewer, which usually
     /// sits far behind the tail. Under auto_review nobody is asked, and
     /// showing each escalation as "needs your approval" sent a notification
     /// for every one Codex's reviewer approved by itself seconds later.
     private nonisolated static func reviewed(
-        _ parsed: ParsedStatus, of file: URL, tail: String, fromStart: Bool, now: Date
-    ) -> ParsedStatus {
+        _ parsed: ParsedStatus, of file: URL, tail: String, fromStart: Bool, now: Date,
+        budget: CodexCellLedger.Budget
+    ) throws -> ParsedStatus {
         guard case .waitingApproval = parsed.status,
               parsed.attentionEventID?.hasPrefix("call:") == true
         else { return parsed }
+        // What the text says when nobody is asked. Still a prompt, it names
+        // a reviewer of its own, newer than any further back.
+        let unasked = CodexSessionParser.parseDetails(
+            tail: tail, now: now, reviewer: "auto_review", fromStart: fromStart) ?? parsed
+        if case .waitingApproval = unasked.status { return parsed }
         let values = try? file.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
         let reviewer = reviewerCache.value(
             for: file, size: values?.fileSize ?? 0,
             modified: values?.contentModificationDate ?? .distantPast,
-            compute: { latestReviewer(of: file) ?? "" })
-        guard let reviewer, !reviewer.isEmpty else { return parsed }
-        return CodexSessionParser.parseDetails(
-            tail: tail, now: now, reviewer: reviewer, fromStart: fromStart) ?? parsed
+            compute: { latestReviewer(of: file, budget: budget) })
+        guard let reviewer else { throw NotRead() }
+        return reviewer == "auto_review" ? unasked : parsed
     }
 
     /// The reviewer named by the newest turn_context, cached per file
@@ -139,48 +332,131 @@ struct CodexMonitor: SessionMonitor {
     /// was before the reviewer was read at all.
     nonisolated static let maxReviewerScanBytes = 64 << 20
 
-    /// The reviewer named by the newest turn_context in the file, read
-    /// backwards from the end a megabyte at a time. Only called for a row
-    /// that would otherwise show a Codex prompt, so it stays off the
-    /// common path, and cached while the file does not change, which is
-    /// the whole time a prompt is on screen.
-    nonisolated static func latestReviewer(of file: URL) -> String? {
+    /// The longest turn_context read, far past the few kilobytes one takes
+    /// with a project's instructions in it.
+    private nonisolated static let maxTurnContextBytes = ClaudeCodeMonitor.maxTailBytes
+
+    /// The reviewer named by the newest turn_context in the file: "" when it
+    /// was looked for and is not known, nil when the pass's budget ran out
+    /// first or the file could not be read, which says nothing either way.
+    ///
+    /// Read backwards from the end a chunk at a time, forwards within each
+    /// chunk, and all that is kept between chunks is where the line reaching
+    /// back out of the last one ends and whether the marker is in it. So
+    /// each byte is read once, and a line that both spans chunks and holds
+    /// the marker once more. The scan used to join each chunk to everything
+    /// read since the last newline and split it all again, so a file with no
+    /// newline cost the square of its length: a sparse one, which costs its
+    /// maker nothing, took five seconds and two gigabytes, and one home full
+    /// of them held the poll for every user of its host.
+    ///
+    /// A NUL ends it. No rollout holds one, so it is a hole in a remote
+    /// mirror, and what the hole hides may be a newer turn_context than any
+    /// before it. Nor does it go back past what CodexCellLedger has read,
+    /// which noted the reviewer on its way through: once the ledger has
+    /// caught up, only what the file grew by is looked at.
+    ///
+    /// `chunkBytes` is for tests, which meet every boundary with small ones.
+    nonisolated static func latestReviewer(
+        of file: URL, budget: CodexCellLedger.Budget = CodexCellLedger.Budget(), chunkBytes: Int = 1 << 20
+    ) -> String? {
         guard let handle = try? FileHandle(forReadingFrom: file) else { return nil }
         defer { try? handle.close() }
-        guard var offset = try? handle.seekToEnd() else { return nil }
-        let marker = Data("\"turn_context\"".utf8)
-        let chunk: UInt64 = 1 << 20
-        var carry = Data()
-        var scanned = 0
-        while offset > 0, scanned < maxReviewerScanBytes {
-            let start = offset > chunk ? offset - chunk : 0
-            try? handle.seek(toOffset: start)
-            guard let read = try? handle.read(upToCount: Int(offset - start)), !read.isEmpty
-            else { return nil }
-            scanned += read.count
-            offset = start
-            let buffer = read + carry
-            // Everything before the first newline may be the end of a line
-            // that starts in the next chunk back, unless this is the file's
-            // start.
-            var lines = buffer.split(separator: UInt8(ascii: "\n"), omittingEmptySubsequences: false)
-            if offset > 0 {
-                carry = Data(lines.removeFirst())
-            } else {
-                carry = Data()
+        let fd = handle.fileDescriptor
+        var info = stat()
+        guard fstat(fd, &info) == 0 else { return nil }
+        guard info.st_mode & S_IFMT == S_IFREG, info.st_size > 0 else { return "" }
+        let size = Int(info.st_size)
+        let known = CodexCellLedger.reviewerSoFar(in: file, fd: fd, info: info)
+        // The ledger stops where a line starts; the scan's reach may not.
+        let floor = max(size - maxReviewerScanBytes, known?.unreadFrom ?? 0, 0)
+        let floorStartsALine = floor == (known?.unreadFrom ?? 0)
+
+        var open = OpenLine(end: size)
+        var end = size
+        while end > floor {
+            let start = max(end - chunkBytes, floor)
+            // A marker cut by the end of this chunk is found with the first
+            // bytes of the one after it.
+            let count = end - start
+            let held = min(count + CodexCellLedger.turnContextMarker.count - 1, size - start)
+            guard budget.take(held) else { return nil }
+            guard let chunk = CodexCellLedger.bytes(fd, at: UInt64(start), count: held) else { return nil }
+            let (lines, hole) = chunk.withUnsafeBytes {
+                markedLines(in: $0, count: count, at: start, startsALine: start == floor && floorStartsALine, open: &open)
             }
-            for line in lines.reversed() where line.range(of: marker) != nil {
-                let text = String(decoding: line, as: UTF8.self)
-                if let reviewer = CodexSessionParser.reviewer(inTurnContext: Substring(text)) {
-                    return reviewer
+            for line in lines.reversed() {
+                // Too long to be one, or to say what it is.
+                guard line.count <= maxTurnContextBytes else { return "" }
+                let text: [UInt8]
+                if line.upperBound <= start + held {
+                    text = Array(chunk[line.lowerBound - start..<line.upperBound - start])
+                } else {
+                    guard budget.take(line.count) else { return nil }
+                    guard let whole = CodexCellLedger.bytes(fd, at: UInt64(line.lowerBound), count: line.count)
+                    else { return nil }
+                    text = whole
                 }
+                if let reviewer = CodexCellLedger.reviewer(in: text) { return reviewer }
             }
+            if hole { return "" }
+            end = start
         }
-        return nil
+        return floorStartsALine ? known?.reviewer ?? "" : ""
+    }
+
+    /// The line `latestReviewer` has seen the end of and not the start.
+    private struct OpenLine {
+        /// Where it ends in the file.
+        var end: Int
+        /// Whether the marker is in the part of it seen.
+        var marked = false
+    }
+
+    /// The lines holding the marker that start in one chunk, by where they
+    /// stand in the file, oldest first, and whether a hole ends the look
+    /// there. `raw` is the chunk at `start`, `count` bytes of it and the few
+    /// after them that a marker could run into. `open` comes in as the line
+    /// that reaches back into this chunk and goes out as the one that
+    /// reaches back out of it.
+    private nonisolated static func markedLines(
+        in raw: UnsafeRawBufferPointer, count: Int, at start: Int, startsALine: Bool, open: inout OpenLine
+    ) -> (lines: [Range<Int>], hole: Bool) {
+        func isMarked(_ range: Range<Int>) -> Bool {
+            CodexCellLedger.contains(CodexCellLedger.turnContextMarker, in: UnsafeRawBufferPointer(rebasing: raw[range]))
+        }
+        func newline(from index: Int) -> Int? {
+            CodexCellLedger.index(of: UInt8(ascii: "\n"), in: raw, from: index).flatMap { $0 < count ? $0 : nil }
+        }
+        // Only what follows the last NUL counts, and it starts mid-line.
+        var low = 0
+        if let nul = CodexCellLedger.index(of: 0, in: raw, from: 0), nul < count {
+            low = count
+            while raw[low - 1] != 0 { low -= 1 }
+        }
+        let hole = low > 0
+        var at = low
+        if hole || !startsALine {
+            guard let first = newline(from: low) else {
+                open.marked = open.marked || isMarked(low..<raw.count)
+                return ([], hole)
+            }
+            at = first + 1
+        }
+        let reachesBack = OpenLine(end: start + at - 1, marked: at > 0 && isMarked(low..<at))
+        var lines: [Range<Int>] = []
+        while let next = newline(from: at) {
+            if isMarked(at..<next) { lines.append(start + at..<start + next) }
+            at = next + 1
+        }
+        if open.marked || isMarked(at..<raw.count) { lines.append(start + at..<open.end) }
+        open = reachesBack
+        return (lines, hole)
     }
 
     nonisolated static func discover(
-        now: Date, context: DiscoveryContext = .local()
+        now: Date, context: DiscoveryContext = .local(),
+        budget: CodexCellLedger.Budget = CodexCellLedger.Budget()
     ) -> [AgentSession] {
         let fm = FileManager.default
         let root = context.home.appendingPathComponent(".codex/sessions")
@@ -189,67 +465,102 @@ struct CodexMonitor: SessionMonitor {
             includingPropertiesForKeys: [.contentModificationDateKey, .creationDateKey, .fileSizeKey]
         ) else { return [] }
 
-        var sessions: [AgentSession] = []
-        var seenPaths = Set<String>()
-        let livePids = context.processes.codexPidsBySessionSuffix(sessionsRoot: root.path)
-        var found: [(file: URL, values: URLResourceValues, mtime: Date, meta: CachedMeta, parsed: ParsedStatus?)] = []
-        var threads: [ThreadRollout] = []
-        let cells = CodexCellLedger.Budget()
+        let holders = context.processes.codexPidsBySessionSuffix(sessionsRoot: root.path)
+        var recent: [Rollout] = []
+        // Too old for a row, or undated, and weighed as threads all the same
+        // since a process has them open (isHeldOpen).
+        var older: [Rollout] = []
+        // An old rollout is there that no process was seen to have open.
+        var olderNotSeenOpen = false
         for case let file as URL in enumerator {
             guard file.pathExtension == "jsonl",
-                  file.lastPathComponent.hasPrefix("rollout-"),
-                  let values = try? file.resourceValues(
-                    forKeys: [.contentModificationDateKey, .creationDateKey, .fileSizeKey]),
-                  let mtime = values.contentModificationDate,
-                  now.timeIntervalSince(mtime) < discoveryWindow
+                  file.lastPathComponent.hasPrefix("rollout-")
             else { continue }
-            let size = values.fileSize ?? 0
-            seenPaths.insert(file.path)
-
-            let cachedTail = tailCache.value(
-                for: file, size: size, modified: mtime,
-                compute: { ClaudeCodeMonitor.tail(of: file) })
-            let meta = cachedMeta(of: file, size: size, modified: mtime)
-            threads.append(ThreadRollout(file: file, sessionId: meta.sessionId, tail: { cachedTail }))
-            found.append((file, values, mtime, meta,
-                          cachedTail.flatMap { parsedStatus(of: file, tail: $0, now: now, cells: cells) }))
-            // Every rollout in the window is kept read for cells, not only
-            // one with a prompt: a remote mirror trims a long rollout's
-            // middle away, and a ledger that kept pace with its growth has
-            // already read what the trim removes.
-            _ = CodexCellLedger.mayHaveRunningCell(file, budget: cells)
+            let values = try? file.resourceValues(
+                forKeys: [.contentModificationDateKey, .creationDateKey, .fileSizeKey])
+            let rollout = Rollout(
+                file: file, size: values?.fileSize ?? 0,
+                modified: values?.contentModificationDate ?? .distantPast, created: values?.creationDate)
+            if now.timeIntervalSince(rollout.modified) < discoveryWindow {
+                recent.append(rollout)
+            } else if isHeldOpen(file, by: holders) {
+                older.append(rollout)
+            } else {
+                olderNotSeenOpen = true
+            }
         }
-        let others = ThreadSet(threads, cells: cells)
-        for (file, values, mtime, meta, parsed) in found {
-            guard var parsed else { continue }
+        let seenPaths = Set((recent + older).map(\.file.path))
+
+        // The budget goes to the sessions written last first, and to what
+        // the rows say before the ledger's long reads. A rollout of a
+        // gigabyte being read for the first time takes several passes, and
+        // must not cost the others their state meanwhile. Before either go
+        // the heads, which cost little and say whose each rollout is.
+        recent.sort { $0.modified > $1.modified }
+        var threads: [ThreadRollout] = []
+        var rows: [(rollout: Rollout, meta: CachedMeta?)] = []
+        func readHead(of rollout: Rollout) -> CachedMeta? {
+            let read = cachedMeta(of: rollout.file, size: rollout.size, modified: rollout.modified, budget: budget)
+            threads.append(ThreadRollout(file: rollout.file, sessionId: read?.sessionId, tail: {
+                try? cachedTail(of: rollout, budget: budget)
+            }))
+            return read
+        }
+        for rollout in recent {
+            // A head never changes once it is written, so what an earlier
+            // pass read of one still holds for the row when this pass could
+            // not read it. As a thread it counts as anybody's.
+            let meta = readHead(of: rollout) ?? headCache.last(for: rollout.file)
             // A spawned subagent gets its own rollout beside its parent's,
             // so one Codex run would otherwise fill the popover with rows
             // that share the project's name. Its prompts are answered in
             // the parent's terminal, which is why the parent's Approve
             // counts them (otherThreadMayBeAsking).
-            guard !meta.isSubagent else { continue }
-            if case .waitingApproval(let prompt) = parsed.status, prompt.offersApprove,
-               otherThreadMayBeAsking(file: file, sessionId: meta.sessionId, among: others) {
-                parsed = ParsedStatus(
-                    status: .waitingApproval(command: .unreadable(otherThreadReason)),
-                    cwd: parsed.cwd, attentionEventID: parsed.attentionEventID)
+            if meta?.isSubagent != true { rows.append((rollout, meta)) }
+        }
+        for rollout in older { _ = readHead(of: rollout) }
+        for file in context.rolloutsLeftOut where budget.hasTime { _ = sessionID(ofRollout: file, budget: budget) }
+
+        let found = rows.compactMap { rollout, meta in
+            status(of: rollout, now: now, budget: budget).map { (rollout: rollout, meta: meta, parsed: $0) }
+        }
+        let others = ThreadSet(threads, budget: budget)
+        var sessions: [AgentSession] = []
+        for (rollout, meta, read) in found {
+            let file = rollout.file
+            var parsed = weighingCells(read, of: file, budget: budget)
+            if case .waitingApproval(let prompt) = parsed.status, prompt.offersApprove {
+                let holdersUnknown = olderNotSeenOpen && !isHeldOpen(file, by: holders)
+                if holdersUnknown || otherThreadMayBeAsking(file: file, sessionId: meta?.sessionId, among: others) {
+                    parsed = ParsedStatus(
+                        status: .waitingApproval(command: .unreadable(
+                            holdersUnknown ? holdersUnknownReason : otherThreadReason)),
+                        cwd: parsed.cwd, attentionEventID: parsed.attentionEventID)
+                }
             }
-            let id = meta.sessionId.flatMap(UUID.init(uuidString:))
+            let id = meta?.sessionId.flatMap(UUID.init(uuidString:))
                 ?? fallbackId(for: file.lastPathComponent)
-            let projectPath = meta.cwd.map { URL(fileURLWithPath: $0) }
-            let pid = livePids["\(id.uuidString.lowercased()).jsonl"]
+            let projectPath = meta?.cwd.map(URL.workingDirectory)
+            let pid = holders?["\(id.uuidString.lowercased()).jsonl"]
             sessions.append(AgentSession(
                 id: id,
                 tool: .codex,
                 projectName: projectPath?.lastPathComponent ?? "codex session",
                 projectPath: projectPath,
                 status: parsed.status,
-                startedAt: values.creationDate ?? mtime,
-                lastActivityAt: mtime,
+                startedAt: rollout.created ?? rollout.modified,
+                lastActivityAt: rollout.modified,
                 pid: pid.flatMap { pid_t(processID: $0) },
                 processAlive: pid != nil,
                 attentionEventID: parsed.attentionEventID
             ))
+        }
+        // Every rollout in the window is kept read for cells, not only one
+        // with a prompt: a remote mirror trims a long rollout's middle away,
+        // and a ledger that kept pace with its growth has already read what
+        // the trim removes.
+        for rollout in recent where budget.hasTime {
+            _ = CodexCellLedger.mayHaveRunningCell(rollout.file, budget: budget)
         }
         // The enumerator hands back real paths (/private/var for /var), so
         // the root is offered in both spellings or a root under a symlinked
@@ -258,34 +569,69 @@ struct CodexMonitor: SessionMonitor {
         // again, back to the spelling that does not match.
         let scanned = [root.path, realPath(root.path) ?? root.path]
         tailCache.retain(paths: seenPaths, under: scanned)
-        headCache.retain(paths: seenPaths, under: scanned)
+        headCache.retain(paths: seenPaths.union(context.rolloutsLeftOut.map(\.path)), under: scanned)
         reviewerCache.retain(paths: seenPaths, under: scanned)
         CodexCellLedger.retain(paths: seenPaths, under: scanned)
+        readings.withLock { kept in
+            kept = kept.filter { path, _ in
+                seenPaths.contains(path) || !scanned.contains { path.hasPrefix($0 + "/") }
+            }
+        }
         return sessions.sorted { $0.startedAt > $1.startedAt }
     }
 
-    /// A rollout's session_meta, read once per file version.
-    private nonisolated static func cachedMeta(of file: URL, size: Int, modified: Date) -> CachedMeta {
-        headCache.value(
+    /// The longest working directory kept (Linux's PATH_MAX, the longer of
+    /// the two), and the longest session id, which is a UUID. Both are held
+    /// for as long as the rollout is and gone over at every pass, and a
+    /// head may run to a megabyte.
+    private nonisolated static let maxDirectoryBytes = 4096
+    private nonisolated static let maxSessionIDBytes = 128
+
+    /// A rollout's session_meta, read once per file version, or nil when the
+    /// pass had nothing left to read it with or the file could not be read.
+    /// That says nothing of the rollout and is not remembered.
+    private nonisolated static func cachedMeta(
+        of file: URL, size: Int, modified: Date, budget: CodexCellLedger.Budget
+    ) -> CachedMeta? {
+        try? headCache.value(
             for: file, size: size, modified: modified,
             compute: {
-                let head = headText(of: file)
-                let raw = CodexSessionParser.meta(head: head)
-                return CachedMeta(
-                    cwd: raw.cwd, sessionId: raw.sessionId,
-                    isSubagent: CodexSessionParser.isSubagent(head: head))
+                try autoreleasepool {
+                    let raw = CodexSessionParser.meta(head: try headText(of: file) { bytes in
+                        try pay(bytes, from: budget, free: headBytes)
+                    })
+                    return CachedMeta(
+                        cwd: raw.cwd.flatMap { $0.utf8.count <= maxDirectoryBytes ? $0 : nil },
+                        sessionId: raw.sessionId.flatMap { $0.utf8.count <= maxSessionIDBytes ? $0 : nil },
+                        isSubagent: raw.isSubagent)
+                }
             }
-        ) ?? CachedMeta(cwd: nil, sessionId: nil, isSubagent: false)
+        )
+    }
+
+    /// The usual tail, read once per file version (see `tail(of:budget:)`).
+    private nonisolated static func cachedTail(
+        of rollout: Rollout, budget: CodexCellLedger.Budget
+    ) throws -> String? {
+        try tailCache.value(
+            for: rollout.file, size: rollout.size, modified: rollout.modified,
+            compute: { .some(try tail(of: rollout.file, budget: budget)) }) ?? nil
     }
 
     /// The session a rollout's session_meta names: its own id for a thread
     /// a person started, and the root session's for every subagent under
-    /// it, however deeply nested. Nil when the head cannot be read.
-    nonisolated static func sessionID(ofRollout file: URL) -> String? {
+    /// it, however deeply nested. Nil when the head was not read.
+    fileprivate nonisolated static func sessionID(ofRollout file: URL, budget: CodexCellLedger.Budget) -> String? {
         let values = try? file.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
         return cachedMeta(
             of: file, size: values?.fileSize ?? 0,
-            modified: values?.contentModificationDate ?? .distantPast).sessionId
+            modified: values?.contentModificationDate ?? .distantPast, budget: budget)?.sessionId
+    }
+
+    /// The same for one of the context's `rolloutsLeftOut`, as the last pass
+    /// over its home read it. Nil when that did not get to it. Reads nothing.
+    nonisolated static func knownSession(ofRollout file: URL) -> String? {
+        headCache.last(for: file)?.sessionId
     }
 
     /// One rollout that may be another thread of a session.
@@ -300,6 +646,31 @@ struct CodexMonitor: SessionMonitor {
     nonisolated static let otherThreadReason =
         "A Codex subagent in this session may be asking too, and SwarmBar cannot tell which request is on screen. Review it in the terminal."
 
+    nonisolated static let holdersUnknownReason =
+        "SwarmBar could not check which Codex sessions are still open, and an older one may be asking too. Review it in the terminal."
+
+    /// Whether a live process has `file` open, as `holders` (the answer of
+    /// ProcessFacts.codexPidsBySessionSuffix) names them. Nobody is seen to
+    /// when the look failed.
+    ///
+    /// Codex keeps a thread's rollout open for as long as the thread lives,
+    /// so one nobody has open belongs to no thread that could be asking.
+    /// Its age says nothing of the kind. A prompt left waiting is exactly
+    /// what stops a rollout from being written, and leaving out every
+    /// rollout untouched for eight hours hid a subagent that had asked the
+    /// evening before: the parent's one fresh escalation passed for the
+    /// only request, and the `y` meant for it approved the subagent's.
+    ///
+    /// That an old rollout is not seen open says something only when the
+    /// same look did see the one with the request, which is open for as long
+    /// as it waits. A look can answer and still miss all there is under a
+    /// home. With an accent in the path lsof spelled it differently from
+    /// what was asked for, and the old subagent was nobody's once more.
+    nonisolated static func isHeldOpen(_ file: URL, by holders: [String: Int]?) -> Bool {
+        // The same 42 characters TerminalFocuser.codexPids keys by.
+        holders?[String(file.lastPathComponent.suffix(42)).lowercased()] != nil
+    }
+
     /// Whether a thread of the session `file` belongs to, other than
     /// `file` itself, may have a prompt on screen.
     ///
@@ -313,8 +684,8 @@ struct CodexMonitor: SessionMonitor {
     /// to any. Attribution never rests on the spawn call, which is
     /// answered as soon as the subagent starts and can sit turns back.
     ///
-    /// Only rollouts within the discovery window are weighed, as they are
-    /// for rows: one untouched for that long is taken to be asking nothing.
+    /// `threads` holds every rollout in the discovery window, and every
+    /// older one a live process has open (isHeldOpen).
     nonisolated static func otherThreadMayBeAsking(
         file: URL, sessionId: String?, among threads: ThreadSet
     ) -> Bool {
@@ -342,16 +713,16 @@ struct CodexMonitor: SessionMonitor {
     /// more. Only the rows of the home that holds those rollouts lose it.
     final class ThreadSet {
         let threads: [ThreadRollout]
-        let cells: CodexCellLedger.Budget
+        let budget: CodexCellLedger.Budget
         /// Each thread's standardized path, worked out once.
         let paths: [String]
         private let bySession: [String: [Int]]
         private let unattributed: [Int]
         private var verdicts: [Int: Bool] = [:]
 
-        nonisolated init(_ threads: [ThreadRollout], cells: CodexCellLedger.Budget = CodexCellLedger.Budget()) {
+        nonisolated init(_ threads: [ThreadRollout], budget: CodexCellLedger.Budget = CodexCellLedger.Budget()) {
             self.threads = threads
-            self.cells = cells
+            self.budget = budget
             paths = threads.map { $0.file.standardizedFileURL.path }
             var bySession: [String: [Int]] = [:]
             var unattributed: [Int] = []
@@ -376,9 +747,11 @@ struct CodexMonitor: SessionMonitor {
 
         nonisolated func mayBeAsking(_ index: Int) -> Bool {
             if let known = verdicts[index] { return known }
-            guard verdicts.count < CodexMonitor.maxThreadVerdicts else { return true }
+            guard verdicts.count < CodexMonitor.maxThreadVerdicts, budget.hasTime else { return true }
             let thread = threads[index]
-            let verdict = CodexMonitor.threadMayBeAsking(thread.file, tail: thread.tail(), cells: cells)
+            let verdict = autoreleasepool {
+                CodexMonitor.threadMayBeAsking(thread.file, tail: thread.tail(), budget: budget)
+            }
             verdicts[index] = verdict
             return verdict
         }
@@ -393,20 +766,19 @@ struct CodexMonitor: SessionMonitor {
     /// asking, so a thread reads as quiet only when CodexCellLedger has read
     /// all of it and found no cell running.
     fileprivate nonisolated static func threadMayBeAsking(
-        _ file: URL, tail: String?, cells: CodexCellLedger.Budget
+        _ file: URL, tail: String?, budget: CodexCellLedger.Budget
     ) -> Bool {
         guard let tail else { return true }
         var verdict = CodexSessionParser.mayBeAsking(tail: tail, fromStart: false)
         if verdict == nil {
-            // The wider read comes out of the pass's byte budget too, so a
-            // pass of threads that all need one stays bounded.
-            guard cells.take(ClaudeCodeMonitor.maxTailBytes),
-                  let wider = ClaudeCodeMonitor.tailText(of: file, startingAt: ClaudeCodeMonitor.maxTailBytes)
+            // The wider read comes out of the pass's budget too, so a pass
+            // of threads that all need one stays bounded.
+            guard let wider = try? text(of: file, startingAt: ClaudeCodeMonitor.maxTailBytes, budget: budget)
             else { return true }
             verdict = CodexSessionParser.mayBeAsking(tail: wider.text, fromStart: wider.fromStart)
         }
         guard verdict == false else { return true }
-        return CodexCellLedger.mayHaveRunningCell(file, budget: cells)
+        return CodexCellLedger.mayHaveRunningCell(file, budget: budget)
     }
 
     /// realpath(3): every symlink resolved, /private prefix kept, which is
@@ -431,18 +803,29 @@ struct CodexMonitor: SessionMonitor {
     /// guessing a size that a tool is free to outgrow again. The cap stops
     /// a rollout with no newline at all from being read into memory whole.
     nonisolated static let maxHeadBytes = 1 << 20
+    /// The first window, which a real session_meta fits in.
+    private nonisolated static let headBytes = 32 << 10
 
     nonisolated static func headText(of file: URL) -> String {
-        guard let handle = try? FileHandle(forReadingFrom: file) else { return "" }
+        (try? headText(of: file, paying: { _ in })) ?? ""
+    }
+
+    /// `paying` is asked before each window is read, with its size, and what
+    /// it throws ends the look, as does a file that cannot be read. A NUL
+    /// ends it like a newline: it is a hole in a remote mirror, and no
+    /// record runs through one.
+    private nonisolated static func headText(of file: URL, paying: (Int) throws -> Void) throws -> String {
+        var window = headBytes
+        try paying(window)
+        let handle = try FileHandle(forReadingFrom: file)
         defer { try? handle.close() }
         var data = Data()
-        var window = 32 * 1024
-        while data.count < maxHeadBytes {
-            guard let chunk = try? handle.read(upToCount: window), !chunk.isEmpty else { break }
+        while let chunk = try handle.read(upToCount: window), !chunk.isEmpty {
             data.append(chunk)
-            if data.contains(UInt8(ascii: "\n")) { break }
+            if chunk.contains(UInt8(ascii: "\n")) || chunk.contains(0) { break }
             window = min(window * 2, maxHeadBytes - data.count)
-            if window <= 0 { break }
+            guard window > 0 else { break }
+            try paying(window)
         }
         return String(decoding: data, as: UTF8.self)
     }
@@ -482,48 +865,73 @@ enum CodexAnswerCheck {
     ///
     /// The session's other threads are read again too: a subagent asking in
     /// the same terminal leaves the parent's request unreadable here, as in
-    /// discovery (CodexMonitor.otherThreadMayBeAsking).
+    /// discovery (CodexMonitor.otherThreadMayBeAsking). Rollouts older than
+    /// the discovery window count while a process has them open, which
+    /// `processes` is asked afresh, and only when there are any. That look
+    /// takes a moment, so nothing found before it is relied on: the rollouts
+    /// are listed again, and the session's own is read, after it. `budget`
+    /// is for everything the press reads.
     nonisolated static func livePending(
-        sessionID: UUID, home: URL = FileManager.default.homeDirectoryForCurrentUser, now: Date = .now
+        sessionID: UUID, home: URL = FileManager.default.homeDirectoryForCurrentUser,
+        processes: any ProcessFacts = LocalProcessFacts(), now: Date = .now,
+        budget: CodexCellLedger.Budget = CodexCellLedger.Budget()
     ) -> ApprovalPrompt? {
-        let fm = FileManager.default
         let root = home.appendingPathComponent(".codex/sessions")
-        let suffix = "\(sessionID.uuidString.lowercased()).jsonl"
-        guard let enumerator = fm.enumerator(
-            at: root, includingPropertiesForKeys: [.contentModificationDateKey]) else { return nil }
-        var found: URL?
-        var others: [URL] = []
-        for case let file as URL in enumerator
-        where file.lastPathComponent.hasPrefix("rollout-") && file.pathExtension == "jsonl" {
-            guard file.lastPathComponent.lowercased().hasSuffix(suffix) else {
-                let mtime = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?
-                    .contentModificationDate
-                if let mtime, now.timeIntervalSince(mtime) < CodexMonitor.discoveryWindow {
-                    others.append(file)
-                }
-                continue
-            }
-            // Two rollouts claiming one session cannot say which is asking.
-            guard found == nil else { return nil }
-            found = file
+        guard var found = rollouts(of: sessionID, under: root, now: now) else { return nil }
+        var holders: [String: Int]?
+        if !found.older.isEmpty {
+            holders = processes.codexPidsBySessionSuffix(sessionsRoot: root.path)
+            guard let since = rollouts(of: sessionID, under: root, now: now) else { return nil }
+            found = since
         }
-        let cells = CodexCellLedger.Budget()
-        guard let file = found,
-              let read = ClaudeCodeMonitor.tailText(of: file),
+        let file = found.own
+        guard let read = try? CodexMonitor.text(
+                  of: file, startingAt: ClaudeCodeMonitor.tailBytes, budget: budget, free: ClaudeCodeMonitor.tailBytes),
               case .waitingApproval(let prompt) = CodexMonitor.parsedStatus(
-                  of: file, tail: read.text, fromStart: read.fromStart, now: now, cells: cells)?.status
+                  of: file, tail: read.text, fromStart: read.fromStart, now: now, budget: budget)?.status
         else { return nil }
         guard prompt.offersApprove else { return prompt }
+        let held = found.older.filter { CodexMonitor.isHeldOpen($0, by: holders) }
+        guard held.count == found.older.count || CodexMonitor.isHeldOpen(file, by: holders)
+        else { return .unreadable(CodexMonitor.holdersUnknownReason) }
         // Fresh tails, never the discovery cache's.
-        let threads = others.map { other in
+        let threads = (found.others + held).map { other in
             CodexMonitor.ThreadRollout(
-                file: other, sessionId: CodexMonitor.sessionID(ofRollout: other),
-                tail: { ClaudeCodeMonitor.tail(of: other) })
+                file: other, sessionId: CodexMonitor.sessionID(ofRollout: other, budget: budget),
+                tail: { try? CodexMonitor.tail(of: other, budget: budget) })
         }
         if CodexMonitor.otherThreadMayBeAsking(
-            file: file, sessionId: sessionID.uuidString, among: CodexMonitor.ThreadSet(threads, cells: cells)) {
+            file: file, sessionId: sessionID.uuidString, among: CodexMonitor.ThreadSet(threads, budget: budget)) {
             return .unreadable(CodexMonitor.otherThreadReason)
         }
         return prompt
+    }
+
+    /// The rollout of `sessionID`, every other written inside the discovery
+    /// window, and the ones older than that. Nil when the session has none,
+    /// or two: rollouts claiming one session cannot say which is asking.
+    private nonisolated static func rollouts(
+        of sessionID: UUID, under root: URL, now: Date
+    ) -> (own: URL, others: [URL], older: [URL])? {
+        let suffix = "\(sessionID.uuidString.lowercased()).jsonl"
+        guard let enumerator = FileManager.default.enumerator(
+            at: root, includingPropertiesForKeys: [.contentModificationDateKey]) else { return nil }
+        var own: URL?
+        var others: [URL] = [], older: [URL] = []
+        for case let file as URL in enumerator
+        where file.lastPathComponent.hasPrefix("rollout-") && file.pathExtension == "jsonl" {
+            guard !file.lastPathComponent.lowercased().hasSuffix(suffix) else {
+                guard own == nil else { return nil }
+                own = file
+                continue
+            }
+            let written = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            if let written, now.timeIntervalSince(written) < CodexMonitor.discoveryWindow {
+                others.append(file)
+            } else {
+                older.append(file)
+            }
+        }
+        return own.map { ($0, others, older) }
     }
 }

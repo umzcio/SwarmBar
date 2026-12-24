@@ -906,6 +906,54 @@ struct TailWindowTests {
         #expect(tail.contains("{\"big\""))
     }
 
+    /// The text is what follows the first newline of the smallest window
+    /// that has something after it, wherever the window cuts a line or a
+    /// character, and with holes in it (a remote mirror's) or without.
+    @Test func theTailStartsAfterItsWindowsFirstNewline() throws {
+        let file = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tail-window-\(UUID().uuidString).jsonl")
+        defer { try? FileManager.default.removeItem(at: file) }
+        func plainly(_ bytes: Data) -> String? {
+            var window = ClaudeCodeMonitor.tailBytes
+            while window < bytes.count {
+                let shown = bytes.suffix(window)
+                if let newline = shown.firstIndex(of: UInt8(ascii: "\n")), newline < shown.endIndex - 1 {
+                    return String(decoding: shown[(newline + 1)...], as: UTF8.self)
+                }
+                if window >= ClaudeCodeMonitor.maxTailBytes { return nil }
+                window = min(window * 2, ClaudeCodeMonitor.maxTailBytes)
+            }
+            return String(decoding: bytes, as: UTF8.self)
+        }
+        let window = ClaudeCodeMonitor.tailBytes
+        let accented = String(repeating: "\u{e9}", count: 40_000)
+        for before in [0, 1, window - 2, window - 1, window, window + 1, 3 * window] {
+            for after in ["", "x", "{}\n", accented + "\n", accented + "x\n{}\n"] {
+                for filler in [UInt8(ascii: "y"), 0] {
+                    var bytes = Data("first\n".utf8)
+                    bytes.append(Data(repeating: filler, count: before))
+                    bytes.append(Data(("\n" + after).utf8))
+                    try bytes.write(to: file)
+                    #expect(ClaudeCodeMonitor.tail(of: file) == plainly(bytes), "\(before) before, \(after.count) after")
+                }
+            }
+        }
+    }
+
+    /// A caller that keeps what it finds must be able to tell a file with no
+    /// record in reach from one it could not read.
+    @Test func aFileThatCannotBeReadIsNotOneWithNoRecord() throws {
+        let endless = try writeFile([String(repeating: "x", count: ClaudeCodeMonitor.maxTailBytes + 10)])
+        defer { try? FileManager.default.removeItem(at: endless.deletingLastPathComponent()) }
+        #expect(try ClaudeCodeMonitor.tailText(
+            of: endless, startingAt: ClaudeCodeMonitor.tailBytes, paying: { _ in }) == nil)
+        let missing = endless.appendingPathExtension("gone")
+        #expect(throws: (any Error).self) {
+            try ClaudeCodeMonitor.tailText(of: missing, startingAt: ClaudeCodeMonitor.tailBytes, paying: { _ in })
+        }
+        #expect(ClaudeCodeMonitor.tail(of: missing) == nil)
+    }
+
     @Test func aParserCanStillReadTheGrownTail() throws {
         let huge = String(repeating: "z", count: 100 * 1024)
         let file = try writeFile([
@@ -1017,6 +1065,49 @@ struct TailCacheTests {
             recomputed = true; return "again"
         }
         #expect(!recomputed)
+    }
+
+    /// Every store used to go through all there was to find the version it
+    /// replaced. Each cache is shared by this Mac and every host, so one
+    /// home with thousands of files that change made a pass cost the square
+    /// of their number, and slowed every other home's besides.
+    @Test func aStoreCostsTheSameHoweverMuchIsKept() {
+        let cache = TailCache<Int>()
+        let modified = Date()
+        let took = processorSeconds {
+            for index in 0..<8000 {
+                _ = cache.value(for: URL(fileURLWithPath: "/tmp/kept/\(index)"), size: 1, modified: modified) { index }
+            }
+        }
+        #expect(took < 1, "\(took) s for 8000 stores")
+    }
+
+    /// A read that failed is no value, and the next look must try again.
+    @Test func whatThrowsIsNotKept() throws {
+        struct Failed: Error {}
+        let file = try tempFile("a\n")
+        defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+        let cache = TailCache<String>()
+        let modified = Date()
+        #expect(throws: Failed.self) {
+            try cache.value(for: file, size: 2, modified: modified) { throw Failed() }
+        }
+        #expect(cache.value(for: file, size: 2, modified: modified) { "read" } == "read")
+    }
+
+    /// What was kept of an earlier version, for a file that cannot be read
+    /// again yet. Asking for the value never gives it.
+    @Test func theLastValueOutlivesItsVersion() throws {
+        let file = try tempFile("a\n")
+        defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+        let cache = TailCache<String>()
+        let modified = Date()
+        #expect(cache.last(for: file) == nil)
+        _ = cache.value(for: file, size: 2, modified: modified) { "one" }
+        #expect(cache.value(for: file, size: 4, modified: modified) { nil } == nil)
+        #expect(cache.last(for: file) == "one")
+        cache.retain(paths: [], under: [file.deletingLastPathComponent().path])
+        #expect(cache.last(for: file) == nil)
     }
 }
 

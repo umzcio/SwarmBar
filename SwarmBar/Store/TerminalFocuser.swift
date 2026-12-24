@@ -1144,12 +1144,36 @@ enum TerminalFocuser {
     /// NETWORK addresses are printed, never file paths, which is all this
     /// reads: against a fixed set of pids both spellings produce identical
     /// output.
+    ///
+    /// Nil when lsof did not run to its end, or printed nothing (it lists
+    /// itself at least). That used to read as no rollout being open, which
+    /// is now evidence that an old one has nothing waiting
+    /// (CodexMonitor.isHeldOpen), so "could not look" has to stay apart.
+    ///
+    /// lsof prints the path the kernel resolved. With ~/.codex a link, the
+    /// unresolved root matched nothing it printed, and every rollout there
+    /// read as open in no process, so the root is resolved first.
     nonisolated static func codexPidsBySessionSuffix(
         sessionsRoot: String = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".codex/sessions").path
-    ) -> [String: Int] {
-        guard let output = run("/usr/sbin/lsof", ["-n", "-P", "-F", "pn"]) else { return [:] }
-        return codexPids(inLsofOutput: output, sessionsRoot: sessionsRoot)
+            .appendingPathComponent(".codex/sessions").path,
+        sweep: () -> String? = { openFiles() }
+    ) -> [String: Int]? {
+        guard let output = sweep(), !output.isEmpty else { return nil }
+        return codexPids(
+            inLsofOutput: output, sessionsRoot: CodexMonitor.realPath(sessionsRoot) ?? sessionsRoot)
+    }
+
+    /// Every file this user's processes have open, or nil when lsof failed.
+    ///
+    /// lsof is always told a locale. Without one it writes each byte outside
+    /// ASCII as an escape, and an app started from Finder has none to pass
+    /// on, so with an accent anywhere in the resolved path nothing it
+    /// printed matched.
+    nonisolated static func openFiles(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> String? {
+        run("/usr/sbin/lsof", ["-n", "-P", "-F", "pn"], mustSucceed: true,
+            environment: environment.merging(["LC_ALL": "en_US.UTF-8"]) { _, ours in ours })
     }
 
     /// The parsing half, split out from the shell-out so it can be tested.
@@ -1161,7 +1185,9 @@ enum TerminalFocuser {
     /// visible error. That is a whole tool quietly showing wrong liveness.
     ///
     /// `-F pn` prints a p<pid> line then the n<path> lines belonging to it,
-    /// so the current p line owns the paths that follow.
+    /// so the current p line owns the paths that follow. Split as bytes: a
+    /// name may end in a carriage return, which text takes together with the
+    /// newline after it for one character that is not a newline.
     nonisolated static func codexPids(
         inLsofOutput output: String, sessionsRoot: String
     ) -> [String: Int] {
@@ -1169,7 +1195,8 @@ enum TerminalFocuser {
         let suffixLength = 42
         var result: [String: Int] = [:]
         var currentPid: Int?
-        for line in output.split(separator: "\n") {
+        for bytes in output.utf8.split(separator: UInt8(ascii: "\n")) {
+            let line = Substring(bytes)
             if line.hasPrefix("p") {
                 currentPid = Int(line.dropFirst())
             } else if line.hasPrefix("n"), let pid = currentPid {
@@ -1294,10 +1321,16 @@ enum TerminalFocuser {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private nonisolated static func run(_ tool: String, _ arguments: [String], input: String? = nil) -> String? {
+    /// `mustSucceed` gives nil for a tool that failed or was killed, whose
+    /// output may be cut short, as for one that never started.
+    private nonisolated static func run(
+        _ tool: String, _ arguments: [String], input: String? = nil, mustSucceed: Bool = false,
+        environment: [String: String]? = nil
+    ) -> String? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: tool)
         process.arguments = arguments
+        if let environment { process.environment = environment }
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = Pipe()
@@ -1313,6 +1346,7 @@ enum TerminalFocuser {
         }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
+        if mustSucceed, process.terminationReason != .exit || process.terminationStatus != 0 { return nil }
         return String(decoding: data, as: UTF8.self)
     }
 }

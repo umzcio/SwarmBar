@@ -17,7 +17,11 @@ protocol ProcessFacts: Sendable {
     func isNamedAgent(_ pid: Int, names: Set<String>) -> Bool
     func directoryCounts(processNames: [String]) -> [String: Int]
     func directoryCounts(processName: String, orCommandPattern: String) -> [String: Int]
-    func codexPidsBySessionSuffix(sessionsRoot: String) -> [String: Int]
+    /// The process holding each Codex rollout beneath `sessionsRoot` open,
+    /// by the "<uuid>.jsonl" its name ends in, or nil when that could not
+    /// be read. The two differ: a rollout no process has open is asking
+    /// nothing, and one whose holder is unknown may be.
+    func codexPidsBySessionSuffix(sessionsRoot: String) -> [String: Int]?
     func heldFiles(processName: String, inDirectory: String) -> [String: Int]
     func cwd(pid: Int) -> String?
     func pid(processNames: [String], cwd: String) -> Int?
@@ -93,7 +97,7 @@ struct LocalProcessFacts: ProcessFacts {
         ProcessLiveness.directoryCounts(processName: processName, orCommandPattern: orCommandPattern)
     }
 
-    nonisolated func codexPidsBySessionSuffix(sessionsRoot: String) -> [String: Int] {
+    nonisolated func codexPidsBySessionSuffix(sessionsRoot: String) -> [String: Int]? {
         TerminalFocuser.codexPidsBySessionSuffix(sessionsRoot: sessionsRoot)
     }
 
@@ -122,6 +126,10 @@ struct DiscoveryContext: Sendable {
     /// A path written inside a state file (Kimi's sessionDir), to where it can be read.
     var locate: @Sendable (String) -> URL
     var screen: @Sendable (Int) -> String?
+    /// Codex rollouts whose session the caller has to know afterwards
+    /// (CodexMonitor.knownSession), whether or not they make a row: the ones
+    /// a host's snapshot left out. None on this Mac.
+    var rolloutsLeftOut: [URL] = []
     /// Whether discovery should look up a pid for tools with no session to
     /// pid registry (Kimi, BearCode, OpenCode). That lookup costs a pgrep
     /// and an lsof per live session, and locally nothing reads `pid` from

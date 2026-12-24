@@ -11,6 +11,7 @@ import Foundation
 /// rules for which files count stay in one place.
 struct RemoteProcessFacts: ProcessFacts {
     private let processes: [RemoteProcessRecord]
+    private let failed: Bool
     private let mirror: RemoteMirror
 
     /// Pids whose open files the helper could not read. Their `open` is
@@ -24,6 +25,7 @@ struct RemoteProcessFacts: ProcessFacts {
         // marks every tool unverified in that case, so those answers are
         // never synced as sessions having ended.
         self.processes = failed ? [] : processes
+        self.failed = failed
         self.mirror = mirror
         self.unreadablePids = failed ? [] : processes.filter(\.openFailed).map(\.pid)
     }
@@ -71,11 +73,14 @@ struct RemoteProcessFacts: ProcessFacts {
         counts(processes.filter { $0.comm == processName || $0.args.contains(orCommandPattern) })
     }
 
-    nonisolated func codexPidsBySessionSuffix(sessionsRoot: String) -> [String: Int] {
-        guard let root = remotePath(sessionsRoot) else { return [:] }
-        return TerminalFocuser.codexPids(
-            inLsofOutput: lsofOutput(processes.filter { $0.comm == "codex" }),
-            sessionsRoot: root)
+    /// Nil when the table failed, or holds a Codex process whose open files
+    /// are unknown: any rollout may be open in that one. (RemoteDiscovery
+    /// keeps that home's earlier Codex rows either way.)
+    nonisolated func codexPidsBySessionSuffix(sessionsRoot: String) -> [String: Int]? {
+        let codex = processes.filter { $0.comm == "codex" }
+        guard !failed, !codex.contains(where: \.openFailed), let root = remotePath(sessionsRoot)
+        else { return nil }
+        return TerminalFocuser.codexPids(inLsofOutput: lsofOutput(codex), sessionsRoot: root)
     }
 
     /// Keys are the host's paths. Callers only read the last component,
@@ -121,12 +126,14 @@ struct RemoteProcessFacts: ProcessFacts {
 
     /// `lsof -F pn` output for these records: a p line, then an n line per
     /// open file. A record whose files are unknown is left out entirely, so
-    /// it can never be read as holding nothing in particular.
+    /// it can never be read as holding nothing in particular. So is a path
+    /// with a newline in it, looked for as a byte, since text does not see
+    /// one that follows a carriage return.
     private nonisolated func lsofOutput(_ records: [RemoteProcessRecord]) -> String {
         var lines: [String] = []
         for record in records where !record.openFailed {
             lines.append("p\(record.pid)")
-            for path in record.open where !path.contains("\n") {
+            for path in record.open where !path.utf8.contains(UInt8(ascii: "\n")) {
                 lines.append("n\(path)")
             }
         }
