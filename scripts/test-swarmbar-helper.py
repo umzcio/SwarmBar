@@ -177,6 +177,15 @@ class Touched(object):
                 if path == directory or path.startswith(directory + "/")]
 
 
+def stop_the_clock(test):
+    """No time passes for the helper while `test` runs. Each home's look has
+    a share of the time, and a test about something else must not depend on
+    how busy the machine is."""
+    clock = mock.patch.object(helper.time, "monotonic", lambda: 1000.0)
+    clock.start()
+    test.addCleanup(clock.stop)
+
+
 def forget_snapshots():
     """Everything one snapshot leaves for the next, as a new helper has it."""
     for memory in (helper.SHIPPED, helper.BARREN, helper.PLACE_IN_TURN):
@@ -334,6 +343,7 @@ class ManifestTests(unittest.TestCase):
     """
 
     def setUp(self):
+        stop_the_clock(self)
         self.home = os.path.realpath(tempfile.mkdtemp(prefix="swarmbar-manifest-"))
         self.env = mock.patch.dict(os.environ, {"SWARMBAR_HELPER_HOMES": self.home})
         self.env.start()
@@ -844,6 +854,7 @@ class SnapshotBudgetTests(unittest.TestCase):
     what did ship costs nothing to repeat."""
 
     def setUp(self):
+        stop_the_clock(self)
         self.base = os.path.realpath(tempfile.mkdtemp(prefix="swarmbar-budget-"))
         self.addCleanup(shutil.rmtree, self.base, True)
         self.a = os.path.join(self.base, "a")
@@ -1677,6 +1688,7 @@ class HeldRolloutTests(unittest.TestCase):
     old. What says it may still be asking is the process holding it open."""
 
     def setUp(self):
+        stop_the_clock(self)
         self.base = os.path.realpath(tempfile.mkdtemp(prefix="swarmbar-held-"))
         self.addCleanup(shutil.rmtree, self.base, True)
         os.mkdir(os.path.join(self.base, "data"))
@@ -1869,15 +1881,17 @@ class SnapshotTimeTests(unittest.TestCase):
             os.makedirs(os.path.join(slow, ".codex", "sessions", "2025", "%03d" % index))
             os.makedirs(os.path.join(slow, ".claude-%03d" % index, "projects"))
         whole = None
-        for name, owner in ((None, None), ("lstat", os), ("scandir", os), ("isdir", os.path),
-                            ("stat", os), ("matching", helper), ("claude_root", helper),
-                            ("mirrorable", helper)):
+        for name, owner, beneath in (
+                (None, None, ""), ("lstat", os, ""), ("scandir", os, ""), ("isdir", os.path, ""),
+                ("stat", os, ""), ("matching", helper, ""), ("matching", helper, "/.codex"),
+                ("claude_root", helper, ""), ("mirrorable", helper, "")):
             forget_snapshots()
-            with self.slowed(name, [slow], 0.25, owner) if name else contextlib.nullcontext():
+            with self.slowed(name, [slow + beneath], 0.25, owner) if name \
+                    else contextlib.nullcontext():
                 snap, took = self.snapshot()
             whole = whole or self.listed(snap, other)
-            self.assertLess(took, self.MAC_SECONDS / 2, name)
-            self.assertEqual(self.listed(snap, other), whole, name)
+            self.assertLess(took, self.MAC_SECONDS / 2, (name, beneath))
+            self.assertEqual(self.listed(snap, other), whole, (name, beneath))
 
     def test_a_listing_that_never_seems_to_end_is_cut_at_the_share(self):
         slow, other = self.homes("a", "b")
@@ -2060,6 +2074,7 @@ class CrossUserReadTests(unittest.TestCase):
     owner being this process's own uid."""
 
     def setUp(self):
+        stop_the_clock(self)
         self.base = os.path.realpath(tempfile.mkdtemp(prefix="swarmbar-cross-"))
         self.addCleanup(shutil.rmtree, self.base, True)
         self.a = os.path.join(self.base, "a")
@@ -2351,6 +2366,22 @@ class CrossUserReadTests(unittest.TestCase):
                     self.assertEqual(walk.list(os.path.join(self.a, "d")), [])
                     self.assertIsNone(helper.whole_chunk(real, 6, walk.opener))
                 self.assertEqual(touched.under(self.outside), [])
+
+    def test_a_file_swapped_for_a_link_after_the_look_is_not_followed(self):
+        # The same swap one level down, between the look at a file and its
+        # opening. The link leads to a file of the same user's, so only the
+        # open itself can tell.
+        real = self.put(os.path.join(self.a, "d", "f"), b"mine")
+        secret = self.put(os.path.join(self.outside, "f"), b"secret")
+        found = helper.HomeWalk.find
+
+        def swapping(walk, path):
+            answer = found(walk, path)
+            os.remove(real)
+            os.symlink(secret, real)
+            return answer
+        with self.foreign(), mock.patch.object(helper.HomeWalk, "find", swapping):
+            self.assertIsNone(helper.whole_chunk(real, 6, helper.shipped_opener(self.a)))
 
     def test_fifo_swapped_in_after_the_stat_does_not_hang(self):
         fifo = os.path.join(self.a, "events.jsonl")
@@ -2651,6 +2682,7 @@ class MirrorEquivalenceTests(unittest.TestCase):
     CODEX = ".codex/sessions/2026/10/22/rollout-demo.jsonl"
 
     def setUp(self):
+        stop_the_clock(self)
         self.home = os.path.realpath(tempfile.mkdtemp(prefix="swarmbar-mirror-"))
         self.env = mock.patch.dict(os.environ, {"SWARMBAR_HELPER_HOMES": self.home})
         self.env.start()
