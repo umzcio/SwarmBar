@@ -21,18 +21,21 @@ enum RemoteStateVouch {
     /// What one snapshot read, by remote path.
     struct Index: Sendable {
         /// Files shipped or listed unchanged, which the mirror also took.
-        var listed: Set<String>
+        let listed: Set<String>
         /// Paths whose mirror copy, or subtree, is kept as it was: the
         /// helper's omissions and the records the mirror refused. With
         /// them, every open rollout the snapshot says nothing of.
-        var omitted: Set<String>
+        let omitted: Set<String>
         /// The directories with something in them that was left out.
         private let incomplete: Set<String>
 
         nonisolated init(listed: Set<String>, omitted: Set<String>) {
             self.listed = listed
             self.omitted = omitted
-            incomplete = Set(omitted.compactMap { path in path.lastIndex(of: "/").map { String(path[..<$0]) } })
+            incomplete = Set(omitted.compactMap { path in
+                let name = path.utf8.last == UInt8(ascii: "/") ? path.dropLast() : path[...]
+                return name.utf8.lastIndex(of: UInt8(ascii: "/")).map { String(name[..<$0]) }
+            })
         }
 
         /// Whether the snapshot read the file at `path`, and left out no
@@ -50,7 +53,7 @@ enum RemoteStateVouch {
 
         private nonisolated func isOmitted(_ path: String) -> Bool {
             let bytes = path.utf8
-            return omitted.contains(path) || bytes.indices.contains { slash in
+            return omitted.contains(path) || omitted.contains(path + "/") || bytes.indices.contains { slash in
                 bytes[slash] == UInt8(ascii: "/")
                     && (omitted.contains(String(path[..<slash])) || omitted.contains(String(path[...slash])))
             }
