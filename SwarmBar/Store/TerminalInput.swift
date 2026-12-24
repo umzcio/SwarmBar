@@ -13,11 +13,21 @@ import Foundation
 /// foreground group, reading that terminal and no server, and to be the only
 /// agent there but for the ones proved to take no keys.
 ///
-/// This is the helper's rule for a pane on a host (`target_still_there` and
-/// all it calls), exceptions included, and the two are tested on the same
-/// cases. It asks the kernel itself, since ps and lsof take longer than
-/// there should be between this look and the script that types. Whatever
-/// cannot be told counts against typing.
+/// This is the helper's rule for a pane on a host (`target_still_there`),
+/// exceptions included, and the two are tested on the same cases. It asks
+/// the kernel itself, since ps and lsof take longer than there should be
+/// between this look and the script that types. Whatever cannot be told
+/// counts against typing.
+///
+/// One part of that rule has no counterpart here. The helper refuses a pane
+/// when tmux hands what is typed there to other panes too. In iTerm2 that is
+/// Broadcast Input, and it takes in what a script writes: while it is on, a
+/// `y` or a whole reply goes to every session that takes part, whose screens
+/// and readers nobody looked at, and a shell among them runs the reply.
+/// Neither AppleScript nor the kernel can tell whether it is on. Only
+/// iTerm2's Python API can, which is off unless a person has enabled it. So
+/// it is up to the one who turned Broadcast Input on, for a window at a time
+/// and for all that is typed there.
 enum TerminalInput {
     /// One process, as far as this needs to know it.
     struct Row: Equatable, Sendable {
