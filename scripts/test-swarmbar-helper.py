@@ -8944,14 +8944,18 @@ class RelayEndsTests(unittest.TestCase):
         is asked there reaches its Mac."""
         relay, sink = self.relay()
         self.assertEqual(self.comes_back(relay.refresh), [])
-        for home in homes:
-            self.assertEqual(relay.hubs[home].role, "owner")
-            client = post_hook(home, "Stop", {"session_id": "next"})
-            self.addCleanup(client.close)
-            self.assertEqual(read_response(client)[2], {})
-            self.assertIsNotNone(sink.wait_for(
-                lambda e: e.get("home") == home and e["body"] == {"session_id": "next"}))
+        self.assertEqual([relay.hubs[home].role for home in homes], ["owner"] * len(homes))
+        self.assert_told(sink, homes)
         return relay, sink
+
+    def assert_told(self, sink, homes):
+        """That a hook posted in each of `homes` now reaches this Mac."""
+        for home in homes:
+            body = {"session_id": os.urandom(8).hex()}
+            client = post_hook(home, "Stop", body)
+            self.assertEqual(read_response(client)[2], {})
+            client.close()
+            self.assertIsNotNone(sink.wait_for(lambda e: e.get("home") == home and e["body"] == body))
 
     def test_a_home_whose_set_up_outlasts_the_relay_is_taken_down(self):
         # Its accept loop asks the relay about each connection, and taking it
@@ -8982,6 +8986,126 @@ class RelayEndsTests(unittest.TestCase):
         self.assertEqual(list(relay.hubs), [self.a])
         self.assertEqual(self.loops(), [])
         self.assert_served_by_the_next(self.homes)
+
+    def test_a_loop_that_does_not_end_keeps_no_other_home(self):
+        # A home's sockets are made by a step that runs as its owner, and
+        # another process of theirs that has one as well can take a
+        # connection this loop was about to. The loop then waits for the next
+        # for as long as they like, and the end of it was waited for as long.
+        gate, stuck = threading.Event(), threading.Event()
+        self.addCleanup(gate.set)
+        accept = helper._QuietServer.get_request
+        relay, _ = self.relay()
+
+        def taken(server):
+            if server.hub.relay is relay and server.hub.home == self.a:
+                stuck.set()
+                gate.wait(60)
+            return accept(server)
+        with mock.patch.object(helper._QuietServer, "get_request", taken, create=True), \
+                mock.patch.object(helper, "STOP_SECONDS", 0.2, create=True):
+            self.assertEqual(relay.refresh(), [])
+            self.connect(self.a)
+            self.assertTrue(stuck.wait(10))
+            self.comes_back(relay.close)
+            self.assert_served_by_the_next(self.homes)
+
+    def test_followers_that_do_not_read_keep_nobody_waiting_at_the_end(self):
+        # Anyone in the home can follow it, and leave no room for the word
+        # that its requests are over. Each was waited for before the home was
+        # let go of, and every home after it with them.
+        with mock.patch.object(helper, "BROKER_SEND_TIMEOUT", 60):
+            relay, sink = self.relay()
+            self.assertEqual(relay.refresh(), [])
+            hub = relay.hubs[self.a]
+            for _ in range(3):
+                self.connect(self.a, "broker.sock")
+            self.assertTrue(wait_until(lambda: hub.follower_count() == 3))
+            client = post_hook(self.a, "OpenCodePermission", {"sessionID": "s"})
+            self.addCleanup(client.close)
+            self.assertIsNotNone(sink.wait_for(lambda e: e.get("held")))
+            # And one that has a thread waiting for it already.
+            for conn in hub.followers:
+                for size in (4096, 1):
+                    try:
+                        while True:
+                            os.write(conn.fileno(), b"x" * size)
+                    except BlockingIOError:
+                        pass
+            sending = threading.Thread(target=hub.broadcast, args=(b"y",))
+            sending.daemon = True
+            sending.start()
+            self.assertTrue(wait_until(lambda: any(lock.locked() for lock in list(hub.followers.values()))))
+            self.comes_back(relay.close)
+            self.assertTrue(connection_dropped(client))
+        self.assert_served_by_the_next(self.homes)
+
+    def fail_to_start(self, name, spare):
+        """Lets only `spare` more threads called `name` start, until the
+        returned list is emptied."""
+        failing, start, left = [True], threading.Thread.start, [spare]
+
+        def starting(thread):
+            if failing and thread.name == name:
+                left[0] -= 1
+                if left[0] < 0:
+                    raise RuntimeError("can't start new thread")
+            start(thread)
+        patch = mock.patch.object(threading.Thread, "start", starting)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return failing
+
+    def test_a_home_there_is_no_thread_for_is_served_once_there_is(self):
+        # Half served, with a loop for one of its sockets and none for the
+        # other, it said nothing of it and was never tried again, and the end
+        # of the loop that had not begun was waited for for good.
+        for spare in (0, 1):
+            before = open_descriptors()
+            first, _ = self.relay()
+            self.assertEqual(first.refresh(), [])
+            second, sink = self.relay()
+            self.assertEqual(second.refresh(), [])
+            hub = second.hubs[self.a]
+            self.assertEqual(hub.role, "follower")
+            failing = self.fail_to_start("swarmbar-hook-server", spare)
+            self.comes_back(first.close)
+            self.assertTrue(wait_until(lambda: hub.error))
+            self.assertIn("thread", hub.error)
+            self.assertTrue([w for w in second.refresh() if self.a in w and "thread" in w])
+            self.assertEqual(hub.servers, [])
+            self.assertTrue(wait_until(lambda: not self.loops()))
+            failing.clear()
+            self.assertTrue(wait_until(lambda: all(
+                hub.role == "owner" for hub in second.hubs.values())))
+            self.assertEqual(second.refresh(), [])
+            self.assert_told(sink, self.homes)
+            self.comes_back(second.close)
+            self.assertTrue(wait_until(lambda: open_descriptors() <= before))
+
+    def test_a_home_there_is_no_descriptor_for_keeps_none(self):
+        # Bound by its step and served by nobody, a socket takes connections
+        # in for as long as it is open, and an agent waits for its answer.
+        make = helper._QuietServer
+        for spare in (0, 1):
+            before, made = open_descriptors(), []
+
+            def making(*args, **kwargs):
+                if len(made) == spare:
+                    raise OSError(errno.EMFILE, "Too many open files")
+                made.append(1)
+                return make(*args, **kwargs)
+            relay, sink = self.relay()
+            with mock.patch.object(helper, "_QuietServer", making):
+                warnings = relay.refresh()
+            self.assertEqual(len([w for w in warnings if "Too many open files" in w]), 2, warnings)
+            self.assertEqual((relay.hubs, self.loops(), open_descriptors()), ({}, [], before))
+            with self.assertRaises(ConnectionRefusedError):
+                self.connect(self.a)
+            self.assertEqual(relay.refresh(), [])
+            self.assert_told(sink, self.homes)
+            self.comes_back(relay.close)
+            self.assertEqual(self.loops(), [])
 
 
 class BridgeScriptTests(unittest.TestCase):
