@@ -10,17 +10,24 @@ import Testing
 @Suite("Remote wizard layout")
 @MainActor
 struct RemoteWizardLayoutTests {
-    /// The time to lay a view out in a window's size, the quickest of two so
-    /// a busy machine slows both sides of a comparison alike.
-    private func layingOut(_ view: some View) -> Duration {
-        let clock = ContinuousClock()
-        return (0..<2).map { _ in
-            clock.measure {
-                let hosting = NSHostingView(rootView: view.frame(width: 520, height: 560))
-                hosting.frame = CGRect(x: 0, y: 0, width: 520, height: 560)
-                hosting.layoutSubtreeIfNeeded()
-            }
-        }.min() ?? .zero
+    /// That laying `long` out costs what laying `usual` out does, which draws
+    /// as many lines as any list may: each the quickest of two, so a slow or
+    /// busy machine slows both sides alike.
+    private func expectNoSlower(
+        _ long: some View, than usual: some View, sourceLocation: SourceLocation = #_sourceLocation
+    ) {
+        func layingOut(_ view: some View) -> Duration {
+            let clock = ContinuousClock()
+            return (0..<2).map { _ in
+                clock.measure {
+                    let hosting = NSHostingView(rootView: view.frame(width: 520, height: 560))
+                    hosting.frame = CGRect(x: 0, y: 0, width: 520, height: 560)
+                    hosting.layoutSubtreeIfNeeded()
+                }
+            }.min() ?? .zero
+        }
+        let fair = layingOut(usual), took = layingOut(long)
+        #expect(took <= fair * 3 + .milliseconds(300), "\(took) against \(fair)", sourceLocation: sourceLocation)
     }
 
     /// Step 3 for a host with `homes` homes that each list `profiles`
@@ -53,13 +60,12 @@ struct RemoteWizardLayoutTests {
     /// for the person, whose path is escaped to six times its length.
     @Test(arguments: ["d", "\u{1}"], [RemoteWizardModel.SetupPath.swarmBar, .paste])
     func stepThreeDrawsAFewLinesHoweverManyChangesThereAre(scalar: String, path: RemoteWizardModel.SetupPath) async throws {
-        let usual = try await model(homes: 1, profiles: 3, scalar: "d", length: 4)
+        let usual = try await model(homes: 1, profiles: WizardCopy.maxLines - 1, scalar: "d", length: 40)
         let hostile = try await model(homes: 3, profiles: 200, scalar: scalar)
         try #require(hostile.plan(for: "devbox")?.changes.count == 603)
         for model in [usual, hostile] { model.path["devbox"] = path }
-        let fair = layingOut(WizardSetupStep(model: usual, index: 0, back: {}))
-        let took = layingOut(WizardSetupStep(model: hostile, index: 0, back: {}))
-        #expect(took <= fair + .milliseconds(1_000), "\(took) against \(fair)")
+        expectNoSlower(WizardSetupStep(model: hostile, index: 0, back: {}),
+                       than: WizardSetupStep(model: usual, index: 0, back: {}))
     }
 
     /// The same changes while they are being made, when the list is drawn
@@ -70,8 +76,7 @@ struct RemoteWizardLayoutTests {
         let list = { (changes: [PlannedChange]) in
             WizardOutcomeList(changes: changes, progress: [:], isWorking: true, hostName: "devbox")
         }
-        let fair = layingOut(list(Array(plan.changes.prefix(3)))), took = layingOut(list(plan.changes))
-        #expect(took <= fair + .milliseconds(500), "\(took) against \(fair)")
+        expectNoSlower(list(plan.changes), than: list(Array(plan.changes.prefix(WizardCopy.maxLines))))
     }
 
     /// A prompt has a few hundred bytes for every change, so it can be
@@ -81,8 +86,7 @@ struct RemoteWizardLayoutTests {
         let block = { (count: Int) in
             WizardCodeBlock(text: String(repeating: line, count: count), copyLabel: "Copy prompt", maxHeight: 150)
         }
-        let fair = layingOut(block(30)), took = layingOut(block(15_000))
-        #expect(took <= fair + .milliseconds(500), "\(took) against \(fair)")
+        expectNoSlower(block(15_000), than: block(WizardCodeBlock.maxDrawn / line.count))
         // A setup command is never cut: a part of one runs as nothing.
         #expect(WizardCodeBlock.maxDrawn > SetupCommand.maxBlobBytes + 1_024)
         let most = String(repeating: "x", count: WizardCodeBlock.maxDrawn)

@@ -170,6 +170,7 @@ struct ProbeReplyTests {
         for words in [Self.huge, Self.stacked, tricky, tricky + Self.huge] {
             for reply in [["ok": false, "error": words], ["ok": false, "python": "3.6.\(words)", "error": words]] {
                 let problem = try Self.failure(reply)
+                if case .pythonTooOld(let version?) = problem { Self.expectShowable([version]) }
                 let lines = await Self.linesShown(for: (nil, nil, problem))
                 let count = lines.count
                 #expect(count == 5)

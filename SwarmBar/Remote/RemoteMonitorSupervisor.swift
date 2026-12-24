@@ -282,8 +282,8 @@ final class RemoteMonitorSupervisor {
         case there
     }
 
-    /// One watched as every user has them. So does one that was, before it
-    /// was switched to the login user: nothing took them off it then.
+    /// One watched as every user has them. One that was, before it was
+    /// switched to the login user, may still: nothing took them off it then.
     func rootFiles(_ host: RemoteHost) -> RootFiles {
         if host.watchAs == .everyUser || checks[host.id]?.rootHelper == true { return .there }
         return host.rootHelper == false ? .absent : .unknown
