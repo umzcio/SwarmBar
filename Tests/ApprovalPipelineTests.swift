@@ -290,39 +290,6 @@ struct AnswerScriptTests {
         #expect(TuiPromptLayout.drawnLine(of: .init(number: 3, label: "Deny"), in: agy) == nil)
         #expect(TuiPromptLayout.drawnLine(of: .init(number: 2, label: "deny"), in: agy) == nil)
     }
-
-    @Test func theWalkScriptConfirmsTheTargetLineWithCase() throws {
-        let script = try #require(TerminalFocuser.navigationAnswerScript(key: "DOWN", presses: 1))
-        #expect(script.contains("set wantedTargetLine to item 4 of argv"))
-        #expect(script.contains("considering case"))
-        #expect(script.contains(
-            "set stillThere to (screenText contains wantedLabel and screenText contains wantedTargetLine and cursorLineCount is 1)"))
-    }
-
-    @Test func theWalkScriptTakesTheTtyLabelAndMarkedLineAsArguments() throws {
-        let script = try #require(TerminalFocuser.navigationAnswerScript(key: "DOWN", presses: 2))
-        #expect(script.hasPrefix("on run argv"))
-        #expect(script.contains("set wantedCursorLine to item 3 of argv"))
-        #expect(script.components(separatedBy: "\"[B\"").count - 1 == 2)
-        #expect(!script.contains("[A"))
-        let literals = script.components(separatedBy: "\"").enumerated()
-            .filter { $0.offset % 2 == 1 }.map(\.element)
-        #expect(Set(literals) == ["iTerm2", "[B", "", "SENT", "CHANGED", "MISS"])
-    }
-
-    /// The marked line is the thing that moves, so a second copy of it on
-    /// screen means the confirmation could be reading the wrong one.
-    @Test func theWalkScriptRequiresTheMarkedLineExactlyOnce() throws {
-        let script = try #require(TerminalFocuser.navigationAnswerScript(key: "UP", presses: 0))
-        #expect(script.contains("set AppleScript's text item delimiters to wantedCursorLine"))
-        #expect(script.contains("cursorLineCount is 1)"))
-        #expect(!script.contains("[A"))
-    }
-
-    @Test func theWalkScriptRefusesAMoveItWillNotMake() {
-        #expect(TerminalFocuser.navigationAnswerScript(key: "LEFT", presses: 1) == nil)
-        #expect(TerminalFocuser.navigationAnswerScript(key: "DOWN", presses: -1) == nil)
-    }
 }
 
 /// Which terminal a row's keys, paste and focus go to. Only the row's own
@@ -756,7 +723,7 @@ struct LocalKeystrokeAnswerTests {
         store.keystrokeAnswerer = { _, _, _ in
             presses.add()
             if delay > .zero { try? await Task.sleep(for: delay) }
-            return true
+            return .sent
         }
         return store
     }
@@ -851,6 +818,60 @@ struct LocalKeystrokeAnswerTests {
         store.approve(pinned)
         await settle()
         #expect(presses.total == 1)
+    }
+}
+
+/// What an answer on this Mac came to is what its row says next.
+@MainActor
+struct LocalAnswerOutcomeTests {
+    private let id = UUID()
+
+    private func codex(_ command: ApprovalPrompt = "make test", event: String = "call:c1") -> AgentSession {
+        AgentSession(
+            id: id, tool: .codex, projectName: "proj", projectPath: URL(fileURLWithPath: "/tmp/proj"),
+            status: .waitingApproval(command: command), processAlive: true, attentionEventID: event)
+    }
+
+    /// The row after an answer that came to `outcome`, and how many answers
+    /// were given in all when it is clicked twice more.
+    private func answered(_ outcome: AnswerOutcome, allow: Bool) async -> (store: SessionStore, given: [Bool]) {
+        final class Given: @unchecked Sendable { var all: [Bool] = [] }
+        let store = SessionStore(defaults: TestPreferences()), given = Given()
+        store.approveSettleInterval = 0
+        store.keystrokeAnswerer = { _, _, allow in
+            await MainActor.run { given.all.append(allow) }
+            return outcome
+        }
+        let row = codex()
+        store.sync(tool: .codex, sessions: [row])
+        for _ in 1...3 {
+            if allow { store.approve(row) } else { store.deny(row) }
+            while store.answersInFlight.contains(id) { await Task.yield() }
+        }
+        return (store, given.all)
+    }
+
+    @Test(arguments: [true, false]) func theRowSaysWhatBecameOfTheAnswer(allow: Bool) async {
+        let outcomes: [(AnswerOutcome, SessionStatus)] = [
+            (.confirmed, allow ? .runningTool(activity: "Running make") : .working(activity: "Rethinking after deny…")),
+            (.sent, .waitingApproval(command: .unreadable(SessionStore.keysSentReason(allow: allow)))),
+            (.unconfirmed("Check the session."), .waitingApproval(command: .unreadable("Check the session."))),
+            (.refused("A subagent is asking."), .waitingApproval(command: .unreadable("A subagent is asking."))),
+        ]
+        for (outcome, status) in outcomes {
+            let (store, given) = await answered(outcome, allow: allow)
+            #expect(store.sessions.first?.status == status, "\(outcome)")
+            // Nor is it given again, however often the old row is clicked.
+            #expect(given == [allow], "\(outcome)")
+        }
+    }
+
+    /// Nothing was typed and the terminal is in front. The row still asks,
+    /// and may be answered here once the prompt can be seen again.
+    @Test func anAnswerThatWasNotSentLeavesTheRowAsking() async {
+        let (store, given) = await answered(.notSent, allow: true)
+        #expect(store.sessions.first?.status == codex().status)
+        #expect(given == [true, true, true])
     }
 }
 

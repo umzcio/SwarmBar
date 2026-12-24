@@ -1028,7 +1028,6 @@ final class SessionStore {
         follow(
             ApprovalRouter.route(tool: session.tool, allow: true, in: environment(for: session)),
             for: session, allow: true,
-            choose: TuiPromptLayout.approveOnceOption(in:),
             mockStatus: .runningTool(activity: running(command))
         )
     }
@@ -1049,7 +1048,6 @@ final class SessionStore {
         follow(
             ApprovalRouter.route(tool: session.tool, allow: false, in: environment(for: session)),
             for: session, allow: false,
-            choose: TuiPromptLayout.rejectOption(in:),
             mockStatus: .working(activity: "Rethinking approach without that command…")
         )
     }
@@ -1062,14 +1060,9 @@ final class SessionStore {
         )
     }
 
-    /// Carries out whatever the router chose. Which option a selector route
-    /// aims at is the caller's, since approve and deny differ only there.
+    /// Carries out whatever the router chose.
     private func follow(
-        _ route: ApprovalRoute,
-        for session: AgentSession,
-        allow: Bool,
-        choose: @escaping @Sendable (String) -> TuiPromptLayout.Option?,
-        mockStatus: SessionStatus
+        _ route: ApprovalRoute, for session: AgentSession, allow: Bool, mockStatus: SessionStatus
     ) {
         if let localAnswerObserver {
             localAnswerObserver(session, route)
@@ -1077,71 +1070,38 @@ final class SessionStore {
         }
         switch route {
         case .keys, .numberedSelector, .navigateSelector:
-            answerByKeys(session, route: route, allow: allow, choose: choose)
+            answerByKeys(session, route: route, allow: allow)
         case .focusTerminal:        openInTerminal(session)
         case .mockTransition:       update(id: session.id) { $0.status = mockStatus }
         }
     }
 
-    /// Presses a keystroke answer into a session on this Mac. Carries out
-    /// a key route and reports whether the keys were confirmed sent.
-    typealias KeystrokeAnswerer = @Sendable (
-        AgentSession, ApprovalRoute, @escaping @Sendable (String) -> TuiPromptLayout.Option?
-    ) async -> Bool
+    /// Gives an answer to a session on this Mac, where the route lets keys
+    /// go, and says what became of it.
+    typealias KeystrokeAnswerer = @Sendable (AgentSession, ApprovalRoute, _ allow: Bool) async -> AnswerOutcome
 
-    /// Test seam: replaces the terminal with a stub, so the in-flight
-    /// guard and the answered hold can be exercised without iTerm2.
+    /// Test seam: replaces the terminal and Codex's server with a stub, so
+    /// the in-flight guard and what the row says can be exercised without
+    /// either.
     @ObservationIgnored var keystrokeAnswerer: KeystrokeAnswerer?
 
-    /// One keystroke answer per session at a time. Once the keys are
-    /// confirmed sent the row stops offering Approve and Deny for that
-    /// request, until the tool's own state shows a different one.
-    private func answerByKeys(
-        _ session: AgentSession, route: ApprovalRoute, allow: Bool,
-        choose: @escaping @Sendable (String) -> TuiPromptLayout.Option?
-    ) {
-        guard case .waitingApproval(let command) = session.status,
-              answersInFlight.insert(session.id).inserted
-        else { return }
+    /// One answer per session at a time. What became of it goes to the row,
+    /// which offers Approve and Deny for that request again only when
+    /// nothing was sent.
+    private func answerByKeys(_ session: AgentSession, route: ApprovalRoute, allow: Bool) {
+        guard case .waitingApproval = session.status, answersInFlight.insert(session.id).inserted else { return }
         let answerer = keystrokeAnswerer ?? Self.answerAtTerminal
         Task {
-            let sent = await answerer(session, route, choose)
+            let outcome = await answerer(session, route, allow)
             answersInFlight.remove(session.id)
-            if sent { noteKeysAnswered(session.id, allow: allow, answered: command) }
+            noteAnswer(outcome, to: session, allow: allow)
         }
     }
 
-    /// The real answerer: the route's keys, pressed into the session's
-    /// own terminal, falling back to focusing it whenever the prompt
-    /// cannot be confirmed.
-    nonisolated static let answerAtTerminal: KeystrokeAnswerer = { session, route, choose in
-        await Task.detached {
-            let id = session.id, path = session.projectPath, tool = session.tool
-            func giveUp() -> Bool {
-                TerminalFocuser.focus(sessionID: id, tool: tool, projectPath: path)
-                return false
-            }
-            switch route {
-            case .keys(let keys):
-                // Codex's hotkey reads nothing off the screen, so the
-                // rollout is read again first and must still have exactly
-                // the request this row showed waiting.
-                if tool == .codex {
-                    guard case .waitingApproval(let shown) = session.status,
-                          CodexAnswerCheck.mayAnswer(
-                            shown: shown, pending: CodexAnswerCheck.livePending(sessionID: id))
-                    else { return giveUp() }
-                }
-                return TerminalFocuser.sendKeys(sessionID: id, tool: tool, projectPath: path, keys: keys)
-                    ? true : giveUp()
-            case .numberedSelector:
-                return answerNumberedPrompt(session, choose: choose) ? true : giveUp()
-            case .navigateSelector:
-                return answerByNavigation(session, choose: choose) ? true : giveUp()
-            case .focusTerminal, .mockTransition:
-                return false
-            }
-        }.value
+    /// The real answerer, off the main actor: Codex's server can take six
+    /// seconds, and each look at a terminal is a process to wait for.
+    nonisolated static let answerAtTerminal: KeystrokeAnswerer = { session, route, allow in
+        await Task.detached { LocalAnswer.give(session, route: route, allow: allow) }.value
     }
 
     /// The row after an answer was delivered, by a held reply or by keys
@@ -1185,80 +1145,6 @@ final class SessionStore {
     /// just focus the terminal.
     static var antigravityKeystrokesEnabled: Bool {
         (UserDefaults.standard.object(forKey: "antigravityKeystrokeAnswers") as? Bool) ?? true
-    }
-
-    /// Reads the session's terminal, picks the option matching the
-    /// intent, and presses that number, re-confirming the label at that
-    /// number in the same script. False when the screen can't be read or
-    /// no matching option is on it, so a misread never sends a keystroke
-    /// to an unknown selector.
-    ///
-    /// Every Kimi prompt offers the same options, so the label proves
-    /// nothing about which request is drawn. The row's request must be the
-    /// one request its session's hooks say is waiting, and the panel at the
-    /// bottom of the screen must draw exactly that request
-    /// (KimiAnswerCheck), in this read and again in the one that presses.
-    private nonisolated static func answerNumberedPrompt(
-        _ session: AgentSession,
-        choose: @Sendable (String) -> TuiPromptLayout.Option?
-    ) -> Bool {
-        let id = session.id, path = session.projectPath, tool = session.tool
-        guard case .waitingApproval(let shown) = session.status,
-              let screen = TerminalFocuser.screenText(sessionID: id, tool: tool, projectPath: path),
-              let option = choose(screen),
-              let block = KimiAnswerCheck.promptBlock(
-                shown: shown, screen: screen, request: KimiRequests.answerable(id))
-        else { return false }
-        // The prompt moved or the terminal is gone: never press a digit
-        // into an unverified selector.
-        return TerminalFocuser.answerNumbered(
-            sessionID: id, tool: tool, projectPath: path,
-            number: option.number, expectedLabel: option.label, expectedBlock: block) == .sent
-    }
-
-    /// Reads the selector, works out the distance from the cursor to the
-    /// option wanted, and walks there with arrow keys.
-    ///
-    /// Antigravity's prompt advertises only "↑/↓ Navigate · enter Select",
-    /// so unlike the Kimi family there is no evidence it takes a digit at
-    /// all, and a digit is what once turned a Grok deny into an approve.
-    /// Every step here is computed from the screen: which options exist,
-    /// which one the cursor is on, and therefore how far to move. Nothing
-    /// about the layout is assumed, so a redesigned prompt falls through
-    /// to focusing the terminal instead of pressing into the unknown.
-    private nonisolated static func answerByNavigation(
-        _ session: AgentSession,
-        choose: @Sendable (String) -> TuiPromptLayout.Option?
-    ) -> Bool {
-        let id = session.id, path = session.projectPath, tool = session.tool
-        guard let screen = TerminalFocuser.screenText(sessionID: id, tool: tool, projectPath: path),
-              let option = choose(screen)
-        else { return false }
-        if tool == .antigravity {
-            guard case .waitingApproval(let shown) = session.status,
-                  AntigravityAnswerCheck.mayAnswer(
-                    shown: shown, screen: screen,
-                    pending: AntigravityAnswerCheck.livePending(sessionID: id))
-            else { return false }
-        }
-        if tool == .grokBuild {
-            // Grok's gates all read alike, so its own record of the pending
-            // call, read now, must be the request the row showed.
-            guard case .waitingApproval(let shown) = session.status,
-                  GrokAnswerCheck.mayAnswer(shown: shown, pending: GrokAnswerCheck.livePending(sessionID: id))
-            else { return false }
-        }
-        let selector = TuiPromptLayout.selector(in: screen)
-        guard let cursor = selector.cursor,
-              let cursorLine = selector.cursorLine,
-              let targetLine = TuiPromptLayout.drawnLine(of: option, in: screen),
-              let move = TuiPromptLayout.navigation(from: cursor, to: option.number)
-        else { return false }
-        return TerminalFocuser.answerByNavigation(
-            sessionID: id, tool: tool, projectPath: path,
-            key: move.key, presses: move.presses,
-            expectedCursorLine: cursorLine, expectedLabel: option.label,
-            expectedTargetLine: targetLine) == .sent
     }
 
     // MARK: - Inline reply
