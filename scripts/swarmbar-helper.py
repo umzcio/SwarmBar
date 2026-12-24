@@ -1624,9 +1624,16 @@ def start_child(argv, seconds, key, **options):
     from a filesystem of their own that never answers. Such a start
     therefore runs on a thread. One that is late is killed, which ends it
     unless it cannot die yet, and then it is left behind like any child
-    that cannot be reaped."""
+    that cannot be reaped.
+
+    It also gets a session of its own, whatever the caller asked for. A
+    process may open the terminal of the session it is in, whatever its
+    uid, and the setup command runs this helper in a terminal, so a child
+    left in that session is one its user can take over to type into the
+    shell of whoever ran the command, often root's."""
     if options.get("user") is None:
         return subprocess.Popen(argv, **options)
+    options["start_new_session"] = True
     # Made before it is started, so its pid can be read while it is.
     child = subprocess.Popen.__new__(subprocess.Popen)
     child.pid = None
@@ -1681,10 +1688,10 @@ def run_command(argv, timeout=5, input=None, **options):
     to its server, which may be any user's. A child holding it could read
     requests meant for the helper, and every byte it read would be lost.
     `options` go to subprocess as they are: env, cwd, and user, group and
-    extra_groups to run as someone other than root. With
-    start_new_session, a timeout kills the child's whole process group,
-    since a wrapper script that execs node can leave a grandchild running
-    after its own pid is gone.
+    extra_groups to run as someone other than root, which always comes with
+    start_new_session (start_child). With that, a timeout kills the child's
+    whole process group, since a wrapper script that execs node can leave a
+    grandchild running after its own pid is gone.
 
     A grandchild can also leave the group with setsid, as a daemonizing
     tool does, and killpg never reaches it. With start_new_session and an
@@ -1712,7 +1719,7 @@ def run_command(argv, timeout=5, input=None, **options):
     runs_as = options.get("user", os.geteuid())
     key = (runs_as if charge is None else charge, os.path.basename(argv[0]))
     check_unreaped(key)
-    own_group = bool(options.get("start_new_session"))
+    own_group = bool(options.get("start_new_session")) or options.get("user") is not None
     marker = None
     if own_group and sweep and options.get("env") is not None:
         marker = os.urandom(8).hex()
@@ -2189,6 +2196,11 @@ def tmux_command(socket_path, uid, args, input=None, timeout=5):
     # What comes back is the server's to choose, and any user can run one
     # that streams without end, load-buffer's paste or not.
     options["output_limit"] = TMUX_OUTPUT_MAX
+    # Its server may have the client run a program, so it never shares this
+    # process's session, or the terminal that session may have. What it runs
+    # is the server's own user's and not hunted for (sweep): that would read
+    # every process of theirs on every call.
+    options.update(start_new_session=True, sweep=False)
     try:
         return run_command(argv, timeout=timeout, **options)
     except (OSError, subprocess.SubprocessError):
@@ -5158,6 +5170,20 @@ def error_text(error):
     return getattr(error, "strerror", None) or str(error)
 
 
+# The most of somebody else's words that is passed on.
+WORDS_MAX = 1000
+
+
+def inert(text):
+    """`text` as it may be shown to a person, on a terminal above all: cut
+    to WORDS_MAX characters, and every one that is not printable (ESC and
+    the other controls, line breaks, the marks that reorder text) spelled
+    out as its escape, so it can be read but does nothing."""
+    shown = "".join(c if c.isprintable() else c.encode("unicode_escape").decode("ascii")
+                    for c in text[:WORDS_MAX])
+    return shown + ("..." if len(text) > WORDS_MAX else "")
+
+
 def supplementary_groups(user, gid):
     """The owner's groups, always passed to the child: left out, it would
     keep root's."""
@@ -5178,9 +5204,9 @@ STEP_NAME = "step"
 
 def spawn_step(owner, kind, directory, child):
     """A step child: STEP_SOURCE run with `kind`, as the owner when this is
-    root (uid, gid and the owner's groups, always all three), umask 177, no
-    environment to speak of and nothing on stdio. `child` is its end of the
-    socketpair."""
+    root (uid, gid and the owner's groups, always all three), in a session
+    of its own, umask 177, no environment to speak of and nothing on stdio.
+    `child` is its end of the socketpair."""
     user, uid, gid = owner
     ids = {}
     if os.geteuid() == 0:
@@ -5191,7 +5217,7 @@ def spawn_step(owner, kind, directory, child):
         umask=0o177, cwd="/", env={"PATH": "/usr/bin:/bin"},
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL, pass_fds=(child.fileno(),), close_fds=True,
-        **ids)
+        start_new_session=True, **ids)
 
 
 # What each step hands back, slot by slot: "dir" and "file" are the
@@ -5285,7 +5311,7 @@ def run_as_user(owner, kind, directory):
             os.close(fd)
         if data == b"ok":
             raise HookHomeError("step answered with descriptors it does not make")
-        raise HookHomeError(data.decode("utf-8", "replace")[len("error:"):] or "step failed")
+        raise HookHomeError(inert(data.decode("utf-8", "replace")[len("error:"):]) or "step failed")
     return fds
 
 
@@ -5423,15 +5449,34 @@ def run_file_step(owner, kind, job):
         parent.close()
     end_step(proc, key)
     reply = b"".join(chunks)
+    if reply.startswith(b"error:"):
+        return {"ok": False, "error": inert(reply[len("error:"):].decode("utf-8", "replace"))}
+    return file_reply(kind, job, reply) or {"ok": False, "error": "write step failed"}
+
+
+def file_reply(kind, job, reply):
+    """A file step child's answer, when it is one the step here could have
+    given (STEP_SOURCE's file_write and file_remove), else None. The child
+    runs as the home's owner, who may take it over where same-uid attach is
+    allowed, so its answer is their word: only the known fields are passed
+    on, each of its own type, the backup only where one is ever made, and
+    an error's text inert."""
     try:
-        result = json.loads(reply.decode("utf-8"))
-    except ValueError:
-        text = reply.decode("utf-8", "replace")
-        return {"ok": False, "error": text[len("error:"):] if text.startswith("error:")
-                else "write step failed"}
+        result = loads_untrusted(reply.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return None
     if not isinstance(result, dict):
-        return {"ok": False, "error": "write step failed"}
-    return result
+        return None
+    if result.get("ok") is False and isinstance(result.get("error"), str):
+        return {"ok": False, "error": inert(result["error"])}
+    if result.get("ok") is not True:
+        return None
+    if kind == "remove" and isinstance(result.get("removed"), bool):
+        return {"ok": True, "removed": result["removed"]}
+    if kind == "write" and result.get("written") is True \
+            and result.get("backup", "") in (None, "%s%s" % (job.get("target"), BACKUP_SUFFIX)):
+        return {"ok": True, "written": True, "backup": result["backup"]}
+    return None
 
 
 def write_file(request):
@@ -7089,17 +7134,20 @@ def apply_operation(operation, source):
 
 def describe_operation(operation, result):
     """One line for a person reading the terminal: what ran, on what, and
-    how it went."""
-    kind = operation.get("op")
-    subject = operation.get("path") or operation.get("dest") or operation.get("user") or ""
-    label = ("%s %s" % (kind, subject)).strip()
+    how it went. Every word in it is shown inert, and only if it is text. A
+    home's owner has a say in most of them: in what the step run as them
+    answers, and in the path, since they name their own profiles."""
+    def words(value):
+        return inert(value) if isinstance(value, str) else ""
+    subject = operation.get("path") or operation.get("dest") or operation.get("user")
+    label = ("%s %s" % (words(operation.get("op")), words(subject))).strip()
     if result.get("ok"):
-        if result.get("backup"):
-            return "ok: %s (backup at %s)" % (label, result["backup"])
+        if words(result.get("backup")):
+            return "ok: %s (backup at %s)" % (label, words(result["backup"]))
         if result.get("removed") is False:
             return "ok: %s (already gone)" % label
         return "ok: %s" % label
-    return "failed: %s: %s" % (label, result.get("error", "unknown error"))
+    return "failed: %s: %s" % (label, words(result.get("error")) or "unknown error")
 
 
 def decode_operations(blob):
@@ -7161,6 +7209,10 @@ def apply_main(args, stdin=None):
     sit in the process list, where on Linux every local account can read
     it, for as long as sudo waits for a password and apply runs. `apply
     <blob>` still works for a command an older SwarmBar printed."""
+    if hasattr(sys.stdout, "reconfigure"):
+        # A character this terminal's encoding lacks is escaped like any
+        # other that cannot be shown, not an error halfway through.
+        sys.stdout.reconfigure(errors="backslashreplace")
     if narrow_rule_run():
         sys.stdout.write("failed: %s\n" % NARROW_RULE_REFUSAL["error"])
         sys.stdout.flush()

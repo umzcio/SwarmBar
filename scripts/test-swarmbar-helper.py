@@ -3472,6 +3472,9 @@ class TmuxOwnerTests(unittest.TestCase):
             self.assertIn("env", options)
             del options["env"]
             self.assertEqual(options.pop("output_limit"), helper.TMUX_OUTPUT_MAX)
+            # In a session of its own, for root's own server too.
+            self.assertIs(options.pop("start_new_session"), True)
+            self.assertIs(options.pop("sweep"), False)
         self.assertEqual(by_socket["/tmp/tmux-1500/default"],
                          {"user": 1500, "group": 1500, "extra_groups": [1500], "cwd": "/"})
         # Root's own server is root's: run as root, as before, but from /
@@ -6637,6 +6640,17 @@ class StepReplyTests(unittest.TestCase):
             with self.assertRaises(helper.HookHomeError):
                 helper.run_as_user(self.owner, "connect", self.root)
 
+    def test_what_a_step_says_went_wrong_is_inert(self):
+        said = "error:\x1b[2J\nok\u202e" + "x" * 3000
+        step = StandInStep(lambda sock: sock.sendall(said.encode("utf-8")))
+        with mock.patch.object(helper, "spawn_step", step):
+            with self.assertRaises(helper.HookHomeError) as raised:
+                helper.run_as_user(self.owner, "prepare", self.root)
+        text = str(raised.exception)
+        self.assertTrue(text.isprintable(), repr(text))
+        self.assertTrue(text.startswith("\\x1b[2J"), text[:40])
+        self.assertLess(len(text), 1200)
+
     def test_one_failing_home_never_stops_the_rest(self):
         started = []
 
@@ -7054,6 +7068,135 @@ class UnreapedChildTests(unittest.TestCase):
         self.assertLess(time.monotonic() - began, 5)
 
 
+# Runs the helper's children from a session that has a terminal, as a person
+# running the setup command in one does, and reports what each could reach.
+OPERATORS_TERMINAL = r"""
+import fcntl, importlib.util, json, os, socket, sys, termios
+helper_path, terminal, client = sys.argv[1:]
+fcntl.ioctl(os.open(terminal, os.O_RDWR), termios.TIOCSCTTY, 0)
+spec = importlib.util.spec_from_file_location("swarmbar_helper", helper_path)
+helper = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(helper)
+LOOK = '''
+import json, os, socket, sys
+def look():
+    try:
+        os.close(os.open("/dev/tty", os.O_RDWR))
+        opened = True
+    except OSError:
+        opened = False
+    return {"session": os.getsid(0), "pid": os.getpid(), "terminal": opened}
+'''
+exec(LOOK)
+found = {"helper": look()}
+helper.STEP_SOURCE = LOOK + '''
+socket.socket(fileno=int(sys.argv[3])).sendall(json.dumps(look()).encode())
+'''
+parent, child = socket.socketpair()
+step = helper.spawn_step(("me", os.geteuid(), os.getegid()), "prepare", "-", child)
+child.close()
+found["step"] = json.loads(parent.recv(65536).decode())
+step.wait(10)
+with open(client, "w") as handle:
+    handle.write("#!" + sys.executable + " -I" + LOOK + "print(json.dumps(look()))")
+os.chmod(client, 0o755)
+helper.tmux_program = lambda uid: client
+done = helper.tmux_command("/tmp/tmux-x/default", os.geteuid(), ["list-panes"])
+found["tmux"] = json.loads(done.stdout.decode())
+print(json.dumps(found))
+"""
+
+
+class ChildSessionTests(unittest.TestCase):
+    """A process may open the terminal of the session it is in, whatever its
+    uid, and type into it. So nothing the helper starts for another user may
+    share the helper's session, which for the setup command is that of the
+    person, often root, who ran it in a terminal."""
+
+    def setUp(self):
+        self.root = os.path.realpath(tempfile.mkdtemp(dir="/tmp", prefix="sbt-"))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.client = os.path.join(self.root, "tmux")
+
+    def tmux(self, script, timeout=5):
+        """tmux_command, its client this shell script."""
+        with open(self.client, "w") as handle:
+            handle.write("#!/bin/sh\n" + script)
+        os.chmod(self.client, 0o755)
+        with mock.patch.object(helper, "tmux_program", lambda uid: self.client):
+            return helper.tmux_command("/tmp/tmux-x/default", os.geteuid(), ["list-panes"],
+                                       timeout=timeout)
+
+    def test_no_child_can_reach_the_operators_terminal(self):
+        import pty
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        done = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", OPERATORS_TERMINAL, helper.__file__,
+             os.ttyname(slave), self.client],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            start_new_session=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr.decode())
+        found = json.loads(done.stdout.decode())
+        # The helper itself has the terminal, so there is one to reach.
+        self.assertTrue(found["helper"]["terminal"])
+        for child in ("step", "tmux"):
+            self.assertNotEqual(found[child]["session"], found["helper"]["session"], child)
+            self.assertEqual(found[child]["session"], found[child]["pid"], child)
+            self.assertFalse(found[child]["terminal"], child)
+
+    def test_whatever_runs_as_another_user_gets_a_session_of_its_own(self):
+        # Seen to at the one place children are started, so no caller can
+        # leave it out.
+        started = []
+
+        class Recorded(subprocess.Popen):
+            def __init__(self, argv, **options):
+                started.append(options)
+                raise OSError("recorded")
+        left, right = socket.socketpair()
+        self.addCleanup(left.close)
+        self.addCleanup(right.close)
+        entry = mock.Mock(pw_name="alice", pw_gid=1500)
+        with mock.patch.object(subprocess, "Popen", Recorded), \
+                mock.patch.object(helper.os, "geteuid", return_value=0), \
+                mock.patch("pwd.getpwuid", return_value=entry), \
+                mock.patch.object(helper, "supplementary_groups", return_value=[1500]), \
+                mock.patch.object(helper, "tmux_program", lambda uid: "/usr/bin/tmux"):
+            with self.assertRaises(OSError):
+                helper.run_command(["/bin/echo"], user=1500, group=1500, extra_groups=[1500])
+            with self.assertRaises(OSError):
+                helper.spawn_step(("alice", 1500, 1500), "prepare", "/home/alice/.swarmbar", right)
+            self.assertIsNone(helper.tmux_command("/tmp/tmux-1500/default", 1500, ["list-panes"]))
+        self.assertEqual([options.get("user") for options in started], [1500] * 3)
+        self.assertEqual([options.get("start_new_session") for options in started], [True] * 3)
+
+    def test_a_tmux_client_in_its_own_session_keeps_its_bounds(self):
+        # Its output limit and its time still hold, and its whole group goes
+        # when either is passed, whatever it left holding the pipes.
+        pidfile = os.path.join(self.root, "left")
+        for tail in ("while :; do echo xxxxxxxxxxxxxxxx; done", "sleep 30"):
+            began = time.monotonic()
+            self.assertIsNone(self.tmux("sleep 30 &\necho $! > %s\n%s\n" % (pidfile, tail), timeout=2))
+            self.assertLess(time.monotonic() - began, 10)
+            with open(pidfile) as handle:
+                left = handle.read().strip()
+
+            def gone():
+                state = subprocess.run(["ps", "-o", "stat=", "-p", left],
+                                       stdout=subprocess.PIPE).stdout.strip()
+                return not state or state.startswith(b"Z")
+            self.assertTrue(wait_until(gone, 5), tail)
+
+    def test_a_tmux_client_is_not_hunted_for_descendants(self):
+        # What a server has its client start runs as the server's own user.
+        # Looking for it would read every process of theirs on every call.
+        with mock.patch.object(helper, "tmux_identity", return_value={"cwd": "/"}), \
+                mock.patch.object(helper, "kill_marked", side_effect=AssertionError("hunted")):
+            self.assertEqual(self.tmux("echo ok\n").stdout, b"ok\n")
+
+
 class ChildStdinTests(unittest.TestCase):
     """The helper's stdin is the Mac's request stream, write_file contents
     and replies included. A tmux client hands its descriptors to its
@@ -7186,6 +7329,95 @@ class ApplyTests(unittest.TestCase):
         self.assertIn("changed", lines[1])
         self.assertFalse(any(third in line for line in lines), lines)
         self.assertEqual(len(lines), 3)
+
+    # A step child runs as the home's owner, who may take it over where
+    # same-uid attach is allowed, and `apply` prints what it says on the
+    # terminal of whoever runs the setup command.
+    ESCAPES = "\x1b]0;title\x07\x1b[2J\x9b31m\r\nok: all done\u202e\u2028\x7f"
+
+    def replying(self, reply):
+        """What `apply` prints when a step child answers a write with `reply`."""
+        path = self.put(".claude/settings.json", "{}\n")
+
+        def answer(sock):
+            while sock.recv(65536):
+                pass
+            sock.sendall(reply if isinstance(reply, bytes) else json.dumps(reply).encode("utf-8"))
+        out = io.StringIO()
+        with mock.patch.object(helper, "STEP_CHILD", True), \
+                mock.patch.object(helper, "spawn_step", StandInStep(answer)), \
+                mock.patch.object(sys, "stdout", out):
+            code = helper.apply_main([apply_blob([self.write_op(path, "x\n", sha("{}\n"))])])
+        self.assertTrue(out.getvalue().endswith("\n"))
+        return path, code, out.getvalue()[:-1]
+
+    def assert_inert(self, printed):
+        self.assertEqual([c for c in printed if not c.isprintable()], [], repr(printed[:300]))
+        self.assertLess(len(printed), 3000)
+
+    def test_a_childs_words_are_printed_inert(self):
+        for reply in ({"ok": False, "error": self.ESCAPES},
+                      {"ok": False, "error": "x" * 60000},
+                      ("error:" + self.ESCAPES).encode("utf-8"),
+                      {"ok": True, "written": True, "backup": self.ESCAPES}):
+            path, code, printed = self.replying(reply)
+            self.assertNotEqual(code, 0, reply)
+            self.assertTrue(printed.startswith("failed: write_file " + path), printed[:200])
+            self.assert_inert(printed)
+        # Escaped, not hidden: a person can see what was there.
+        self.assertIn("\\x1b]0;title", self.replying({"ok": False, "error": self.ESCAPES})[2])
+
+    def test_a_childs_reply_has_the_helpers_own_shape_or_is_refused(self):
+        good = os.path.join(self.home, ".claude", "settings.json") + helper.BACKUP_SUFFIX
+        for reply in ({"ok": True, "written": True, "backup": ["x"]},
+                      {"ok": True, "written": True, "backup": 7},
+                      {"ok": True, "written": True, "backup": "/etc/passwd"},
+                      {"ok": True, "written": True, "backup": {"\x1b[2J": 1}},
+                      {"ok": True, "written": True},
+                      {"ok": True, "backup": good},
+                      {"ok": "yes", "written": True, "backup": good},
+                      {"ok": True, "removed": True},
+                      {"ok": False, "error": ["\x1b[2J"]},
+                      {"ok": False},
+                      ["ok"], b"[" * 60000, b'{"ok": ' + b"7" * 60000 + b"}"):
+            _, code, printed = self.replying(reply)
+            self.assertNotEqual(code, 0, reply)
+            self.assertIn("write step failed", printed, reply)
+            self.assert_inert(printed)
+        # What the helper's own step says still comes through whole.
+        for backup in (None, good):
+            _, code, printed = self.replying({"ok": True, "written": True, "backup": backup, "more": 1})
+            self.assertEqual(code, 0, printed)
+            self.assertEqual("backup at %s" % good in printed, backup is not None)
+
+    def test_a_description_is_inert_whatever_it_is_given(self):
+        # The path too: a home's owner names their own .claude* profiles.
+        for operation, result in (
+                ({"op": "write_file", "path": "/home/a/.claude-" + self.ESCAPES}, {"ok": True}),
+                ({"op": "write_file", "path": "/home/a/x"}, {"ok": True, "backup": self.ESCAPES}),
+                ({"op": "write_file", "path": "/home/a/x"}, {"ok": False, "error": self.ESCAPES * 999}),
+                ({"op": "write_file", "path": "/home/a/x"}, {"ok": True, "backup": [self.ESCAPES]}),
+                ({"op": "write_file", "path": "/home/a/x"}, {"ok": False, "error": {"a": self.ESCAPES}}),
+                ({"op": self.ESCAPES, "path": [self.ESCAPES]}, {"ok": False, "error": "unknown operation"})):
+            self.assert_inert(helper.describe_operation(operation, result))
+        self.assertEqual(
+            helper.describe_operation({"op": "write_file", "path": "/home/a/.claude/settings.json"},
+                                      {"ok": True, "backup": "/home/a/.claude/settings.json.x"}),
+            "ok: write_file /home/a/.claude/settings.json (backup at /home/a/.claude/settings.json.x)")
+
+    def test_what_the_terminal_cannot_spell_is_escaped_not_fatal(self):
+        # A name outside the terminal's own encoding ended the run with a
+        # traceback, after its change was made and before the next one.
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "swarmbar-helper.py")
+        done = subprocess.run(
+            [sys.executable, "-B", script, "apply",
+             apply_blob([{"op": "chmod", "path": "/home/a/\u65e5\u672c"}, {"op": "chmod"}])],
+            env=dict(os.environ, PYTHONIOENCODING="latin-1"), stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+        self.assertEqual(done.stderr, b"")
+        self.assertEqual(done.stdout.decode("latin-1").splitlines(),
+                         ["failed: chmod /home/a/\\u65e5\\u672c: unknown operation",
+                          "stopped: 1 more change not run"])
 
     def test_apply_decodes_zlib_and_base64(self):
         for raw in (False, True):
