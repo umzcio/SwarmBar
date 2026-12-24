@@ -1,0 +1,310 @@
+import Foundation
+import Testing
+@testable import SwarmBar
+
+/// What one discovery pass over a home's rollouts may read, and what its
+/// rows say of the ones it could not get to.
+struct CodexPassBudgetTests {
+    typealias Budget = CodexCellLedger.Budget
+    private let mega = 1 << 20
+    /// Moments after the records below were written.
+    private static let now = ClaudeSessionParser.date("2026-08-01T10:05:00.000Z")!
+    /// A clock that never moves, so nothing here depends on how fast a pass
+    /// runs.
+    private static let still: @Sendable () -> TimeInterval = { 0 }
+
+    /// A home whose sessions are written by `write`, given their directory.
+    private func inHome<T>(_ write: (URL) throws -> Void, _ body: (URL) throws -> T) throws -> T {
+        let home = FileManager.default.temporaryDirectory
+            .appendingPathComponent("codex-budget-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: home) }
+        let dir = home.appendingPathComponent(".codex/sessions/2026/08/01")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try write(dir)
+        return try body(home)
+    }
+
+    private func rollout(_ dir: URL, _ id: String, _ lines: [String], age: TimeInterval = 0) throws {
+        let file = dir.appendingPathComponent(CodexOpenRolloutTests.name(id))
+        try Data((lines.joined(separator: "\n") + "\n").utf8).write(to: file)
+        try date(file, age)
+    }
+
+    private func date(_ file: URL, _ age: TimeInterval) throws {
+        try FileManager.default.setAttributes(
+            [.modificationDate: Self.now.addingTimeInterval(-age)], ofItemAtPath: file.path)
+    }
+
+    /// A rollout of `size` bytes that is a hole up to one short record, an
+    /// escalation nobody has answered.
+    private func sparse(_ dir: URL, _ id: String, size: Int, age: TimeInterval = 0) throws {
+        let file = dir.appendingPathComponent(CodexOpenRolloutTests.name(id))
+        FileManager.default.createFile(
+            atPath: file.path, contents: Data((CodexLines.meta(id: id, session: id) + "\n").utf8))
+        let end = Data(("\n" + CodexLines.escalation("ls", id: "call_shown") + "\n").utf8)
+        let handle = try FileHandle(forWritingTo: file)
+        try handle.truncate(atOffset: UInt64(size))
+        try handle.seek(toOffset: UInt64(size - end.count))
+        try handle.write(contentsOf: end)
+        try handle.close()
+        try date(file, age)
+    }
+
+    private func pass(_ home: URL, _ budget: Budget, open: [String]? = []) -> [UUID: AgentSession] {
+        let rows = CodexMonitor.discover(
+            now: Self.now,
+            context: DiscoveryContext(
+                home: home, processes: CodexHolders(open?.map(CodexOpenRolloutTests.name)),
+                locate: { URL(fileURLWithPath: $0) }, screen: { _ in nil }),
+            budget: budget)
+        return Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    private func bytes(_ count: Int) -> Budget { Budget(bytes: count, uptime: Self.still) }
+
+    private static let session = CodexOpenRolloutTests.session, sessionID = UUID(uuidString: session)!
+    private static let other = CodexOpenRolloutTests.stranger, otherID = UUID(uuidString: other)!
+    private static let child = CodexOpenRolloutTests.child
+
+    /// Records the parser passes over: Codex writes them in bulk, and a tail
+    /// that holds nothing else says nothing about its session.
+    private func bulk(_ count: Int) -> [String] {
+        Array(repeating: CodexLines.line(
+            "event_msg", #"{"type":"token_count","note":""# + String(repeating: "x", count: 4000) + #""}"#),
+              count: count / 4000)
+    }
+
+    /// Asked in a turn that opened further back than the tail reaches, with
+    /// `reviewer` named there.
+    private func askingBehindTheTail(_ id: String, reviewer: String) -> [String] {
+        [CodexLines.meta(id: id, session: id)] + CodexLines.turn(reviewer: reviewer)
+            + bulk(200_000) + [CodexLines.escalation("ls", id: "call_shown")]
+    }
+
+    /// Thousands of rollouts that cost their owner nothing each called for a
+    /// 4 MB read, and then a scan, that no budget counted.
+    @Test func thousandsOfRolloutsStayWithinTheBudget() throws {
+        let count = 2000, budget = bytes(32 * mega)
+        let ids = (0..<count).map { StableID.uuid(for: "sparse-\($0)") }
+        let rows = try inHome({ dir in
+            for id in ids { try sparse(dir, id.uuidString.lowercased(), size: 8 * mega) }
+        }) { pass($0, budget) }
+        #expect(budget.spent <= 32 * mega)
+        #expect(Set(rows.keys) == Set(ids), "a session that was not read is still a session")
+        // Each read takes 4 MB, so no more than eight can have been made.
+        let prompts = rows.values.filter { $0.status.needsAttention }
+        #expect(prompts.count <= 8)
+        #expect(!rows.values.contains { $0.offersApprove })
+        #expect(rows.values.filter { $0.status == .working(activity: CodexMonitor.unreadActivity) }.count
+            == count - prompts.count)
+    }
+
+    /// Out of budget, a row never names an exact request: neither one whose
+    /// turn was not read whole, nor one whose cells were not.
+    @Test func aSpentBudgetNeverNamesAnExactRequest() throws {
+        let short = [CodexLines.meta(id: Self.other, session: Self.other)] + CodexLines.turn()
+            + [CodexLines.escalation("ls", id: "call_shown")]
+        try inHome({ dir in
+            try rollout(dir, Self.session, askingBehindTheTail(Self.session, reviewer: "user"))
+            try rollout(dir, Self.other, short)
+        }) { home in
+            // The short one's own text says a person is asked, budget or not,
+            // but its cells were never read.
+            let starved = pass(home, bytes(0))[Self.otherID]
+            #expect(starved?.status.needsAttention == true)
+            #expect(starved?.offersApprove == false)
+            for allowance in [0, 1000, 100_000, 300_000] {
+                let rows = pass(home, bytes(allowance))
+                #expect(rows.count == 2)
+                #expect(rows[Self.sessionID]?.offersApprove == false, "\(allowance) bytes")
+            }
+            // With the budget there, both are what they always were.
+            let rows = pass(home, Budget(uptime: Self.still))
+            #expect(rows[Self.sessionID]?.status == .waitingApproval(command: "ls"))
+            #expect(rows[Self.otherID]?.status == .waitingApproval(command: "ls"))
+        }
+    }
+
+    /// Codex's own reviewer answers a session under auto_review, and which
+    /// one a session has is often named far back. Not having looked is no
+    /// reason to tell the person an approval waits.
+    @Test func aSpentBudgetRaisesNoAlertUnderAutoReview() throws {
+        try inHome({ dir in
+            try rollout(dir, Self.session, askingBehindTheTail(Self.session, reviewer: "auto_review"))
+        }) { home in
+            for allowance in [0, 1000, 100_000] {
+                let row = pass(home, bytes(allowance))[Self.sessionID]
+                #expect(row != nil)
+                #expect(row?.status.needsAttention == false, "\(allowance) bytes")
+            }
+            #expect(pass(home, Budget(uptime: Self.still))[Self.sessionID]?.status
+                == .runningTool(activity: "Running exec_command"))
+        }
+    }
+
+    /// A tail of nothing but bulk records needs a longer read to say what
+    /// its session is doing. Without it the row used to vanish, taking its
+    /// alert history along.
+    @Test func aSessionThatWasNotReadKeepsItsRow() throws {
+        let busy = [CodexLines.meta(id: Self.session, session: Self.session)] + CodexLines.turn() + bulk(200_000)
+        let resting = [CodexLines.meta(id: Self.other, session: Self.other)] + CodexLines.turn() + bulk(200_000)
+        try inHome({ dir in
+            try rollout(dir, Self.session, busy)
+            try rollout(dir, Self.other, resting, age: CodexSessionParser.staleAfter + 60)
+        }) { home in
+            let starved = pass(home, bytes(0))
+            #expect(starved[Self.sessionID]?.status == .working(activity: CodexMonitor.unreadActivity))
+            #expect(starved[Self.otherID]?.status == .idle)
+            let read = pass(home, Budget(uptime: Self.still))
+            #expect(read[Self.sessionID]?.status.isActive == true)
+            #expect(read[Self.sessionID]?.status != .working(activity: CodexMonitor.unreadActivity))
+        }
+    }
+
+    /// Read once, a session keeps saying what it said while later passes
+    /// have nothing left to read it with, but a request it showed is no
+    /// longer proved the one on screen.
+    @MainActor
+    @Test func aRowNotReadAgainKeepsItsLastReading() throws {
+        try inHome({ dir in
+            try rollout(dir, Self.session, askingBehindTheTail(Self.session, reviewer: "user"))
+            try rollout(dir, Self.other, [CodexLines.meta(id: Self.other, session: Self.other), CodexLines.ended])
+        }) { home in
+            let store = SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+            var alerts = 0
+            store.attentionAlertHandler = { _ in alerts += 1 }
+            @MainActor func sync(_ budget: Budget) -> AgentSession? {
+                store.sync(tool: .codex, sessions: Array(pass(home, budget).values))
+                return store.sessions.first { $0.id == Self.sessionID }
+            }
+            /// More records land, the call still unanswered behind them.
+            func grow() throws {
+                let dir = home.appendingPathComponent(".codex/sessions/2026/08/01")
+                for id in [Self.session, Self.other] {
+                    let file = dir.appendingPathComponent(CodexOpenRolloutTests.name(id))
+                    let handle = try FileHandle(forWritingTo: file)
+                    try handle.seekToEnd()
+                    try handle.write(contentsOf: Data((bulk(id == Self.other ? 100_000 : 4000).joined(separator: "\n") + "\n").utf8))
+                    try handle.close()
+                    try date(file, 0)
+                }
+            }
+            #expect(sync(Budget(uptime: Self.still))?.status == .waitingApproval(command: "ls"))
+            // Answered from the row. Codex writes nothing until it has run.
+            store.noteKeysAnswered(Self.sessionID, allow: true)
+            let sent = store.sessions.first { $0.id == Self.sessionID }?.status
+
+            try grow()
+            let starved = pass(home, bytes(0))
+            #expect(starved[Self.sessionID]?.status
+                == .waitingApproval(command: .unreadable(CodexMonitor.notReadAgainReason)))
+            #expect(starved[Self.otherID]?.status == .done(summary: "Tidied."))
+
+            #expect(sync(bytes(0))?.status == sent)
+            #expect(sync(Budget(uptime: Self.still))?.status == sent, "the answer sent must outlast a pass that read nothing")
+            #expect(alerts == 1)
+        }
+    }
+
+    /// What there is goes to the sessions written last, and to what the
+    /// rows say before the ledger's long reads: a rollout of gigabytes being
+    /// read for the first time must not cost every other session its state.
+    @Test func theNewestRowsComeFirstAndTheLedgerLast() throws {
+        let long = [CodexLines.meta(id: Self.child, session: Self.child)] + CodexLines.turn() + bulk(6 * mega)
+            + [CodexLines.ended]
+        try inHome({ dir in
+            try rollout(dir, Self.child, long)
+            try rollout(dir, Self.session, askingBehindTheTail(Self.session, reviewer: "user"), age: 60)
+            try rollout(dir, Self.other, askingBehindTheTail(Self.other, reviewer: "user"), age: 120)
+        }) { home in
+            // Enough for one of the two that ask, not for the long one.
+            let one = pass(home, bytes(700_000))
+            #expect(one[Self.sessionID]?.status == .waitingApproval(command: "ls"))
+            #expect(one[Self.otherID]?.offersApprove == false)
+        }
+    }
+
+    /// A rollout ending in one record longer than any tail is read through
+    /// to find that out, once, not at every poll.
+    @Test func aRolloutWithNoRecordInReachIsReadOnce() throws {
+        let endless = [CodexLines.meta(id: Self.session, session: Self.session),
+                       #"{"type":"x","note":""# + String(repeating: "x", count: 5 * mega) + #""}"#]
+        try inHome({ dir in try rollout(dir, Self.session, endless) }) { home in
+            // The ledger's own first read comes out of the way.
+            _ = CodexCellLedger.mayHaveRunningCell(
+                try #require(CodexMonitor.realPath(home.path).map {
+                    URL(fileURLWithPath: $0 + "/.codex/sessions/2026/08/01/" + CodexOpenRolloutTests.name(Self.session))
+                }), budget: Budget(uptime: Self.still))
+            let first = Budget(uptime: Self.still), second = Budget(uptime: Self.still)
+            #expect(pass(home, first).isEmpty)
+            #expect(first.spent > 4 * mega)
+            #expect(first.spent <= 8 * mega)
+            #expect(pass(home, second).isEmpty)
+            #expect(second.spent == 0)
+        }
+    }
+
+    /// Bytes do not bound time: a megabyte of two-byte records takes many
+    /// times as long to read as one of real ones. A pass past its time
+    /// stops reading, and says so the same way.
+    @Test func aPassStopsWhenItsTimeIsUp() throws {
+        try inHome({ dir in
+            try rollout(dir, Self.session, askingBehindTheTail(Self.session, reviewer: "user"))
+            try rollout(dir, Self.other, [CodexLines.meta(id: Self.other, session: Self.other), CodexLines.ended], age: 60)
+        }) { home in
+            final class Clock: @unchecked Sendable { var now: TimeInterval = 0 }
+            let clock = Clock()
+            let late = Budget(seconds: 5, uptime: { clock.now })
+            clock.now = 5.1
+            #expect(!late.take(1))
+            let rows = pass(home, late)
+            #expect(rows.count == 2)
+            #expect(rows.values.allSatisfy { $0.status == .working(activity: CodexMonitor.unreadActivity) })
+            #expect(late.spent == 0)
+            let inTime = Budget(seconds: 5, uptime: { 4.9 })
+            #expect(pass(home, inTime)[Self.sessionID]?.status == .waitingApproval(command: "ls"))
+        }
+    }
+
+    /// Weighing the old rollouts that are still open comes out of the same
+    /// budget, and one there was none left for may be asking.
+    @Test func oldOpenRolloutsDrawOnTheSameBudget() throws {
+        let old = CodexMonitor.discoveryWindow + 60
+        let ids = (0..<40).map { StableID.uuid(for: "old-\($0)").uuidString.lowercased() }
+        // Idle: asked, answered, and the turn ended, further back than a tail.
+        func resting(_ id: String) -> [String] {
+            [CodexLines.meta(id: id, session: Self.session, subagent: true)] + CodexLines.turn() + bulk(300_000)
+        }
+        try inHome({ dir in
+            try rollout(dir, Self.session, CodexOpenRolloutTests.parent)
+            for id in ids { try rollout(dir, id, resting(id), age: old) }
+        }) { home in
+            let tight = bytes(2 * mega)
+            let row = pass(home, tight, open: [Self.session] + ids)[Self.sessionID]
+            #expect(tight.spent <= 2 * mega)
+            #expect(row?.status.needsAttention == true)
+            #expect(row?.offersApprove == false)
+            // Given the bytes, each is found to have nothing waiting.
+            #expect(pass(home, Budget(uptime: Self.still), open: [Self.session] + ids)[Self.sessionID]?.status
+                == .waitingApproval(command: "ls"))
+        }
+    }
+
+    /// The first record of a rollout with no newline in reach is given up on
+    /// in the same way, and never remembered as naming no session.
+    @Test func aLongHeadDrawsOnTheBudgetToo() throws {
+        let padded = CodexLines.line("session_meta", #"{"id":"\#(Self.session)","session_id":"\#(Self.session)","cwd":"/tmp/demo","base_instructions":""#
+            + String(repeating: "x", count: 200_000) + #""}"#)
+        try inHome({ dir in try rollout(dir, Self.session, [padded, CodexLines.ended]) }) { home in
+            #expect(pass(home, bytes(0))[Self.sessionID]?.projectPath == nil)
+            #expect(pass(home, Budget(uptime: Self.still))[Self.sessionID]?.projectPath?.path == "/tmp/demo")
+        }
+    }
+}
+
+private extension AgentSession {
+    var offersApprove: Bool {
+        if case .waitingApproval(let prompt) = status { return prompt.offersApprove }
+        return false
+    }
+}

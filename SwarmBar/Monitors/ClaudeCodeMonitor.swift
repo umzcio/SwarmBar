@@ -123,8 +123,11 @@ struct ClaudeCodeMonitor: SessionMonitor {
     /// zeros wherever the helper shipped nothing, so reading it from
     /// offset 0 is not reading it from the start. JSON never holds a raw
     /// NUL, which is how a hole is told from the file.
+    ///
+    /// `paying` is asked before each window is read, with its size, by a
+    /// caller whose reads share a budget. A no ends the look with nil.
     nonisolated static func tailText(
-        of file: URL, startingAt start: Int = tailBytes
+        of file: URL, startingAt start: Int = tailBytes, paying: (Int) -> Bool = { _ in true }
     ) -> (text: String, fromStart: Bool)? {
         guard let handle = try? FileHandle(forReadingFrom: file) else { return nil }
         defer { try? handle.close() }
@@ -133,6 +136,7 @@ struct ClaudeCodeMonitor: SessionMonitor {
         var window = UInt64(min(start, maxTailBytes))
         while true {
             let offset = size > window ? size - window : 0
+            guard paying(Int(size - offset)) else { return nil }
             try? handle.seek(toOffset: offset)
             guard let data = try? handle.readToEnd() else { return nil }
             let text = String(decoding: data, as: UTF8.self)

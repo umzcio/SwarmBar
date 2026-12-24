@@ -42,22 +42,43 @@ enum CodexCellLedger {
     nonisolated static let maxFileBytes: UInt64 = 2 << 30
     /// A single line longer than this cannot be weighed.
     nonisolated static let maxLineBytes = 64 << 20
-    /// What one discovery pass, or one press, may read for cells in all.
+    /// What one discovery pass, or one press, may read of its rollouts in
+    /// all, past the tail and head each keeps cached.
     nonisolated static let passBudgetBytes = 256 << 20
+    /// How long it may go on starting to read more. A pass over an honest
+    /// home takes a fraction of a second.
+    nonisolated static let passBudgetSeconds: TimeInterval = 5
     /// Cells and pending waits held per file. A rollout holding more is
     /// "may be" for good.
     nonisolated static let maxTrackedIDs = 4096
     private nonisolated static let chunkBytes = 1 << 20
 
-    /// Bytes a pass may still read. Shared by every file of one pass.
+    /// What a pass may still read, in bytes and in time. Shared by every
+    /// file of one pass, for the ledger and for everything else CodexMonitor
+    /// reads past a rollout's cached tail and head.
+    ///
+    /// The time is there because bytes do not bound it: a megabyte of
+    /// two-byte records takes a tenth of a second to parse, ten times what
+    /// real ones do, and whoever owns a home chooses its records. A host's
+    /// homes are read one after another, so one home's pass is what every
+    /// other home waits for.
     final class Budget: @unchecked Sendable {
         private let lock = NSLock()
         private let bytes: Int
         private var remaining: Int
+        private let uptime: @Sendable () -> TimeInterval
+        private let deadline: TimeInterval
 
-        nonisolated init(bytes: Int = CodexCellLedger.passBudgetBytes) {
+        /// `uptime` is the time this Mac has been awake, so a pass that a
+        /// sleep interrupts does not wake up out of time.
+        nonisolated init(
+            bytes: Int = CodexCellLedger.passBudgetBytes, seconds: TimeInterval = CodexCellLedger.passBudgetSeconds,
+            uptime: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+        ) {
             self.bytes = bytes
             remaining = bytes
+            self.uptime = uptime
+            deadline = uptime() + seconds
         }
 
         /// What has been taken so far.
@@ -67,8 +88,12 @@ enum CodexCellLedger {
             return bytes - remaining
         }
 
-        /// Takes `wanted` bytes if they are all left, else nothing.
+        nonisolated var hasTime: Bool { uptime() < deadline }
+
+        /// Takes `wanted` bytes if they are all left and there is time to
+        /// read them, else nothing.
         nonisolated func take(_ wanted: Int) -> Bool {
+            guard hasTime else { return false }
             lock.lock()
             defer { lock.unlock() }
             guard wanted <= remaining else { return false }
@@ -216,7 +241,10 @@ enum CodexCellLedger {
         while position < size {
             let wanted = Int(min(UInt64(chunkBytes), size - position))
             guard budget.take(wanted) else { return false }
-            guard let chunk = try? handle.read(upToCount: wanted), !chunk.isEmpty else { return false }
+            // Foundation's copy goes at once, not at the end of the pass,
+            // which may read a quarter of a gigabyte.
+            guard let chunk = autoreleasepool(invoking: { try? handle.read(upToCount: wanted) }), !chunk.isEmpty
+            else { return false }
             position += UInt64(chunk.count)
             pending.append(contentsOf: chunk)
 
