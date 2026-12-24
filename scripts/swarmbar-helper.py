@@ -3651,6 +3651,13 @@ def agent_processes(warnings, screens=True, over=None, owners=None, first=()):
             "pane": pane if not screens or keys_could_reach(row, listed_agents, parents, terminal) else None,
             "open": paths,
         })
+        if is_codex_server(row) and uid in (first if owners is None else owners):
+            # The sessions whose files it holds are answered through it
+            # (codex_answer). No pane has them, so this is what says that
+            # Approve and Deny can work for them here: a helper from before
+            # it could do that sends no such field, and the Mac then offers
+            # neither.
+            entry["server"] = True
         if row["comm"] in KIMI_AGENTS:
             entry["started"] = process_start(pid) if call_timeout() > 0 else None
         if row["comm"] in RECORDED_PID_AGENTS and call_timeout() > 0:
@@ -5130,10 +5137,10 @@ VALUE_OPTIONS = {
 }
 
 
-def is_server(row):
-    """Whether an agent's arguments say it is there for another program
-    (SERVER_WORDS), whichever options of its own come before that. One that
-    renamed itself says nothing."""
+def server_words(row):
+    """The arguments of an agent that is there for another program, from the
+    ones that say so (SERVER_WORDS) on, whichever options of its own come
+    before that. None for any other. One that renamed itself says nothing."""
     name, words = agent_name(row), row["args"].split()
     program = next((index for index, word in enumerate(words)
                     if word.split("/")[-1] == name or word.endswith(BEARCODE_ARGS)), None)
@@ -5143,12 +5150,30 @@ def is_server(row):
         # --print=x says what --print x does.
         said = [words[0].split("=", 1)[0]] + words[1:]
         if any(said[:len(known.split())] == known.split() for known in SERVER_WORDS.get(name, ())):
-            return True
+            return said
         if not words[0].startswith("-") or words[0] == "--":
-            return False
+            return None
         value = words[0] in valued and len(words) > 1 and not words[1].startswith("-")
         words = words[2 if value else 1:]
-    return False
+    return None
+
+
+def is_server(row):
+    """Whether an agent's arguments say it is there for another program."""
+    return server_words(row) is not None
+
+
+def is_codex_server(row):
+    """Whether this is the server Codex runs the sessions of a Codex home in,
+    where a second client can reach it (CODEX_SOURCE): `codex app-server` told
+    to listen at `unix://`, which without a path is the home's own place for
+    it. One that an editor starts speaks to that editor alone, over a pipe, and
+    `app-server daemon` and `app-server proxy` are no servers themselves.
+
+    One of before 0.150 looks the same from here, and every answer through it
+    is refused: its requests do not say what `kind` they are."""
+    said = " ".join(server_words(row) or ()).replace("--listen=", "--listen ") + " "
+    return agent_name(row) == "codex" and said.startswith("app-server ") and " --listen unix:// " in said
 
 
 # A launcher starts its agent as soon as it runs itself. One agent that
@@ -6624,18 +6649,20 @@ STEP_NAME = "step"
 
 
 def spawn_step(owner, kind, directory, child):
-    """A step child: STEP_SOURCE run with `kind`, as the owner when this is
-    root (uid, gid and the owner's groups, always all three), in a session
-    of its own, umask 177, no environment to speak of and nothing on stdio.
-    `child` is its end of the socketpair."""
+    """A step child: STEP_SOURCE run with `kind`, or CODEX_SOURCE for
+    CODEX_STEP, as the owner when this is root (uid, gid and the owner's
+    groups, always all three), in a session of its own, umask 177, no
+    environment to speak of and nothing on stdio. `child` is its end of the
+    socketpair."""
     user, uid, gid = owner
     ids = {}
     if os.geteuid() == 0:
         ids = {"user": uid, "group": gid, "extra_groups": supplementary_groups(user, gid)}
+    source = CODEX_SOURCE if kind == CODEX_STEP else STEP_SOURCE
     # A copy, since start_child closes what it passes on in its own time.
     passed = os.dup(child.fileno())
     return start_child(
-        [sys.executable, "-I", "-S", "-c", STEP_SOURCE, kind, directory, str(passed)],
+        [sys.executable, "-I", "-S", "-c", source, kind, directory, str(passed)],
         USER_STEP_SECONDS, (uid, STEP_NAME),
         umask=0o177, cwd="/", env={"PATH": "/usr/bin:/bin"},
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -6940,6 +6967,1023 @@ def remove_file(request):
     home, resolved = target
     job = {"path": path, "target": resolved, "home": os.path.realpath(home)}
     return run_file_step(home_owner(home), "remove", job)
+
+
+# Answering a Codex request through Codex's own server.
+#
+# Since 0.157 a plain `codex` runs its sessions in one server per Codex home,
+# a process in the background with no terminal, and an earlier one does where
+# somebody started such a server. No pane has it, so there is nowhere to type
+# an answer. The server takes answers itself: a second client that joins the
+# session is sent the request that waits, with its exact command and folder,
+# and answers it by its number.
+#
+# CODEX_SOURCE is SwarmBar/Monitors/CodexServer.swift, which does the same on
+# the Mac, in python: the same checks in the same order, ending the same ways
+# in the same time. What is changed in one is changed in the other.
+#
+# It is source, like STEP_SOURCE and for the same reasons, and always runs in
+# a child that is the home's owner, whether this is root or that user already.
+# So root never opens, lists or connects to anything of a user's, and an
+# exchange that hangs, on a home whose file server is gone say, can be killed
+# from outside whoever runs it.
+CODEX_SOURCE = r'''
+"""Answers one Codex approval through the server of one Codex home.
+
+The server checks nothing about an answer. Everything is checked here, and a
+check that cannot be made ends it. Three of the server's habits shape the
+code:
+
+  * A request's number is one counter for all of its sessions, and starts at
+    0 again when it does. Any client can approve any request by its number,
+    even one it never saw. So a number is used only on the connection that
+    brought it, once, and is never kept.
+  * Any reply to a request is an answer to it: "method not found" refuses the
+    command. And requests come to clients that asked for none. So every
+    request but the one is left alone, without a reply of any kind.
+  * Joining a session that is not waiting can load it, or set its queued work
+    going. So the server is asked first whether it waits.
+
+Connect, answer, leave. It never starts, stops or updates a server. What a
+later server says that it does not know ends in a refusal, not a guess.
+"""
+import base64
+import errno
+import hashlib
+import json
+import os
+import re
+import select
+import socket
+import stat
+import struct
+import sys
+import time
+
+# How SwarmBar introduces itself. The server takes on the name of whoever
+# connects: it puts it in the User-Agent of every session's requests to the
+# model provider, and writes it into new sessions as where they came from.
+# This name, which Codex's own check of its server uses, is one of the two it
+# does not take on. The title says who it really is.
+CLIENT = {"name": "codex_app_server_daemon", "title": "SwarmBar", "version": "0"}
+
+# The one kind of request answered here.
+APPROVAL = "item/commandExecution/requestApproval"
+# What a plain command request may hold. Any other field means Codex is asking
+# for something this version cannot show.
+KNOWN = frozenset((
+    "kind", "threadId", "turnId", "itemId", "startedAtMs", "approvalId", "environmentId", "reason",
+    "networkApprovalContext", "command", "cwd", "commandActions", "additionalPermissions",
+    "proposedExecpolicyAmendment", "proposedNetworkPolicyAmendments", "availableDecisions"))
+# Live output of a busy session, which is of no use here.
+UNNEEDED = [
+    "item/agentMessage/delta", "item/commandExecution/outputDelta", "item/fileChange/outputDelta",
+    "item/fileChange/patchUpdated", "item/plan/delta", "item/reasoning/summaryPartAdded",
+    "item/reasoning/summaryTextDelta", "item/reasoning/textDelta", "item/mcpToolCall/progress",
+    "thread/tokenUsage/updated", "account/rateLimits/updated", "turn/diff/updated", "turn/plan/updated"]
+# Nobody but root can put another program in these places. The person is shown
+# the command alone, so a shell from anywhere else, a program called `bash` in
+# the project say, would run unseen.
+SHELLS = ("/bin/zsh", "/bin/bash", "/bin/sh", "/usr/bin/zsh", "/usr/bin/bash", "/usr/bin/sh")
+# The most a handshake's reply may hold.
+HEAD_MAX = 16 * 1024
+# As INT_DIGITS_MAX in the helper: turning a longer one into an int takes
+# quadratic time before python 3.11.
+DIGITS_MAX = 4300
+
+
+class Limits(object):
+    """Seconds, and bytes read."""
+
+    # Everything, from connect to close.
+    seconds = 6.0
+    # For the request to come once the session is joined.
+    appear = 1.5
+    # With no call id to go by, for a second request like the first.
+    settle = 0.15
+    # For the server to say the request is settled, and then, after a no, that
+    # the command was refused.
+    confirm = 2.0
+    # For an approved command to end. After that it is still running.
+    running = 0.4
+    bytes = 8 << 20
+    # One message.
+    message = 4 << 20
+
+
+class Stop(Exception):
+    """Why an exchange ended early, as one of the helper's CODEX_REASONS."""
+
+    def __init__(self, reason):
+        Exception.__init__(self, reason)
+        self.reason = reason
+
+
+def failed(error):
+    """The Stop after a failed system call. Only "it is not there" says that
+    no server is. A place that could not be looked at may well hold one."""
+    if error.errno in (errno.ENOENT, errno.ENOTDIR):
+        return Stop("no_server")
+    return Stop("unchecked")
+
+
+# The exchange.
+
+def exchange(ask, answering, base, limits=Limits):
+    """Answers the one request `ask` names, or does not, and returns the word
+    for how that ended: "answered", or one of the helper's CODEX_REASONS.
+    `answering` is called right before the answer goes out, and never when
+    none does. Only tests give a `base` other than /tmp, or other limits."""
+    try:
+        path, real = locate(ask["codex_home"], base)
+        link = Link(path, Heard(ask), limits)
+        try:
+            return converse(ask, link, real, answering, limits)
+        finally:
+            link.close()
+    except Stop as stop:
+        return stop.reason
+
+
+def converse(ask, link, real, answering, limits):
+    """All that is said to the server and heard from it, in order."""
+    thread, allow = ask["thread"], ask["allow"]
+    # Without experimentalApi the server leaves out that a command also asks
+    # for extra permissions, and says nothing about leaving it out.
+    hello, _ = link.call("initialize", {"clientInfo": CLIENT, "capabilities": {
+        "experimentalApi": True, "optOutNotificationMethods": UNNEEDED}})
+    if hello is None:
+        raise Stop("unclear")
+    # Compared as text. The path is the server's word, and looking up a path
+    # somebody else chose can hang on a mount for good.
+    if hello.get("codexHome") not in (ask["codex_home"], real):
+        raise Stop("misplaced")
+    link.send({"method": "initialized"})
+
+    why = standing(thread, link)
+    if why is not None:
+        raise Stop(why)
+    # Joining replays what waits. Nothing else may go along: a setting sent
+    # here can have the session restarted with it, and without excludeTurns
+    # its whole history comes back, megabytes of it.
+    joined, error = link.call("thread/resume", {"threadId": thread, "excludeTurns": True})
+    if joined is None:
+        data = error.get("data")
+        draining = isinstance(data, dict) and data.get("reason") == "serverShuttingDown"
+        raise Stop("restarting") if draining else Stop("unclear")
+    appears = time.monotonic() + limits.appear
+    while not link.heard.named and link.next(appears) is not None:
+        pass
+    # Asked again, so that whatever was settled meanwhile has been heard.
+    why = standing(thread, link)
+    if why is not None:
+        raise Stop("not_waiting" if why == "not_loaded" else why)
+    if ask["call"] is None:
+        # Waiting requests are handed over one at a time, and the reply above
+        # can overtake the second. With no id to go by, one like the first
+        # must be given the time to show itself.
+        settled = time.monotonic() + limits.settle
+        while link.next(settled) is not None:
+            pass
+
+    # `cancel` is what ESC does: it ends the turn, and with it anything else
+    # the turn is waiting on. `decline` would let the turn go on.
+    decision = "accept" if allow else "cancel"
+    asked = link.heard.pick(decision)
+    answering()
+    # From here on the answer may have gone out, whatever goes wrong. So
+    # nothing below says that it did not, and nothing sends it again.
+    try:
+        link.send({"id": asked.number, "result": {"decision": decision}})
+        confirmed = time.monotonic() + limits.confirm
+        while asked.number not in link.heard.resolved:
+            if link.next(confirmed) is None:
+                return "unconfirmed"
+        # The first answer counts and a later one is dropped without a word,
+        # so only what became of the command tells whose this was. A refusal
+        # is told at once. An approved command can run for hours.
+        told = time.monotonic() + (limits.running if allow else limits.confirm)
+        while link.heard.fate(asked) is None and link.next(told) is not None:
+            pass
+    except Exception:
+        return "unconfirmed"
+    fate = link.heard.fate(asked)
+    if fate == RAN:
+        return "answered" if allow else "overtaken"
+    if fate == REFUSED:
+        return "overtaken" if allow else "answered"
+    if fate == STOPPED and allow:
+        return "stopped"
+    if fate == CUT_SHORT and not allow:
+        return "answered"
+    return "answered" if fate is None and allow else "unconfirmed"
+
+
+def standing(thread, link):
+    """Why the session cannot be answered, by what the server says of it, or
+    None when it has it loaded and waiting on an approval of some kind.
+    "not_loaded" is its own word that it does not hold it. A question that
+    changes nothing."""
+    result, error = link.call("thread/read", {"threadId": thread})
+    if result is None:
+        # How it speaks of a session it has no record of. Any other error is
+        # a look that failed, which says nothing.
+        unknown = error.get("message") == "thread not loaded: " + thread
+        return "not_loaded" if unknown else "unclear"
+    session = result.get("thread")
+    status = session.get("status") if isinstance(session, dict) and session.get("id") == thread else None
+    if not isinstance(status, dict):
+        return "unclear"
+    kind = status.get("type")
+    if kind == "notLoaded":
+        return "not_loaded"
+    if kind in ("idle", "systemError"):
+        return "not_waiting"
+    if kind != "active":
+        return "unclear"
+    flags = status.get("activeFlags")
+    if not isinstance(flags, list):
+        return "unclear"
+    if "waitingOnApproval" not in flags:
+        # A question to the person is no approval. Whatever else it waits on
+        # may be one, by the name a later server has for it.
+        return "not_waiting" if all(flag == "waitingOnUserInput" for flag in flags) else "unclear"
+    # Codex leaves a subagent's prompt on the terminal after another client
+    # answers it, looking as if it still waited.
+    return "subagent" if session.get("parentThreadId") is not None else None
+
+
+# What the server says.
+
+# What became of a command that was asked about.
+#
+# STOPPED is by an ESC at the moment of its approval, say, or by another
+# client's reply that Codex could not read. Codex does not say how far it got,
+# and after such an ESC it had often started. CUT_SHORT is its turn, and
+# nothing was said of the command. A no does that, and so does an ESC after a
+# yes, with the command running on. After our no it has to do, because servers
+# before 0.179 say no more.
+RAN, REFUSED, STOPPED, CUT_SHORT, UNCLEAR = "ran", "refused", "stopped", "cut short", "unclear"
+
+
+class Asked(object):
+    """One request the server sent on this connection."""
+
+    def __init__(self, number, method, params):
+        # None when it is no whole number, which could not be given back
+        # exactly.
+        self.number = number
+        self.method = method
+        self.params = params
+        # The command itself, out of the shell line, when it can be read.
+        self.script = script_of(params.get("command")) if method == APPROVAL else None
+
+    def shows(self, ask):
+        """Whether it asks for the command and folder the row showed, to the
+        character."""
+        where = folder(self.params.get("cwd"))
+        return self.script is not None and self.script == ask["command"] \
+            and where is not None and where == folder(ask["cwd"])
+
+
+def folder(path):
+    """A whole path without a slash at the end, or None for anything else.
+    Codex keeps the slash a workdir ends in, and with or without one it is the
+    same folder, whatever its name links to."""
+    return path.rstrip("/") if isinstance(path, str) and path.startswith("/") else None
+
+
+class Heard(object):
+    """What has come over this connection that bears on one session's
+    request."""
+
+    def __init__(self, ask):
+        self.ask = ask
+        # The session's requests the click may mean: the ones with the row's
+        # call id or, without one, with its command and folder.
+        self.named = []
+        # The numbers of settled requests.
+        self.resolved = set()
+        self.numbers, self.repeated = set(), set()
+        # What the end of this session's commands and turns says, by id.
+        self.items, self.turns = {}, {}
+
+    def note(self, message):
+        method, params = message.get("method"), message.get("params")
+        if not isinstance(method, str):
+            return
+        if not isinstance(params, dict):
+            params = {}
+        mine = params.get("threadId") == self.ask["thread"]
+        if message.get("id") is not None:
+            number = whole_number(message["id"])
+            if number is not None:
+                (self.repeated if number in self.numbers else self.numbers).add(number)
+            if not mine:
+                return
+            asked, call = Asked(number, method, params), self.ask["call"]
+            if asked.shows(self.ask) if call is None else params.get("itemId") == call:
+                self.named.append(asked)
+        elif method == "serverRequest/resolved":
+            self.resolved.add(whole_number(params.get("requestId")))
+        elif method == "item/completed" and mine:
+            item = params.get("item")
+            if isinstance(item, dict) and isinstance(item.get("id"), str):
+                status, code = item.get("status"), item.get("exitCode")
+                self.items[item["id"]] = (
+                    RAN if status == "completed" or status == "failed" and code is not None
+                    else STOPPED if status == "failed" else REFUSED if status == "declined" else UNCLEAR)
+        elif method == "turn/completed" and mine:
+            turn = params.get("turn")
+            if isinstance(turn, dict) and isinstance(turn.get("id"), str):
+                self.turns[turn["id"]] = CUT_SHORT if turn.get("status") == "interrupted" else UNCLEAR
+
+    def pick(self, decision):
+        """The one request to answer."""
+        # The server has said that the session waits, so when nothing fits,
+        # something waits all the same. It may be the row's own: the server
+        # keeps some requests from this client without a word, and without a
+        # call id one in a shell not known here goes unseen. Only a request
+        # that came and was then settled is over.
+        if not self.named:
+            raise Stop("unmatched")
+        waiting = [asked for asked in self.named if asked.number is None or asked.number not in self.resolved]
+        if not waiting:
+            raise Stop("gone")
+        if len(waiting) > 1:
+            raise Stop("several")
+        asked, params = waiting[0], waiting[0].params
+        # Without the two ids nothing would tell what became of it.
+        if asked.number is None or asked.number in self.repeated \
+                or not isinstance(params.get("itemId"), str) or not isinstance(params.get("turnId"), str):
+            raise Stop("unclear")
+        if asked.method != APPROVAL:
+            raise Stop("anything")
+        more = extra(params)
+        if more is not None:
+            raise Stop(more)
+        if asked.script is None:
+            raise Stop("unreadable")
+        if not asked.shows(self.ask):
+            raise Stop("different")
+        offered = params.get("availableDecisions")
+        if not isinstance(offered, list) or decision not in offered:
+            raise Stop("not_offered")
+        return asked
+
+    def fate(self, asked):
+        """What became of the command, or None while nothing has been said.
+
+        Before 0.179 a refused command is not spoken of at all. There only the
+        interrupted turn shows it."""
+        return self.items.get(asked.params["itemId"]) or self.turns.get(asked.params["turnId"])
+
+
+def extra(params):
+    """What a request asks for beyond one yes or no to one command started
+    here, or None when that is all it is. Input to a terminal is the one to
+    watch: it carries the id of the command that opened the terminal."""
+    if params.get("kind") == "writeStdin":
+        return "input"
+    if params.get("kind") != "command" or params.get("approvalId") is not None:
+        return "anything"
+    if params.get("networkApprovalContext") is not None \
+            or params.get("proposedNetworkPolicyAmendments") is not None:
+        return "network"
+    if params.get("additionalPermissions") is not None:
+        return "permissions"
+    if not KNOWN.issuperset(params):
+        return "unknown"
+    return None if params.get("environmentId") == "local" else "environment"
+
+
+def whole_number(value):
+    """A JSON whole number the server can count to, or None. True is an int to
+    python, and 7.0 is equal to 7."""
+    return value if type(value) is int and -(1 << 63) <= value < 1 << 63 else None
+
+
+def bounded_int(text):
+    if len(text) > DIGITS_MAX:
+        raise ValueError("integer too long")
+    return int(text)
+
+
+def message_in(data):
+    """The JSON object a text frame holds. Whatever else it holds, however
+    deep or long, ends the exchange and does no more."""
+    try:
+        message = json.loads(data.decode("utf-8"), parse_int=bounded_int)
+    except (ValueError, RecursionError):
+        raise Stop("unclear")
+    if not isinstance(message, dict):
+        raise Stop("unclear")
+    return message
+
+
+# The shell line.
+
+def script_of(line):
+    """The command itself out of `/bin/zsh -lc '...'`, or None when the line is
+    anything else."""
+    argv = words(line) if isinstance(line, str) else None
+    if argv is None or len(argv) != 3 or argv[0] not in SHELLS or argv[1] not in ("-lc", "-c"):
+        return None
+    return argv[2]
+
+
+# Stretches of a shell line that mean only themselves, bare and between double
+# quotes, taken whole: a command may be megabytes long.
+BARE = re.compile(r"""[^ \t\n'"\\]+""")
+QUOTED = re.compile(r"""[^"\\]+""")
+
+
+def words(line):
+    """Splits a shell line into words, or None when it is no plain list of
+    them. Codex joins a command's argument list with shell quoting, and this
+    undoes exactly that."""
+    found, word, at, end = [], None, 0, len(line)
+    while at < end:
+        letter = line[at]
+        if letter in " \t\n":
+            if word is not None:
+                found.append("".join(word))
+            word = None
+            at += 1
+            continue
+        if word is None:
+            word = []
+        if letter == "'":
+            close = line.find("'", at + 1)
+            if close < 0:
+                return None
+            word.append(line[at + 1:close])
+            at = close + 1
+        elif letter == '"':
+            at += 1
+            while True:
+                plain = QUOTED.match(line, at)
+                if plain:
+                    word.append(plain.group())
+                    at = plain.end()
+                if at >= end:
+                    return None
+                letter = line[at]
+                at += 1
+                if letter == '"':
+                    break
+                # A backslash means itself but before these.
+                if at < end and line[at] in '$`"\\\n':
+                    letter = "" if line[at] == "\n" else line[at]
+                    at += 1
+                word.append(letter)
+        elif letter == "\\":
+            if at + 1 >= end:
+                return None
+            word.append("" if line[at + 1] == "\n" else line[at + 1])
+            at += 2
+        else:
+            plain = BARE.match(line, at)
+            word.append(plain.group())
+            at = plain.end()
+    if word is not None:
+        found.append("".join(word))
+    return found
+
+
+# Finding the server.
+
+def locate(home, base):
+    """(socket, real home): the socket of this home's server, if it is exactly
+    where Codex puts it and nobody else could have put it there, and the home
+    with its links followed.
+
+    Codex keeps the sockets of all of a user's servers in one folder of that
+    user's own, and leaves a link to it in the home. The socket is named after
+    the link: the hash of the link's own path with every link before it
+    followed. So a link that points anywhere else, at another home's server
+    included, is not the one Codex made. Before 0.156 there was no link: the
+    socket itself was there."""
+    real = followed(home)
+    link = followed(real + "/app-server-control") + "/app-server-control.sock"
+    try:
+        owner = os.stat(real).st_uid
+        target = os.readlink(link)
+    except OSError as error:
+        if error.errno != errno.EINVAL:
+            raise failed(error)
+        # No link, so the socket itself, of a server from before 0.156. One
+        # that was killed, or whose host restarted, leaves it in the home for
+        # good, and whether anyone still listens only connecting tells.
+        return own_socket(link, owner), real
+    root, name = followed(base), hashlib.sha256(os.fsencode(link)).hexdigest()
+    expected = "%s/codex-daemon-%d" % (root, owner)
+    path = expected + "/" + name
+    # A server that is killed leaves its link behind. In a home that was moved
+    # since, or copied from another user or host, that link does not fit, and
+    # Codex starts no server over it: it tells the person to do without one,
+    # and the sessions run in their terminals. A refusal would keep every
+    # answer from those. So where nothing is at its end, nor at this home's own
+    # place, there is no server.
+    if absent(name, expected) and leads_to_nothing(target, root):
+        raise Stop("no_server")
+    if target != path:
+        raise Stop("misplaced")
+    # Anyone can make a folder of that name in /tmp first. Only the owner's
+    # own, closed to everyone else, vouches for what is in it.
+    try:
+        around = os.lstat(expected)
+    except OSError as error:
+        raise failed(error)
+    if not stat.S_ISDIR(around.st_mode) or around.st_mode & 0o777 != 0o700 or around.st_uid != owner:
+        raise Stop("misplaced")
+    return own_socket(path, owner), real
+
+
+def own_socket(path, owner):
+    """`path`, if a socket of the home's owner is there and that is who this
+    runs as."""
+    # This runs as whoever the session is. A home of theirs may be a link into
+    # somebody else's, whose server is not theirs to talk to; root above all
+    # would be let in there.
+    if owner != os.geteuid():
+        raise Stop("misplaced")
+    try:
+        found = os.lstat(path)
+    except OSError as error:
+        raise failed(error)
+    if not stat.S_ISSOCK(found.st_mode) or found.st_uid != owner:
+        raise Stop("misplaced")
+    return path
+
+
+def absent(name, around):
+    """Whether a look says that nothing called `name` is in the folder
+    `around`. A folder that is a link is not looked into: anyone can make one
+    in /tmp, and where it leads can hang."""
+    try:
+        if stat.S_ISDIR(os.lstat(around).st_mode):
+            os.lstat(around + "/" + name)
+        return False
+    except OSError as error:
+        return error.errno == errno.ENOENT
+
+
+# Where Codex puts a socket: some user's folder, and a hash.
+PLACE = re.compile(r"((.+)/codex-daemon-[0-9]+)/([0-9a-f]{64})")
+
+
+def leads_to_nothing(end, root):
+    """Whether a link ends where Codex puts a socket for some home, user or
+    host, and nothing is there. Any other path is not looked up: one that
+    somebody else chose can hang on a mount for good."""
+    place = PLACE.fullmatch(end)
+    # The folder goes by its name where the link was made. That is /tmp on
+    # Linux and /private/tmp on macOS, whichever of the two this is.
+    return place is not None and place.group(2) in (root, "/private/tmp", "/tmp") \
+        and absent(place.group(3), place.group(1))
+
+
+def followed(path):
+    """`path`, which must be there, with its links followed."""
+    try:
+        real = os.path.realpath(path)
+        os.stat(real)
+    except OSError as error:
+        raise failed(error)
+    except RecursionError:
+        # A chain of links python follows in a frame each before 3.13. The
+        # kernel follows no more than 40.
+        raise Stop("unchecked")
+    return real
+
+
+def peer_owner(sock):
+    """The user the process at the other end runs as, or None."""
+    try:
+        if getattr(socket, "SO_PEERCRED", None) is not None:
+            # Linux's struct ucred: the pid, then the uid and gid, unsigned.
+            # They are the server's from when it began to listen.
+            return struct.unpack("iII", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
+        # Darwin's LOCAL_PEERCRED, 1 at SOL_LOCAL, which is 0. Python names
+        # neither. A struct xucred: its version, the uid, and the groups.
+        return struct.unpack_from("II", sock.getsockopt(0, 1, 76))[1]
+    except (OSError, struct.error):
+        return None
+
+
+# The connection.
+
+class Link(object):
+    """A WebSocket on a unix socket, carrying one JSON message per text frame.
+
+    Every wait ends at the exchange's one deadline, for reading and for
+    writing alike, so a server that stalls anywhere, or never reads what it is
+    sent, costs no more than that."""
+
+    def __init__(self, path, heard, limits):
+        self.heard, self.limits = heard, limits
+        self.deadline = time.monotonic() + limits.seconds
+        self.frames = Frames(limits.message)
+        self.received, self.calls = 0, 0
+        # Whether the server can still make sense of a frame from here.
+        self.speaking = False
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            self.sock.setblocking(False)
+            self.connect(path)
+            if peer_owner(self.sock) != os.geteuid():
+                raise Stop("misplaced")
+            self.upgrade()
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        """Says goodbye if there is room for it, without waiting, and
+        closes."""
+        if self.speaking:
+            try:
+                self.sock.send(masked(8, b"\x03\xe8"))
+            except OSError:
+                pass
+        self.sock.close()
+
+    def connect(self, path):
+        try:
+            self.sock.connect(path)
+        except OSError as error:
+            # A server that crashed leaves its socket behind, with nobody
+            # listening. macOS says the same of one whose queue is full, where
+            # Linux says to try again. The terminal path, which this leads to,
+            # asks for its own proof.
+            raise Stop("no_server") if error.errno == errno.ECONNREFUSED else failed(error)
+
+    def upgrade(self):
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        self.write(("GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                    "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n" % key).encode("ascii"))
+        head = b""
+        while b"\r\n\r\n" not in head:
+            if len(head) > HEAD_MAX:
+                raise Stop("unclear")
+            head += self.receive()
+        head, _, rest = head.partition(b"\r\n\r\n")
+        if not accepts(head, key):
+            raise Stop("unclear")
+        self.frames.append(rest)
+        self.speaking = True
+
+    def send(self, message):
+        self.write(masked(1, json.dumps(message, separators=(",", ":"), sort_keys=True).encode("ascii")))
+
+    def call(self, method, params):
+        """Asks and waits for the reply, hearing whatever else comes first:
+        (result, None), or (None, error)."""
+        self.calls += 1
+        self.send({"id": self.calls, "method": method, "params": params})
+        while True:
+            message = self.next()
+            if "method" in message or whole_number(message.get("id")) != self.calls:
+                continue
+            if isinstance(message.get("error"), dict):
+                return None, message["error"]
+            if not isinstance(message.get("result"), dict):
+                raise Stop("unclear")
+            return message["result"], None
+
+    def next(self, by=None):
+        """The next message, heard, or None when `by` came first."""
+        while True:
+            event = self.frames.next()
+            if event is None:
+                data = self.receive(by)
+                if data is None:
+                    return None
+                self.frames.append(data)
+            elif event[0] == 9:
+                self.write(masked(10, event[1]))
+            elif event[0] == 8:
+                raise Stop("closed")
+            else:
+                message = message_in(event[1])
+                self.heard.note(message)
+                return message
+
+    def receive(self, by=None):
+        """What has arrived, or None when `by` came first."""
+        while True:
+            if not self.ready(select.POLLIN, self.deadline if by is None else min(by, self.deadline)):
+                if time.monotonic() >= self.deadline:
+                    raise Stop("slow")
+                return None
+            try:
+                data = self.sock.recv(64 * 1024)
+            except BlockingIOError:
+                continue
+            except OSError:
+                data = b""
+            if not data:
+                self.speaking = False
+                raise Stop("closed")
+            self.received += len(data)
+            if self.received > self.limits.bytes:
+                raise Stop("unclear")
+            return data
+
+    def write(self, data):
+        # Half a frame sent leaves the server waiting for its rest, and
+        # nothing after it would be read for what it is.
+        spoke, self.speaking = self.speaking, False
+        while data:
+            if not self.ready(select.POLLOUT, self.deadline):
+                raise Stop("slow")
+            try:
+                data = data[self.sock.send(data):]
+            except BlockingIOError:
+                continue
+            except OSError:
+                raise Stop("closed")
+        self.speaking = spoke
+
+    def ready(self, what, by):
+        """Whether the socket is ready before `by`. An end that has gone is
+        ready too: the read or write that follows finds out."""
+        waiting = select.poll()
+        waiting.register(self.sock, what)
+        while True:
+            left = by - time.monotonic()
+            if left <= 0:
+                return False
+            if waiting.poll(int(min(left, 60) * 1000) + 1):
+                return True
+
+
+def accepts(head, key):
+    """Whether a response's head accepts the WebSocket that `key` asked for."""
+    lines = [line[:-1] if line.endswith(b"\r") else line for line in head.split(b"\n")]
+    if lines[0].split(b" ")[:2] != [b"HTTP/1.1", b"101"]:
+        return False
+    fields = [line.partition(b":") for line in lines[1:]]
+    proofs = [value.strip() for name, _, value in fields if value and name.lower() == b"sec-websocket-accept"]
+    digest = hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
+    return proofs == [base64.b64encode(digest)]
+
+
+class Frames(object):
+    """The server's side of the WebSocket, taken apart as its bytes arrive."""
+
+    def __init__(self, limit):
+        # The most one message may hold, however many pieces it comes in.
+        self.limit = limit
+        self.data = bytearray()
+        # Where the next frame starts in `data`.
+        self.start = 0
+        # A message begun and not finished.
+        self.text = None
+
+    def append(self, more):
+        del self.data[:self.start]
+        self.start = 0
+        self.data += more
+
+    def next(self):
+        """What the next whole frame says, as its code (1 for a message, 8 for
+        the end, 9 for a ping) and what it holds, or None until more bytes
+        come. A size is judged as soon as it is announced, before any of it is
+        waited for."""
+        while len(self.data) - self.start >= 2:
+            first, short = self.data[self.start], self.data[self.start + 1]
+            last, code = first & 0x80, first & 0x0F
+            # The three bits between belong to extensions, and none was asked
+            # for. A server never masks.
+            if first & 0x70 or short & 0x80:
+                raise Stop("unclear")
+            if code in (0, 1):
+                fits = (self.text is not None) == (code == 0)
+            else:
+                fits = code in (8, 9, 10) and last and short < 126
+            if not fits:
+                raise Stop("unclear")
+            body = self.start + (2 if short < 126 else 4 if short == 126 else 10)
+            if body > len(self.data):
+                return None
+            size = short if short < 126 else int.from_bytes(self.data[self.start + 2:body], "big")
+            if size > self.limit - len(self.text or b""):
+                raise Stop("unclear")
+            if body + size > len(self.data):
+                return None
+            held = self.data[body:body + size]
+            self.start = body + size
+            if code in (8, 9):
+                return code, held
+            if code == 10:
+                continue
+            if self.text is None:
+                self.text = bytearray()
+            self.text += held
+            if last:
+                whole, self.text = self.text, None
+                return 1, whole
+        return None
+
+
+def masked(code, payload):
+    """A whole frame from a client, which must mask what it sends."""
+    size, mask = len(payload), os.urandom(4)
+    head = bytes([0x80 | code])
+    if size < 126:
+        head += bytes([0x80 | size])
+    elif size < 65536:
+        head += bytes([0x80 | 126]) + size.to_bytes(2, "big")
+    else:
+        head += bytes([0x80 | 127]) + size.to_bytes(8, "big")
+    return head + mask + bytes(byte ^ mask[at % 4] for at, byte in enumerate(payload))
+
+
+def run_child(argv):
+    """The child's whole life: the request off the pipe, the exchange, and one
+    word back. A "!" goes ahead of an answer, so that whatever becomes of this
+    process then, it is known that the answer may have gone out; and when there
+    is nobody to tell, none does."""
+    channel = socket.socket(fileno=int(argv[3]))
+    with channel.makefile("rb") as pipe:
+        ask = json.loads(pipe.read().decode("utf-8"))
+    word = exchange(ask, lambda: channel.sendall(b"!"), ask["base"])
+    channel.sendall(word.encode("ascii") + b"\n")
+
+
+if __name__ == "__main__" and len(sys.argv) == 4:
+    run_child(sys.argv)
+'''
+
+# How an exchange can end other than "answered", and the outcome each comes
+# to. The Mac has a sentence for every one of these codes (CodexServer.Reason
+# there) and maps them by name, and a test there reads this list, so a code is
+# added, renamed or taken out in both places. "not_served" means that another
+# process holds the session, or none, and its terminal is where to answer it;
+# "refused" that nothing was answered; "unconfirmed" that the answer was sent,
+# or may have been, and must not be sent again.
+CODEX_REASONS = {
+    "no_server": "not_served",
+    "not_loaded": "not_served",
+    "unchecked": "refused",
+    "misplaced": "refused",
+    "unclear": "refused",
+    "slow": "refused",
+    "closed": "refused",
+    "restarting": "refused",
+    "not_waiting": "refused",
+    "subagent": "refused",
+    "gone": "refused",
+    "several": "refused",
+    "different": "refused",
+    "not_offered": "refused",
+    "anything": "refused",
+    "unmatched": "refused",
+    "input": "refused",
+    "network": "refused",
+    "permissions": "refused",
+    "environment": "refused",
+    "unknown": "refused",
+    "unreadable": "refused",
+    "unconfirmed": "unconfirmed",
+    "overtaken": "unconfirmed",
+    "stopped": "unconfirmed",
+}
+# All that the child of an exchange can say, word for word, and what the Mac
+# is told of it. A "!" says that the answer is about to go out.
+CODEX_WORDS = dict(((b"!" if outcome == "unconfirmed" else b"") + reason.encode("ascii") + b"\n",
+                    (outcome, reason)) for reason, outcome in CODEX_REASONS.items())
+CODEX_WORDS[b"!answered\n"] = ("answered", None)
+CODEX_WORD_MAX = max(len(word) for word in CODEX_WORDS)
+
+# The step of a child that runs CODEX_SOURCE (spawn_step).
+CODEX_STEP = "codex"
+# The folder that Codex's servers keep the folders of their sockets in.
+CODEX_SOCKETS = "/tmp"
+# From starting the child to its last word: the exchange's own six seconds, and
+# what a busy host needs to get a python going.
+CODEX_SECONDS = 8
+# In bytes. A row shows no more than 32,000 characters of a command, and the
+# other texts are ids and paths.
+CODEX_COMMAND_MAX = 1024 * 1024
+CODEX_TEXT_MAX = 64 * 1024
+CODEX_THREAD = re.compile(r"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+
+
+def codex_answer(request):
+    """{home, thread, call, command, cwd, allow}: answers the request that a
+    Codex session of `home` waits on, through the server that runs it.
+
+    `thread` is the session's id. `call` is the call id the rollout gives the
+    request, or null in code mode, where the server names it by an id the
+    rollout never holds. `command` is the exact command the row showed, and
+    `cwd` the absolute folder it runs in, as Codex spells it. The Codex home is
+    the home's .codex.
+
+    Answers {"ok": true, "outcome": o, "reason": r}, `o` being "answered",
+    with no reason (null), or the outcome CODEX_REASONS gives the reason. Or
+    {"ok": false, "error": why} when nothing was asked of any server: the
+    request is malformed, the home is not this helper's to serve, or its
+    owner's child could not be started. It takes CODEX_SECONDS and a moment
+    more at the most."""
+    if not codex_request_fits(request):
+        return {"ok": False, "error": "malformed request"}
+    # Compared with each home as text, so that nothing is ever looked up by a
+    # path the request names.
+    home = next((each for each in home_dirs() if request["home"] in (each, os.path.realpath(each))), None)
+    owner = home_owner(home) if home is not None else (None, None, None)
+    if owner[1] is None or os.geteuid() not in (0, owner[1]):
+        return {"ok": False, "error": "not allowed"}
+    job = dict((name, request[name]) for name in ("call", "command", "cwd", "allow"))
+    job.update(thread=request["thread"].lower(), codex_home=os.path.join(home, ".codex"), base=CODEX_SOCKETS)
+    return codex_exchange(owner, json.dumps(job).encode("ascii"))
+
+
+def codex_request_fits(request):
+    """Whether a codex_answer request is one this can carry out: every field
+    there, of its type and size, and none this does not know. A field is there
+    to be checked, and one left out or passed over would be a check less."""
+    limits = {"home": CODEX_TEXT_MAX, "thread": CODEX_TEXT_MAX, "call": CODEX_TEXT_MAX,
+              "command": CODEX_COMMAND_MAX, "cwd": CODEX_TEXT_MAX}
+    if set(request) - {"id", "cmd"} != set(limits) | {"allow"} or not isinstance(request["allow"], bool):
+        return False
+    for name, limit in limits.items():
+        text = request[name]
+        if name == "call" and text is None:
+            continue
+        try:
+            if not isinstance(text, str) or len(text.encode("utf-8")) > limit:
+                return False
+        except UnicodeEncodeError:
+            return False
+    return CODEX_THREAD.fullmatch(request["thread"]) is not None and request["call"] != "" \
+        and request["cwd"].startswith("/")
+
+
+def codex_exchange(owner, job):
+    """codex_answer's reply, once a child of `owner`'s has carried out `job` or
+    could not.
+
+    The child runs as the home's owner, who may take it over where same-uid
+    attach is allowed, so what it says is their word, and it can say nothing
+    but CODEX_WORDS. One that says anything else may have sent the answer. One
+    that ends or is killed in silence has not, for it says so before it sends
+    one.
+
+    The job goes to it over the socketpair, never in its arguments or its
+    environment, where the command could be read. And everything together has
+    CODEX_SECONDS, so no owner's server, or child, holds up the requests of
+    others for longer."""
+    key, deadline, said = (owner[1], STEP_NAME), time.monotonic() + CODEX_SECONDS, b""
+    parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+
+    def left():
+        return max(deadline - time.monotonic(), 0)
+
+    def listen():
+        nonlocal said
+        while len(said) <= CODEX_WORD_MAX:
+            parent.settimeout(left())
+            heard = parent.recv(CODEX_WORD_MAX)
+            if not heard:
+                return
+            said += heard
+    try:
+        try:
+            check_unreaped(key)
+            proc = spawn_step(owner, CODEX_STEP, "-", child)
+        except (OSError, subprocess.SubprocessError, ValueError) as error:
+            return {"ok": False, "error": "cannot start an exchange as the owner: %s" % error_text(error)}
+        finally:
+            child.close()
+        try:
+            parent.settimeout(left())
+            parent.sendall(job)
+            parent.shutdown(socket.SHUT_WR)
+            listen()
+        except Exception:
+            # An error from here on does not tell whether an answer went out.
+            # What the child has said does.
+            pass
+        finally:
+            silence = "unchecked" if left() else "slow"
+            if said not in CODEX_WORDS:
+                kill_child(proc, key)
+        if said in CODEX_WORDS:
+            end_step(proc, key)
+        else:
+            # It says nothing more now, so this is all there is to know.
+            try:
+                listen()
+            except Exception:
+                pass
+    finally:
+        parent.close()
+    unsaid = ("unconfirmed", "unconfirmed") if said else ("refused", silence)
+    outcome, reason = CODEX_WORDS.get(said, unsaid)
+    return {"ok": True, "outcome": outcome, "reason": reason}
 
 
 # kimi_events. The [[hooks]] schema of a Kimi-family build is a strict
@@ -8888,6 +9932,8 @@ def serve_requests(stdin, relay):
                 response = write_file(request)
             elif command == "remove_file":
                 response = remove_file(request)
+            elif command == "codex_answer":
+                response = codex_answer(request)
             elif command == "kimi_events":
                 response = kimi_events(request)
             elif command == "uninstall":
