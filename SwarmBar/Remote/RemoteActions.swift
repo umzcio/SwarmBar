@@ -420,7 +420,6 @@ extension RemoteMonitorSupervisor: RemoteActing {
         guard await freshState(connection, session.tool) else {
             throw refusal(session, RemoteAnswerMessage.unread, "no poll since the click")
         }
-        guard rowStillAsks(session) else { throw .rowMovedOn }
     }
 
     /// Whether the row is there and still asks what the click was on. When

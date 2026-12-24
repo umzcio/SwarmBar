@@ -14,6 +14,8 @@ actor FakeHelper: RemoteRequesting {
     /// Holds every answer back this long, so a test can act while a
     /// request is still in flight.
     private let delay: Duration?
+    /// What happens on this Mac while a request is out, by its command.
+    private var meanwhile: [String: @MainActor @Sendable () -> Void] = [:]
 
     init(replies: [String: String], sequences: [String: [String]] = [:], delay: Duration? = nil) {
         self.replies = replies
@@ -25,6 +27,7 @@ actor FakeHelper: RemoteRequesting {
         _ command: String, _ arguments: [String: JSONValue], timeout: Duration
     ) async throws -> Data {
         calls.append((command, arguments))
+        if let change = meanwhile[command] { await change() }
         if let delay { try await Task.sleep(for: delay) }
         if let next = sequences[command]?.first {
             sequences[command]?.removeFirst()
@@ -32,6 +35,10 @@ actor FakeHelper: RemoteRequesting {
         }
         guard let reply = replies[command] else { throw SSHChannelError.timedOut }
         return Data(reply.utf8)
+    }
+
+    func during(_ command: String, _ change: @escaping @MainActor @Sendable () -> Void) {
+        meanwhile[command] = change
     }
 
     /// Something else that happened, in its place among the requests.
@@ -436,6 +443,24 @@ struct RemoteAnswerTests {
                 #expect(rig.store.isStillAsking(try ask(command)), "\(command)")
             }
         }
+    }
+
+    /// A Kimi row is answered in the process its newest prompt came from. A
+    /// session resumed in another one changes that while the screen is read.
+    @Test func aPromptOfAnotherProcessMeanwhileStopsThePress() async throws {
+        let rig = Rig(replies: ["capture": Self.kimiCapture, "keys": #"{"sent":true}"#])
+        rig.land(try Self.snapshot(pid: 4242, pane: Self.pane))
+        let session = rig.ask(rig.bind(kimi()))
+        defer { KimiRequests.forget(session.id) }
+        rig.store.upsert(session)
+        let resumed = try Self.snapshot(pid: 5000, pane: Self.pane)
+        await rig.helper.during("capture") {
+            rig.bind(session, pid: 5000)
+            rig.land(resumed)
+        }
+        #expect(await rig.supervisor.performAnswer(session, allow: true) == false)
+        #expect(await rig.helper.commands == ["capture"])
+        #expect(rig.said == RemoteAnswerMessage.lostPlace)
     }
 
     /// A row whose session's hooks did not leave exactly one request

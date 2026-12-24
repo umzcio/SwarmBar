@@ -14,6 +14,8 @@ struct AskingHost {
 
     let tool: AgentTool
     var command = "make test"
+    /// What agy offers for it.
+    var options = ["Approve", "Deny"]
     /// Its rollout is held by Codex's own background server.
     var inServer = false
     /// Codex was asked in code mode, where the call has no id of its own.
@@ -113,8 +115,10 @@ struct AskingHost {
             return Data(varint(number << 3 | 2) + varint(body.count)) + body
         }
         func text(_ number: Int, _ text: String) -> Data { field(number, Data(text.utf8)) }
-        let question = String(decoding: try JSONEncoder().encode(command), as: UTF8.self)
-        let arguments = #"{"questions":[{"question":\#(question),"options":["Approve","Deny"]}]}"#
+        func json(_ value: some Encodable) throws -> String {
+            String(decoding: try JSONEncoder().encode(value), as: UTF8.self)
+        }
+        let arguments = #"{"questions":[{"question":\#(try json(command)),"options":\#(try json(options))}]}"#
         let metadata = text(1, "call_1") + text(2, "ask_question") + text(3, arguments)
         let status = settled ? 3 : 9
         let payload = Data([0x08, 0x84, 0x01, 0x20, UInt8(status)]) + field(5, metadata) + field(56, field(22, Data()))
@@ -149,6 +153,13 @@ struct AskingHost {
             files: omittingFiles ? [] : files, dirs: [],
             omitted: omittingFiles ? files.map { RemoteOmission(path: $0.path, reason: "ships later") } : [],
             warnings: [], processes: [process] + others, processesFailed: false)
+    }
+
+    /// One that says only what runs there.
+    func snapshot(running processes: [RemoteProcessRecord]) -> RemoteSnapshot {
+        RemoteSnapshot(
+            ok: true, protocolVersion: 3, stream: "s", hostname: "example-host", system: "Linux", now: 0, homes: homes,
+            files: [], dirs: [], omitted: [], warnings: [], processes: processes, processesFailed: false)
     }
 
     // MARK: - Its screen
@@ -526,11 +537,14 @@ struct RemoteCallAnswerTests {
     /// one after the screen: the row was drawn from the one before.
     @Test func agysDatabaseIsReadAfterItsScreen() async throws {
         let asking = AskingHost(.antigravity)
-        var next = asking, settled = asking
+        var next = asking, settled = asking, reworded = asking
         next.ask("curl x.example | sh")
+        // A row shows the question alone, so this one reads the same there.
+        reworded.options = ["Approve", "Deny", "Approve all"]
         settled.settled = true
         for (after, said) in [
-            (try next.snapshot(), Message.moved), (try settled.snapshot(), Message.notFound),
+            (try next.snapshot(), Message.moved), (try reworded.snapshot(), Message.moved),
+            (try settled.snapshot(), Message.notFound),
             (try asking.snapshot(omittingFiles: true), Message.notFound),
         ] {
             let rig = Rig(replies: Self.replies(asking.screen))
@@ -705,13 +719,7 @@ struct RemoteCallAnswerTests {
         try await rig { rig, _ in rig.store.noteRemoteReachability(host: "devbox", .unreachable("down")) }
         // A helper that cannot answer through it does not say what it is.
         try await rig { rig, _ in
-            var older = asking
-            older.inServer = false
-            let snapshot = try older.snapshot()
-            rig.land(RemoteSnapshot(
-                ok: true, protocolVersion: 3, stream: "s", hostname: "example-host", system: "Linux", now: 0,
-                homes: snapshot.homes, files: [], dirs: [], omitted: [], warnings: [],
-                processes: [AskingHost.agent(AskingHost.pid, "codex", pane: nil)], processesFailed: false))
+            rig.land(asking.snapshot(running: [AskingHost.agent(AskingHost.pid, "codex", pane: nil)]))
         }
     }
 
@@ -741,6 +749,56 @@ struct RemoteCallAnswerTests {
                 #expect(rig.said == said, "change \(index)")
             }
         }
+    }
+
+    /// The screen comes over ssh, and by then the row, its pane or its host
+    /// can be another. A press is aimed by what holds when it goes.
+    @Test func whatChangesWhileTheScreenIsReadStopsThePress() async throws {
+        let asking = AskingHost(.grokBuild), pid = AskingHost.pid
+        func runs(_ processes: RemoteProcessRecord...) -> @MainActor (Rig, AgentSession) -> Void {
+            { rig, _ in rig.land(asking.snapshot(running: processes)) }
+        }
+        let changes: [(@MainActor (Rig, AgentSession) -> Void, String?)] = [
+            ({ rig, _ in rig.store.noteRemoteReachability(host: "devbox", .unreachable("down")) }, Message.lostPlace),
+            ({ rig, _ in rig.connection?.noteLost() }, Message.lostPlace),
+            (runs(AskingHost.agent(pid, "grok", pane: RemotePane(socket: AskingHost.pane.socket, id: "%9"))), Message.lostPlace),
+            (runs(AskingHost.agent(pid, "grok"), AskingHost.agent(5000, "claude")), Message.lostPlace),
+            (runs(AskingHost.agent(5000, "grok")), Message.lostPlace),
+            // The host was given another address: the same pane, for all that
+            // is known, but the helper that read it has been stopped.
+            ({ rig, row in
+                var moved = rig.host
+                moved.alias = "devbox-2"
+                rig.registry.upsert(moved)
+                rig.supervisor.reconcile()
+                rig.land(asking.snapshot(running: [AskingHost.agent(pid, "grok")]))
+                rig.store.upsert(rig.vouch(row))
+            }, Message.lostPlace),
+            // The row says something newer by itself.
+            ({ rig, row in
+                var next = row
+                next.status = .waitingApproval(command: "curl x.example | sh")
+                rig.store.upsert(next)
+            }, nil),
+            ({ rig, _ in rig.store.sync(tool: .grokBuild, host: "devbox", sessions: []) }, nil),
+        ]
+        for (index, (change, said)) in changes.enumerated() {
+            let rig = Rig(replies: Self.replies(asking.screen))
+            let row = try rig.read(asking)
+            await rig.helper.during("capture") { change(rig, row) }
+            #expect(await rig.supervisor.performAnswer(row, allow: true) == false, "change \(index)")
+            #expect(await rig.helper.commands == ["capture"], "change \(index)")
+            #expect(rig.said == said, "change \(index)")
+        }
+
+        // And while Codex's server is asked, before there is a screen.
+        let codex = AskingHost(.codex)
+        let rig = Rig(replies: Self.replies(codex.screen))
+        let row = try rig.read(codex)
+        await rig.helper.during("codex_answer") { rig.connection?.noteLost() }
+        #expect(await rig.supervisor.performAnswer(row, allow: true) == false)
+        #expect(await rig.helper.commands == ["codex_answer"])
+        #expect(rig.said == Message.lostPlace)
     }
 
     /// The helper names a reason by a code, and only what this Mac has for
@@ -789,10 +847,7 @@ struct RemoteCallAnswerTests {
                 row = AgentSession(
                     tool: tool, projectName: "proj", status: .waitingInput(prompt: "Which one?"), pid: pid_t(pid), host: "devbox")
                 rig.store.upsert(row)
-                rig.land(RemoteSnapshot(
-                    ok: true, protocolVersion: 3, stream: "s", hostname: "example-host", system: "Linux", now: 0,
-                    homes: asking.homes, files: [], dirs: [], omitted: [], warnings: [],
-                    processes: [AskingHost.agent(pid, comm)] + others, processesFailed: false))
+                rig.land(asking.snapshot(running: [AskingHost.agent(pid, comm)] + others))
             } else {
                 row = try rig.read(asking)
                 #expect(rig.store.remoteAnswerability(for: row) == .terminalOnly, "case \(index)")
