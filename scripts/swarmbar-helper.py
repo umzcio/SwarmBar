@@ -5966,6 +5966,8 @@ class Held(object):
         self.done = threading.Event()
         self.body = None
         self.dropped = False
+        # Whether this helper's own Mac is told of it.
+        self.told = False
 
 
 # Processor seconds the calling thread has had. Tests replace this.
@@ -6104,7 +6106,8 @@ class HookHome(object):
         while not self.closing:
             if self.take_over():
                 return
-            conn = self.connect_broker()
+            # Not while this helper's Mac could be shown nothing: see leave.
+            conn = self.connect_broker() if self.relay.has_room(self.home) else None
             if conn is not None:
                 self.read_broker(conn)
                 if self.take_over():
@@ -6176,6 +6179,19 @@ class HookHome(object):
         against that home and no other."""
         return {"event": "hook_resolved", "rid": rid, "home": self.home}
 
+    def leave(self):
+        """Lets the owner go, because it is holding a request this helper's
+        Mac cannot be shown: it is not reading, and as much waits for it as
+        may. The owner counts each follower as a Mac that could answer, so
+        one that stayed would have an agent wait out the hold for nobody.
+        Only this helper leaves. The owner's own Mac, or another behind it,
+        may well have the request on screen, and an answer from here, even an
+        empty one, would take it from them. Once its Mac reads again this
+        helper is back (follow), and is told of every hold still open."""
+        conn = self.broker
+        if conn is not None:
+            drop_connection(conn)
+
     def relay_message(self, message):
         kind, rid = message.get("type"), message.get("rid")
         if not isinstance(rid, str):
@@ -6220,8 +6236,11 @@ class HookHome(object):
                     # The owner is told to let the agent go rather than have
                     # it wait out the hold.
                     self.forward_reply(rid, {})
-            else:
-                self.relay.emit(rebuilt)
+            elif not self.relay.emit(rebuilt) and rebuilt["held"]:
+                # Forgotten, or a replay of it would pass for one this Mac
+                # already shows.
+                self.relayed.discard(rid)
+                self.leave()
 
     def followed_hook(self, message):
         """A hook event from the broker, rebuilt for this helper's Mac, or
@@ -6313,16 +6332,14 @@ class HookHome(object):
             return len(self.followers)
 
     def broadcast(self, messages):
-        """Sends messages to every follower in one write each, and returns
-        how many took them. One that cannot take them in BROKER_SEND_TIMEOUT
-        is dropped, and reconnects."""
+        """Sends messages to every follower in one write each. One that
+        cannot take them in BROKER_SEND_TIMEOUT is dropped, and reconnects."""
         with self.lock:
             followers = list(self.followers.items())
         if not followers:
-            return 0
+            return
         with self.turn:
             data = encode_lines(messages)
-        delivered = 0
         for conn, send_lock in followers:
             failed = False
             with send_lock:
@@ -6333,18 +6350,14 @@ class HookHome(object):
             if failed:
                 drop_connection(conn)
                 self.remove_follower(conn)
-            else:
-                delivered += 1
-        return delivered
 
     def publish(self, message, held=False):
         """To every follower first, then queued for this helper's Mac, so a
-        Mac that is not reading delays nobody. Returns whether any Mac will
+        Mac that is not reading delays nobody. Returns whether that Mac will
         see it."""
-        delivered = self.broadcast(
-            ([{"type": "held", "rid": message["rid"]}] if held else []) + [message])
+        self.broadcast(([{"type": "held", "rid": message["rid"]}] if held else []) + [message])
         with self.turn:
-            return self.relay.emit(message) or delivered > 0
+            return self.relay.emit(message)
 
     def resolve(self, rid, body):
         """Answers a held request with the first reply to reach it. True
@@ -6448,10 +6461,11 @@ class HookHome(object):
         handler.answer({})
         self.publish(message)
 
-    def can_answer(self):
-        """Whether any Mac could answer a hold here: this helper's own, if
-        it has been heard from lately, or one behind a follower."""
-        return self.relay.mac_live() or self.follower_count() > 0
+    def can_answer(self, held):
+        """Whether any Mac could answer a hold: this helper's own, if it was
+        told of it and has been heard from lately, or one behind a follower,
+        which leaves when its Mac cannot be told."""
+        return (held.told and self.relay.mac_live()) or self.follower_count() > 0
 
     def hold(self, handler, message):
         rid = message["rid"]
@@ -6469,7 +6483,8 @@ class HookHome(object):
             handler.answer({})
             self.publish(message)
             return
-        if not self.publish(message, held=True) or not self.can_answer():
+        held.told = self.publish(message, held=True)
+        if not self.can_answer(held):
             # No Mac will see this request, or none is awake to answer it,
             # and waiting out the hold would only stall the agent.
             self.resolve(rid, {})
@@ -6485,9 +6500,10 @@ class HookHome(object):
             if client_gone(held.conn):
                 gone = True
                 break
-            if not self.can_answer():
-                # The Mac went quiet mid-hold, and no follower is there to
-                # answer instead: let the agent show its own prompt.
+            if not self.can_answer(held):
+                # The Mac went quiet mid-hold, or the last follower left, and
+                # nobody is there to answer instead: let the agent show its
+                # own prompt.
                 self.resolve(rid, {})
         with self.lock:
             self.pending.pop(rid, None)
@@ -6681,6 +6697,18 @@ class HookRelay(object):
             share.slowed = share.slowed or owed > MIN_REST_SECONDS
             return owed
 
+    def fits(self, share, size):
+        """Whether one more line of `size` may wait for the Mac. The caller
+        holds the lock."""
+        return share.waiting < EMIT_HOME_SHARE and self.waiting < self.queue_size \
+            and share.lines_bytes + size <= EMIT_HOME_BYTES \
+            and self.waiting_bytes + size <= EMIT_QUEUE_BYTES
+
+    def has_room(self, home):
+        """Whether a home's next event may wait for the Mac, however long."""
+        with self.lock:
+            return self.fits(self.share(home), MAX_RELAYED_EVENT)
+
     def emit(self, message):
         """Queues an event for this helper's Mac. False when it was dropped:
         as much as may wait is waiting, for its home or in all.
@@ -6701,9 +6729,7 @@ class HookRelay(object):
                     return False
                 share.told.discard(rid)
                 share.events -= 1
-            elif share.waiting >= EMIT_HOME_SHARE or self.waiting >= self.queue_size \
-                    or share.lines_bytes + size > EMIT_HOME_BYTES \
-                    or self.waiting_bytes + size > EMIT_QUEUE_BYTES:
+            elif not self.fits(share, size):
                 share.unread += 1
                 return False
             elif message.get("held"):

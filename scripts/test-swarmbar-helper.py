@@ -4654,6 +4654,74 @@ class HookRelayTests(unittest.TestCase):
         follower.handle_reply({"rid": event["rid"], "body": self.DECISION})
         self.assertEqual(read_response(client)[2], self.DECISION)
 
+    def full_follower(self, owner):
+        """A follower of `owner` whose Mac is not reading, with as much
+        waiting for it as may. Returns it, its sink, and the gate that has
+        its Mac read again."""
+        sink = EventSink()
+        sink.gate = threading.Event()
+        self.addCleanup(sink.gate.set)
+        follower, _ = self.relay(sink)
+        self.assertTrue(wait_until(lambda: self.hub(owner).follower_count() == 1))
+        for n in range(6):
+            read_response(self.post("Stop", {"n": n}))
+        self.assertTrue(wait_until(lambda: not follower.has_room(self.home)))
+        return follower, sink, sink.gate
+
+    def test_a_request_one_mac_has_no_room_for_waits_for_the_other(self):
+        # A laptop asleep with its connection open takes nothing in. Answering
+        # {} for it would take the request off the screen of the Mac that is
+        # awake, and every other request on that host with it.
+        with mock.patch.object(helper, "EMIT_HOME_SHARE", 3):
+            owner, owner_sink = self.relay()
+            follower, follower_sink, gate = self.full_follower(owner)
+            client, event = self.hold_one(owner, owner_sink)
+            self.assertTrue(wait_until(lambda: self.hub(owner).follower_count() == 0))
+            # Nor is that helper back before its Mac could be shown anything.
+            with mock.patch.object(helper.HookHome, "connect_broker", return_value=None) as connect:
+                self.assertFalse(answered_within(client, 0.3))
+                connect.assert_not_called()
+            # Awake again, that Mac is shown the request too, and may be the
+            # one that answers it.
+            gate.set()
+            shown = follower_sink.wait_for(is_hook("/hook/PermissionRequest"))
+            self.assertEqual(shown, event)
+            self.assertEqual(follower.handle_reply({"rid": event["rid"], "body": self.DECISION}),
+                             {"ok": True})
+            self.assertEqual(read_response(client)[2], self.DECISION)
+
+    def test_a_request_no_mac_has_room_for_is_let_go(self):
+        # The owner's own Mac has gone quiet, and the only other cannot be
+        # told of it.
+        with mock.patch.object(helper, "EMIT_HOME_SHARE", 3):
+            owner, owner_sink, clock = self.quiet_relay()
+            self.full_follower(owner)
+            clock.advance(helper.MAC_QUIET_SECONDS + 1)
+            started = time.monotonic()
+            client = self.post("PermissionRequest", {"session_id": "s1"})
+            self.assertEqual(read_response(client, timeout=2)[2], {})
+            self.assertLess(time.monotonic() - started, 1.5)
+            self.assertEqual(self.hub(owner).pending, {})
+
+    def test_a_mac_that_was_never_told_does_not_keep_a_request_waiting(self):
+        # It is awake, but it has as much waiting as it may, so the request
+        # went to the other Mac alone, and that one has gone.
+        with mock.patch.object(helper, "EMIT_HOME_SHARE", 3):
+            blocked = EventSink()
+            blocked.gate = threading.Event()
+            self.addCleanup(blocked.gate.set)
+            owner, _ = self.relay(blocked)
+            for n in range(6):
+                read_response(self.post("Stop", {"n": n}))
+            self.assertTrue(wait_until(lambda: not owner.has_room(self.home)))
+            follower, sink = self.relay()
+            self.assertTrue(wait_until(lambda: self.hub(owner).follower_count() == 1))
+            client = self.post("PermissionRequest", {"session_id": "s1"})
+            self.assertIsNotNone(sink.wait_for(is_hook("/hook/PermissionRequest")))
+            self.assertFalse(answered_within(client, 0.2))
+            follower.close()
+            self.assertEqual(read_response(client, timeout=2)[2], {})
+
     def test_quiet_mac_still_hears_events(self):
         # Answering at once is about the agent; the event still goes out,
         # so a Mac that wakes sees what happened.
@@ -5600,6 +5668,35 @@ class FollowerRelayTests(unittest.TestCase):
         self.hub.relay_message({"event": "hook_resolved", "rid": "real"})
         self.assertEqual([(e["event"], e["rid"]) for e in everything_written(relay, sink)],
                          [("hook", "real"), ("hook_resolved", "real")])
+
+    def test_a_request_its_mac_has_no_room_for_has_a_follower_leave(self):
+        # It could not be shown here, and the owner took this helper for a
+        # Mac that could answer it, so the agent waited out the hold for
+        # nobody.
+        relay, sink, broker = self.followed(EMIT_HOME_SHARE=3)
+        sink.gate = threading.Event()
+        self.addCleanup(sink.gate.set)
+        self.hub.relay_message(self.hook(rid="s0"))
+        self.assertTrue(wait_until(lambda: relay.waiting == 0))
+        self.assertTrue(relay.has_room(self.home))
+        for n in range(1, 5):
+            # What is only news is dropped, and nobody waits for it.
+            self.hub.relay_message(self.hook(rid="s%d" % n))
+        self.assertFalse(relay.has_room(self.home))
+        self.assertFalse(answered_within(broker, 0.05))
+        self.hub.relay_message({"type": "held", "rid": "h1"})
+        self.hub.relay_message(self.hook(rid="h1", held=True))
+        # EOF, and no reply: another Mac may have it on screen.
+        self.assertEqual(broker.recv(65536), b"")
+        # The Mac reads again, and the owner says what is still open. It is
+        # news here, not a replay of something shown.
+        sink.gate.set()
+        self.assertTrue(wait_until(lambda: relay.has_room(self.home)))
+        for message in ({"type": "pending", "rids": ["h1"]}, {"type": "held", "rid": "h1"},
+                        self.hook(rid="h1", held=True), {"event": "hook_resolved", "rid": "h1"}):
+            self.hub.relay_message(message)
+        self.assertEqual([(e["event"], e["rid"]) for e in everything_written(relay, sink)][-2:],
+                         [("hook", "h1"), ("hook_resolved", "h1")])
 
     def lines_from(self, chunks, limit=helper.MAX_RELAYED_EVENT):
         """What read_lines makes of these reads, then EOF."""
