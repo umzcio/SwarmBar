@@ -5698,6 +5698,31 @@ class FollowerRelayTests(unittest.TestCase):
         self.assertEqual([(e["event"], e["rid"]) for e in everything_written(relay, sink)][-2:],
                          [("hook", "h1"), ("hook_resolved", "h1")])
 
+    def test_a_reply_never_waits_for_a_broker_that_does_not_read(self):
+        # The thread that passes it on is the one that answers the Mac for
+        # every home.
+        relay, _, broker = self.followed()
+        relay.hubs[self.home] = self.hub
+        self.hub.relayed.add("h1")
+        ours = self.hub.broker
+        ours.setblocking(False)
+        try:
+            while True:
+                ours.send(b"x" * 1024)
+        except BlockingIOError:
+            pass
+        ours.settimeout(helper.BROKER_SEND_TIMEOUT)
+        with mock.patch.object(helper, "drop_connection") as drop:
+            began = time.monotonic()
+            self.assertEqual(relay.handle_reply({"rid": "h1", "body": {}}), HookRelayTests.NOBODY)
+            self.assertLess(time.monotonic() - began, helper.BROKER_SEND_TIMEOUT / 2)
+            drop.assert_not_called()
+        # Nothing went half way, so once there is room again it goes.
+        while broker.recv(65536)[-1:] == b"x" and answered_within(broker, 0.05):
+            pass
+        self.assertEqual(relay.handle_reply({"rid": "h1", "body": {}}), {"ok": True})
+        self.assertEqual(json.loads(broker.recv(65536)), {"type": "reply", "rid": "h1", "body": {}})
+
     def lines_from(self, chunks, limit=helper.MAX_RELAYED_EVENT):
         """What read_lines makes of these reads, then EOF."""
         reads = list(chunks) + [b""]

@@ -5752,6 +5752,17 @@ def client_gone(sock):
         return True
 
 
+def can_write(sock):
+    """Whether a short message fits a connection now, without waiting for
+    the other end to read. Not one that has been closed since."""
+    try:
+        poller = select.poll()
+        poller.register(sock, select.POLLOUT)
+        return bool(poller.poll(0))
+    except (OSError, ValueError):
+        return False
+
+
 def drop_connection(sock):
     """Closes a connection so its peer sees EOF, never an answer."""
     try:
@@ -6284,12 +6295,18 @@ class HookHome(object):
     def forward_reply(self, rid, body):
         """Passes a reply on to the owner this home is followed at. True once
         it is sent, and only for a hold that owner has announced and not
-        ended, since no other could take it."""
+        ended, since no other could take it.
+
+        Never waited for. The thread that answers the Mac's requests, for
+        every home, passes these on, and a broker that does not read could
+        otherwise keep it for BROKER_SEND_TIMEOUT each time."""
         conn = self.broker
         if conn is None or rid not in self.relayed:
             return False
         with self.broker_send:
             try:
+                if not can_write(conn):
+                    return False
                 conn.sendall(encode_lines([{"type": "reply", "rid": rid, "body": body}]))
                 return True
             except OSError:
