@@ -310,6 +310,11 @@ struct RemoteMirror: Sendable {
         notes.current.sharedHomes.contains(remotePath) ? nil : local(remotePath)
     }
 
+    /// How many of a head's lines are looked at for its first timestamp, as
+    /// many as the helper looks at (HEAD_LINES_MAX in swarmbar-helper.py).
+    /// It is on one of the first few records of any real transcript.
+    static let maxHeadLines = 256
+
     /// Whether `error` is an entry of the wrong kind standing where a record
     /// belongs, past what `collidingFiles` foresees: that record's problem.
     static func isConflict(_ error: Error) -> Bool {
@@ -1289,14 +1294,20 @@ struct RemoteMirror: Sendable {
     /// most Claude transcripts open with a `last-prompt` record that has no
     /// timestamp, and the helper ships the head through the first line that
     /// does.
+    ///
+    /// Among the first `maxHeadLines` only, and none that opens no object is
+    /// decoded: the file's owner chooses how a head of a megabyte splits
+    /// into lines, and each one decoded holds up every other home's poll.
     private static func headTimestamp(_ record: RemoteFileRecord) -> Date? {
         guard let chunk = record.chunks.first(where: { $0.offset == 0 }),
               chunk.data.first == UInt8(ascii: "{")
         else { return nil }
         let window = chunk.data.prefix(CodexMonitor.maxHeadBytes)
         var start = window.startIndex
-        while let newline = window[start...].firstIndex(of: UInt8(ascii: "\n")) {
-            if let line = (try? JSONSerialization.jsonObject(with: window[start..<newline])) as? [String: Any],
+        for _ in 0..<maxHeadLines {
+            guard let newline = window[start...].firstIndex(of: UInt8(ascii: "\n")) else { return nil }
+            if window[start] == UInt8(ascii: "{"),
+               let line = (try? JSONSerialization.jsonObject(with: window[start..<newline])) as? [String: Any],
                let stamp = line["timestamp"] as? String,
                let date = ClaudeSessionParser.date(stamp) {
                 return date

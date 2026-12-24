@@ -431,6 +431,30 @@ struct RemoteMirrorTests {
         #expect(attributes[.creationDate] as? Date == ClaudeSessionParser.date("2026-10-02T08:30:00.000Z"))
     }
 
+    /// The file's owner chooses how a megabyte of head splits into lines,
+    /// and it holds 350,000 empty objects, each of them decoded, for every
+    /// such file. The timestamp is on one of the first few records, so only
+    /// as many lines are looked at as the helper looks at.
+    @Test("the creation fallback looks at a fixed number of lines")
+    func creationFallbackLooksAtFewLines() throws {
+        let mirror = makeMirror()
+        defer { try? mirror.reset() }
+        let stamped = #"{"type":"user","timestamp":"2026-10-02T08:30:00.000Z"}"# + "\n"
+        func created(_ head: String) throws -> Date? {
+            let path = "/home/u/.claude/projects/-home-u-a/\(UUID().uuidString).jsonl"
+            try mirror.apply(snapshot(files: [file(path, size: head.utf8.count, created: nil, chunks: [(0, head)])]))
+            return try FileManager.default.attributesOfItem(
+                atPath: try #require(mirror.local(path)).path)[.creationDate] as? Date
+        }
+        let expected = ClaudeSessionParser.date("2026-10-02T08:30:00.000Z")
+        // A blank line, or one that opens no object, is a line all the same.
+        for filler in ["{}\n", "\n", "[1]\n"] {
+            let before = "{}\n" + String(repeating: filler, count: RemoteMirror.maxHeadLines - 2)
+            #expect(try created(before + stamped) == expected)
+            #expect(try created(before + filler + stamped) != expected)
+        }
+    }
+
     @Test("dirs take the times the manifest gives them")
     func dirTimesAreSet() throws {
         let mirror = makeMirror()
