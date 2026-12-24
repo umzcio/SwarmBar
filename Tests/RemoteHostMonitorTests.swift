@@ -420,47 +420,6 @@ struct RemoteHostMonitorTests {
         #expect(!store.sessions.contains { $0.host == "devbox" })
     }
 
-    /// The reader is stopped on its first line here, in the middle of what
-    /// the helper sent. Whoever removes the host is not made to wait for it,
-    /// and once it looks up it must stop rather than read on.
-    @Test("removing a host ends its helper's reader", .enabled(if: pythonAvailable), .timeLimit(.minutes(1)))
-    func removingHostEndsItsReader() async throws {
-        let base = try freshBase("remote-supervisor")
-        defer { try? FileManager.default.removeItem(at: base) }
-        let gate = DispatchSemaphore(value: 0), logged = Mutex(0)
-        defer { gate.signal() }
-        let channel = SSHChannel(
-            launch: try scriptedHelper(in: base, pingReply: stalePing, noise: SSHChannel.maxStrayLines / 2),
-            log: { line in
-                guard line.contains("unrouted") else { return }
-                if logged.withLock({ $0 += 1; return $0 }) == 1 { gate.wait() }
-            })
-        let store = SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
-        let registry = RemoteHostRegistry(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
-        let supervisor = RemoteMonitorSupervisor(store: store, registry: registry) { host in
-            let connection = RemoteHostConnection(
-                host: host, channel: channel, mirror: RemoteMirror(root: base.appendingPathComponent("mirror")))
-            let monitor = RemoteHostMonitor(connection: connection, installRunner: { _, _, _ in
-                throw HelperInstaller.InstallFailure(message: "synthetic", stderr: "")
-            })
-            return (monitor, connection)
-        }
-        registry.onChange = { [supervisor] in supervisor.reconcile() }
-        let host = RemoteHost(alias: "devbox", displayName: "devbox")
-        registry.upsert(host)
-        await settle { logged.withLock { $0 } == 1 }
-        #expect(channel.stdoutAllowance.readers == 1)
-
-        registry.remove(id: host.id)
-        var events = channel.events.makeAsyncIterator()
-        #expect(await events.next()?.name == HelperEvent.helperExited)
-        gate.signal()
-        await settle { channel.stdoutAllowance.readers == 0 }
-        #expect(channel.stdoutAllowance.readers == 0)
-        #expect(channel.stdoutAllowance.held == 0)
-        #expect(logged.withLock { $0 } == 1)
-    }
-
     @Test("a tool the pass cannot vouch for keeps its rows", .enabled(if: pythonAvailable))
     func unverifiedToolsKeepTheirRows() async throws {
         let rig = try MonitorRig(launch: {
@@ -552,6 +511,46 @@ struct RemoteHostMonitorTests {
         #expect(rig.store.remoteReachability["devbox"] == .reachable)
         #expect(rig.connection.lastSnapshot?.stream == "old-helper")
         #expect(!rig.connection.helperIsCurrent)
+    }
+}
+
+extension HeldReaderTests {
+    /// The reader is stopped on its first line here, in the middle of what
+    /// the helper sent. Whoever removes the host is not made to wait for it,
+    /// and once it looks up it must stop rather than read on.
+    @Test("removing a host ends its helper's reader", .enabled(if: pythonAvailable))
+    @MainActor func removingHostEndsItsReader() async throws {
+        let base = try freshBase("remote-supervisor")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let gate = ReaderGate()
+        defer { gate.open() }
+        let channel = SSHChannel(
+            launch: try scriptedHelper(in: base, pingReply: stalePing, noise: SSHChannel.maxStrayLines / 2),
+            log: gate.log)
+        let store = SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+        let registry = RemoteHostRegistry(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+        let supervisor = RemoteMonitorSupervisor(store: store, registry: registry) { host in
+            let connection = RemoteHostConnection(
+                host: host, channel: channel, mirror: RemoteMirror(root: base.appendingPathComponent("mirror")))
+            let monitor = RemoteHostMonitor(connection: connection, installRunner: { _, _, _ in
+                throw HelperInstaller.InstallFailure(message: "synthetic", stderr: "")
+            })
+            return (monitor, connection)
+        }
+        registry.onChange = { [supervisor] in supervisor.reconcile() }
+        let host = RemoteHost(alias: "devbox", displayName: "devbox")
+        registry.upsert(host)
+        await settle { gate.lines == 1 }
+        #expect(channel.stdoutAllowance.readers == 1)
+
+        registry.remove(id: host.id)
+        var events = channel.events.makeAsyncIterator()
+        #expect(await events.next()?.name == HelperEvent.helperExited)
+        gate.open()
+        await settle { channel.stdoutAllowance.readers == 0 }
+        #expect(channel.stdoutAllowance.readers == 0)
+        #expect(channel.stdoutAllowance.held == 0)
+        #expect(gate.lines == 1)
     }
 }
 

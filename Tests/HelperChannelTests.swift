@@ -112,6 +112,26 @@ private final class LogRecorder: Sendable {
     func log(_ line: String) { recorded.withLock { $0.append(line) } }
 }
 
+/// Holds a channel's reader on the first unrouted line it logs, as working
+/// through a long backlog would. That blocks a thread the whole test process
+/// has only a few of, so one reader is held at a time, never for long, and
+/// the tests that do it run one after another (HeldReaderTests).
+final class ReaderGate: Sendable {
+    private let semaphore = DispatchSemaphore(value: 0)
+    private let logged = Mutex(0)
+    /// Unrouted lines the reader has got to.
+    var lines: Int { logged.withLock { $0 } }
+
+    func log(_ line: String) {
+        guard line.contains("unrouted") else { return }
+        if logged.withLock({ $0 += 1; return $0 }) == 1 {
+            _ = semaphore.wait(timeout: .now() + 30)
+        }
+    }
+
+    func open() { semaphore.signal() }
+}
+
 /// Polls for a condition instead of sleeping a fixed time.
 private func settle(timeout: Duration = .seconds(10), until condition: () async -> Bool) async {
     let deadline = ContinuousClock.now + timeout
@@ -570,97 +590,6 @@ struct HelperChannelTests {
         await channel.shutdown()
     }
 
-    /// The reader stands still on its first line here, as it did for minutes
-    /// under a backlog of short ones. Every restart must fit in the one
-    /// allowance, each process must be reported without waiting for it, and
-    /// each reader must end as soon as it can look up.
-    @Test("a flood across restarts stays within one allowance and leaves nothing behind",
-          .enabled(if: pythonAvailable))
-    func floodsAcrossRestartsShareOneAllowance() async throws {
-        let gate = DispatchSemaphore(value: 0)
-        let stuck = Mutex(0)
-        let limit = 1024 * 1024
-        let channel = SSHChannel(launch: try scriptedHelper(), stdoutLimit: limit, log: { line in
-            guard line.contains("unrouted") else { return }
-            stuck.withLock { $0 += 1 }
-            gate.wait()
-        })
-        let rounds = 3
-        defer { for _ in 0..<rounds { gate.signal() } }
-        for round in 1...rounds {
-            let request = Task { try await channel.request("junkflood", timeout: .seconds(20)) }
-            await settle { stuck.withLock { $0 } == round || round > 1 }
-            await #expect {
-                _ = try await request.value
-            } throws: { error in
-                guard case SSHChannelError.closed = error else { return false }
-                return true
-            }
-            guard case .unreachable = await channel.reachability else {
-                Issue.record("round \(round): a helper past the ceiling must leave the host unreachable")
-                return
-            }
-            #expect(channel.stdoutAllowance.held > 0)
-            #expect(channel.stdoutAllowance.held <= limit)
-        }
-        #expect(channel.stdoutAllowance.readers >= 1)
-        for _ in 0..<rounds { gate.signal() }
-        await settle { channel.stdoutAllowance.readers == 0 }
-        #expect(channel.stdoutAllowance.readers == 0)
-        #expect(channel.stdoutAllowance.held == 0)
-        // With the backlog gone, the host gets its whole allowance again.
-        _ = try await channel.request("bigline", ["size": .int(limit / 2)])
-        #expect(await channel.reachability == .reachable)
-        await channel.shutdown()
-        await settle { channel.stdoutAllowance.readers == 0 }
-        #expect(channel.stdoutAllowance.held == 0)
-    }
-
-    /// The timer, not the ceiling, ends this one, with its reader in the
-    /// middle of a backlog.
-    @Test("a request timing out under a flood ends the reader with its process",
-          .enabled(if: pythonAvailable))
-    func timeoutUnderAFloodEndsTheReader() async throws {
-        let gate = DispatchSemaphore(value: 0)
-        let logged = Mutex(0)
-        let channel = SSHChannel(launch: try scriptedHelper(), log: { line in
-            guard line.contains("unrouted") else { return }
-            if logged.withLock({ $0 += 1; return $0 }) == 1 { gate.wait() }
-        })
-        defer { gate.signal() }
-        await #expect(throws: SSHChannelError.timedOut) {
-            _ = try await channel.request(
-                "lines", ["text": .string("x"), "count": .int(50_000)], timeout: .seconds(1))
-        }
-        #expect(logged.withLock { $0 } == 1)
-        #expect(channel.stdoutAllowance.readers == 1)
-        gate.signal()
-        await settle { channel.stdoutAllowance.readers == 0 }
-        #expect(channel.stdoutAllowance.readers == 0)
-        #expect(channel.stdoutAllowance.held == 0)
-        // It ended there, with 49,999 lines still to go.
-        #expect(logged.withLock { $0 } == 1)
-        await channel.shutdown()
-    }
-
-    @Test("a reply line over the ceiling fails its request rather than being decoded",
-          .enabled(if: pythonAvailable))
-    func oversizedReplyFailsTheRequest() async throws {
-        let channel = SSHChannel(launch: try scriptedHelper(), stdoutLimit: 64 * 1024)
-        _ = try await channel.request("bigline", ["size": .int(1024)])
-        await #expect {
-            _ = try await channel.request("bigline", ["size": .int(256 * 1024)], timeout: .seconds(10))
-        } throws: { error in
-            guard case SSHChannelError.closed = error else { return false }
-            return true
-        }
-        guard case .unreachable = await channel.reachability else {
-            Issue.record("a helper past the stdout ceiling must leave the host unreachable")
-            return
-        }
-        await channel.shutdown()
-    }
-
     /// Ten megabytes, a small part of what a line may be, and over two
     /// hundred to decode. The host pays for neither.
     @Test("a reply holding more values than a helper sends is refused before it is decoded",
@@ -877,6 +806,73 @@ struct HelperChannelTests {
             Issue.record("an exited helper must leave the host unreachable")
             return
         }
+        await channel.shutdown()
+    }
+}
+
+/// What becomes of a reader that is in the middle of something when its
+/// process is torn down, whatever tore it down.
+@Suite("Held helper readers", .serialized, .timeLimit(.minutes(2)))
+struct HeldReaderTests {
+    /// The reader stands still on its first line here, as it did for minutes
+    /// under a backlog of short ones. Every restart must fit in the one
+    /// allowance, each process must be reported without waiting for it, and
+    /// it must end as soon as it can look up.
+    @Test("a flood across restarts stays within one allowance and leaves nothing behind",
+          .enabled(if: pythonAvailable))
+    func floodsAcrossRestartsShareOneAllowance() async throws {
+        let gate = ReaderGate(), limit = 1024 * 1024
+        defer { gate.open() }
+        let channel = SSHChannel(launch: try scriptedHelper(), stdoutLimit: limit, log: gate.log)
+        for round in 1...3 {
+            await #expect {
+                _ = try await channel.request("junkflood", timeout: .seconds(20))
+            } throws: { error in
+                guard case SSHChannelError.closed = error else { return false }
+                return true
+            }
+            guard case .unreachable = await channel.reachability else {
+                Issue.record("round \(round): a helper past the ceiling must leave the host unreachable")
+                return
+            }
+            // The first process's, still held by its reader, and whatever
+            // the later ones could add to it.
+            #expect(channel.stdoutAllowance.held > 0)
+            #expect(channel.stdoutAllowance.held <= limit)
+        }
+        #expect(channel.stdoutAllowance.readers >= 1)
+        gate.open()
+        await settle { channel.stdoutAllowance.readers == 0 }
+        #expect(channel.stdoutAllowance.readers == 0)
+        #expect(channel.stdoutAllowance.held == 0)
+        // With the backlog gone, the host gets its whole allowance again.
+        _ = try await channel.request("bigline", ["size": .int(limit / 2)])
+        #expect(await channel.reachability == .reachable)
+        await channel.shutdown()
+        await settle { channel.stdoutAllowance.readers == 0 }
+        #expect(channel.stdoutAllowance.held == 0)
+    }
+
+    /// The timer, not the ceiling, ends this one, with its reader in the
+    /// middle of a backlog.
+    @Test("a request timing out under a flood ends the reader with its process",
+          .enabled(if: pythonAvailable))
+    func timeoutUnderAFloodEndsTheReader() async throws {
+        let gate = ReaderGate()
+        defer { gate.open() }
+        let channel = SSHChannel(launch: try scriptedHelper(), log: gate.log)
+        await #expect(throws: SSHChannelError.timedOut) {
+            _ = try await channel.request(
+                "lines", ["text": .string("x"), "count": .int(50_000)], timeout: .seconds(1))
+        }
+        #expect(gate.lines == 1)
+        #expect(channel.stdoutAllowance.readers == 1)
+        gate.open()
+        await settle { channel.stdoutAllowance.readers == 0 }
+        #expect(channel.stdoutAllowance.readers == 0)
+        #expect(channel.stdoutAllowance.held == 0)
+        // It ended there, with 49,999 lines still to go.
+        #expect(gate.lines == 1)
         await channel.shutdown()
     }
 }

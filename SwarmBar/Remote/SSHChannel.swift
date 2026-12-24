@@ -825,15 +825,22 @@ actor SSHChannel {
         let generation: Int
     }
 
+    /// `starting` is whether a helper is started when none is running, for
+    /// a request that means something to any helper and not only to the one
+    /// it is about.
     private func exchange(
-        _ command: String, _ arguments: [String: JSONValue], timeout: Duration
+        _ command: String, _ arguments: [String: JSONValue], timeout: Duration, starting: Bool = true
     ) async throws -> Reply {
         try Task.checkCancellation()
-        do {
-            try start()
-        } catch {
-            noteFailure(String(describing: error))
-            throw error
+        if starting {
+            do {
+                try start()
+            } catch {
+                noteFailure(String(describing: error))
+                throw error
+            }
+        } else if process?.isRunning != true {
+            throw SSHChannelError.notRunning
         }
 
         let id = nextID
@@ -1099,15 +1106,16 @@ actor SSHChannel {
 
     /// Answers a held request nobody here will see with {}, so its agent
     /// falls back to its own prompt now rather than when the hold runs out.
-    /// Only while the process holding it runs: `request` starts one when
-    /// there is none, and a new one has never heard of it.
+    /// Only the process holding it can take that, so none is started to
+    /// hear it: a new one has never heard of the request.
     private func letGo(_ rid: String, generation: Int) {
         guard lettingGo < Self.maxLettingGo else { return }
         lettingGo += 1
         Task {
             defer { lettingGo -= 1 }
-            guard generation == self.generation, process?.isRunning == true else { return }
-            _ = try? await request("hook_reply", ["rid": .string(rid), "body": .object([:])])
+            guard generation == self.generation else { return }
+            _ = try? await exchange(
+                "hook_reply", ["rid": .string(rid), "body": .object([:])], timeout: .seconds(30), starting: false)
         }
     }
 
