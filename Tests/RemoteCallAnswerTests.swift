@@ -406,6 +406,78 @@ struct RemoteCallAnswerTests {
         }
     }
 
+    /// What the bundled helper makes of each `expect` list on its screen:
+    /// whether keys would go.
+    private static func helperPresses(_ cases: [(screen: String, expect: JSONValue)]) throws -> [Bool] {
+        let script = try #require(Bundle.main.url(forResource: "swarmbar-helper", withExtension: "py"))
+        let python = Process(), input = Pipe(), output = Pipe()
+        python.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        python.arguments = ["-I", "-B", "-c", """
+            import importlib.util, json, sys
+            spec = importlib.util.spec_from_file_location("helper", sys.argv[1])
+            helper = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(helper)
+            print(json.dumps([helper.valid_expect(expect) and helper.expectations_hold(screen, expect, [])
+                              for screen, expect in json.load(sys.stdin)]))
+            """, script.path]
+        python.standardInput = input
+        python.standardOutput = output
+        try python.run()
+        let asked = try JSONEncoder().encode(cases.map { [JSONValue.string($0.screen), $0.expect] })
+        DispatchQueue.global().async {
+            try? input.fileHandleForWriting.write(contentsOf: asked)
+            try? input.fileHandleForWriting.close()
+        }
+        let said = output.fileHandleForReading.readDataToEndOfFile()
+        python.waitUntilExit()
+        return try JSONDecoder().decode([Bool].self, from: said)
+    }
+
+    /// The check that a press rests on is made by the helper, and written
+    /// down in PromptScreen.stillShows. Both are asked about the same
+    /// screens, thousands of them made of the few things that matter to
+    /// either: blanks of each kind, line ends, titles and edges.
+    @Test(.enabled(if: FileManager.default.isExecutableFile(atPath: "/usr/bin/python3")))
+    func theHelpersCheckIsTheOneWrittenDown() throws {
+        var state: UInt64 = 0x5DEECE66D
+        func pick<T>(_ from: [T]) -> T {
+            state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            return from[Int(state >> 33) % from.count]
+        }
+        let texts = ["", "", " ", "\t", "a", "  a", "a ", "a\t ", "a \u{301}", "caf\u{E9}", "cafe\u{301}", "Run it?", "  Run it? now",
+                     "\tRun it?", "┃", "  ┃ x", "┃\u{301}", "\u{A0}", "a\u{2028}Run it?", "\u{85}", "\u{B}", "👍🏽", "(2"]
+        let ends = ["\n", "\n", "\n", "\r\n", "\r"], openings = [[], ["Run it?"], ["┃", "("], ["Run it?", "a", "┃"]]
+        var cases: [(screen: String, answer: PromptAnswer)] = []
+        for _ in 0..<6_000 {
+            let screen = (0..<pick([1, 3, 6, 9])).reduce("") { text, _ in text + pick(texts) + pick(ends) } + pick(["", "", "a"])
+            var rows = Array(PromptScreen.rows(screen).suffix(pick([1, 2, 3, 5])))
+            if pick([0, 0, 0, 1]) == 1, let index = rows.indices.last { rows[pick([0, index])] = pick(texts) }
+            cases.append((screen, PromptAnswer(rows: rows, notAbove: pick(openings), once: pick(openings), keys: ["y"])))
+        }
+        // And the answers themselves, on their own screens and on others'.
+        let own = try Self.tools.map { tool in
+            let asked: WaitingCall.Asked = switch tool {
+            case .codex: .codex(.init(codexHome: URL(fileURLWithPath: "/home/u/.codex"), threadID: "t", command: "make", directory: "/"))
+            case .grokBuild: .grok(tool: GrokUpdatesParser.shellTool, arguments: #"{"command":"make","description":"\#(AskingHost.why)"}"#)
+            default: .antigravity(.question(text: "make", options: ["Approve", "Deny"]))
+            }
+            let screen = AskingHost.screen(tool, "make")
+            return (screen, try WaitingCall(prompt: "make", asked: asked).answer(allow: true, screen: screen, columns: 80).get())
+        }
+        for (_, answer) in own { cases += own.map { ($0.0, answer) } }
+
+        let expected = cases.map { PromptScreen.stillShows($0.answer, on: $0.screen) }
+        #expect(expected.suffix(9) == [true, false, false, false, true, false, false, false, true])
+        // Neither yes nor no is rare among them.
+        #expect(expected.count { $0 } > 1_000 && expected.count { !$0 } > 1_000)
+        let pressed = try Self.helperPresses(cases.map { ($0.screen, RemoteKeyCommand.prompt($0.answer).expectJSON) })
+        #expect(pressed.count == cases.count)
+        for (index, (here, there)) in zip(expected, pressed).enumerated() where here != there {
+            Issue.record("this Mac says \(here), the helper \(there): \(cases[index])")
+            break
+        }
+    }
+
     /// Codex wraps a command by the width of its pane, and a screen does not
     /// tell how wide that is.
     @Test func aCommandIsReadByTheWidthOfItsPane() async throws {
