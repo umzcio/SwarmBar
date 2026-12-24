@@ -13,6 +13,7 @@ python 3.9 compatible, like the helper itself.
 
 import atexit
 import base64
+import gc
 import hashlib
 import importlib.util
 import io
@@ -4569,6 +4570,25 @@ class HookRelayTests(unittest.TestCase):
         self.assertEqual(read_response(client)[2], self.DECISION)
         self.assertIsNotNone(follower_sink.wait_for(is_resolved(event["rid"])))
 
+    def test_a_held_request_is_not_kept_parsed(self):
+        # It may wait for minutes, 32 of them for each home, and nested lists
+        # take thirty times the room parsed that they do as text.
+        relay, sink = self.relay()
+        mark = "mark-%s" % os.urandom(8).hex()
+        client, event = self.hold_one(relay, sink, {"session_id": "s1", "x": [mark]})
+        self.assertEqual(event["body"]["x"], [mark])
+        rid = event["rid"]
+        # What the test itself has of it.
+        del event
+        sink.events.clear()
+        self.assertTrue(wait_until(lambda: not any(
+            type(each) is list and each == [mark] for each in gc.get_objects())))
+        # A follower that comes now is told all the same.
+        _, late = self.relay()
+        self.assertEqual(late.wait_for(is_hook("/hook/PermissionRequest"))["body"]["x"], [mark])
+        relay.handle_reply({"rid": rid, "body": self.DECISION})
+        self.assertEqual(read_response(client)[2], self.DECISION)
+
     def drop_followers(self, owner):
         hub = self.hub(owner)
         with hub.lock:
@@ -4790,7 +4810,7 @@ class HookRelayTests(unittest.TestCase):
         # request is still listed though its answer is settled.
         relay, _ = self.relay()
         hub = self.hub(relay)
-        held = helper.Held(None, {})
+        held = helper.Held(None, b"")
         hub.pending["r1"] = held
         self.assertEqual(relay.handle_reply({"rid": "r1", "body": self.DECISION}), {"ok": True})
         self.assertEqual(relay.handle_reply({"rid": "r1", "body": {}}), self.NOBODY)

@@ -5968,12 +5968,14 @@ class BrokerHandler(socketserver.BaseRequestHandler):
 
 
 class Held(object):
-    """One request waiting for a Mac's decision, and the event announcing
-    it, kept to replay to followers that connect while it waits."""
+    """One request waiting for a Mac's decision, and the lines that announce
+    it to a follower, kept for those that connect while it waits. Encoded,
+    since it may wait for minutes, and parsed, 256 KB of nested lists take
+    up some 7 MB."""
 
-    def __init__(self, conn, message):
+    def __init__(self, conn, lines):
         self.conn = conn
-        self.message = message
+        self.lines = lines
         self.done = threading.Event()
         self.body = None
         self.dropped = False
@@ -6324,16 +6326,12 @@ class HookHome(object):
             if self.closing:
                 return False
             self.followers[conn] = send_lock
-            open_holds = [(rid, held.message) for rid, held in self.pending.items()
+            open_holds = [(rid, held.lines) for rid, held in self.pending.items()
                           if not held.done.is_set()]
             send_lock.acquire()
         try:
-            messages = [{"type": "pending", "rids": [rid for rid, _ in open_holds]}]
-            for rid, message in open_holds:
-                messages += [{"type": "held", "rid": rid}, message]
-            with self.turn:
-                data = encode_lines(messages)
-            conn.sendall(data)
+            conn.sendall(encode_lines([{"type": "pending", "rids": [rid for rid, _ in open_holds]}])
+                         + b"".join(lines for _, lines in open_holds))
         except OSError:
             drop_connection(conn)
         finally:
@@ -6348,31 +6346,32 @@ class HookHome(object):
         with self.lock:
             return len(self.followers)
 
-    def broadcast(self, messages):
-        """Sends messages to every follower in one write each. One that
+    def broadcast(self, lines):
+        """Sends encoded lines to every follower in one write each. One that
         cannot take them in BROKER_SEND_TIMEOUT is dropped, and reconnects."""
         with self.lock:
             followers = list(self.followers.items())
-        if not followers:
-            return
-        with self.turn:
-            data = encode_lines(messages)
         for conn, send_lock in followers:
             failed = False
             with send_lock:
                 try:
-                    conn.sendall(data)
+                    conn.sendall(lines)
                 except OSError:
                     failed = True
             if failed:
                 drop_connection(conn)
                 self.remove_follower(conn)
 
-    def publish(self, message, held=False):
+    def publish(self, message, lines=None):
         """To every follower first, then queued for this helper's Mac, so a
         Mac that is not reading delays nobody. Returns whether that Mac will
-        see it."""
-        self.broadcast(([{"type": "held", "rid": message["rid"]}] if held else []) + [message])
+        see it. `lines` is what followers are sent, when it is not just the
+        message."""
+        if lines is None and self.follower_count():
+            with self.turn:
+                lines = encode_lines([message])
+        if lines is not None:
+            self.broadcast(lines)
         with self.turn:
             return self.relay.emit(message)
 
@@ -6471,6 +6470,8 @@ class HookHome(object):
             "held": holdable,
         }
         if holdable:
+            # The message has it, and hold lets go of it there.
+            del body, payload
             self.hold(handler, message)
             return
         # Answered before anything else happens, Grok above all: the Macs
@@ -6486,7 +6487,8 @@ class HookHome(object):
 
     def hold(self, handler, message):
         rid = message["rid"]
-        held = Held(handler.connection, message)
+        with self.turn:
+            held = Held(handler.connection, encode_lines([{"type": "held", "rid": rid}, message]))
         deadline = time.monotonic() + HOLD_SECONDS
         with self.lock:
             if self.closing:
@@ -6500,7 +6502,9 @@ class HookHome(object):
             handler.answer({})
             self.publish(message)
             return
-        held.told = self.publish(message, held=True)
+        held.told = self.publish(message, held.lines)
+        # From here on its lines are enough: see Held.
+        message.clear()
         if not self.can_answer(held):
             # No Mac will see this request, or none is awake to answer it,
             # and waiting out the hold would only stall the agent.
@@ -6559,7 +6563,7 @@ class HookHome(object):
             broker = self.broker
         self.stopped.set()
         if dropped:
-            self.broadcast([self.resolved(rid) for rid, _ in dropped])
+            self.broadcast(encode_lines([self.resolved(rid) for rid, _ in dropped]))
         with self.transition:
             with self.lock:
                 servers, self.servers = self.servers, []
