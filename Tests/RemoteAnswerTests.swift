@@ -308,7 +308,7 @@ struct RemoteAnswerTests {
             delay: Duration? = nil, remoteHold: Duration = .seconds(350),
             everyRowRead: Bool = true
         ) {
-            let store = SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+            let store = SessionStore(defaults: TestPreferences())
             store.approveSettleInterval = 0
             let localHome = FileManager.default.temporaryDirectory
                 .appendingPathComponent("remote-answer-local-\(UUID().uuidString)", isDirectory: true)
@@ -316,7 +316,7 @@ struct RemoteAnswerTests {
             store.approvalResponder = server
             // Nothing here may ever drive this Mac's terminal.
             store.localAnswerObserver = { _, _ in Issue.record("reached the local terminal path") }
-            let registry = RemoteHostRegistry(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+            let registry = RemoteHostRegistry(defaults: TestPreferences())
             let mirrorRoot = FileManager.default.temporaryDirectory
                 .appendingPathComponent("remote-answer-mirror-\(UUID().uuidString)", isDirectory: true)
             let helper = FakeHelper(replies: replies, sequences: sequences, delay: delay)
@@ -1214,7 +1214,7 @@ struct RemoteAnswerTests {
         // A look that finds it on a host never watched as every user is kept
         // as well, and so is one that finds none, for a host as for the app.
         for (rootHelper, after) in [(true, RemoteMonitorSupervisor.RootFiles.unknown), (false, .absent)] {
-            let defaults = UserDefaults(suiteName: "test-\(UUID())")!
+            let defaults = TestPreferences()
             let registry = RemoteHostRegistry(defaults: defaults)
             let host = RemoteHost(alias: "devbox", watchAs: .loginUser)
             registry.upsert(host)
@@ -1970,7 +1970,7 @@ struct RemoteAnswerTests {
     }
 
     @Test func remoteReplyNeverUsesLocalTerminal() {
-        let store = SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+        let store = SessionStore(defaults: TestPreferences())
         var local: [AgentSession] = []
         store.localReplyObserver = { session, _ in local.append(session) }
         let actions = RecordingActions()
@@ -2006,7 +2006,7 @@ struct RemoteAnswerTests {
     }
 
     @Test func remoteApproveNeverUsesLocalTerminal() {
-        let store = SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+        let store = SessionStore(defaults: TestPreferences())
         store.approveSettleInterval = 0
         var routed: [AgentSession] = []
         store.localAnswerObserver = { session, _ in routed.append(session) }
@@ -2035,7 +2035,7 @@ struct RemoteAnswerTests {
     /// Keys confirmed for one prompt must not move a row that has since
     /// started asking about something else.
     @Test func aSentAnswerOnlyMovesTheSamePrompt() {
-        let store = SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+        let store = SessionStore(defaults: TestPreferences())
         let answered = kimi()
         store.upsert(answered)
         var newer = answered

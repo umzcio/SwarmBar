@@ -38,7 +38,7 @@ struct HostileJSONTests {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("hostile-json-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        let store = SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+        let store = SessionStore(defaults: TestPreferences())
         store.localAnswerObserver = { _, _ in }
         let server = HookServer(store: store, localHome: root)
         store.approvalResponder = server

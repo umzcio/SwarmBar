@@ -163,7 +163,7 @@ struct KeyScriptEscapingRetrofitTests {
 @MainActor
 struct LocalReplyControlTests {
     private func store() -> SessionStore {
-        SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+        SessionStore(defaults: TestPreferences())
     }
 
     private func waiting() -> AgentSession {
@@ -418,7 +418,7 @@ struct LocalReplyDeliveryTests {
 @MainActor
 struct UndeliveredApprovalTests {
     @Test func theRowIsNotRepliableAndAReplySendsNothing() throws {
-        let store = SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+        let store = SessionStore(defaults: TestPreferences())
         var sent: [String] = []
         store.localReplyObserver = { _, text in sent.append(text) }
         let session = AgentSession(

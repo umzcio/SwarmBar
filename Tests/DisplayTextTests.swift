@@ -108,7 +108,7 @@ struct DisplayTextTests {
     /// paths: a monitor building a session, a hook changing one, a relayed
     /// remote event creating one.
     @Test func hookEventsAreBoundedInTheStore() {
-        let store = SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+        let store = SessionStore(defaults: TestPreferences())
         let id = UUID()
         store.applyHookEvent(
             sessionID: id, tool: .claudeCode, status: .waitingInput(prompt: huge),

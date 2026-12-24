@@ -4,15 +4,9 @@ import Testing
 
 @Suite("Remote host persistence")
 struct RemoteHostTests {
-    private func scratchDefaults(_ name: String) throws -> UserDefaults {
-        let defaults = try #require(UserDefaults(suiteName: "swarmbar.tests.\(name)"))
-        defaults.removePersistentDomain(forName: "swarmbar.tests.\(name)")
-        return defaults
-    }
-
     @Test("hosts round-trip through defaults")
     func roundTrips() throws {
-        let defaults = try scratchDefaults(#function)
+        let defaults = TestPreferences()
         let hosts = [
             RemoteHost(alias: "devbox.ts", displayName: "devbox"),
             RemoteHost(alias: "alpha.ts", displayName: "alpha", isEnabled: false),
@@ -23,13 +17,13 @@ struct RemoteHostTests {
 
     @Test("an empty store loads as no hosts rather than failing")
     func emptyLoads() throws {
-        let defaults = try scratchDefaults(#function)
+        let defaults = TestPreferences()
         #expect(RemoteHostStore.load(from: defaults).isEmpty)
     }
 
     @Test("corrupt stored data loads as no hosts rather than crashing")
     func corruptLoads() throws {
-        let defaults = try scratchDefaults(#function)
+        let defaults = TestPreferences()
         defaults.set(Data("not json".utf8), forKey: RemoteHostStore.defaultsKey)
         #expect(RemoteHostStore.load(from: defaults).isEmpty)
     }

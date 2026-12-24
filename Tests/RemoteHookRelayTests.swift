@@ -57,7 +57,7 @@ struct RemoteHookRelayTests {
     /// Suite defaults, never the real ones, and a local home under a temp
     /// dir, so the local path's Grok and Kimi lookups read nothing real.
     private func rig(remoteHold: Duration = .seconds(350)) -> (SessionStore, HookServer) {
-        let store = SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+        let store = SessionStore(defaults: TestPreferences())
         store.approveSettleInterval = 0
         let localHome = FileManager.default.temporaryDirectory
             .appendingPathComponent("remote-hook-local-\(UUID().uuidString)", isDirectory: true)

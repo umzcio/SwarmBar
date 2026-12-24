@@ -81,7 +81,7 @@ struct EquivalentArgumentNameTests {
 
     /// A store and server that read no real home and drive no terminal.
     private func rig() throws -> (store: SessionStore, server: HookServer, home: URL) {
-        let store = SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+        let store = SessionStore(defaults: TestPreferences())
         store.approveSettleInterval = 0
         store.localAnswerObserver = { _, _ in }
         let home = FileManager.default.temporaryDirectory

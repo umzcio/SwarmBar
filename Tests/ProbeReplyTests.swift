@@ -127,7 +127,7 @@ struct ProbeReplyTests {
         let services = FakeWizardServices()
         services.aliases = ["devbox"]
         services.outcomes = ["devbox": [outcome]]
-        let registry = RemoteHostRegistry(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+        let registry = RemoteHostRegistry(defaults: TestPreferences())
         let model = RemoteWizardModel(services: services, registry: registry)
         await model.lookForHosts()
         model.watchAs["devbox"] = .loginUser
@@ -486,7 +486,7 @@ struct ProbeReplyTests {
             let services = FakeWizardServices()
             services.outcomes = ["devbox": [(probe, nil, nil)]]
             let model = RemoteWizardModel(
-                services: services, registry: RemoteHostRegistry(defaults: UserDefaults(suiteName: "test-\(UUID())")!))
+                services: services, registry: RemoteHostRegistry(defaults: TestPreferences()))
             await model.startSetUp(alias: "devbox")
             costs.append(("changeGroups", Self.quickest { _ = model.changeGroups(for: "devbox") }))
             if table == "tools" { #expect(model.changeGroups(for: "devbox").map(\.title) == ["Codex"]) }

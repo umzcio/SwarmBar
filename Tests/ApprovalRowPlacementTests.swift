@@ -24,19 +24,6 @@ struct ApprovalRowPlacementTests {
         var now = Date(timeIntervalSinceReferenceDate: 1_000_000)
     }
 
-    /// Preferences that go with the test. A suite that is written to leaves
-    /// a file in this user's Preferences folder, and deleting it does not
-    /// help: the system writes it again.
-    private final class Preferences: UserDefaults, @unchecked Sendable {
-        private var values: [String: Any] = [:]
-        override func object(forKey key: String) -> Any? { values[key] }
-        override func set(_ value: Any?, forKey key: String) {
-            willChangeValue(forKey: key)
-            values[key] = value
-            didChangeValue(forKey: key)
-        }
-    }
-
     /// The middle of a button as it is drawn, to within a point: a faint one
     /// measures a hair smaller.
     private struct Spot: Equatable {
@@ -49,8 +36,8 @@ struct ApprovalRowPlacementTests {
     /// A popover over a store whose rows have all been in place for longer
     /// than Approve asks.
     @MainActor private final class Popover {
-        let store = SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
-        let defaults = Preferences(suiteName: "test-popover")!
+        let store = SessionStore(defaults: TestPreferences())
+        let defaults = TestPreferences()
         let responder = RecordingResponder()
         private let clock = Clock()
         private let window: NSWindow

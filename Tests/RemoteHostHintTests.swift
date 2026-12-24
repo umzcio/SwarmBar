@@ -175,7 +175,7 @@ struct RemoteHostHintTests {
     }
 
     @Test func approvalsToggleWritesApprovalsOffThroughTheRegistry() {
-        let defaults = UserDefaults(suiteName: "test-\(UUID())")!
+        let defaults = TestPreferences()
         let registry = RemoteHostRegistry(defaults: defaults)
         let host = RemoteHost(alias: "devbox")
         registry.upsert(host)
@@ -193,7 +193,7 @@ struct RemoteHostHintTests {
     // MARK: Unreachable since
 
     @Test func storeRecordsWhenAnOutageBegan() {
-        let store = SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+        let store = SessionStore(defaults: TestPreferences())
         let t0 = Self.now, t1 = t0.addingTimeInterval(60), t2 = t0.addingTimeInterval(600)
         store.noteRemoteReachability(host: "alpha", .reachable, now: t0)
         #expect(store.remoteUnreachableSince["alpha"] == nil)
@@ -217,8 +217,8 @@ struct RemoteHostHintTests {
     // MARK: Check again
 
     @MainActor private final class Rig {
-        let store = SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
-        let registry = RemoteHostRegistry(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+        let store = SessionStore(defaults: TestPreferences())
+        let registry = RemoteHostRegistry(defaults: TestPreferences())
         let supervisor: RemoteMonitorSupervisor
 
         init() {

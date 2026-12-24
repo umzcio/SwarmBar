@@ -150,7 +150,7 @@ final class FakeWizardServices: RemoteWizardServices {
 @Suite("Remote wizard model")
 @MainActor
 struct RemoteWizardModelTests {
-    private let defaults = UserDefaults(suiteName: "test-\(UUID())")!
+    private let defaults = TestPreferences()
     private let services = FakeWizardServices()
 
     private func model() -> (RemoteWizardModel, RemoteHostRegistry) {

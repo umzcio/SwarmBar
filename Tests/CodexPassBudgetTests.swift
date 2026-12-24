@@ -179,7 +179,7 @@ struct CodexPassBudgetTests {
             try rollout(dir, Self.session, askingBehindTheTail(Self.session, reviewer: "user"))
             try rollout(dir, Self.other, [CodexLines.meta(id: Self.other, session: Self.other), CodexLines.ended])
         }) { home in
-            let store = SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+            let store = SessionStore(defaults: TestPreferences())
             var alerts = 0
             store.attentionAlertHandler = { _ in alerts += 1 }
             @MainActor func sync(_ budget: Budget) -> AgentSession? {

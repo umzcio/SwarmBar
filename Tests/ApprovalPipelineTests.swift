@@ -751,7 +751,7 @@ struct LocalKeystrokeAnswerTests {
     }
 
     private func store(presses: Presses, delay: Duration = .zero) -> SessionStore {
-        let store = SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+        let store = SessionStore(defaults: TestPreferences())
         store.approveSettleInterval = 0
         store.keystrokeAnswerer = { _, _, _ in
             presses.add()
@@ -908,7 +908,7 @@ struct ApproveSettleTests {
     }
 
     private func rig() -> (SessionStore, RecordingResponder, Clock) {
-        let store = SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+        let store = SessionStore(defaults: TestPreferences())
         let responder = RecordingResponder()
         let clock = Clock()
         store.approvalResponder = responder

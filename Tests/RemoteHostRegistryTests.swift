@@ -5,7 +5,7 @@ import Testing
 @Suite("Remote host registry")
 @MainActor
 struct RemoteHostRegistryTests {
-    private let defaults = UserDefaults(suiteName: "test-\(UUID())")!
+    private let defaults = TestPreferences()
 
     @Test func legacyEntryDecodesAsEveryUser() throws {
         let json = #"[{"id":"6F9619FF-8B86-D011-B42D-00C04FC964FF","alias":"devbox.ts","displayName":"devbox","isEnabled":true}]"#

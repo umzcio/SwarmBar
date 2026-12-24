@@ -385,7 +385,7 @@ struct HookApprovalPromptTests {
 @MainActor
 struct ApproveGateTests {
     @Test func anUnreadablePromptIsNeverApproved() {
-        let store = SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+        let store = SessionStore(defaults: TestPreferences())
         var routed: [ApprovalRoute] = []
         store.localAnswerObserver = { _, route in routed.append(route) }
         let session = AgentSession(
@@ -429,7 +429,7 @@ struct KeysAnsweredTests {
     }
 
     @Test func anAnsweredCallIsNotOfferedAgain() {
-        let store = SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+        let store = SessionStore(defaults: TestPreferences())
         let id = UUID()
         store.sync(tool: .codex, sessions: [codexRow(id, event: "call:c1")])
         store.noteKeysAnswered(id, allow: true)
@@ -445,7 +445,7 @@ struct KeysAnsweredTests {
     }
 
     @Test func aDenyHoldsTooUntilThePromptSettles() {
-        let store = SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+        let store = SessionStore(defaults: TestPreferences())
         let id = UUID()
         store.sync(tool: .codex, sessions: [codexRow(id, event: "call:c1")])
         store.noteKeysAnswered(id, allow: false)

@@ -6,7 +6,7 @@ import Testing
 @MainActor
 struct NotificationRegressionTests {
     private func store() -> SessionStore {
-        SessionStore(defaults: UserDefaults(suiteName: "NotificationTests.\(UUID())")!)
+        SessionStore(defaults: TestPreferences())
     }
 
     @Test func codexFinalQuestionNeedsAttention() throws {
@@ -292,7 +292,7 @@ struct NotificationRegressionTests {
 @MainActor
 struct IdleTurnReminderTests {
     private func store() -> SessionStore {
-        let s = SessionStore(defaults: UserDefaults(suiteName: "IdleTurn.\(UUID())")!)
+        let s = SessionStore(defaults: TestPreferences())
         s.launchedAt = .distantPast
         return s
     }

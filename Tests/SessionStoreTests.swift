@@ -451,7 +451,7 @@ struct ToolVisibilityTests {
     /// A throwaway domain per test. Using .standard here wrote to the real
     /// app's preferences and switched a tool off in the shipping build.
     private func makeStore() -> SessionStore {
-        SessionStore(defaults: UserDefaults(suiteName: UUID().uuidString)!)
+        SessionStore(defaults: TestPreferences())
     }
 
     private func session(_ tool: AgentTool) -> AgentSession {
@@ -514,7 +514,7 @@ struct ToolVisibilityTests {
 @MainActor
 struct AlertLoopTests {
     @Test func aFlappingSessionAlertsOnlyOnce() {
-        let store = SessionStore(defaults: UserDefaults(suiteName: UUID().uuidString)!)
+        let store = SessionStore(defaults: TestPreferences())
         var alerts = 0
         store.attentionAlertHandler = { _ in alerts += 1 }
 

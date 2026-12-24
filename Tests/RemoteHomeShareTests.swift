@@ -76,7 +76,7 @@ struct RemoteHomeShareTests {
             host: RemoteHost(alias: "devbox", watchAs: .everyUser),
             channel: SSHChannel(launch: try helper(in: base, transcript: before, more: more)),
             mirror: RemoteMirror(root: base.appendingPathComponent("mirror")))
-        let store = SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+        let store = SessionStore(defaults: TestPreferences())
         let task = Task {
             await RemoteHostMonitor(connection: connection, pollInterval: .milliseconds(50)).start(into: store)
         }

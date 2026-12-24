@@ -103,7 +103,7 @@ private final class MonitorRig {
         connection = RemoteHostConnection(
             host: host, channel: SSHChannel(launch: helper),
             mirror: RemoteMirror(root: base.appendingPathComponent("mirror")))
-        store = SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+        store = SessionStore(defaults: TestPreferences())
     }
 
     static func writeTranscript(_ id: UUID, in home: URL) throws {
@@ -294,8 +294,8 @@ struct RemoteHostMonitorTests {
         let script = try #require(Bundle.main.url(forResource: "swarmbar-helper", withExtension: "py"))
         let mirrorRoot = base.appendingPathComponent("mirror")
 
-        let store = SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
-        let registry = RemoteHostRegistry(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+        let store = SessionStore(defaults: TestPreferences())
+        let registry = RemoteHostRegistry(defaults: TestPreferences())
         let supervisor = RemoteMonitorSupervisor(store: store, registry: registry) { host in
             let connection = RemoteHostConnection(
                 host: host,

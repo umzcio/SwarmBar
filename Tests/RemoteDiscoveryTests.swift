@@ -615,7 +615,7 @@ struct RemoteDiscoveryMirrorTests {
     /// the frozen home keeps stays within one pass's cap.
     @MainActor
     @Test func aFrozenHomeWithNoReadingKeepsOnlyItsOwnRowsAcrossPasses() {
-        let store = SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+        let store = SessionStore(defaults: TestPreferences())
         let homes: Set<String> = ["/home/u", "/home/v"]
         // Rows of u's home already on screen, more than one pass may
         // contribute, so the cap shows.
@@ -765,7 +765,7 @@ struct RemoteDiscoveryMirrorTests {
             tty: "pts/1", pane: nil, open: [], openFailed: false, screen: nil)
         claude.startedAt = Date.now.timeIntervalSince1970 - 600
         let v = RemoteHome(path: "/home/v", user: "v")
-        let store = SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+        let store = SessionStore(defaults: TestPreferences())
         func poll(_ homes: [RemoteHome], _ files: [RemoteFileRecord], previous: [String: [AgentTool: [AgentSession]]])
             throws -> (result: RemoteDiscovery.Result, carried: [String: [AgentTool: [AgentSession]]], read: [UUID: String]) {
             let next = snapshot(homes: homes, processes: [claude], files: files)

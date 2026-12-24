@@ -407,7 +407,7 @@ struct OpenCodePluginTests {
     func anAnswerReachesTheRequestItsRowShows(version: Int) async throws {
         let home = try OpenCodePluginRig.makeHome()
         defer { try? FileManager.default.removeItem(at: home) }
-        let store = SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+        let store = SessionStore(defaults: TestPreferences())
         store.approveSettleInterval = 0
         let server = HookServer(store: store, localHome: home)
         store.approvalResponder = server
@@ -431,7 +431,7 @@ struct OpenCodePluginTests {
     func aRelayedAnswerReachesTheRequestItsRowShows(version: Int) async throws {
         let home = try OpenCodePluginRig.makeHome()
         defer { try? FileManager.default.removeItem(at: home) }
-        let store = SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+        let store = SessionStore(defaults: TestPreferences())
         store.approveSettleInterval = 0
         let server = HookServer(store: store, localHome: home)
         store.approvalResponder = server
@@ -527,7 +527,7 @@ struct OpenCodeCallSessionTests {
         let local = HookServer.openCodePrompt(body(asking: "ses_a", call: nil))
         #expect(local.fidelity == .unreadable(reason: "OpenCode is still running SwarmBar's older plugin. "
             + "Review this in the terminal, then restart OpenCode to answer from here."))
-        let store = SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+        let store = SessionStore(defaults: TestPreferences())
         let server = HookServer(store: store, localHome: URL(fileURLWithPath: "/tmp/sbo-none"))
         var answers: [Data] = []
         let origin = RemoteHookOrigin(

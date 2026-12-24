@@ -49,7 +49,7 @@ struct RemoteWizardLayoutTests {
         }
         let services = FakeWizardServices()
         services.outcomes = ["devbox": [(RemoteWizardModelTests.probe("devbox", sudo: true), root, nil)]]
-        let registry = RemoteHostRegistry(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+        let registry = RemoteHostRegistry(defaults: TestPreferences())
         registry.upsert(RemoteHost(alias: "devbox", watchAs: .everyUser))
         let model = RemoteWizardModel(services: services, registry: registry)
         await model.startSetUp(alias: "devbox")
