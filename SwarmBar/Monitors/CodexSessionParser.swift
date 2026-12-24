@@ -689,10 +689,12 @@ enum CodexSessionParser {
         metaPayload(head: head)?["thread_source"] as? String == "subagent"
     }
 
+    /// Split as bytes. The line runs to some 25 KB and is read for every
+    /// rollout that changed, and as text finding its end took longer than
+    /// everything else a head takes together.
     private static func metaPayload(head: String) -> [String: Any]? {
-        for raw in head.split(separator: "\n") {
-            guard let data = raw.data(using: .utf8),
-                  let line = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+        for raw in head.utf8.split(separator: UInt8(ascii: "\n")) {
+            guard let line = (try? JSONSerialization.jsonObject(with: Data(raw))) as? [String: Any],
                   line["type"] as? String == "session_meta",
                   let payload = line["payload"] as? [String: Any]
             else { continue }

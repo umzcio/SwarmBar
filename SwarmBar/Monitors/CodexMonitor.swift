@@ -500,12 +500,14 @@ struct CodexMonitor: SessionMonitor {
         headCache.value(
             for: file, size: size, modified: modified,
             compute: {
-                guard let head = headText(of: file, paying: budget.take) else { return nil }
-                let raw = CodexSessionParser.meta(head: head)
-                return CachedMeta(
-                    cwd: raw.cwd.flatMap { $0.utf8.count <= maxDirectoryBytes ? $0 : nil },
-                    sessionId: raw.sessionId.flatMap { $0.utf8.count <= maxSessionIDBytes ? $0 : nil },
-                    isSubagent: CodexSessionParser.isSubagent(head: head))
+                autoreleasepool {
+                    guard let head = headText(of: file, paying: budget.take) else { return nil }
+                    let raw = CodexSessionParser.meta(head: head)
+                    return CachedMeta(
+                        cwd: raw.cwd.flatMap { $0.utf8.count <= maxDirectoryBytes ? $0 : nil },
+                        sessionId: raw.sessionId.flatMap { $0.utf8.count <= maxSessionIDBytes ? $0 : nil },
+                        isSubagent: CodexSessionParser.isSubagent(head: head))
+                }
             }
         ) ?? CachedMeta(cwd: nil, sessionId: nil, isSubagent: false)
     }

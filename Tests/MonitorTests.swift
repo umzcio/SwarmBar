@@ -906,6 +906,40 @@ struct TailWindowTests {
         #expect(tail.contains("{\"big\""))
     }
 
+    /// The text is what follows the first newline of the smallest window
+    /// that has something after it, wherever the window cuts a line or a
+    /// character, and with holes in it (a remote mirror's) or without.
+    @Test func theTailStartsAfterItsWindowsFirstNewline() throws {
+        let file = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tail-window-\(UUID().uuidString).jsonl")
+        defer { try? FileManager.default.removeItem(at: file) }
+        func plainly(_ bytes: Data) -> String? {
+            var window = ClaudeCodeMonitor.tailBytes
+            while window < bytes.count {
+                let shown = bytes.suffix(window)
+                if let newline = shown.firstIndex(of: UInt8(ascii: "\n")), newline < shown.endIndex - 1 {
+                    return String(decoding: shown[(newline + 1)...], as: UTF8.self)
+                }
+                if window >= ClaudeCodeMonitor.maxTailBytes { return nil }
+                window = min(window * 2, ClaudeCodeMonitor.maxTailBytes)
+            }
+            return String(decoding: bytes, as: UTF8.self)
+        }
+        let window = ClaudeCodeMonitor.tailBytes
+        let accented = String(repeating: "\u{e9}", count: 40_000)
+        for before in [0, 1, window - 2, window - 1, window, window + 1, 3 * window] {
+            for after in ["", "x", "{}\n", accented + "\n", accented + "x\n{}\n"] {
+                for filler in [UInt8(ascii: "y"), 0] {
+                    var bytes = Data("first\n".utf8)
+                    bytes.append(Data(repeating: filler, count: before))
+                    bytes.append(Data(("\n" + after).utf8))
+                    try bytes.write(to: file)
+                    #expect(ClaudeCodeMonitor.tail(of: file) == plainly(bytes), "\(before) before, \(after.count) after")
+                }
+            }
+        }
+    }
+
     @Test func aParserCanStillReadTheGrownTail() throws {
         let huge = String(repeating: "z", count: 100 * 1024)
         let file = try writeFile([

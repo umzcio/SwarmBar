@@ -139,18 +139,22 @@ struct ClaudeCodeMonitor: SessionMonitor {
             guard paying(Int(size - offset)) else { return nil }
             try? handle.seek(toOffset: offset)
             guard let data = try? handle.readToEnd() else { return nil }
-            let text = String(decoding: data, as: UTF8.self)
-            if offset == 0 { return (text, !data.contains(0)) }
+            if offset == 0 { return (String(decoding: data, as: UTF8.self), !data.contains(0)) }
             // The window's first newline marks the end of the partial first
             // line, unless it is the file's own trailing newline, in which
             // case the whole window is occupied by one oversized record with
             // nothing complete after it, so this window doesn't hold a full
-            // record yet and needs to grow.
-            if let newline = text.firstIndex(of: "\n") {
-                let remainder = text[text.index(after: newline)...]
-                if !remainder.isEmpty {
-                    return (String(remainder), false)
-                }
+            // record yet and needs to grow. Looked for in the bytes: a
+            // remote mirror's hole is up to 4 MB of them, and going through
+            // it as text took a hundred times as long.
+            let newline: Int? = data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress,
+                      let found = memchr(base, Int32(UInt8(ascii: "\n")), raw.count)
+                else { return nil }
+                return base.distance(to: UnsafeRawPointer(found))
+            }
+            if let newline, newline + 1 < data.count {
+                return (String(decoding: data.dropFirst(newline + 1), as: UTF8.self), false)
             }
             if window >= UInt64(maxTailBytes) { return nil }
             window = min(window * 2, UInt64(maxTailBytes))
