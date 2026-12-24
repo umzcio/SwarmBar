@@ -1747,6 +1747,14 @@ class ProtocolTests(unittest.TestCase):
             helper.probe_main()
         self.assertEqual(self.assert_strict_unicode(out.getvalue())["home"], "/home/\ufffd")
 
+    def test_serving_takes_short_turns_between_threads(self):
+        # With python's own, a request that is decided on while another
+        # home's lines are parsed is decided too late.
+        with mock.patch.object(helper.sys, "setswitchinterval") as turns:
+            self.run_main({"id": 1, "cmd": "ping"})
+        turns.assert_called_once_with(helper.THREAD_TURN_SECONDS)
+        self.assertLessEqual(helper.THREAD_TURN_SECONDS, 0.001)
+
     def test_ping_echoes_id(self):
         (reply,) = self.run_main({"id": 7, "cmd": "ping"})
         self.assertEqual(reply["id"], 7)

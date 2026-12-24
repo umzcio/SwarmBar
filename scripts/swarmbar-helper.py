@@ -4640,13 +4640,13 @@ HOME_BYTES_PER_SECOND = 1024 * 1024
 # And what one home's sockets may have of this process's time, in processor
 # seconds. python runs one thread at a time. Bytes that are cheap to send can
 # be dear to take, nested lists or a million blank lines above all, and with
-# one home's threads busy a snapshot waits 5 ms for each file it looks at,
-# until the Mac gives up on the helper every home shares. So a home pays for
-# the time its own threads take, whatever took it, and one that owes is not
-# heard until it has paid. What its broker or a follower sends is left unread
-# meanwhile. Its agents are not kept waiting, since Grok takes a hook that
-# runs past 3 seconds for consent: their connections are closed, or answered
-# {}, at once, and each shows its own prompt.
+# one home's threads busy a snapshot waits its turn after each file it looks
+# at, until the Mac gives up on the helper every home shares. So a home pays
+# for the time its own threads take, whatever took it, and one that owes is
+# not heard until it has paid. What its broker or a follower sends is left
+# unread meanwhile. Its agents are not kept waiting, since Grok takes a hook
+# that runs past 3 seconds for consent: their connections are closed, or
+# answered {}, at once, and each shows its own prompt.
 #
 # An event costs about a fifth of a millisecond, and one that asks, whose
 # process and all above it are looked up, up to twenty-five on macOS, where
@@ -7578,8 +7578,16 @@ def apply_main(args, stdin=None):
     return 0
 
 
+# How long a thread that is computing keeps another waiting for its turn, in
+# seconds. python's own 5 ms is paid after every file looked at and every word
+# with a process, dozens of times to decide on one request, so while one home's
+# lines were parsed another's decision came too late and was refused.
+THREAD_TURN_SECONDS = 0.0005
+
+
 def main(stdin=None, stdout=None):
     global _OUT
+    sys.setswitchinterval(THREAD_TURN_SECONDS)
     stdin = stdin if stdin is not None else sys.stdin
     _OUT = stdout if stdout is not None else sys.stdout
     hold_watch_lock()
