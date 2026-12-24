@@ -9318,6 +9318,22 @@ class UninstallTests(unittest.TestCase):
                 with mock.patch.object(helper, "run_command", failing):
                     self.assertIsNone(helper.other_watchers())
 
+    def test_a_root_helper_that_goes_by_its_own_name_counts(self):
+        # The first line of the root helper from 0.1.15 to 0.1.18 names
+        # python itself. Linux then calls the process after the file, in the
+        # 15 bytes it keeps, and an older SwarmBar on another Mac still runs
+        # one: removed from under it, that Mac loses the host.
+        table = ("4002 1 0 root ? swarmbar-helper /usr/bin/python3 -I /usr/local/lib/swarmbar-helper\n"
+                 # Not one that serves: the sh of a newer helper on its way to
+                 # python, an editor, and the probe.
+                 "4003 1 0 root ? swarmbar-helper /bin/sh /usr/local/lib/swarmbar-helper\n"
+                 "4004 1 0 root ? swarmbar-helper vim /usr/local/lib/swarmbar-helper\n"
+                 "4005 1 0 root ? swarmbar-helper /usr/bin/python3 -I /usr/local/lib/swarmbar-helper probe\n")
+        for system, patched in on_each_system(FakeTable(table)):
+            with self.subTest(system=system), patched, \
+                    mock.patch.object(helper, "run_command", FakeRunner(ps=table)):
+                self.assertEqual(helper.processes_running_a_helper(), 1)
+
     def test_a_programs_file_name_cannot_hide_a_helper(self):
         # A name with a line break in it can say anything of any pid.
         table = ("4002 1 0 root ? Python /x/Python.app/Contents/MacOS/Python -I /usr/local/lib/swarmbar-helper\n"

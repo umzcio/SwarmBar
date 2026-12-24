@@ -7648,10 +7648,16 @@ def other_watchers():
     return max(locked, listed)
 
 
+# The name of the root helper's file, in the 15 bytes Linux keeps of one.
+HELPER_COMM = os.path.basename(HELPER_PATHS[0])[:15]
+
+
 def may_be_python(name):
     """Whether a program of this name may be python running a helper. macOS
-    shows a framework build as ".../Python.app/Contents/MacOS/Python"."""
-    return name.lower().startswith("python")
+    shows a framework build as ".../Python.app/Contents/MacOS/Python". A
+    file whose first line names python itself, as the root helper's did
+    until 0.1.19, is on Linux called after the file instead."""
+    return name.lower().startswith("python") or name == HELPER_COMM
 
 
 def processes_running_a_helper():
