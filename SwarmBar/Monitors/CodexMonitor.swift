@@ -380,9 +380,8 @@ struct CodexMonitor: SessionMonitor {
         // Too old for a row, or undated, and weighed as threads all the same
         // since a process has them open (isHeldOpen).
         var older: [Rollout] = []
-        // An old rollout is there and which processes have it open is not
-        // known, so neither is whether it is asking.
-        var olderUnknown = false
+        // An old rollout is there that no process was seen to have open.
+        var olderNotSeenOpen = false
         for case let file as URL in enumerator {
             guard file.pathExtension == "jsonl",
                   file.lastPathComponent.hasPrefix("rollout-")
@@ -394,10 +393,10 @@ struct CodexMonitor: SessionMonitor {
                 modified: values?.contentModificationDate ?? .distantPast, created: values?.creationDate)
             if now.timeIntervalSince(rollout.modified) < discoveryWindow {
                 recent.append(rollout)
-            } else if let holders {
-                if isHeldOpen(file, by: holders) { older.append(rollout) }
+            } else if isHeldOpen(file, by: holders) {
+                older.append(rollout)
             } else {
-                olderUnknown = true
+                olderNotSeenOpen = true
             }
         }
         let seenPaths = Set((recent + older).map(\.file.path))
@@ -452,12 +451,14 @@ struct CodexMonitor: SessionMonitor {
         for (rollout, meta, read) in found {
             let file = rollout.file
             var parsed = weighingCells(read, of: file, budget: budget)
-            if case .waitingApproval(let prompt) = parsed.status, prompt.offersApprove,
-               olderUnknown || otherThreadMayBeAsking(file: file, sessionId: meta?.sessionId, among: others) {
-                parsed = ParsedStatus(
-                    status: .waitingApproval(command: .unreadable(
-                        olderUnknown ? holdersUnknownReason : otherThreadReason)),
-                    cwd: parsed.cwd, attentionEventID: parsed.attentionEventID)
+            if case .waitingApproval(let prompt) = parsed.status, prompt.offersApprove {
+                let holdersUnknown = olderNotSeenOpen && !isHeldOpen(file, by: holders)
+                if holdersUnknown || otherThreadMayBeAsking(file: file, sessionId: meta?.sessionId, among: others) {
+                    parsed = ParsedStatus(
+                        status: .waitingApproval(command: .unreadable(
+                            holdersUnknown ? holdersUnknownReason : otherThreadReason)),
+                        cwd: parsed.cwd, attentionEventID: parsed.attentionEventID)
+                }
             }
             let id = meta?.sessionId.flatMap(UUID.init(uuidString:))
                 ?? fallbackId(for: file.lastPathComponent)
@@ -570,7 +571,8 @@ struct CodexMonitor: SessionMonitor {
         "SwarmBar could not check which Codex sessions are still open, and an older one may be asking too. Review it in the terminal."
 
     /// Whether a live process has `file` open, as `holders` (the answer of
-    /// ProcessFacts.codexPidsBySessionSuffix) names them.
+    /// ProcessFacts.codexPidsBySessionSuffix) names them. Nobody is seen to
+    /// when the look failed.
     ///
     /// Codex keeps a thread's rollout open for as long as the thread lives,
     /// so one nobody has open belongs to no thread that could be asking.
@@ -579,9 +581,15 @@ struct CodexMonitor: SessionMonitor {
     /// rollout untouched for eight hours hid a subagent that had asked the
     /// evening before: the parent's one fresh escalation passed for the
     /// only request, and the `y` meant for it approved the subagent's.
-    nonisolated static func isHeldOpen(_ file: URL, by holders: [String: Int]) -> Bool {
+    ///
+    /// That an old rollout is not seen open says something only when the
+    /// same look did see the one with the request, which is open for as long
+    /// as it waits. A look can answer and still miss all there is under a
+    /// home. With an accent in the path lsof spelled it differently from
+    /// what was asked for, and the old subagent was nobody's once more.
+    nonisolated static func isHeldOpen(_ file: URL, by holders: [String: Int]?) -> Bool {
         // The same 42 characters TerminalFocuser.codexPids keys by.
-        holders[String(file.lastPathComponent.suffix(42)).lowercased()] != nil
+        holders?[String(file.lastPathComponent.suffix(42)).lowercased()] != nil
     }
 
     /// Whether a thread of the session `file` belongs to, other than
@@ -779,48 +787,33 @@ enum CodexAnswerCheck {
     /// the same terminal leaves the parent's request unreadable here, as in
     /// discovery (CodexMonitor.otherThreadMayBeAsking). Rollouts older than
     /// the discovery window count while a process has them open, which
-    /// `processes` is asked afresh, and only when there are any. It is asked
-    /// before the session's own rollout is read, so that the look, which
-    /// takes a moment, does not come between that and the key.
+    /// `processes` is asked afresh, and only when there are any. That look
+    /// takes a moment, so nothing found before it is relied on: the rollouts
+    /// are listed again, and the session's own is read, after it.
     nonisolated static func livePending(
         sessionID: UUID, home: URL = FileManager.default.homeDirectoryForCurrentUser,
         processes: any ProcessFacts = LocalProcessFacts(), now: Date = .now
     ) -> ApprovalPrompt? {
-        let fm = FileManager.default
         let root = home.appendingPathComponent(".codex/sessions")
-        let suffix = "\(sessionID.uuidString.lowercased()).jsonl"
-        guard let enumerator = fm.enumerator(
-            at: root, includingPropertiesForKeys: [.contentModificationDateKey]) else { return nil }
-        var found: URL?
-        var others: [URL] = [], older: [URL] = []
-        for case let file as URL in enumerator
-        where file.lastPathComponent.hasPrefix("rollout-") && file.pathExtension == "jsonl" {
-            guard file.lastPathComponent.lowercased().hasSuffix(suffix) else {
-                let mtime = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?
-                    .contentModificationDate
-                if let mtime, now.timeIntervalSince(mtime) < CodexMonitor.discoveryWindow {
-                    others.append(file)
-                } else {
-                    older.append(file)
-                }
-                continue
-            }
-            // Two rollouts claiming one session cannot say which is asking.
-            guard found == nil else { return nil }
-            found = file
+        guard var found = rollouts(of: sessionID, under: root, now: now) else { return nil }
+        var holders: [String: Int]?
+        if !found.older.isEmpty {
+            holders = processes.codexPidsBySessionSuffix(sessionsRoot: root.path)
+            guard let since = rollouts(of: sessionID, under: root, now: now) else { return nil }
+            found = since
         }
-        guard let file = found else { return nil }
-        let holders = older.isEmpty ? [:] : processes.codexPidsBySessionSuffix(sessionsRoot: root.path)
+        let file = found.own
         let budget = CodexCellLedger.Budget()
         guard let read = ClaudeCodeMonitor.tailText(of: file),
               case .waitingApproval(let prompt) = CodexMonitor.parsedStatus(
                   of: file, tail: read.text, fromStart: read.fromStart, now: now, budget: budget)?.status
         else { return nil }
         guard prompt.offersApprove else { return prompt }
-        guard let holders else { return .unreadable(CodexMonitor.holdersUnknownReason) }
-        others += older.filter { CodexMonitor.isHeldOpen($0, by: holders) }
+        let held = found.older.filter { CodexMonitor.isHeldOpen($0, by: holders) }
+        guard held.count == found.older.count || CodexMonitor.isHeldOpen(file, by: holders)
+        else { return .unreadable(CodexMonitor.holdersUnknownReason) }
         // Fresh tails, never the discovery cache's.
-        let threads = others.map { other in
+        let threads = (found.others + held).map { other in
             CodexMonitor.ThreadRollout(
                 file: other, sessionId: CodexMonitor.sessionID(ofRollout: other, budget: budget),
                 tail: { CodexMonitor.tail(of: other, budget: budget) ?? nil })
@@ -830,5 +823,33 @@ enum CodexAnswerCheck {
             return .unreadable(CodexMonitor.otherThreadReason)
         }
         return prompt
+    }
+
+    /// The rollout of `sessionID`, every other written inside the discovery
+    /// window, and the ones older than that. Nil when the session has none,
+    /// or two: rollouts claiming one session cannot say which is asking.
+    private nonisolated static func rollouts(
+        of sessionID: UUID, under root: URL, now: Date
+    ) -> (own: URL, others: [URL], older: [URL])? {
+        let suffix = "\(sessionID.uuidString.lowercased()).jsonl"
+        guard let enumerator = FileManager.default.enumerator(
+            at: root, includingPropertiesForKeys: [.contentModificationDateKey]) else { return nil }
+        var own: URL?
+        var others: [URL] = [], older: [URL] = []
+        for case let file as URL in enumerator
+        where file.lastPathComponent.hasPrefix("rollout-") && file.pathExtension == "jsonl" {
+            guard !file.lastPathComponent.lowercased().hasSuffix(suffix) else {
+                guard own == nil else { return nil }
+                own = file
+                continue
+            }
+            let written = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            if let written, now.timeIntervalSince(written) < CodexMonitor.discoveryWindow {
+                others.append(file)
+            } else {
+                older.append(file)
+            }
+        }
+        return own.map { ($0, others, older) }
     }
 }

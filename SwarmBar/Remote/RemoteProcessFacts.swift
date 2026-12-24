@@ -126,12 +126,14 @@ struct RemoteProcessFacts: ProcessFacts {
 
     /// `lsof -F pn` output for these records: a p line, then an n line per
     /// open file. A record whose files are unknown is left out entirely, so
-    /// it can never be read as holding nothing in particular.
+    /// it can never be read as holding nothing in particular. So is a path
+    /// with a newline in it, looked for as a byte, since text does not see
+    /// one that follows a carriage return.
     private nonisolated func lsofOutput(_ records: [RemoteProcessRecord]) -> String {
         var lines: [String] = []
         for record in records where !record.openFailed {
             lines.append("p\(record.pid)")
-            for path in record.open where !path.contains("\n") {
+            for path in record.open where !path.utf8.contains(UInt8(ascii: "\n")) {
                 lines.append("n\(path)")
             }
         }
