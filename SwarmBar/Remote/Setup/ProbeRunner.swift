@@ -40,13 +40,15 @@ actor ProbeRunner {
     /// The `--` ends option parsing before the alias, as in every ssh argv
     /// the app builds. `-B` keeps python from writing bytecode caches, which
     /// Apple's python 3.9 otherwise does under ~/Library/Caches before the
-    /// helper's first line runs.
+    /// helper's first line runs. `-I` keeps it from loading anything named by
+    /// the environment or lying in the login's home before that line too: as
+    /// root, that would be whatever the login chose.
     static func userArguments(alias: String) -> [String] {
-        sshOptions + ["--", alias, "python3", "-B", "-", "probe"]
+        sshOptions + ["--", alias, "python3", "-I", "-B", "-", "probe"]
     }
 
     static func rootArguments(alias: String) -> [String] {
-        sshOptions + ["--", alias, "sudo", "-n", "python3", "-B", "-", "probe"]
+        sshOptions + ["--", alias, "sudo", "-n", "python3", "-I", "-B", "-", "probe"]
     }
 
     /// The view of every user under the narrow sudo rule, which lets the

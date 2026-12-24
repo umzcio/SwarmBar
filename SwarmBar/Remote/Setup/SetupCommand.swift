@@ -89,7 +89,7 @@ enum SetupCommand {
         let sudo = plan.useSudo ? "sudo " : ""
         let text = #"( d=$(mktemp -d) && curl -fsSL \#(helperURL(version: version)) -o "$d/swarmbar-helper.py" && "#
             + #"echo "\#(helperSHA256)  $d/swarmbar-helper.py" | \#(check) && "#
-            + #"printf '%s\n' '\#(blob)' | \#(sudo)python3 -B "$d/swarmbar-helper.py" apply -; "#
+            + #"printf '%s\n' '\#(blob)' | \#(sudo)python3 -I -B "$d/swarmbar-helper.py" apply -; "#
             + #"s=$?; rm -rf "$d"; exit $s )"#
         return .success(Command(text: text, omitted: sent.subtracting(carried).sorted()))
     }

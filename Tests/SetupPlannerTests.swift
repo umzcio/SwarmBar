@@ -1448,7 +1448,7 @@ import Testing
         #expect(linux.contains("https://github.com/umzcio/SwarmBar/releases/download/v0.2.0/swarmbar-helper.py"))
         #expect(linux.contains("echo \"\(Self.helperSHA)  $d/swarmbar-helper.py\" | sha256sum -c -"))
         #expect(linux.contains(#"&& printf '%s\n' '"#))
-        #expect(linux.contains("' | sudo python3 -B \"$d/swarmbar-helper.py\" apply -; "))
+        #expect(linux.contains("' | sudo python3 -I -B \"$d/swarmbar-helper.py\" apply -; "))
         #expect(!linux.contains("\n"))
         // The blob reaches apply on stdin from a shell builtin, never as an
         // argument of sudo or python, where the process list shows it.
@@ -2094,7 +2094,7 @@ import Testing
         let run = await ProbeRunner.runProcess(
             executable: "/usr/bin/env",
             arguments: ["-i", "HOME=\(home.path)", "PATH=/nonexistent", "SWARMBAR_HELPER_HOMES=\(home.path)",
-                        python, "-B", "-", "probe"],
+                        python, "-I", "-B", "-", "probe"],
             stdin: try #require(HelperInstaller.bundledHelper), deadline: 60)
         guard case .answered(var result) = ProbeRunner.interpret(run, alias: "devbox") else {
             Issue.record("the helper's own probe was refused")
@@ -2233,8 +2233,8 @@ import Testing
         let start = try #require(command.range(of: #"printf '%s\n' '"#))
         let end = try #require(command.range(of: " apply -", range: start.upperBound..<command.endIndex))
         let pipeline = String(command[start.lowerBound..<end.upperBound])
-            .replacingOccurrences(of: #"python3 -B "$d/swarmbar-helper.py""#,
-                                  with: "\(shellQuoted(Self.python)) -B \(shellQuoted(script.path))")
+            .replacingOccurrences(of: #"python3 -I -B "$d/swarmbar-helper.py""#,
+                                  with: "\(shellQuoted(Self.python)) -I -B \(shellQuoted(script.path))")
         #expect(!pipeline.contains("$d"))
 
         let process = Process()

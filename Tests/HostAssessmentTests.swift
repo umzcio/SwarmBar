@@ -468,10 +468,10 @@ import Testing
 
     @Test func runnerArgumentsEndOptionsBeforeTheAlias() {
         #expect(ProbeRunner.userArguments(alias: "devbox")
-            == ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", "devbox", "python3", "-B", "-", "probe"])
+            == ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", "devbox", "python3", "-I", "-B", "-", "probe"])
         #expect(ProbeRunner.rootArguments(alias: "devbox")
             == ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", "devbox",
-                "sudo", "-n", "python3", "-B", "-", "probe"])
+                "sudo", "-n", "python3", "-I", "-B", "-", "probe"])
         #expect(ProbeRunner.narrowRootArguments(alias: "devbox")
             == ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", "devbox",
                 "sudo", "-n", "/usr/local/lib/swarmbar-helper", "probe"])

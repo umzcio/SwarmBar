@@ -4366,7 +4366,7 @@ def sudo_ok():
 def probe():
     """What the setup wizard needs to know about a host, read-only.
 
-    It runs as `python3 -B - probe` with this file on stdin, before the
+    It runs as `python3 -I -B - probe` with this file on stdin, before the
     helper is installed anywhere, and as `/usr/local/lib/swarmbar-helper
     probe` under the narrow sudo rule for the view of every user. It writes nothing and starts nothing that
     outlives it: no hook homes, sockets, ~/.swarmbar or writer thread.

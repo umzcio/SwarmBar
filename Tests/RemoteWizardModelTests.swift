@@ -896,7 +896,7 @@ struct RemoteWizardModelTests {
         model.watchAs["devbox"] = .everyUser
         await model.continueFromPick()
         let command = try #require(try model.command(for: "devbox")?.get())
-        #expect(command.contains("sudo python3 -B"))
+        #expect(command.contains("sudo python3 -I -B"))
         #expect(command.contains("/v0.2.0/swarmbar-helper.py"))
         let prompt = try #require(model.prompt(for: "devbox"))
         // The narrow rule's plan only reaches the login user's own files,
