@@ -4522,15 +4522,51 @@ def is_server(row):
 # A launcher starts its agent as soon as it runs itself. One agent that
 # starts another has been talked to first.
 LAUNCH_SECONDS = 5
+# What a tool's launcher may be a script for. No agent is a shell script,
+# but one may be node's.
+SHELLS = ("sh", "bash", "dash", "zsh", "ksh", "fish")
+SCRIPT_RUNNERS = SHELLS + ("node", "bun")
 
 
-def launched(parent, child):
-    """Whether `parent` is only what `child`, an agent of the same name,
-    was started by: an npm shim or a wrapper script goes by its tool's name
-    too. Its own child, the same user's, in the same process group, and
-    started right after it."""
-    if child["ppid"] != parent["pid"] or child["uid"] != parent["uid"] \
-            or child["pgid"] != parent["pgid"]:
+def script_runner(row, name):
+    """What runs the script this process is, when the script goes by `name`,
+    as a tool's own launchers do: "bash" for "/bin/bash /home/a/bin/codex",
+    "node" for "node /x/codex.js". None for anything else."""
+    words = row["args"].split()
+    runner, words = os.path.basename(words[0]) if words else "", words[1:]
+    # "#!/bin/sh -e" puts an option first. Not one with a c in it, which
+    # may be the -c that runs a command: an agent's own tools use that.
+    while runner in SHELLS and words and words[0].startswith("-") and "c" not in words[0]:
+        words = words[1:]
+    named = words and os.path.splitext(os.path.basename(words[0]))[0] == name
+    return runner if named and runner in SCRIPT_RUNNERS else None
+
+
+def launched(parent, child, rows):
+    """Whether `parent` is only what `child`, an agent of the same name, was
+    started by, so that the two are one session: an npm shim or a wrapper
+    script goes by its tool's name too. The child of its own, directly or
+    through others in `rows`, the same user's and in the same process group.
+
+    A shell script of that name is no agent, whatever it did first and
+    however long that took. Anything else may be the agent itself, which can
+    start another. So it must have acted as a launcher does: started the
+    child right after itself, with its own standard input, and through
+    nothing but the tool's own scripts, if through anything. One agent's
+    tools start another by a shell's -c or with other input, and what a
+    model reads can have it do that within seconds."""
+    if child["uid"] != parent["uid"] or child["pgid"] != parent["pgid"] \
+            or not descends(child, parent["pid"], rows):
+        return False
+    name = agent_name(parent)
+    if script_runner(parent, name) in SHELLS:
+        return True
+    between = child["ppid"]
+    while between != parent["pid"]:
+        if script_runner(rows[between], name) is None:
+            return False
+        between = rows[between]["ppid"]
+    if child["input"] is None or child["input"] != parent["input"]:
         return False
     began, followed = process_started_at(parent["pid"]), process_started_at(child["pid"])
     return began is not None and followed is not None and 0 <= followed - began <= LAUNCH_SECONDS
@@ -4587,7 +4623,7 @@ def is_no_rival(other, target, rows):
     same = agent_name(other) == agent_name(target)
     if other["reads"] is False and (is_server(other) or same and descends(other, target["pid"], rows)):
         return True
-    return same and (launched(other, target) or launched(target, other))
+    return same and (launched(other, target, rows) or launched(target, other, rows))
 
 
 def target_still_there(pid, comm, pane):

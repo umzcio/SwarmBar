@@ -3956,6 +3956,67 @@ class PaneInputTests(unittest.TestCase):
         table = self.agent(700, "codex", "node /usr/bin/codex") + self.agent(710, "codex", ppid=700)
         self.assertTrue(self.press(table, facts, (710, "codex"), started=together))
 
+    def node(self, pid, args, ppid):
+        """A process that goes by its interpreter's name, no agent's."""
+        return "  %d %d %d a pts/2 node %s\n" % (pid, ppid, self.ME, args)
+
+    def test_a_script_that_starts_an_agent_is_its_launcher_however_long_it_takes(self):
+        # Linux names a script's process for the script. No agent is a shell
+        # script, so one of that name only starts it: at once or after a
+        # question or an update, and through whatever it likes, npm's own
+        # shim above all.
+        behind = {"pgid": "700", "tpgid": "700", "stat": "S+"}
+        for shell in ("/bin/bash", "/bin/sh", "/bin/bash -e", "zsh"):
+            wrapper = self.agent(700, "codex", shell + " /home/a/bin/codex resume")
+            for started in ({}, {700: 1000.0, 710: 1009.0}, {700: 1000.0, 710: 9000.0}):
+                for between in ("", "node /usr/bin/codex resume", "node /usr/bin/npx -y codex", "sh -c codex"):
+                    table = wrapper + (self.node(705, between, 700) if between else "") \
+                        + self.agent(710, "codex", ppid=705 if between else 700)
+                    self.assertTrue(self.press(table, {700: behind, 705: behind, 710: behind},
+                                               (710, "codex"), started=started), (shell, between, started))
+        # With its input piped in, which the script hands on.
+        table = self.agent(700, "claude", "/bin/bash /home/a/bin/claude") + self.agent(710, "claude", ppid=700)
+        piped = dict(behind, stdin="pipe:[3]")
+        self.assertTrue(self.press(table, {700: piped, 710: dict(piped, fds={3: ("/dev/tty", "u")})},
+                                   (710, "claude")))
+
+    def test_a_launcher_that_may_be_an_agent_must_have_acted_like_one(self):
+        # A version manager's shim that stays, or node running a script of
+        # the name, cannot be told from the agent itself by what it is. So
+        # it must have started the other at once, handed its own input on,
+        # and gone through nothing but the tool's own scripts.
+        behind = {"pgid": "700", "tpgid": "700", "stat": "S+"}
+        facts = dict((pid, behind) for pid in (700, 705, 710))
+        together, late = {700: 1000.0, 710: 1000.6}, {700: 1000.0, 710: 1009.0}
+
+        def through(between):
+            return self.agent(700, "codex") + self.node(705, between, 700) + self.agent(710, "codex", ppid=705)
+        for between in ("node /x/bin/codex.js resume", "/opt/node/bin/node /usr/bin/codex"):
+            self.assertTrue(self.press(through(between), facts, (710, "codex"), started=together), between)
+            for started in ({}, late):
+                self.assertFalse(self.press(through(between), facts, (710, "codex"), started=started), between)
+        # How an agent's own tools start something: by a shell's -c, which a
+        # model can be talked into within seconds.
+        for between in ("sh -c codex", "/bin/bash -lc codex", "bash --norc -c codex", "node -e codex",
+                        "node /x/other.js codex", "make codex"):
+            for pid in (700, 710):
+                self.assertFalse(self.press(through(between), facts, (pid, "codex"), started=together), between)
+        # The same for a child of its own that was given other input and
+        # opened the terminal itself.
+        for name in ("claude", "codex"):
+            table = self.agent(700, name) + self.agent(710, name, name + " resume", ppid=700)
+            inner = dict(behind, stdin="pipe:[9]", fds={3: ("/dev/tty", "u")})
+            for pid in (700, 710):
+                self.assertFalse(self.press(table, {700: behind, 710: inner}, (pid, name), started=together))
+        # An interpreter is no proof either: this could be the agent.
+        table = self.agent(700, "codex", "node /usr/bin/codex") + self.agent(710, "codex", ppid=700)
+        recorder = TmuxRecorder(ps=self.SHELL + table, facts=facts)
+        with on_linux(recorder.table), mock.patch.object(helper, "run_command", recorder):
+            rows = helper.on_terminal("/dev/pts/2", self.ME, 5)
+        for started, expected in ((together, True), (late, False), ({}, False)):
+            with mock.patch.object(helper, "process_started_at", started.get):
+                self.assertIs(helper.launched(rows[700], rows[710], rows), expected)
+
     # An agent run as another's server: not one a person talks to. Options
     # of its own may come first, some with a value.
     SERVERS = (("codex", "codex mcp-server"), ("codex", "/opt/x/bin/codex -c model=x app-server --listen y"),
@@ -4052,6 +4113,11 @@ class PaneInputTests(unittest.TestCase):
                 self.assertFalse(self.press(table, facts(fds), (700, name)), (args, fds))
             for fds in self.PRINTERS:
                 self.assertTrue(self.press(table, facts(fds), (700, name)), (args, fds))
+        # Nor is the inner one's own row answered, however soon it was started:
+        # the outer one reads the terminal as well.
+        table = self.agent(700, "claude") + self.agent(710, "claude", "claude --resume x", ppid=700)
+        self.assertFalse(self.press(table, {700: group, 710: dict(group, stdin="pipe:[1]", fds=self.READERS[0])},
+                                    (710, "claude"), started={700: 1000.0, 710: 1002.0}))
 
     def test_one_look_says_what_all_of_them_hold(self):
         # An agent may have a dozen workers. Asked about one at a time, a
