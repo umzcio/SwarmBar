@@ -1770,6 +1770,22 @@ class HeldRolloutTests(unittest.TestCase):
             self.assertEqual(self.files(snap), [])
             self.assertEqual([item["path"] for item in snap["omitted"]], [old])
 
+    def test_the_newest_rollouts_come_first_when_not_all_fit(self):
+        # Sessions left open for days must not push the ones being worked
+        # in back to a later snapshot, whichever budget runs out.
+        fresh, _ = self.rollout(23, 60)
+        idle = [self.rollout(day, self.OLD) for day in range(1, 6)]
+        size = os.path.getsize(fresh)
+        # A walk lists each directory for its directories and then for its
+        # rollouts, and 36 entries reach into the newest day and no other.
+        for name, limit in (("HOME_BYTES_BUDGET", 3 * size), ("MAX_WALK_ENTRIES", 36)):
+            forget_snapshots()
+            with mock.patch.object(helper, name, limit):
+                snap = self.snapshot((self.user, "codex", [real for _, real in idle]))
+            self.assertEqual(self.files(snap)[0], fresh, name)
+            self.assertNotIn(idle[0][0], self.files(snap), name)
+            self.assertTrue(snap["omitted"], name)
+
     def test_without_a_process_table_rollouts_are_listed_by_age(self):
         fresh, _ = self.rollout(23, 60)
         self.rollout(21, self.OLD)

@@ -1369,14 +1369,15 @@ MAX_WALK_DEPTH = 32
 
 
 def subdirectories(directory, walk):
-    """`directory` and every directory beneath it, for "**", in the same
-    depth-first order a recursive walk gives. Symlinked directories are not
-    followed, so a link loop cannot run forever, and are told apart without
-    following them. Iterative and bounded at MAX_WALK_DEPTH: a directory
-    past it is recorded in the walk's `unreadable` and not entered, so it
-    reads as not looked at rather than as empty. The base itself is listed
-    as `walk` allows, so in another user's home a linked base leading out
-    of it walks nothing."""
+    """`directory` and every directory beneath it, for "**", depth first and
+    the last names first: Codex names its directories by date, so whichever
+    budget runs out, it is the oldest that go without. Symlinked directories
+    are not followed, so a link loop cannot run forever, and are told apart
+    without following them. Iterative and bounded at MAX_WALK_DEPTH: a
+    directory past it is recorded in the walk's `unreadable` and not
+    entered, so it reads as not looked at rather than as empty. The base
+    itself is listed as `walk` allows, so in another user's home a linked
+    base leading out of it walks nothing."""
     found = []
     pending = [(directory, 0)]
     while pending and walk.going():
@@ -1386,7 +1387,7 @@ def subdirectories(directory, walk):
         if children and depth >= MAX_WALK_DEPTH:
             walk.unreadable[current] = "deeper than %d levels, not walked" % MAX_WALK_DEPTH
             continue
-        pending.extend((path, depth + 1) for path in reversed(children))
+        pending.extend((path, depth + 1) for path in children)
     return found
 
 
