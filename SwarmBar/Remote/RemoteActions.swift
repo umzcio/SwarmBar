@@ -329,9 +329,7 @@ extension RemoteMonitorSupervisor: RemoteActing {
         do throws(NothingSent) {
             switch route {
             case .numberedSelector: outcome = try await pressDigit(session, shown: shown, allow: allow)
-            // Which keys, the prompt on the screen says. Whether any may go
-            // is all the route does.
-            case .keys, .navigateSelector: outcome = try await answerCall(session, shown: shown, allow: allow)
+            case .serverOrPrompt: outcome = try await answerCall(session, shown: shown, allow: allow)
             case .focusTerminal, .mockTransition: outcome = .notSent
             }
         } catch {

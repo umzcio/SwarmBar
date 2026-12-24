@@ -91,14 +91,6 @@ struct DirectoryHandoffTests {
 }
 
 @MainActor
-struct TuiAnswerTests {
-    @Test func codexUsesLabeledHotkeys() {
-        #expect(TuiAnswer.codexApprove == ["y"])
-        #expect(TuiAnswer.codexDeny == ["ESC"])
-    }
-}
-
-@MainActor
 struct KeyScriptTests {
     @Test func emitsOneWritePerKeyInOrder() {
         let script = TerminalFocuser.keyScript(tty: "ttys004", keys: ["DOWN", "UP", "\n"], lookedAt: 7)
@@ -520,16 +512,18 @@ struct ApprovalRouterTests {
     // MARK: - Keystroke tools
 
     /// Grok 1.0 put "Never allow" below reject, so the old clamp to the
-    /// bottom saved a rule on Deny and denied on Approve. It is walked to
-    /// by label now, and never sent a digit.
-    @Test func grokWalksTheCursorByLabel() {
-        #expect(ApprovalRouter.route(tool: .grokBuild, allow: true, in: on) == .navigateSelector)
-        #expect(ApprovalRouter.route(tool: .grokBuild, allow: false, in: on) == .navigateSelector)
+    /// bottom saved a rule on Deny and denied on Approve. The gate it draws
+    /// says which keys go now (GrokPromptScreenTests), and never a digit.
+    @Test func grokIsAnsweredInItsPrompt() {
+        #expect(ApprovalRouter.route(tool: .grokBuild, allow: true, in: on) == .serverOrPrompt)
+        #expect(ApprovalRouter.route(tool: .grokBuild, allow: false, in: on) == .serverOrPrompt)
     }
 
-    @Test func codexUsesItsLabeledHotkeys() {
-        #expect(ApprovalRouter.route(tool: .codex, allow: true, in: on) == .keys(["y"]))
-        #expect(ApprovalRouter.route(tool: .codex, allow: false, in: on) == .keys(["ESC"]))
+    /// `y` and ESC are for its prompt to say (CodexPromptScreenTests). Its
+    /// server is asked first, and takes neither.
+    @Test func codexIsAnsweredByItsServerOrInItsPrompt() {
+        #expect(ApprovalRouter.route(tool: .codex, allow: true, in: on) == .serverOrPrompt)
+        #expect(ApprovalRouter.route(tool: .codex, allow: false, in: on) == .serverOrPrompt)
     }
 
     /// The Kimi family's selector wraps, so it must be answered by a number
@@ -542,11 +536,11 @@ struct ApprovalRouterTests {
     }
 
     /// Antigravity is the reverse: arrows are advertised, digits are not,
-    /// so it is walked to. Sending it a digit is exactly the mistake that
-    /// turned a Grok deny into an approve.
-    @Test func antigravityWalksTheCursor() {
-        #expect(ApprovalRouter.route(tool: .antigravity, allow: true, in: on) == .navigateSelector)
-        #expect(ApprovalRouter.route(tool: .antigravity, allow: false, in: on) == .navigateSelector)
+    /// so its gate is read for how many (AgyPromptScreenTests). Sending it a
+    /// digit is exactly the mistake that turned a Grok deny into an approve.
+    @Test func antigravityIsAnsweredInItsPrompt() {
+        #expect(ApprovalRouter.route(tool: .antigravity, allow: true, in: on) == .serverOrPrompt)
+        #expect(ApprovalRouter.route(tool: .antigravity, allow: false, in: on) == .serverOrPrompt)
     }
 
     /// No tool may ever be answered by the other kind of selector: a digit
@@ -555,7 +549,7 @@ struct ApprovalRouterTests {
     @Test func theTwoSelectorStylesAreNeverSwapped() {
         for allow in [true, false] {
             for tool in [AgentTool.kimiCode, .bearCode] {
-                #expect(ApprovalRouter.route(tool: tool, allow: allow, in: on) != .navigateSelector)
+                #expect(ApprovalRouter.route(tool: tool, allow: allow, in: on) != .serverOrPrompt)
             }
             for tool in [AgentTool.antigravity, .grokBuild] {
                 #expect(ApprovalRouter.route(tool: tool, allow: allow, in: on) != .numberedSelector)
@@ -580,10 +574,10 @@ struct ApprovalRouterTests {
     @Test func theSwitchesDoNotAffectEachOther() {
         let grokOff = ApprovalRouter.Environment(grokKeystrokes: false)
         #expect(ApprovalRouter.route(tool: .antigravity, allow: true, in: grokOff)
-            == .navigateSelector)
+            == .serverOrPrompt)
         let agyOff = ApprovalRouter.Environment(antigravityKeystrokes: false)
         #expect(ApprovalRouter.route(tool: .grokBuild, allow: true, in: agyOff)
-            == .navigateSelector)
+            == .serverOrPrompt)
     }
 
     /// An off switch must never fall through to the mock transition, which
@@ -619,15 +613,18 @@ struct ApprovalRouterTests {
         }
     }
 
-    /// Every tool resolves to something. A new tool added without a branch
-    /// would not compile, but this pins that no route is silently empty.
+    /// Every tool resolves to something, whichever way it is answered. A new
+    /// tool added without a branch would not compile, but this pins the whole
+    /// table, and that no route is silently another one.
     @Test func everyToolHasARoute() {
         for tool in AgentTool.allCases {
+            let expected: ApprovalRoute = switch tool {
+            case .codex, .grokBuild, .antigravity: .serverOrPrompt
+            case .kimiCode, .bearCode: .numberedSelector
+            case .claudeCode, .openCode: .focusTerminal
+            }
             for allow in [true, false] {
-                let route = ApprovalRouter.route(tool: tool, allow: allow, in: on)
-                if case .keys(let keys) = route {
-                    #expect(!keys.isEmpty, "\(tool) would send nothing")
-                }
+                #expect(ApprovalRouter.route(tool: tool, allow: allow, in: on) == expected, "\(tool)")
             }
         }
     }

@@ -1077,7 +1077,7 @@ final class SessionStore {
             return
         }
         switch route {
-        case .keys, .numberedSelector, .navigateSelector:
+        case .serverOrPrompt, .numberedSelector:
             answerByKeys(session, route: route, allow: allow)
         case .focusTerminal:        openInTerminal(session)
         case .mockTransition:       update(id: session.id) { $0.status = mockStatus }
