@@ -95,7 +95,7 @@ struct HostileJSONTests {
             let tail = grokCall(arguments)
             return await Task.detached {
                 _ = GrokUpdatesParser.parse(tail: tail)
-                return GrokUpdatesParser.pendingToolPrompt(tail: tail, tool: "use_tool", callID: "c1", fromStart: true)
+                return GrokUpdatesParser.pendingToolCall(tail: tail, tool: "use_tool", callID: "c1", fromStart: true).prompt
                     .offersApprove
             }.value
         case .antigravity:
@@ -292,8 +292,8 @@ struct HostileJSONTests {
         let decoy = grokCall("{\"command\":\"ls\"}", id: "c2", title: shell)
         let stop = "{\"params\":{\"update\":{\"sessionUpdate\":\"hook_execution\",\"event_name\":\"stop\"}}}"
         func prompt(_ lines: [String], callID: String? = nil, fromStart: Bool = true) -> ApprovalPrompt {
-            GrokUpdatesParser.pendingToolPrompt(
-                tail: lines.joined(separator: "\n"), tool: shell, callID: callID, fromStart: fromStart)
+            GrokUpdatesParser.pendingToolCall(
+                tail: lines.joined(separator: "\n"), tool: shell, callID: callID, fromStart: fromStart).prompt
         }
         for unread in [hidden, "{\"params\":{\"upd", "\0\0\0" + decoy] {
             for fromStart in [true, false] {

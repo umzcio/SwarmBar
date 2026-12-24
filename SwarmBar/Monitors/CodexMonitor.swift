@@ -841,33 +841,21 @@ struct CodexMonitor: SessionMonitor {
     }
 }
 
-/// Whether a Codex Approve or Deny may be pressed now.
+/// What a Codex session asks, read from its rollout as somebody answers.
 ///
-/// Codex is answered with a hotkey that reads nothing off the screen, and
-/// the row is a poll behind the rollout. In the seconds between, the call
+/// The row is a poll behind the rollout. In the seconds between, the call
 /// it showed can be answered at the terminal and another escalation take
-/// its place, and `y` would approve that one unseen. So the keys go only
-/// when the rollout, read again at press time, still has exactly the
-/// request the row showed waiting. The parser refuses to name one when
-/// more than one escalation waits, when a call it cannot read waits beside
-/// it, when a code-mode cell anywhere in the rollout (CodexCellLedger) has
-/// yielded and not been reported over, or when the text read does not
-/// reach back to the turn's start, so a
-/// match means the prompt on screen can only be the one shown.
+/// its place, and an answer that went by the row would approve that one
+/// unseen. So one goes out only while the rollout, read again, still has
+/// exactly the request the row showed waiting (WaitingCall.isWhat). The
+/// parser refuses to name one when more than one escalation waits, when a
+/// call it cannot read waits beside it, when a code-mode cell anywhere in
+/// the rollout (CodexCellLedger) has yielded and not been reported over, or
+/// when the text read does not reach back to the turn's start. So a match
+/// means that this request waits and no other does. Whether its prompt is
+/// the one in front no rollout says: Codex's own server is asked about that
+/// next, or the screen (CodexServer, CodexPromptScreen).
 enum CodexAnswerCheck {
-    nonisolated static func mayAnswer(shown: ApprovalPrompt, pending: ApprovalPrompt?) -> Bool {
-        pending == shown
-    }
-
-    /// `waiting`, as a row would show it.
-    nonisolated static func livePending(
-        sessionID: UUID, home: URL = FileManager.default.homeDirectoryForCurrentUser,
-        processes: any ProcessFacts = LocalProcessFacts(), now: Date = .now,
-        budget: CodexCellLedger.Budget = CodexCellLedger.Budget()
-    ) -> ApprovalPrompt? {
-        waiting(sessionID: sessionID, home: home, processes: processes, now: now, budget: budget)?.prompt
-    }
-
     /// `waiting` for a row of a host, from its mirror: files and processes of
     /// one snapshot, and only ones that snapshot read. The row's id names the
     /// home too, so at most one of `homes` holds the session.

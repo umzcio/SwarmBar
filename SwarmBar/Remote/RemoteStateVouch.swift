@@ -273,7 +273,7 @@ enum RemoteStateVouch {
     /// Grok's record of an open prompt, in events.jsonl, names a tool and no
     /// call. Which call it is about is told from updates.jsonl, as the one
     /// of that tool not finished, and the keys are held to events.jsonl
-    /// alone (GrokAnswerCheck.remoteBinding). So with new events beside
+    /// alone (GrokAnswerCheck.remoteWaiting). So with new events beside
     /// older calls, the row showed the command before and Approve ran the
     /// next. summary.json says which session the directory is, and
     /// active_sessions.json which process it is in: one process holds several
@@ -324,7 +324,7 @@ enum RemoteStateVouch {
     }
 
     /// Whether a row's state files are there and were all read. Exactly one
-    /// primary, as CodexAnswerCheck.livePending requires: two files claiming
+    /// primary, as CodexAnswerCheck.waiting requires: two files claiming
     /// one session cannot say which is asking.
     private nonisolated static func isRead(_ files: [StateFile]?, by index: Index) -> Bool {
         guard let files, files.count(where: \.primary) == 1 else { return false }

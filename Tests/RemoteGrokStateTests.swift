@@ -28,8 +28,8 @@ struct RemoteGrokStateTests {
 
     private func binding(
         _ row: AgentSession, _ mirror: RemoteMirror, home: String = GrokHost.home
-    ) -> (prompt: ApprovalPrompt?, events: RemoteEventsAnchor)? {
-        GrokAnswerCheck.remoteBinding(sessionID: row.id, hostID: Self.hostID, homes: [home], mirror: mirror)
+    ) -> (call: WaitingCall?, events: RemoteEventsAnchor)? {
+        GrokAnswerCheck.remoteWaiting(sessionID: row.id, hostID: Self.hostID, homes: [home], mirror: mirror)
     }
 
     private func command(_ row: AgentSession) -> String? {
@@ -52,7 +52,7 @@ struct RemoteGrokStateTests {
         var row = try #require(result.sessions[.grokBuild]?.first)
         #expect(command(row) == Self.first && row.pid == pid_t(GrokHost.pid))
         #expect(result.vouched == [row.id])
-        #expect(binding(row, mirror)?.prompt?.text == Self.first)
+        #expect(binding(row, mirror)?.call?.isWhat(ApprovalPrompt(Self.first)) == true)
 
         // The second command is asked about, and one file is left for later.
         host.ask(Self.second)
@@ -70,7 +70,7 @@ struct RemoteGrokStateTests {
         row = try #require(result.sessions[.grokBuild]?.first)
         #expect(command(row) == Self.second && result.vouched == [row.id])
         let bound = try #require(binding(row, mirror))
-        #expect(bound.prompt?.text == Self.second)
+        #expect(bound.call?.isWhat(ApprovalPrompt(Self.second)) == true)
         #expect(bound.events == RemoteEventsAnchor(path: host.path(.events), size: host.events.count))
     }
 
@@ -100,7 +100,7 @@ struct RemoteGrokStateTests {
                 #expect(command(row) == asked ?? Self.first)
                 #expect(result.vouched == [row.id])
                 let bound = try #require(binding(row, mirror, home: host.home))
-                #expect(row.status == .waitingApproval(command: try #require(bound.prompt)))
+                #expect(row.status == .waitingApproval(command: try #require(bound.call).prompt))
                 #expect(bound.events == RemoteEventsAnchor(path: host.path(.events), size: host.events.count))
             }
         } catch {
@@ -148,7 +148,7 @@ struct RemoteGrokStateTests {
         let one = host.snapshot()
         try mirror.apply(one)
         let row = try #require(discover(one, mirror).sessions[.grokBuild]?.first)
-        #expect(binding(row, mirror)?.prompt?.text == Self.first)
+        #expect(binding(row, mirror)?.call?.isWhat(ApprovalPrompt(Self.first)) == true)
 
         let updates = try #require(mirror.local(host.path(.updates)))
         try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: updates.path)
@@ -182,7 +182,7 @@ struct RemoteGrokStateTests {
                 landed.signal()
             }
             Thread.detachNewThread {
-                _ = GrokAnswerCheck.remoteBinding(
+                _ = GrokAnswerCheck.remoteWaiting(
                     sessionID: id, hostID: Self.hostID, homes: [GrokHost.home], mirror: mirror)
                 bound.signal()
             }
@@ -194,7 +194,7 @@ struct RemoteGrokStateTests {
         #expect(landed.wait(timeout: .now() + 20) == .success)
         #expect(bound.wait(timeout: .now() + 20) == .success)
         #expect(try Data(contentsOf: events) == host.events)
-        #expect(binding(row, mirror)?.prompt?.text == Self.second)
+        #expect(binding(row, mirror)?.call?.isWhat(ApprovalPrompt(Self.second)) == true)
     }
 }
 

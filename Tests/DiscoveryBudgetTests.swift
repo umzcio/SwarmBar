@@ -850,7 +850,6 @@ struct AntigravityBudgetTests {
         .appendingPathComponent("agy-budget-\(UUID().uuidString)")
 
     private var home: URL { AntigravityReader.defaultHome(userHome: userHome) }
-    private nonisolated static let gate = "Allow this?\n> 1. Yes, allow\n  2. No, deny\n\n  ↑/↓ Navigate · enter Select"
 
     private func path(_ id: String) -> URL {
         AntigravityConversation.conversationPath(home: home, conversationID: id)
@@ -1089,14 +1088,14 @@ struct AntigravityBudgetTests {
     @Test func aPressReadsWithItsOwnBudget() throws {
         defer { try? FileManager.default.removeItem(at: userHome) }
         try addConversation("c1", command: "make test")
-        let shown = ApprovalPrompt("run_command make test")
-        let pending = AntigravityConversation.pending(dbPath: path("c1").path)
-        #expect(AntigravityAnswerCheck.mayAnswer(shown: shown, screen: Self.gate, pending: pending))
+        let press = AntigravityAnswerCheck.waiting(
+            sessionID: StableID.uuid(for: "c1"), home: home, processes: table("agy", home: userHome, conversations: ["c1"]))
+        #expect(press?.isWhat("run_command make test") == true)
         #expect(SQLiteSnapshot.pressTimeBudget < SQLiteSnapshot.timeBudget)
         // Not read in time is no evidence, and answers nothing.
         let late = AntigravityConversation.look(dbPath: path("c1").path, budget: SQLiteSnapshot.Budget(seconds: 0))
         #expect(isOverBudget(late))
-        #expect(!AntigravityAnswerCheck.mayAnswer(shown: shown, screen: Self.gate, pending: asked(late)))
+        #expect(asked(late) == nil)
     }
 }
 

@@ -228,13 +228,6 @@ enum GrokUpdatesParser {
             asked: asked)
     }
 
-    /// `pendingToolCall`, as a row shows it.
-    nonisolated static func pendingToolPrompt(
-        tail: String, tool: String, callID: String?, fromStart: Bool
-    ) -> ApprovalPrompt {
-        pendingToolCall(tail: tail, tool: tool, callID: callID, fromStart: fromStart).prompt
-    }
-
     /// Split by byte, never by Character: a letter under a megabyte of
     /// combining marks is one Character, and comparing it with a line break
     /// costs what `StrictJSONObject.parsed` keeps a line from costing.
