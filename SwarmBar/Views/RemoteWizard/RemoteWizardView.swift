@@ -316,11 +316,13 @@ struct WizardNotice: View {
 /// The planned changes, under a heading per tool.
 struct WizardChangeList: View {
     let groups: [RemoteWizardModel.ChangeGroup]
+    /// What to say when there are none.
+    let empty: String
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if groups.isEmpty {
-                Text("Nothing to change on this host.")
+                Text(verbatim: empty)
                     .wizardMuted()
             }
             ForEach(groups) { group in

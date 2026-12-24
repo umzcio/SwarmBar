@@ -149,12 +149,15 @@ enum SetupPlanner {
     }
 
     /// `loginEUID` and `loginUser` are the euid and name from the login
-    /// user's own probe, the account that will paste the setup command.
-    /// Pass both whenever `probe` is root's view, whose euid and user say
-    /// nothing about who logs in. nil means `probe` is the login user's own.
+    /// user's own probe, the account that will paste the setup command, and
+    /// `loginSudoOK` whether that account has passwordless sudo. Pass all
+    /// three whenever `probe` is root's view, whose own answers say nothing
+    /// about who logs in. nil means `probe` is the login user's own.
+    /// `helperSHA256` is this build's helper, which root's installed copy
+    /// must be; without it, no copy is taken to be current.
     static func plan(
         probe: ProbeResult, watchAs: WatchAs, bundled: BundledBridges, kimiEvents: [String: [String]],
-        loginEUID: Int? = nil, loginUser: String? = nil
+        loginEUID: Int? = nil, loginUser: String? = nil, loginSudoOK: Bool? = nil, helperSHA256: String? = nil
     ) throws -> SetupPlan {
         let homes = try watchedHomes(probe, watchAs)
         let owners = fileOwners(probe, homes)
@@ -309,13 +312,21 @@ enum SetupPlanner {
             all[index].change.description = "Edit by hand: \(all[index].change.path) would run \(proseQuoted(bridge)), "
                 + "which SwarmBar couldn't check. Sort that file out first, then set this host up again."
         }
-        let narrow = watchAs == .everyUser && !probe.sudoOK && !isOthersView(probe, loginEUID)
+        let othersView = isOthersView(probe, loginEUID)
+        let narrow = watchAs == .everyUser && !probe.sudoOK && !othersView
+        // Root's view without passwordless sudo is the narrow rule's, so the
+        // helper is installed already, and nothing but this command ever
+        // replaces it: SwarmBar's own push needs that sudo, and the rule only
+        // lets the login run the file. Left out, an old helper kept running
+        // as root with every flaw that has been fixed since.
+        let oldHelper = watchAs == .everyUser && othersView && loginSudoOK != true
+            && !probe.hasRootHelper(helperSHA256)
         let rootLogin = (loginEUID ?? probe.euid) == 0
         // Root's view names root, never the login user.
         let login = loginUser ?? (loginEUID == nil ? probe.user : nil)
         return SetupPlan(
             changes: linked(all),
-            installHelper: narrow,
+            installHelper: narrow || oldHelper,
             // A root login has no use for a rule that lets it run its own
             // helper, and needs no sudo to run apply.
             sudoersUser: narrow && !rootLogin ? login : nil,

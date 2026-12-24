@@ -345,6 +345,93 @@ import Testing
         #expect(!prompt.contains("chown 'v'"))
     }
 
+    /// Root's view as its installed helper gives it under the narrow rule:
+    /// `ran` is the hash it reports for itself, `listed` the one it reads
+    /// off the installed file.
+    private static func narrowRootView(
+        ran: String?, listed: String? = nil, tools: [String: [String]] = [:],
+        claudeDirs: [String: [ProbeResult.ClaudeDir]]? = nil
+    ) -> ProbeResult {
+        var view = probe(user: "root", euid: 0, sudo: false, homes: ["/root": "root", "/home/v": "v"],
+                         tools: tools, claudeDirs: claudeDirs)
+        view.selfSHA256 = ran
+        view.helper = [.init(path: HelperLaunch.rootHelperPath, sha256: listed)]
+        return view
+    }
+
+    private static func planFromRoot(
+        _ view: ProbeResult, watchAs: WatchAs = .everyUser, loginSudoOK: Bool? = false
+    ) throws -> SetupPlan {
+        try SetupPlanner.plan(probe: view, watchAs: watchAs, bundled: bridges, kimiEvents: [:], loginEUID: 1000,
+                              loginUser: "u", loginSudoOK: loginSudoOK, helperSHA256: helperSHA)
+    }
+
+    /// Nothing but the setup command can replace root's helper on a host
+    /// without passwordless sudo, and it was only ever installed there once:
+    /// planned from the view the old helper itself gave, the command left it
+    /// out, or there was no command at all, and every flaw fixed since that
+    /// helper stayed on the host for its users to find.
+    @Test func anOldRootHelperIsReplacedThoughNothingElseChanges() throws {
+        let old = String(repeating: "2", count: 64)
+        for view in [Self.narrowRootView(ran: old, listed: old), Self.narrowRootView(ran: old),
+                     Self.narrowRootView(ran: nil, listed: old), Self.narrowRootView(ran: Self.helperSHA, listed: old),
+                     // One that does not say which it is, is not known to be current.
+                     Self.narrowRootView(ran: nil)] {
+            let plan = try Self.planFromRoot(view)
+            #expect(plan.changes.isEmpty)
+            #expect(plan.installHelper)
+            // The rule is there already, or there would be no such view.
+            #expect(plan.sudoersUser == nil)
+            #expect(!plan.isPartial)
+            let command = try Self.command(plan)
+            #expect(command.contains("| sudo python3 "))
+            let operations = try Self.operations(in: command)
+            #expect(operations.count == 1)
+            #expect(operations[0]["op"] as? String == "install_helper")
+            #expect(operations[0]["dest"] as? String == HelperLaunch.rootHelperPath)
+            #expect(operations[0]["expect_sha256"] as? String == Self.helperSHA)
+        }
+        // Told nothing of the login's sudo, it is not taken to have any.
+        #expect(try Self.planFromRoot(Self.narrowRootView(ran: old), loginSudoOK: nil).installHelper)
+    }
+
+    @Test func aCurrentRootHelperOrOneSwarmBarCanPushIsLeftOutOfTheCommand() throws {
+        for view in [Self.narrowRootView(ran: Self.helperSHA, listed: Self.helperSHA),
+                     Self.narrowRootView(ran: Self.helperSHA), Self.narrowRootView(ran: nil, listed: Self.helperSHA)] {
+            let plan = try Self.planFromRoot(view)
+            #expect(!plan.installHelper)
+            #expect(throws: SetupCommand.Unavailable.nothingToRun) { try Self.command(plan) }
+        }
+        // With passwordless sudo the view comes from the probe on python's
+        // stdin, which has no hash, and SwarmBar pushes the helper itself.
+        let old = String(repeating: "2", count: 64)
+        #expect(try !Self.planFromRoot(Self.narrowRootView(ran: nil, listed: old), loginSudoOK: true).installHelper)
+        // Watched as the login user, root's helper is not used at all.
+        var own = Self.probe(user: "u", sudo: false, homes: ["/home/u": "u"])
+        own.helper = [.init(path: HelperLaunch.rootHelperPath, sha256: old)]
+        #expect(try !Self.plan(own, watchAs: .loginUser).installHelper)
+    }
+
+    /// Replacing the helper adds one operation to the plan and nothing else:
+    /// the prompt still has root act in no home that isn't its own.
+    @Test func replacingTheHelperKeepsThePromptsOwnerIsolation() throws {
+        let view = Self.narrowRootView(
+            ran: String(repeating: "2", count: 64), tools: ["/root": ["claude"], "/home/v": ["claude"]],
+            claudeDirs: ["/root": Self.missing("/root/.claude"), "/home/v": Self.missing("/home/v/.claude")])
+        let plan = try Self.planFromRoot(view)
+        #expect(plan.installHelper && plan.sudoersUser == nil && !plan.isPartial)
+        let operations = try Self.operations(in: try Self.command(plan)).map { $0["op"] as? String }
+        #expect(operations == ["install_helper", "write_file", "write_file", "write_file", "write_file"])
+        let prompt = SetupCommand.prompt(plan: plan, hostName: "devbox")
+        #expect(prompt.omitted.isEmpty)
+        #expect(prompt.text.contains("sudo -u 'v' -- sh -s"))
+        #expect(!prompt.text.contains("chown 'v'"))
+        // An agent is never asked to put a root helper in place.
+        #expect(prompt.text.contains("SwarmBar's helper is not part of this. Install it with the setup command instead."))
+        // Undoing never installs one.
+        #expect(try !SetupPlanner.undoPlan(probe: view, watchAs: .everyUser, loginEUID: 1000, loginUser: "u").installHelper)
+    }
+
     @Test func promptNeverActsByPathInAnotherUsersHome() throws {
         // find_014Pt1W83LrNxA39rzqW4KMR: owner isolation was skipped for every
         // change whenever the plan set up the sudo rule, on the reasoning that

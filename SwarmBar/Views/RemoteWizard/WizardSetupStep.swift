@@ -185,7 +185,7 @@ struct WizardSetupStep: View {
             ) {
                 model.path[alias] = .swarmBar
             } detail: {
-                WizardChangeList(groups: model.changeGroups(for: alias))
+                WizardChangeList(groups: model.changeGroups(for: alias), empty: model.nothingListed(for: alias))
             }
             SettingsDivider()
             radio(
@@ -222,7 +222,7 @@ struct WizardSetupStep: View {
         if let prompt = model.prompt(for: alias) {
             WizardCodeBlock(text: prompt.text, copyLabel: "Copy prompt", maxHeight: 150)
         }
-        let omitted = model.pasteOmissions(for: alias)
+        let omitted = model.pasteOmissions(for: alias) + model.commandOnlyChanges(for: alias)
         if !omitted.isEmpty {
             let command = if case .success = model.command(for: alias) { true } else { false }
             WizardNotice(text: WizardCopy.omissionsLead(letSwarmBar: model.canLetSwarmBarDoIt(alias), command: command)
@@ -249,7 +249,7 @@ struct WizardSetupStep: View {
             get: { expanded.contains(key) },
             set: { if $0 { expanded.insert(key) } else { expanded.remove(key) } })
         ) {
-            WizardChangeList(groups: groups)
+            WizardChangeList(groups: groups, empty: model.nothingListed(for: alias))
                 .padding(.top, 4)
         } label: {
             Text("Show what it will change")

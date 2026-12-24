@@ -282,6 +282,17 @@ struct ProbeResult: Decodable, Sendable, Equatable {
         homes = kept.compactMap(\.home)
     }
 
+    /// Whether this view shows root's installed helper to be the one with
+    /// this hash. A root view had through the narrow sudo rule is that
+    /// helper's own word: it reports its own hash, and the hash of the
+    /// installed file, which root can read. This build's helper always says
+    /// one or the other, so a view that says neither, or anything else,
+    /// comes from some other one.
+    func hasRootHelper(_ digest: String?) -> Bool {
+        let said = [selfSHA256] + helper.filter { $0.path == HelperLaunch.rootHelperPath }.map(\.sha256)
+        return digest != nil && said.contains(digest) && said.allSatisfy { $0 == nil || $0 == digest }
+    }
+
     /// The probe's own failure report: `{"ok": false, "error": ...}`. Read
     /// before the full decode, which would only say a field was missing.
     struct Envelope: Decodable {

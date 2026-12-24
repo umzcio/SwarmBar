@@ -94,6 +94,19 @@ import Testing
         let oldRoot = Self.probe(user: "root", homes: ["/root"], selfSHA256: String(repeating: "3", count: 64))
         #expect(Self.assess(user: unreadable, root: oldRoot, watchAs: .everyUser).status
             == .needsSetup([HelperInstaller.updateNeedsSetupMessage]))
+        // A root view that does not say which helper gave it is not known to
+        // come from this one, which always says. The setup command replaces
+        // it, so the host asks for that rather than reading Ready.
+        let silent = Self.probe(user: "root", homes: ["/root"], helper: [.init(path: path, sha256: nil)])
+        #expect(Self.assess(user: unreadable, root: silent, watchAs: .everyUser).status
+            == .needsSetup([HelperInstaller.updateNeedsSetupMessage]))
+        // The hash root reads off the installed file is as good.
+        let listed = Self.probe(user: "root", homes: ["/root"], helper: [.init(path: path, sha256: Self.appHelper)])
+        #expect(Self.assess(user: unreadable, root: listed, watchAs: .everyUser).status == .ready)
+        // Where there is a root view, its word is the one the plan goes by:
+        // told otherwise by the look just before it, the host would ask for a
+        // command that has nothing to do.
+        #expect(Self.assess(user: stale, root: rootView, watchAs: .everyUser).status == .ready)
         // Root's own 700 file cannot be read without sudo. Unknown is not
         // stale, but without a root view the host is still never Ready.
         #expect(Self.assess(user: unreadable, watchAs: .everyUser).status

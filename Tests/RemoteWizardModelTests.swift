@@ -98,12 +98,15 @@ final class FakeWizardServices: RemoteWizardServices {
         }
     }
 
-    func plan(probe: ProbeResult, watchAs: WatchAs, loginEUID: Int, loginUser: String) throws -> SetupPlan {
+    func plan(
+        probe: ProbeResult, watchAs: WatchAs, loginEUID: Int, loginUser: String, loginSudoOK: Bool
+    ) throws -> SetupPlan {
         planCalls.append(PlanCall(probeUser: probe.user, watchAs: watchAs, loginEUID: loginEUID,
                                   loginUser: loginUser, undo: false))
         if let planError { throw planError }
         return try SetupPlanner.plan(probe: probe, watchAs: watchAs, bundled: SetupPlannerTests.bridges,
-                                     kimiEvents: [:], loginEUID: loginEUID, loginUser: loginUser)
+                                     kimiEvents: [:], loginEUID: loginEUID, loginUser: loginUser,
+                                     loginSudoOK: loginSudoOK, helperSHA256: helperSHA256)
     }
 
     func undoPlan(probe: ProbeResult, watchAs: WatchAs, loginEUID: Int, loginUser: String) throws -> SetupPlan {
@@ -530,6 +533,61 @@ struct RemoteWizardModelTests {
         // Root's view plans, but the login user is who runs the command.
         #expect(services.planCalls.last == .init(probeUser: "root", watchAs: .everyUser, loginEUID: 1000,
                                                   loginUser: "u", undo: false))
+    }
+
+    /// The whole way round for a host set up with the narrow rule by an
+    /// older SwarmBar and otherwise finished: the app update is the only
+    /// thing it needs, and only the command can bring it.
+    @Test func anOldRootHelperIsOfferedAloneAndTheHostReadsReadyAfterTheCommand() async throws {
+        let bundled = try #require(services.helperSHA256)
+        let login = Self.probe("devbox", processes: [Self.process("codex", user: "root")],
+                               helper: [.init(path: HelperLaunch.rootHelperPath, sha256: nil)])
+        func rootView(_ digest: String) -> ProbeResult {
+            var view = Self.probe("devbox", user: "root", homes: ["/root": "root"],
+                                  processes: [Self.process("codex", user: "root")], tools: ["codex"])
+            view.selfSHA256 = digest
+            return view
+        }
+        let old = rootView(String(repeating: "2", count: 64))
+        services.outcomes = ["devbox": [(login, old, nil), (login, old, nil), (login, rootView(bundled), nil)]]
+        let (model, registry) = model()
+        registry.upsert(RemoteHost(alias: "devbox", watchAs: .everyUser))
+        await model.startSetUp(alias: "devbox")
+        #expect(try row(model, "devbox").assessment?.status == .needsSetup([HelperInstaller.updateNeedsSetupMessage]))
+
+        let install = "Install SwarmBar's helper at \(HelperLaunch.rootHelperPath)"
+        #expect(model.path["devbox"] == .command)
+        #expect(model.changeGroups(for: "devbox", forCommand: true)
+            == [.init(title: "Codex", lines: [RemoteWizardModel.nothingToInstall]), .init(title: "Shared", lines: [install])])
+        let command = try #require(try model.command(for: "devbox")?.get())
+        let operations = try SetupPlannerTests.operations(in: command)
+        #expect(operations.map { $0["op"] as? String } == ["install_helper"])
+        #expect(operations.first?["expect_sha256"] as? String == bundled)
+        #expect(command.contains("echo \"\(bundled)  "))
+        // The rule is in place, so nobody is warned about setting it up, and
+        // the paste path says what it leaves out rather than that there is
+        // nothing to change.
+        #expect(model.everyUserWarning(for: "devbox") == nil)
+        #expect(model.commandOnlyChanges(for: "devbox") == [install])
+        #expect(model.nothingListed(for: "devbox") == "Nothing for the agent to change.")
+
+        // Checked before the command was run, it still asks.
+        await model.confirmPastedOrRan()
+        #expect(model.step == .setup(hostIndex: 0))
+        #expect(model.commandOnlyChanges(for: "devbox") == [install])
+        // And after it, it is done.
+        await model.confirmPastedOrRan()
+        #expect(model.step == .done)
+        #expect(try row(model, "devbox").assessment?.status == .ready)
+    }
+
+    @Test func aHostWithNothingToChangeSaysSo() async throws {
+        let (model, registry) = model()
+        registry.upsert(RemoteHost(alias: "alpha", watchAs: .loginUser))
+        services.outcomes = ["alpha": [Self.idle("alpha")]]
+        await model.startSetUp(alias: "alpha")
+        #expect(model.commandOnlyChanges(for: "alpha").isEmpty)
+        #expect(model.nothingListed(for: "alpha") == "Nothing to change on this host.")
     }
 
     @Test func everyUserWarningShownWhenTheSudoRuleIsPlanned() async {

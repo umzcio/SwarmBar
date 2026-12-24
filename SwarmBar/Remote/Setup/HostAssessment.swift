@@ -124,14 +124,14 @@ struct HostAssessment: Equatable, Sendable {
             if effective.homesLeftOut { reasons.append(homesLeftOutReason) }
         }
         // Under the narrow rule the root view came from root's installed
-        // helper, which says what it is. Unreadable (root's 700 file, seen
+        // helper, which says what it is, and the plan is made from that same
+        // word, so the two never disagree. Without one there is only what
+        // the login user can see, where unreadable (root's 700 file, seen
         // without sudo) is unknown, not stale.
         if chosen == .everyUser && !user.sudoOK {
-            let installed = [root?.selfSHA256]
-                + user.helper.filter { $0.path == HelperLaunch.rootHelperPath }.map(\.sha256)
-            if installed.contains(where: { $0 != nil && $0 != helperSHA256 }) {
-                reasons.append(HelperInstaller.updateNeedsSetupMessage)
-            }
+            let seen = user.helper.filter { $0.path == HelperLaunch.rootHelperPath }.compactMap(\.sha256)
+            let stale = root.map { !$0.hasRootHelper(helperSHA256) } ?? seen.contains { $0 != helperSHA256 }
+            if stale { reasons.append(HelperInstaller.updateNeedsSetupMessage) }
         }
 
         let hidden: Int? = !processesKnown ? nil
