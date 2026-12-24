@@ -211,13 +211,13 @@ token to manage.
   in `opencode.json` or `opencode.jsonc`.
 - Hook entries go into each agent's own config: Claude Code's `settings.json` in each profile
   folder, Kimi Code's and BearCode's `config.toml`, and the OpenCode config. A one-time
-  `.backup-swarmbar` copy sits beside every changed file, and any config SwarmBar creates is 0600.
+  `.backup-swarmbar` copy sits beside every changed config, and any config SwarmBar creates is 0600.
 - `/etc/sudoers.d/swarmbar` is written only for the narrow sudo rule above, and is checked with
   `visudo` first.
 
 **Undo.** Settings, then Hosts, then Undo changes strips SwarmBar's entries from each agent config
-and removes the two bridge scripts and the OpenCode plugin. It leaves the helper, the
-`.backup-swarmbar` files, `~/.swarmbar` itself, and `/etc/sudoers.d/swarmbar` if you set up the sudo
+and removes the two bridge scripts and the OpenCode plugin. It leaves the helper, your configs'
+`.backup-swarmbar` copies, `~/.swarmbar` itself, and `/etc/sudoers.d/swarmbar` if you set up the sudo
 rule. That rule stays in force until you remove it. To clear the rest by hand:
 
 ```bash

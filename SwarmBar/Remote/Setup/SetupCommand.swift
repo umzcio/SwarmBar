@@ -447,6 +447,7 @@ enum SetupCommand {
                 out.append(step.joined(separator: "\n"))
                 continue
             }
+            let backup = shellQuoted(change.path + ".backup-swarmbar")
             switch change.action {
             case .write(let text, let mode):
                 if !madeFolder {
@@ -458,7 +459,9 @@ enum SetupCommand {
                 let folder = (change.path as NSString).deletingLastPathComponent
                 let temp = "t=$(mktemp \(shellQuoted(folder + "/.swarmbar.XXXXXX")))"
                 let new = change.expectSHA256 == SetupPlanner.absent
-                let backup = shellQuoted(change.path + ".backup-swarmbar")
+                // Of the person's own configs, as the helper takes one. An
+                // old script of SwarmBar's is nothing to keep.
+                let takesBackup = !SetupPlanner.isBridge(change.path)
                 // The temporary file goes whether or not cat worked, so a
                 // failed write never leaves a copy of a config beside it.
                 let install = "cat \"$t\" > \(path); s=$?; rm -f \"$t\"; [ $s -eq 0 ]"
@@ -485,7 +488,7 @@ enum SetupCommand {
                         step.append("Before: it must have sha256 \(change.expectSHA256).")
                         script.append("\(hashCheck(change.expectSHA256, path)) || "
                             + "{ echo 'SwarmBar: the file has changed, nothing was written. Stop and report.'; exit 1; }")
-                        script.append("{ [ -e \(backup) ] || cp -p \(path) \(backup); } || exit 1")
+                        if takesBackup { script.append("{ [ -e \(backup) ] || cp -p \(path) \(backup); } || exit 1") }
                     }
                     script.append("\(temp) || exit 1")
                     script += write
@@ -500,7 +503,7 @@ enum SetupCommand {
                         step.append("Prepare: (umask 077 && mkdir -p -m 700 \(shellQuoted(folder)))")
                     } else {
                         step.append("Before: it must have sha256 \(change.expectSHA256). Check: \(hashCheck(change.expectSHA256, path))")
-                        step.append("Backup: [ -e \(backup) ] || cp -p \(path) \(backup)")
+                        if takesBackup { step.append("Backup: [ -e \(backup) ] || cp -p \(path) \(backup)") }
                     }
                     // One script, so it is followed whole or not at all.
                     step.append(saveScript)
@@ -512,11 +515,13 @@ enum SetupCommand {
                 }
                 step.append("After: it must have sha256 \(after).")
             case .remove:
+                // Only ever a file of SwarmBar's own, and with it the backup
+                // an earlier version took of one.
                 if case .owner(let owner) = runAs {
-                    step.append("Remove: \(asOwner(owner, "rm -f \(path)"))")
+                    step.append("Remove: \(asOwner(owner, "rm -f \(path) \(backup)"))")
                     finalChecks.append(asOwner(owner, "[ ! -e \(path) ] && echo removed"))
                 } else {
-                    step.append("Remove: rm -f \(path)")
+                    step.append("Remove: rm -f \(path) \(backup)")
                     finalChecks.append("[ ! -e \(path) ] && echo removed")
                 }
             case .byHand, .skipped:

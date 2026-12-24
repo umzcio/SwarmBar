@@ -201,6 +201,11 @@ enum SetupPlanner {
     static func kimiScript(home: String) -> String { "\(home)/.swarmbar/swarmbar-remote-kimi-hook.sh" }
     static func plugin(home: String) -> String { "\(home)/.config/opencode/plugins/swarmbar-remote.js" }
     static func pluginSpec(home: String) -> String { "file://\(plugin(home: home))" }
+    /// Whether a path is where one of those three is in a home: SwarmBar's
+    /// own files, where no agent keeps a config.
+    static func isBridge(_ path: String) -> Bool {
+        [claudeScript, kimiScript, plugin].contains { path.hasSuffix($0("")) }
+    }
 
     /// The Kimi family, each with the helper's tool name and config dir.
     private static let tomlTools: [(tool: AgentTool, name: String, dir: String)] = [

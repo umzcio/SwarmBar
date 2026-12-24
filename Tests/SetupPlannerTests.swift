@@ -1911,8 +1911,43 @@ import Testing
                                       sha256: String(repeating: "e", count: 64))]])
         let plan = try SetupPlanner.undoPlan(probe: probe, watchAs: .everyUser)
         let prompt = SetupCommand.prompt(plan: plan, hostName: "devbox").text
-        #expect(prompt.contains("Remove: rm -f '/root/.swarmbar/swarmbar-remote-hook.sh'"))
+        // With the copy an earlier version made of its own file beside it.
+        #expect(prompt.contains("Remove: rm -f '/root/.swarmbar/swarmbar-remote-hook.sh' "
+            + "'/root/.swarmbar/swarmbar-remote-hook.sh.backup-swarmbar'\n"))
         #expect(prompt.contains("[ ! -e '/root/.swarmbar/swarmbar-remote-hook.sh' ] && echo removed"))
+    }
+
+    /// A backup is of the person's own file. One of SwarmBar's hook scripts
+    /// or its plugin was only an old version of it, and nothing ever took
+    /// that away again. The helper takes none, and neither does the prompt.
+    @Test func promptBacksUpConfigsAndNotSwarmBarsOwnFiles() throws {
+        let homes = ["/root": "root", "/home/v": "v"]
+        let old = String(repeating: "c", count: 64)
+        let probe = Self.probe(
+            homes: homes, tools: homes.mapValues { _ in ["claude", "kimi", "opencode"] },
+            configs: Dictionary(uniqueKeysWithValues: homes.keys.map { home in
+                (home, [Self.config("claude", "\(home)/.claude/settings.json", "{}\n"),
+                        Self.config("kimi", "\(home)/.kimi-code/config.toml", "a = 1\n"),
+                        Self.config("opencode", "\(home)/.config/opencode/opencode.json", "{}\n")])
+            }),
+            bridges: Dictionary(uniqueKeysWithValues: homes.keys.map { home in
+                (home, [SetupPlanner.claudeScript(home: home), SetupPlanner.kimiScript(home: home),
+                        SetupPlanner.plugin(home: home)].map { .init(path: $0, sha256: old) })
+            }))
+        let plan = try SetupPlanner.plan(probe: probe, watchAs: .everyUser, bundled: Self.bridges,
+                                         kimiEvents: [:], loginEUID: 1000, loginUser: "u")
+        #expect(plan.changes.count == 12)
+        #expect(plan.changes.allSatisfy { $0.isSent && $0.expectSHA256 != "absent" })
+        let prompt = SetupCommand.prompt(plan: plan, hostName: "devbox")
+        #expect(prompt.omitted.isEmpty)
+        for change in plan.changes {
+            let isConfig = !change.path.contains("swarmbar")
+            #expect(SetupPlanner.isBridge(change.path) != isConfig)
+            #expect(prompt.text.contains("cp -p '\(change.path)' '\(change.path).backup-swarmbar'") == isConfig, "\(change.path)")
+            #expect(prompt.text.contains("\(change.path).backup-swarmbar") == isConfig, "\(change.path)")
+        }
+        // Each is still checked for what it was before it is written over.
+        #expect(prompt.text.components(separatedBy: "Before: it must have sha256 \(old).").count == 7)
     }
 
     @Test func promptOmitsOversizedFilesAndTheirDependents() throws {
@@ -2030,7 +2065,8 @@ import Testing
                                             sha256: String(repeating: "e", count: 64))]]),
             watchAs: .everyUser, loginEUID: 1000, loginUser: "u")
         let undone = SetupCommand.prompt(plan: undo, hostName: "devbox").text
-        #expect(undone.contains(#"Remove: sudo -u 'v' -- sh -c 'rm -f '\''/home/v/.swarmbar/swarmbar-remote-hook.sh'\'''"#))
+        #expect(undone.contains(#"Remove: sudo -u 'v' -- sh -c 'rm -f '\''/home/v/.swarmbar/swarmbar-remote-hook.sh'\'' "#
+            + #"'\''/home/v/.swarmbar/swarmbar-remote-hook.sh.backup-swarmbar'\'''"#))
         #expect(undone.contains(#"sudo -u 'v' -- sh -c '[ ! -e '\''/home/v/.swarmbar/swarmbar-remote-hook.sh'\'' ] && echo removed'"#))
     }
 
@@ -2404,6 +2440,33 @@ import Testing
         for dir in ["\(home.path)/.claude", "\(home.path)/.swarmbar"] {
             #expect(try FileManager.default.contentsOfDirectory(atPath: dir).allSatisfy { !$0.hasPrefix(".swarmbar.") })
         }
+    }
+
+    /// One of SwarmBar's own files, updated and then removed by the prompt's
+    /// lines: nothing of it is left, nor of the copy an earlier version made.
+    @Test func promptLinesLeaveNothingOfAnOwnFile() throws {
+        let home = try Home()
+        defer { try? FileManager.default.removeItem(at: home.url) }
+        let file = try home.put(".swarmbar/swarmbar-remote-hook.sh", "#!/bin/sh\n# old\n")
+        func files() throws -> [String] { try FileManager.default.contentsOfDirectory(atPath: "\(home.path)/.swarmbar").sorted() }
+        func text(_ change: PlannedChange) -> String {
+            SetupCommand.prompt(plan: SetupPlan(changes: [change], installHelper: false, sudoersUser: nil, watchAs: .loginUser,
+                                                system: "Darwin"), hostName: "devbox").text
+        }
+        let update = text(PlannedChange(
+            tool: nil, path: file, expectSHA256: SetupPlannerTests.sha("#!/bin/sh\n# old\n"),
+            action: .write(newText: "#!/bin/sh\n# new\n", mode: 0o700), description: "Update"))
+        #expect(!update.contains("Backup: "))
+        #expect(try Self.shFile(try #require(SetupPlannerTests.scripts(in: update).first)) == 0)
+        #expect(try home.read(file) == "#!/bin/sh\n# new\n")
+        #expect(try files() == ["swarmbar-remote-hook.sh"])
+
+        _ = try home.put(".swarmbar/swarmbar-remote-hook.sh.backup-swarmbar", "#!/bin/sh\n# older\n")
+        _ = try home.put(".swarmbar/mine", "mine\n")
+        let removal = text(PlannedChange(tool: nil, path: file, expectSHA256: "", action: .remove, description: "Remove"))
+        let line = try #require(removal.components(separatedBy: "\n").first { $0.hasPrefix("Remove: ") })
+        #expect(try Self.shFile(String(line.dropFirst("Remove: ".count))) == 0)
+        #expect(try files() == ["mine"])
     }
 
     /// The temporary file goes even when cat fails, so a failed write never
