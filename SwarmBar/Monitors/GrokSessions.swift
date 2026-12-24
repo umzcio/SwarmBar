@@ -19,7 +19,6 @@ enum GrokPrompt {
         var callID: String?
         var asked: Date?
         var started: Started?
-
     }
 
     /// Whether a prompt from `asked` can be on a screen of a process that
@@ -42,7 +41,7 @@ enum GrokPrompt {
 
     /// What follows a prompt, or its answer, is a record or two, and some for
     /// each tool server. Past this many Grok did not write the file.
-    private static let maxRecords = 256
+    private static let maxRecords = 1_000
 
     /// The prompt of the session in `directory`, from the end of its events:
     /// their last `window` bytes, drawn from `budget`.
@@ -123,7 +122,7 @@ final class GrokSessions {
     /// What the events of other sessions may cost one pass, a few kilobytes
     /// each: a home holds as many as its owner likes, and lists as many as
     /// anybody's subagents. One not read may be asking.
-    static let passBytes = 16 << 20
+    static let passBytes = 4 << 20
     private static let window = 4 << 10
     /// How far down subagents are looked for. Grok lists those of a subagent
     /// with the session a person opened as well.
@@ -219,12 +218,12 @@ final class GrokSessions {
     /// When the newest prompt still open in the session in `directory`, or in
     /// a subagent of its however far down, was asked. Nil when there is none,
     /// and the distant future where one may be and nothing says when.
-    private func lastAsked(in directory: URL, depth: Int = 0) -> Date? {
+    private func lastAsked(in directory: URL, depth: Int = 0, hasEnded: () -> Bool = { false }) -> Date? {
         if let known = asked[directory.path] { return known }
         // Until it is known. A session that is its own subagent is not one
         // that Grok wrote down.
         asked[directory.path] = .distantFuture
-        let last = [own(directory), lastAskedBelow(directory, depth: depth)].compactMap { $0 }.max()
+        let last = [own(directory, hasEnded: hasEnded), lastAskedBelow(directory, depth: depth)].compactMap { $0 }.max()
         asked.updateValue(last, forKey: directory.path)
         return last
     }
@@ -234,23 +233,43 @@ final class GrokSessions {
         guard depth < Self.maxNesting, let subagents = subagents(of: directory) else { return .distantFuture }
         var last: Date?
         for id in subagents {
-            guard let found = named[id] else { return .distantFuture }
-            last = ([last] + found.map { lastAsked(in: $0, depth: depth + 1) }).compactMap { $0 }.max()
+            let isOver = { self.hasEnded(id, under: directory) }
+            guard let found = named[id] else {
+                if isOver() { continue }
+                return .distantFuture
+            }
+            last = ([last] + found.map { lastAsked(in: $0, depth: depth + 1, hasEnded: isOver) }).compactMap { $0 }.max()
             if last == .distantFuture { break }
         }
         return last
     }
 
-    /// The same of the session alone.
-    private func own(_ directory: URL) -> Date? {
-        guard !isLeftOut(path(of: directory) + "/events.jsonl") else { return .distantFuture }
-        var prompt = GrokPrompt.read(in: directory, window: Self.window, budget: budget)
-        if case .unknown = prompt { prompt = GrokPrompt.read(in: directory, budget: budget) }
+    /// The same of the session alone. `hasEnded` is asked only where its own
+    /// events do not say.
+    private func own(_ directory: URL, hasEnded: () -> Bool) -> Date? {
+        var prompt = GrokPrompt.unknown
+        if !isLeftOut(path(of: directory) + "/events.jsonl") {
+            prompt = GrokPrompt.read(in: directory, window: Self.window, budget: budget)
+            if case .unknown = prompt { prompt = GrokPrompt.read(in: directory, budget: budget) }
+        }
         return switch prompt {
         case .open(let request): request.asked ?? .distantFuture
         case .none: nil
-        case .unknown: .distantFuture
+        case .unknown: hasEnded() ? nil : .distantFuture
         }
+    }
+
+    /// Whether Grok notes of a subagent that it is over, which it does beside
+    /// the session that started it. A host lists that for as long as this one
+    /// is open, and the subagent's events only while they are recent.
+    private func hasEnded(_ id: String, under parent: URL) -> Bool {
+        let note = "subagents/\(id)/meta.json"
+        guard !isLeftOut(path(of: parent) + "/" + note),
+              case .data(let data) = BoundedRead.read(
+                  parent.appendingPathComponent(note, isDirectory: false), budget: budget),
+              let status = BoundedRead.name((BoundedRead.json(data) as? [String: Any])?["status"])
+        else { return false }
+        return ["completed", "failed", "cancelled"].contains(status)
     }
 
     /// The ids of a session's subagents, by the directory Grok keeps on each,

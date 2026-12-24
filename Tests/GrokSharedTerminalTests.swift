@@ -108,6 +108,11 @@ struct GrokTree {
     var active: [Active]? = [Active(id: GrokTree.mine)]
     /// More files, by their path below ~/.grok.
     var extra: [String: Data] = [:]
+    /// What a host's helper says nothing of, by the same: too old to list.
+    var unlisted: [String] = []
+    /// Whether that helper is one that lists nothing for being open: neither
+    /// an old session's events nor what became of a subagent.
+    var isOldHelper = false
 
     /// The row's session, at the gate of `make test`.
     static func asking(subagents: [String: String] = [:], at offset: Int = 60_000) -> Session {
@@ -205,12 +210,14 @@ struct GrokTree {
         }
     }
 
-    /// What the bundled helper ships of it: everything but meta.json, whose
-    /// directory it lists.
+    /// What the bundled helper ships of it: every subagent's directory, but
+    /// only for a session that is open what is noted there.
     private func snapshot(leftOut: [String] = []) throws -> RemoteSnapshot {
         let now = Date.now.timeIntervalSince1970, grok = Self.home + "/.grok/"
-        let left = Set(leftOut)
-        let shipped = files.filter { !$0.key.hasSuffix("meta.json") && !left.contains($0.key) }
+        let left = Set(leftOut + unlisted), open = Set(isOldHelper ? [] : active?.map(\.id) ?? [])
+        let shipped = files.filter { path, _ in
+            !left.contains(path) && (!path.hasSuffix("/meta.json") || open.contains(path.components(separatedBy: "/")[2]))
+        }
         let subagents = files.keys.filter { $0.hasSuffix("/meta.json") }.map { String($0.dropLast("/meta.json".count)) }
         return RemoteSnapshot(
             ok: true, protocolVersion: 3, stream: "s", hostname: "example-host", system: "Linux", now: now,
@@ -221,11 +228,25 @@ struct GrokTree {
             },
             dirs: subagents.filter { !left.contains($0) }.map { RemoteDirRecord(path: grok + $0, mtime: now, created: nil) },
             omitted: leftOut.map { RemoteOmission(path: grok + $0, reason: "ships later") }, warnings: [],
-            processes: [RemoteProcessRecord(
-                pid: Self.pid, ppid: 1, user: "a", comm: "grok", args: "grok", cwd: "/work/p", tty: "pts/1",
-                pane: RemotePane(socket: "/tmp/tmux-1000/default", id: "%3"), open: [], openFailed: false, screen: nil,
-                startedAt: GrokLines.began.timeIntervalSince1970)],
-            processesFailed: false)
+            processes: [Self.process()], processesFailed: false)
+    }
+
+    /// The process every one of these sessions is open in.
+    private static func process(of user: String = "a") -> RemoteProcessRecord {
+        RemoteProcessRecord(
+            pid: pid, ppid: 1, user: user, comm: "grok", args: "grok", cwd: "/work/p", tty: "pts/1",
+            pane: RemotePane(socket: "/tmp/tmux-1000/default", id: "%3"), open: [], openFailed: false, screen: nil,
+            startedAt: GrokLines.began.timeIntervalSince1970)
+    }
+
+    /// `snapshot` with that process and nothing else: the bundled helper
+    /// lists whatever agents this Mac is running.
+    static func running(in snapshot: RemoteSnapshot) -> RemoteSnapshot {
+        RemoteSnapshot(
+            ok: snapshot.ok, protocolVersion: snapshot.protocolVersion, stream: snapshot.stream,
+            hostname: snapshot.hostname, system: snapshot.system, now: snapshot.now, homes: snapshot.homes,
+            files: snapshot.files, dirs: snapshot.dirs, omitted: snapshot.omitted, warnings: snapshot.warnings,
+            processes: [process(of: snapshot.homes.first?.user ?? "a")], processesFailed: false)
     }
 }
 
@@ -417,6 +438,86 @@ struct GrokSharedTerminalTests {
         var holed = GrokTree(sessions: [parent, Self.child(events: nil)])
         holed.extra = ["sessions/p/\(GrokTree.child)/events.jsonl": Data(count: 500) + Data(("\n" + idle + "\n").utf8)]
         #expect(try holed.read().all(Self.behindSubagent))
+    }
+
+    /// Grok notes beside the parent what became of a subagent. That says it
+    /// is over where its events do not: they are gone, or on a host so old
+    /// that they are not listed. It never outranks events that can be read.
+    @Test func aSubagentNotedAsOverAsksNothing() throws {
+        for status in ["completed", "failed", "cancelled", "running", "paused", ""] {
+            let isOver = ["completed", "failed", "cancelled"].contains(status)
+            let parent = GrokTree.asking(subagents: [GrokTree.child: status])
+            let cut = Self.child(events: [Lines.ended(at: 52_000), #"{"ts":"\#(Lines.stamp(53_000))","type":"phase_cha"#])
+            for sessions in [[parent], [parent, Self.child(events: nil)], [parent, cut]] {
+                var tree = GrokTree(sessions: sessions)
+                #expect(try tree.read().all(isOver ? Self.shown : Self.behindSubagent), "\(status) \(sessions.count)")
+                // An older helper ships none of it.
+                tree.isOldHelper = true
+                #expect(try tree.read().hostPress?.prompt == Self.behindSubagent, "\(status)")
+            }
+            let asking = GrokTree(sessions: [parent, Self.child(events: Lines.asks(at: 50_000))])
+            #expect(try asking.read().all(Self.behindSubagent), "\(status)")
+        }
+        // A note left for a later snapshot says what was so before.
+        let note = "sessions/p/\(GrokTree.mine)/subagents/\(GrokTree.child)/meta.json"
+        let over = GrokTree(sessions: [GrokTree.asking(subagents: [GrokTree.child: "completed"])])
+        #expect(try over.read(leftOut: [note], before: over).hostPress?.prompt == Self.behindSubagent)
+        // One of its own that was not is still looked for.
+        let nested = GrokTree(sessions: [
+            GrokTree.asking(subagents: [GrokTree.child: "completed"]),
+            Self.child(events: nil, subagents: [GrokTree.inner: "running"]),
+            Self.child(GrokTree.inner, events: Lines.asks(at: 50_000)),
+        ])
+        #expect(try nested.read().all(Self.behindSubagent))
+    }
+
+    /// The bundled helper on a host whose Grok was opened days ago. A tab
+    /// from then and a subagent that is long done take Approve from nobody,
+    /// though neither has written anything inside the window.
+    @Test(.enabled(if: FileManager.default.isExecutableFile(atPath: "/usr/bin/python3")))
+    func anOldTabIsStillRead() async throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("grok-tabs-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let mirror = RemoteMirror(root: base.appendingPathComponent("mirror"))
+        let home = base.appendingPathComponent("home/a").path
+        let script = try #require(Bundle.main.url(forResource: "swarmbar-helper", withExtension: "py"))
+        let channel = SSHChannel(launch: .local(python: "/usr/bin/python3", script: script.path, homes: [home]))
+        /// Writes the home, in which only the row's own session is recent.
+        func write(tab events: [String], subagent status: String) throws {
+            let root = URL(fileURLWithPath: home).appendingPathComponent(".grok"), files = FileManager.default
+            try? files.removeItem(at: root)
+            var tree = GrokTree(sessions: [
+                GrokTree.asking(subagents: [GrokTree.child: status]), Self.child(events: [Lines.ended(at: 1)]),
+                .init(id: GrokTree.other, events: events),
+            ])
+            tree.active = [.init(id: GrokTree.other, opened: Lines.stamp(200)), .init(id: GrokTree.mine)]
+            try tree.write(to: root)
+            for path in try files.subpathsOfDirectory(atPath: root.path)
+            where path.contains(GrokTree.child) || path.contains(GrokTree.other) {
+                try files.setAttributes(
+                    [.modificationDate: Date.now.addingTimeInterval(-100_000)], ofItemAtPath: root.appendingPathComponent(path).path)
+            }
+        }
+        func prompt(tab events: [String], subagent status: String) async throws -> ApprovalPrompt? {
+            try write(tab: events, subagent: status)
+            let snapshot = GrokTree.running(in: try await channel.snapshot())
+            try mirror.apply(snapshot)
+            let found = RemoteDiscovery.discover(
+                snapshot: snapshot, mirror: mirror, hostID: GrokTree.host, hostName: "example-host", now: .now)
+            let id = RemoteIdentity.sessionID(hostID: GrokTree.host, home: home, localID: UUID(uuidString: GrokTree.mine)!)
+            guard case .waitingApproval(let prompt)? = found.sessions[.grokBuild]?.first(where: { $0.id == id })?.status else { return nil }
+            return prompt
+        }
+        do {
+            let done = [Lines.ended(at: 40_000)]
+            #expect(try await prompt(tab: done, subagent: "completed") == Self.shown)
+            #expect(try await prompt(tab: done, subagent: "running") == Self.behindSubagent)
+            #expect(try await prompt(tab: Lines.asks(at: 50_000), subagent: "completed") == Self.behindSession)
+        } catch {
+            await channel.shutdown()
+            throw error
+        }
+        await channel.shutdown()
     }
 
     /// Grok keeps a session under the folder it runs in, and a subagent can

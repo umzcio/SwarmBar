@@ -228,7 +228,8 @@ def write_line(obj):
 
 # Only files touched inside this window are worth shipping. Matches
 # ClaudeCodeMonitor.discoveryWindow on the Mac. A Codex rollout that is still
-# open is listed however old it is (held_rollouts).
+# open is listed however old it is (held_rollouts), and so are the events of a
+# session that Grok has open (is_open_in_grok).
 DISCOVERY_WINDOW_SECONDS = 8 * 60 * 60
 
 TAIL_BYTES = 64 * 1024
@@ -911,10 +912,11 @@ def created_time(stat):
 
 # One row of SPECS. `tail_start` is the first tail window for "tail" and
 # "head_tail"; `gate`, when set, is a predicate a matched path must pass;
-# `stamped_head` makes a "head_tail" head run to the first timestamped line.
+# `stamped_head` makes a "head_tail" head run to the first timestamped line;
+# `kept`, when set, is a predicate that lists a windowed file whatever its age.
 Spec = collections.namedtuple(
-    "Spec", "tool pattern mode windowed tail_start gate stamped_head",
-    defaults=(TAIL_BYTES, None, False))
+    "Spec", "tool pattern mode windowed tail_start gate stamped_head kept",
+    defaults=(TAIL_BYTES, None, False, None))
 
 # Patterns under this prefix expand only beneath the Claude config dirs
 # that claude_roots accepts, so backups are skipped and a symlinked second
@@ -934,6 +936,48 @@ def has_presence_lock(path, walk):
     conversation = os.path.basename(path).rsplit(".db", 1)[0]
     agy = os.path.dirname(os.path.dirname(path))
     return walk.holds(os.path.join(agy, "presence", conversation + ".lock"))
+
+
+# As much of active_sessions.json as is read to tell which sessions are open.
+# The Mac takes no list with more than two thousand names in it.
+OPEN_GROK_MAX_BYTES = 256 * 1024
+
+
+def open_grok_sessions(walk):
+    """The ids in the home's active_sessions.json, read once a snapshot. A
+    list that cannot be read names none, and then everything goes by its age:
+    the Mac reads the same list, and without it offers no Approve."""
+    if walk.open_grok is None:
+        walk.open_grok = set()
+        try:
+            with open(os.path.join(walk.home, ".grok", "active_sessions.json"), "rb",
+                      opener=walk.opener) as handle:
+                entries = loads_untrusted(handle.read(OPEN_GROK_MAX_BYTES + 1).decode("utf-8"))
+        except (OSError, ValueError, RecursionError):
+            entries = None
+        for entry in entries if isinstance(entries, list) else ():
+            names = [entry.get(key) for key in GROK_SESSION_KEYS] if isinstance(entry, dict) \
+                else [entry]
+            walk.open_grok.update(name for name in names if isinstance(name, str))
+    return walk.open_grok
+
+
+def is_open_in_grok(path, walk):
+    """Whether sessions/<project>/<id>/events.jsonl is of a session that Grok
+    has open.
+
+    One process holds every session opened in it, and its terminal can show
+    any of their prompts. One that asked yesterday has written nothing since,
+    so its age says nothing, as with held_rollouts. Left out for it, without
+    a word, it was one the Mac could not rule out, and an old tab took
+    Approve from every other session of its process."""
+    return os.path.basename(os.path.dirname(path)) in open_grok_sessions(walk)
+
+
+def is_below_open_grok(path, walk):
+    """The same for sessions/<project>/<id>/subagents/<id>/meta.json, of the
+    session that started the subagent."""
+    return is_open_in_grok(os.path.dirname(os.path.dirname(path)), walk)
 
 
 def _kimi_family(tool, root):
@@ -977,9 +1021,13 @@ SPECS = (
         # was read (grok_events_quiet). A prompt answered between the two
         # reads leaves its mark past that. Read the other way round, the
         # next prompt would stand beside the last call.
-        Spec("grok", ".grok/sessions/*/*/events.jsonl", "tail", True),
+        Spec("grok", ".grok/sessions/*/*/events.jsonl", "tail", True, kept=is_open_in_grok),
         Spec("grok", ".grok/sessions/*/*/updates.jsonl", "tail", True),
         Spec("grok", ".grok/sessions/*/*/subagents/*", "dir", False),
+        # What says that a subagent is over once its events, which say so as
+        # well, are too old to be listed.
+        Spec("grok", ".grok/sessions/*/*/subagents/*/meta.json", "whole", False,
+             gate=is_below_open_grok),
         Spec("antigravity", _AGY + "presence/*.lock", "listing", False),
         Spec("antigravity", _AGY + "history.jsonl", "tail", False),
         Spec("antigravity", _AGY + "conversation_summaries.db", "whole", False),
@@ -1201,6 +1249,8 @@ class HomeWalk(object):
         self.places = {self.home: ((), 0, 0)}
         # The directories `directory` keeps open, each beneath the last.
         self.held = []
+        # What open_grok_sessions found, once it has looked.
+        self.open_grok = None
 
     def close(self):
         while self.held:
@@ -1966,7 +2016,8 @@ def manifest(now, warnings, shipped_before, barren=None, turns=None, held=None, 
             if not is_dir and not stat_module.S_ISREG(info.st_mode):
                 continue
             if spec.windowed and now - info.st_mtime >= DISCOVERY_WINDOW_SECONDS \
-                    and not is_held(path, walk, held.get(home, {})):
+                    and not is_held(path, walk, held.get(home, {})) \
+                    and not (spec.kept is not None and spec.kept(path, walk)):
                 continue
             # The gate runs on names the home's owner chose, so whatever it
             # raises is that one path's, recorded as not looked at, never
