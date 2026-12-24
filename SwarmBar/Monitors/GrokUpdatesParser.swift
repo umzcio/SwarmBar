@@ -85,8 +85,12 @@ enum GrokUpdatesParser {
     ///
     /// What the call would do is what the last record of it says. A
     /// PreToolUse hook can rewrite a call: Grok then asks about, and runs,
-    /// what the hook made of it, which it writes down as an update of the
-    /// call, while the row showed, as exact, the command from before.
+    /// what the hook made of it, and the row showed, as exact, the command
+    /// from before. Grok writes the new one down as an update of the call,
+    /// but unless a Notification hook runs as well, only once there is a
+    /// result. While it asks there is just the word that a hook ran, not
+    /// whether it changed anything. So without that update what is asked is
+    /// not known, though most hooks change nothing.
     ///
     /// Nor may a line be passed over in silence. One this could not read (a
     /// call nested too deep, a hole in a host's mirror, a line still being
@@ -97,8 +101,9 @@ enum GrokUpdatesParser {
         tail: String, tool: String, callID: String?, fromStart: Bool, message: GrokPrompt.Message? = nil
     ) -> WaitingCall {
         // `at` is when the message a call came in began to arrive, one time
-        // for all of its calls.
-        var calls: [(title: String, at: Int64?, rawInput: NSDictionary?)] = []
+        // for all of its calls. `isHooked` is whether a hook ran on it and
+        // nothing says what it is now.
+        var calls: [(title: String, at: Int64?, rawInput: NSDictionary?, isHooked: Bool)] = []
         // The newest call of each id.
         var indexes: [String: Int] = [:]
         var finished = Set<Int>()
@@ -123,19 +128,27 @@ enum GrokUpdatesParser {
                 calls.append((
                     update["title"] as? String ?? "tool",
                     ((params["_meta"] as? [String: Any])?["streamStartMs"] as? NSNumber)?.int64Value,
-                    update["rawInput"] as? NSDictionary))
+                    update["rawInput"] as? NSDictionary, false))
             case "tool_call_update":
                 guard let index = id.flatMap({ indexes[$0] }) else { continue }
                 if let rawInput = update["rawInput"], !(rawInput is NSNull) {
                     calls[index].rawInput = rawInput as? NSDictionary
+                    calls[index].isHooked = false
                 }
                 if let status = update["status"] as? String, ["completed", "failed", "cancelled"].contains(status) {
                     finished.insert(index)
                 }
             case "hook_execution":
-                if (update["event_name"] as? String) == "stop" {
+                switch update["event_name"] as? String {
+                case "stop":
                     turnStart = calls.count
                     missed = nil
+                case "pre_tool_use":
+                    // It runs between the call and its prompt, so it is the
+                    // newest call's.
+                    if let newest = calls.indices.last { calls[newest].isHooked = true }
+                default:
+                    break
                 }
             default:
                 continue
@@ -176,6 +189,10 @@ enum GrokUpdatesParser {
                 "SwarmBar cannot \(isInDoubt ? "read" : "tell") which \(tool) call Grok is asking about. Review it in the terminal.")
         }
         let call = calls[found]
+        guard !call.isHooked else {
+            return .unreadable(
+                "A hook ran on this \(tool) call before Grok asked, and may have changed it. Review it in the terminal.")
+        }
         guard let rawInput = call.rawInput else {
             return .unreadable(
                 "Grok has not recorded what this \(tool) call would do. Review it in the terminal.")
