@@ -10537,6 +10537,77 @@ class OthersProbeTests(ProbeTests):
         self.assertTrue(all(b.get("unreadable") for b in replies[0]["bridges"][self.home]))
         self.assertEqual(replies[0]["tools"][self.home], ["claude", "bearcode"])
 
+    def about_claude(self):
+        """(whether it is used here, set up, not to be told), by the probe."""
+        result = self.probe()
+        return tuple("claude" in result[key][self.home] for key in ("tools", "installed", "installed_unknown"))
+
+    def test_a_profile_that_is_not_the_homes_own_decides_nothing(self):
+        # One link out of the home was enough when named like a profile, to a
+        # log folder, a file or nothing at all: a host with all set up read
+        # as one whose config cannot be read, for good, since neither
+        # checking again nor setting up could change what lies out there.
+        self.addCleanup(forget_snapshots)
+        mine = self.put(".claude/projects/p/s.jsonl", "{}\n")
+        self.put(".claude/settings.json", '"swarmbar-remote-hook.sh"\n')
+        self.put(".swarmbar/swarmbar-remote-hook.sh", "#!/bin/sh\n")
+        self.assertEqual(self.about_claude(), (True, True, False))
+        outside = os.path.join(self.root, "outside")
+        for name in ("logs", "profile/projects/p"):
+            os.makedirs(os.path.join(outside, name))
+        for name in ("env", "profile/projects/p/t.jsonl"):
+            with open(os.path.join(outside, name), "w") as handle:
+                handle.write("{}\n")
+        for name, target in ((".claude-logs", "logs"), (".claude.env", "env"), (".claude-gone", "nothing"),
+                             (".claude-shared", "profile")):
+            os.symlink(os.path.join(outside, target), os.path.join(self.home, name))
+            self.assertEqual(self.about_claude(), (True, True, False), name)
+        # Nor does a directory in the home that somebody else owns.
+        os.makedirs(os.path.join(self.home, ".claude-theirs", "projects"))
+        theirs = os.stat(os.path.join(self.home, ".claude-theirs")).st_ino
+
+        def anothers(look):
+            def call(*args, **kwargs):
+                info = look(*args, **kwargs)
+                return info if info.st_ino != theirs else os.stat_result(
+                    list(tuple(info))[:4] + [info.st_uid + 1] + list(tuple(info))[5:])
+            return call
+        with mock.patch.object(os, "stat", anothers(os.stat)), mock.patch.object(os, "fstat", anothers(os.fstat)):
+            result = self.probe()
+            self.assertEqual(self.about_claude(), (True, True, False))
+            # Each is named. Setup may not write to any, and no session of
+            # one is listed, so none is without its approvals.
+            for name in (".claude-logs", ".claude.env", ".claude-gone", ".claude-shared", ".claude-theirs"):
+                path = os.path.join(self.home, name)
+                self.assertTrue([w for w in result["warnings"] if w.startswith("skipped") and w.endswith(path)], name)
+                self.assertIsNone(helper.allowed_target(os.path.join(path, "settings.json")), name)
+            with mock.patch.object(helper, "run_command", FakeRunner(ps="")):
+                self.assertEqual([item["path"] for item in helper.snapshot()["files"]], [mine])
+
+    def test_every_profile_that_may_be_the_homes_own_still_decides(self):
+        self.put(".claude/projects/p/s.jsonl", "{}\n")
+        self.put(".claude/settings.json", '"swarmbar-remote-hook.sh"\n')
+        self.put(".swarmbar/swarmbar-remote-hook.sh", "#!/bin/sh\n")
+        os.symlink(self.root, os.path.join(self.home, ".claude-out"))
+        # Where one leads cannot be told.
+        os.symlink(".claude-loop", os.path.join(self.home, ".claude-loop"))
+        self.assertEqual(self.about_claude(), (True, False, True))
+        os.remove(os.path.join(self.home, ".claude-loop"))
+        # It is the home's, though its sessions may be elsewhere.
+        os.makedirs(os.path.join(self.home, ".claude-work"))
+        os.symlink(self.root, os.path.join(self.home, ".claude-work", "projects"))
+        self.assertEqual(self.about_claude(), (True, False, False))
+        # It is, and its settings are not.
+        os.symlink(os.path.join(self.root, "settings"), os.path.join(self.home, ".claude-work", "settings.json"))
+        self.assertEqual(self.about_claude(), (True, False, True))
+        os.remove(os.path.join(self.home, ".claude-work", "settings.json"))
+        self.put(".claude-work/settings.json", '"swarmbar-remote-hook.sh"\n')
+        self.assertEqual(self.about_claude(), (True, True, False))
+        # With none of its own there is nothing here to set up.
+        for name in (".claude", ".claude-work"):
+            shutil.rmtree(os.path.join(self.home, name))
+        self.assertEqual(self.about_claude(), (False, False, False))
+
 
 class ProbeTimeTests(unittest.TestCase):
     """However long one home takes to look at, the probe is over while the

@@ -4692,13 +4692,18 @@ def home_installed(look, warnings):
     or the bridge file could not be looked for, each in TOOL_ORDER.
 
     Claude counts only when every config dir it is used from names the
-    bridge, so a second profile without hooks still reads as not set up."""
+    bridge, so a second profile without hooks still reads as not set up. One
+    that is known not to be the home's own (HomeLook.owns) is not asked: no
+    session of it is ever listed and setup may not write there, so a link
+    out of the home to a log folder, named like a profile, would have kept
+    the whole host from reading as set up. home_claude_dirs names it."""
     installed, unknown = set(), set()
     for tool, bridge in BRIDGE_FILES:
         if tool == "claude":
             dirs, whole = look.profiles()
             found = [mentions_bridge(look, os.path.join(d, "settings.json")) for d in dirs
-                     if look.may_be_directory(os.path.join(d, "projects"))]
+                     if (look.owns(d) or look.lead(d)[1] == UNKNOWN)
+                     and look.may_be_directory(os.path.join(d, "projects"))]
             if not whole:
                 # The rest may lack the hooks that the ones listed have.
                 found.append(None)
