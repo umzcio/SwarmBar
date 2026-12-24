@@ -388,9 +388,11 @@ struct CodexPassBudgetTests {
     }
 
     /// The same, as time: one rollout as wide as any window, of records as
-    /// costly as its owner can make them.
+    /// costly as its owner can make them. The last is one of Codex's own.
+    /// Nine tenths of what those took was reading the time each was written,
+    /// which only the one that gives the status is asked for.
     @Test func oneWideRolloutDoesNotOutlastThePass() throws {
-        for line in ["1", "{}", #"{"a":{}}"#] {
+        for line in ["1", "{}", #"{"a":{}}"#, Self.shortest] {
             try inHome({ dir in
                 try rollout(dir, Self.session, [CodexLines.meta(id: Self.session, session: Self.session)]
                     + Array(repeating: line, count: 4 * mega / (line.utf8.count + 1)))

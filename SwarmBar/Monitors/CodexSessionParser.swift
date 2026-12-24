@@ -38,10 +38,15 @@ enum CodexSessionParser {
                   let type = line["type"] as? String,
                   let payload = line["payload"] as? [String: Any]
             else { continue }
-            let age = (line["timestamp"] as? String)
-                .flatMap { ClaudeSessionParser.date($0) }
-                .map { now.timeIntervalSince($0) }
-            let stale = (age ?? 0) > staleAfter
+            // Worked out only for the record that gives the status. Reading
+            // the time a record was written takes ten times as long as the
+            // record, and a window can hold thousands that say nothing.
+            var stale: Bool {
+                let age = (line["timestamp"] as? String)
+                    .flatMap { ClaudeSessionParser.date($0) }
+                    .map { now.timeIntervalSince($0) }
+                return (age ?? 0) > staleAfter
+            }
 
             func result(_ status: SessionStatus) -> ParsedStatus {
                 ParsedStatus(status: status, cwd: nil,
