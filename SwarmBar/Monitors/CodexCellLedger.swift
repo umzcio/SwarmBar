@@ -328,8 +328,7 @@ enum CodexCellLedger {
         if let nul = index(of: 0, in: line, from: 0) { return .hole(at: nul) }
         if contains(turnContextMarker, in: line), let reviewer = reviewer(in: line) { entry.reviewer = reviewer }
         guard mayCarryCell(line) else { return .weighed }
-        guard let record = (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any]
-        else { return .unreadable }
+        guard let record = CodexRecord.parse(line) else { return .unreadable }
         if record["type"] as? String == "response_item",
            let payload = record["payload"] as? [String: Any] {
             entry.cells.apply(payload)

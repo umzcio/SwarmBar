@@ -33,9 +33,8 @@ enum CodexSessionParser {
         case .none:
             break
         }
-        for raw in tail.split(separator: "\n").reversed() {
-            guard let data = raw.data(using: .utf8),
-                  let line = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+        for raw in CodexRecord.lines(of: tail).reversed() {
+            guard let line = CodexRecord.parse(raw),
                   let type = line["type"] as? String,
                   let payload = line["payload"] as? [String: Any]
             else { continue }
@@ -114,8 +113,7 @@ enum CodexSessionParser {
     /// /permissions: `user` asks the person, `auto_review` has Codex's own
     /// reviewer approve or reject every escalation without asking anyone.
     static func reviewer(inTurnContext raw: Substring) -> String? {
-        guard let data = raw.data(using: .utf8),
-              let line = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+        guard let line = CodexRecord.parse(raw),
               line["type"] as? String == "turn_context",
               let payload = line["payload"] as? [String: Any]
         else { return nil }
@@ -324,16 +322,14 @@ enum CodexSessionParser {
             result.wholeTurn = true
             result.turnEnded = false
         }
-        for raw in tail.split(separator: "\n") {
+        for raw in CodexRecord.lines(of: tail) {
             if raw.utf8.contains(0) {
                 result.wholeTurn = false
                 result.unparsed += 1
                 result.turnEnded = false
                 continue
             }
-            guard let data = raw.data(using: .utf8),
-                  let line = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-            else {
+            guard let line = CodexRecord.parse(raw) else {
                 result.unparsed += 1
                 result.turnEnded = false
                 continue
@@ -415,8 +411,7 @@ enum CodexSessionParser {
     /// The cell a code-mode `wait` call names.
     private static func waitedCell(_ payload: [String: Any]) -> String? {
         guard let input = payload["arguments"] as? String,
-              let data = input.data(using: .utf8),
-              let arguments = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+              let arguments = CodexRecord.parse(input[...])
         else { return nil }
         if let cell = arguments["cell_id"] as? String { return cell }
         if let cell = arguments["cell_id"] as? Int { return String(cell) }
@@ -681,7 +676,7 @@ enum CodexSessionParser {
     /// everything else a head takes together.
     static func meta(head: String) -> (cwd: String?, sessionId: String?, isSubagent: Bool) {
         guard let first = head.utf8.split(separator: UInt8(ascii: "\n"), maxSplits: 1).first,
-              let line = (try? JSONSerialization.jsonObject(with: Data(first))) as? [String: Any],
+              let line = CodexRecord.parse(Substring(first)),
               line["type"] as? String == "session_meta",
               let payload = line["payload"] as? [String: Any]
         else { return (nil, nil, false) }
