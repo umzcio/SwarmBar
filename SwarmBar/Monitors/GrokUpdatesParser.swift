@@ -197,7 +197,9 @@ enum GrokUpdatesParser {
             return .unreadable(
                 "Grok has not recorded what this \(tool) call would do. Review it in the terminal.")
         }
-        guard var input = StrictJSONObject.arguments(rawInput),
+        // Asked first, since writing a number it reads as infinite (-1e400)
+        // raises an exception that nothing in Swift can catch.
+        guard var input = StrictJSONObject.arguments(rawInput), JSONSerialization.isValidJSONObject(rawInput),
               let written = try? JSONSerialization.data(
                 withJSONObject: rawInput, options: [.sortedKeys, .withoutEscapingSlashes])
         else {

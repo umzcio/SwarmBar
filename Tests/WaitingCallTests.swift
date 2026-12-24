@@ -297,8 +297,10 @@ struct WaitingCallTests {
         }
         #expect(tool == "run_terminal_command")
         #expect(arguments == #"{"command":"make test","is_background":false,"timeout":1.5}"#)
-        // One that cannot be read is no call at all.
-        for bad in [#""make test""#, #"{"command":"make test","\u00e9":1,"e\u0301":2}"#] {
+        // One that cannot be read is no call at all. Nor is one with a number
+        // that is read as minus infinity, which nothing can write again.
+        for bad in [#""make test""#, #"{"command":"make test","\u00e9":1,"e\u0301":2}"#,
+                    #"{"command":"make test","timeout":-1e400}"#, #"{"command":"make test","a":[{"b":-1e400}]}"#] {
             #expect(GrokUpdatesParser.pendingToolCall(
                 tail: grokCall(bad), tool: "run_terminal_command", callID: "c1", fromStart: true).asked == nil)
         }
