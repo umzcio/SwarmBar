@@ -6039,6 +6039,25 @@ class PaneInputTests(unittest.TestCase):
         self.assertEqual(self.shipped(self.agent(700, "claude") + service), {700: True, 720: False})
         self.assertEqual(self.shipped(self.agent(700, "opencode", "opencode serve")), {700: False})
 
+    def test_a_row_names_the_agent_it_was_started_by(self):
+        # Two agents in one pane take each other's keys, and the Mac offers
+        # none for either. A launcher and its agent, or an agent and its
+        # worker, are one, and only the whole table tells: what is between
+        # them is no agent and has no row.
+        table = (self.agent(700, "codex") + self.node(705, "node /usr/bin/codex", 700) + self.agent(710, "codex", ppid=705)
+                 + self.agent(720, "claude") + self.agent(730, "opencode", ppid=720)
+                 + self.agent(731, "opencode", "opencode /y/worker.js", ppid=730))
+        self.shipped(table)
+        self.assertEqual(dict((each["pid"], each.get("agent_above", "none")) for each in self.found),
+                         {700: "none", 710: 700, 720: "none", 730: 720, 731: 730})
+
+    def test_a_circle_of_parents_ends(self):
+        # A table is read over a moment in which pids can be used again.
+        parents = {1: 0, 700: 701, 701: 700, 710: 711, 711: 710}
+        self.assertEqual(helper.agent_above(700, {701: {}}, parents), 701)
+        self.assertIsNone(helper.agent_above(710, {700: {}}, parents))
+        self.assertIsNone(helper.agent_above(1, {700: {}}, parents))
+
     def test_agys_screen_is_read_whether_or_not_keys_could_reach_it(self):
         # It shows a prompt the Mac tells the person of, wherever they then
         # have to answer it.

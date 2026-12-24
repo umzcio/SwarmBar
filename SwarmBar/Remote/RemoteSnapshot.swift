@@ -127,7 +127,7 @@ struct RemoteHome: Decodable, Sendable, Equatable {
 }
 
 /// The tmux pane an agent runs in, which is how keystrokes reach it.
-struct RemotePane: Codable, Sendable, Equatable {
+struct RemotePane: Codable, Sendable, Hashable {
     let socket: String
     let id: String
 }
@@ -160,6 +160,16 @@ struct RemoteProcessRecord: Sendable, Equatable {
     /// holds it on this Mac. Nil from an older helper, or when the helper
     /// could not read it.
     var startedAt: TimeInterval? = nil
+    /// Whether this is the server in the background that Codex runs a home's
+    /// sessions in, and one the helper can answer through (its codex_answer).
+    /// It has no terminal, so its sessions take an answer with no pane and no
+    /// reply at all. False from a helper that cannot, which does not say.
+    var isServer = false
+    /// The pid of the nearest agent that started this one, directly or
+    /// through other processes. With it an agent and its launcher or worker,
+    /// which are one agent, are told from two that share a pane
+    /// (`RemoteSnapshot.agentsSharingAPane`).
+    var agentAbove: Int? = nil
 
     /// Whether `owner` runs this process. By the names' bytes, as the host
     /// tells accounts apart: a String equals another whose accents are
@@ -172,6 +182,8 @@ extension RemoteProcessRecord: Decodable {
         case pid, ppid, user, comm, args, cwd, tty, pane, open, screen, started
         case openFailed = "open_failed"
         case startedAt = "started_at"
+        case isServer = "server"
+        case agentAbove = "agent_above"
     }
 
     init(from decoder: Decoder) throws {
@@ -209,7 +221,10 @@ extension RemoteProcessRecord: Decodable {
             started: (try? container.decodeIfPresent(String.self, forKey: .started)) ?? nil,
             // The same: anything but a finite number is no start time.
             startedAt: ((try? container.decodeIfPresent(Double.self, forKey: .startedAt)) ?? nil)
-                .flatMap { $0.isFinite ? $0 : nil })
+                .flatMap { $0.isFinite ? $0 : nil },
+            // And these: they only decide where an answer may go.
+            isServer: (try? container.decodeIfPresent(Bool.self, forKey: .isServer)) == true,
+            agentAbove: (try? container.decodeIfPresent(Int.self, forKey: .agentAbove)) ?? nil)
     }
 }
 
@@ -296,6 +311,41 @@ struct RemoteSnapshot: Decodable, Sendable {
                 "\(chunkBytes) chunk bytes is over the \(limits.chunkBytes) byte limit")
         }
         return snapshot
+    }
+}
+
+extension RemoteSnapshot {
+    /// The pids of the agents whose pane another agent is in as well.
+    ///
+    /// What is typed into a pane goes to whichever of them reads it: the one
+    /// started after another was suspended, or either of two when one
+    /// started the other. The helper sends nothing then, whichever the keys
+    /// are for (target_still_there), so a row of either offers none. The
+    /// same exception holds as there: a launcher goes by its tool's name, and
+    /// so do an agent's own workers, and each of those is one agent with the
+    /// one above it. That one of a name started another is all a snapshot can
+    /// tell of it. The helper asks for more, and may still refuse.
+    ///
+    /// A process no key could reach, a server above all, names no pane.
+    static func agentsSharingAPane(_ processes: [RemoteProcessRecord]) -> Set<Int> {
+        let inPanes = Dictionary(
+            processes.filter { $0.pane != nil }.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
+        /// The topmost process of the agent this one belongs to. Whoever
+        /// runs these names them, so a chain is followed no further than
+        /// the helper follows one.
+        func top(of process: RemoteProcessRecord) -> Int {
+            var top = process
+            for _ in 0..<32 {
+                guard let above = top.agentAbove.flatMap({ inPanes[$0] }),
+                      above.comm == top.comm, above.pane == top.pane
+                else { break }
+                top = above
+            }
+            return top.pid
+        }
+        var agents: [RemotePane?: Set<Int>] = [:]
+        for process in inPanes.values { agents[process.pane, default: []].insert(top(of: process)) }
+        return Set(inPanes.values.filter { (agents[$0.pane]?.count ?? 0) > 1 }.map(\.pid))
     }
 }
 

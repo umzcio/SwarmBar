@@ -3300,6 +3300,20 @@ def pane_for(pid, parents, panes, uid):
     return panes.get((pane_leader(pid, parents, panes, uid), uid))
 
 
+def agent_above(pid, agents, parents):
+    """The pid of the nearest agent that started this one, directly or
+    through other processes, or None. `agents` is {pid: row} of every agent
+    listed. The Mac offers no keys to two agents that share a pane, and tells
+    by this that a launcher and its agent, or an agent and its worker, are
+    one (is_no_rival): what stands between them is no agent, and has no
+    record."""
+    for _ in range(ANCESTRY_LIMIT):
+        pid = parents.get(pid)
+        if pid is None or pid in agents:
+            return pid
+    return None
+
+
 def keys_could_reach(row, agents, parents, terminal):
     """Whether what is typed at `terminal`, its pane's, could be for this
     agent. False where a press is refused whenever it comes
@@ -3654,6 +3668,9 @@ def agent_processes(warnings, screens=True, over=None, owners=None, first=()):
             "pane": pane if not screens or keys_could_reach(row, listed_agents, parents, terminal) else None,
             "open": paths,
         })
+        above = agent_above(pid, listed_agents, parents)
+        if above is not None:
+            entry["agent_above"] = above
         if is_codex_server(row) and uid in (first if owners is None else owners):
             # The sessions whose files it holds are answered through it
             # (codex_answer). No pane has them, so this is what says that

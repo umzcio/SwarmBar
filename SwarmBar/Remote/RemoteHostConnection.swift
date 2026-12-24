@@ -15,6 +15,10 @@ final class RemoteHostConnection {
     /// host has it (RemoteMirror.behind), so which rows may be answered by
     /// what theirs say is `vouchedSessions`.
     private(set) var lastSnapshot: RemoteSnapshot?
+    /// The agents in it whose pane another agent is in as well
+    /// (RemoteSnapshot.agentsSharingAPane). Told once a snapshot, since every
+    /// row asks each time it is drawn.
+    private(set) var agentsSharingAPane: Set<Int> = []
     /// Whether the helper answering on this channel is known to run the
     /// bundled code. A host reads reachable while an out-of-date helper
     /// still answers: a push that failed for a reason other than sudo, or
@@ -30,12 +34,15 @@ final class RemoteHostConnection {
     }
 
     /// Returns whether any process's pane differs from the previous
-    /// snapshot's, a pane appearing or vanishing included, so the caller
-    /// can redraw the rows whose buttons depend on one.
+    /// snapshot's, a pane appearing or vanishing included, or who else is in
+    /// it, or which are servers, so the caller can redraw the rows whose
+    /// buttons depend on one.
     @discardableResult
     func noteApplied(_ snapshot: RemoteSnapshot) -> Bool {
-        let changed = Self.panes(of: lastSnapshot) != Self.panes(of: snapshot)
+        let sharing = RemoteSnapshot.agentsSharingAPane(snapshot.processes)
+        let changed = sharing != agentsSharingAPane || Self.reach(of: lastSnapshot) != Self.reach(of: snapshot)
         lastSnapshot = snapshot
+        agentsSharingAPane = sharing
         return changed
     }
 
@@ -52,6 +59,7 @@ final class RemoteHostConnection {
         let changed = lastSnapshot != nil || helperIsCurrent || !vouchedSessions.isEmpty
             || !readOwners.isEmpty
         lastSnapshot = nil
+        agentsSharingAPane = []
         helperIsCurrent = false
         vouchedSessions = []
         readOwners = [:]
@@ -132,11 +140,13 @@ final class RemoteHostConnection {
         return pollWanted
     }
 
-    private static func panes(of snapshot: RemoteSnapshot?) -> [Int: RemotePane] {
-        var panes: [Int: RemotePane] = [:]
-        for process in snapshot?.processes ?? [] {
-            if let pane = process.pane { panes[process.pid] = pane }
+    /// Each process an answer could reach, and the pane it does so in, or
+    /// none for a server, which takes one itself.
+    private static func reach(of snapshot: RemoteSnapshot?) -> [Int: RemotePane?] {
+        var reach: [Int: RemotePane?] = [:]
+        for process in snapshot?.processes ?? [] where process.pane != nil || process.isServer {
+            reach.updateValue(process.pane, forKey: process.pid)
         }
-        return panes
+        return reach
     }
 }
