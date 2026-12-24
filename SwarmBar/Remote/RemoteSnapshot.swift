@@ -46,6 +46,11 @@ struct RemoteFileRecord: Sendable, Equatable {
     /// Discard whatever the mirror holds for this path before writing.
     let reset: Bool
     let chunks: [RemoteChunk]
+
+    /// The file as it was listed, without the bytes that came along.
+    var asListed: RemoteFileRecord {
+        RemoteFileRecord(path: path, size: size, mtime: mtime, created: created, reset: reset, chunks: [])
+    }
 }
 
 extension RemoteFileRecord: Decodable {
@@ -222,7 +227,7 @@ struct RemoteSnapshot: Decodable, Sendable {
     let system: String
     let now: TimeInterval
     let homes: [RemoteHome]
-    let files: [RemoteFileRecord]
+    var files: [RemoteFileRecord]
     let dirs: [RemoteDirRecord]
     let omitted: [RemoteOmission]
     let warnings: [String]

@@ -1503,6 +1503,7 @@ struct RemoteMirrorTests {
             #expect(!exists(try #require(mirror.local(path))), "\(path) was written")
             #expect(warnings.contains { $0.contains(path) })
             #expect(RemoteMirror.keepsOldCopy(of: record))
+            #expect(mirror.betweenSnapshots { $0.omitted.contains(path) && !$0.listed.contains(path) })
         }
         // What the helper does ship still lands: a head and a far tail, or
         // one chunk anywhere.

@@ -10,8 +10,10 @@ final class RemoteHostConnection {
     let host: RemoteHost
     let channel: SSHChannel
     let mirror: RemoteMirror
-    /// Only ever a snapshot whose bytes are all in the mirror, so whatever
-    /// it names (a pid, a pane, a path) can be found there too.
+    /// The newest snapshot applied and synced, whose pids and panes keys
+    /// are aimed by. A file it lists may still not be in the mirror as the
+    /// host has it (RemoteMirror.behind), so which rows may be answered by
+    /// what theirs say is `vouchedSessions`.
     private(set) var lastSnapshot: RemoteSnapshot?
     /// Whether the helper answering on this channel is known to run the
     /// bundled code. A host reads reachable while an out-of-date helper
@@ -84,7 +86,7 @@ final class RemoteHostConnection {
         return snapshotsRequested
     }
 
-    /// The Codex and Antigravity rows whose state files the newest poll
+    /// The Codex, Grok and Antigravity rows whose state files the newest poll
     /// that synced them read, rather than kept from an older mirror copy
     /// (RemoteStateVouch). Set in the same step as `noteSynced`, so the
     /// rows a fresh-state wait sees and this set always come from one poll.

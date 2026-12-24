@@ -30,8 +30,8 @@ enum RemoteDiscovery {
         /// processes with unreadable open files leaves that tool unread,
         /// but only in its own user's homes: see frozenTools.)
         var unverifiedTools: Set<AgentTool>
-        /// The Codex and Antigravity rows, by their remote id, whose state
-        /// files this snapshot shipped or listed unchanged
+        /// The Codex, Grok and Antigravity rows, by their remote id, whose
+        /// state files this snapshot shipped or listed unchanged
         /// (RemoteStateVouch). Any other row of theirs was drawn from a
         /// mirror copy nothing read this time, and takes no keystrokes.
         var vouched: Set<UUID> = []
@@ -254,18 +254,20 @@ enum RemoteDiscovery {
                     warnings.append("kept the newest \(sessions.count) of \(all.count) "
                         + "\(tool.rawValue) sessions in \(DisplayText.line(home.path))")
                 }
+                let grok = tool == .grokBuild && !sessions.isEmpty
+                    ? RemoteStateVouch.grokSessions(read, home: home.path) : []
                 // Rekeyed per home, because the same local id can sit in
                 // two homes and must still give two rows.
                 let rekeyed = sessions.map {
                     let id = RemoteIdentity.sessionID(hostID: hostID, home: home.path, localID: $0.id)
-                    if RemoteMonitorSupervisor.needsStateAfterClick(tool),
-                       RemoteStateVouch.vouches(
-                           read, home: home.path, tool: tool, localID: $0.id,
-                           sessionOfRollout: { path in
-                               mirror.local(path).flatMap(CodexMonitor.sessionID(ofRollout:))
-                           }) {
-                        vouched.insert(id)
-                    }
+                    let isRead = tool == .grokBuild
+                        ? grok.contains($0.id)
+                        : RemoteMonitorSupervisor.needsVouch(tool) && RemoteStateVouch.vouches(
+                            read, home: home.path, tool: tool, localID: $0.id,
+                            sessionOfRollout: { path in
+                                mirror.local(path).flatMap(CodexMonitor.sessionID(ofRollout:))
+                            })
+                    if isRead { vouched.insert(id) }
                     if home.owner != nil { owners[id] = home.user }
                     // Whose session this is goes on the row itself, so the
                     // popover can say so (RemoteRowLabel) and a home not

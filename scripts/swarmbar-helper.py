@@ -810,6 +810,11 @@ SPECS = (
         Spec("opencode", ".local/share/opencode/opencode.db-wal", "whole", False),
         Spec("grok", ".grok/active_sessions.json", "whole", False),
         Spec("grok", ".grok/sessions/*/*/summary.json", "whole", True),
+        # In this order. The first says that a prompt is open, the second
+        # which call it is about, and the press is held to the first as it
+        # was read (grok_events_quiet). A prompt answered between the two
+        # reads leaves its mark past that. Read the other way round, the
+        # next prompt would stand beside the last call.
         Spec("grok", ".grok/sessions/*/*/events.jsonl", "tail", True),
         Spec("grok", ".grok/sessions/*/*/updates.jsonl", "tail", True),
         Spec("grok", ".grok/sessions/*/*/subagents/*", "dir", False),

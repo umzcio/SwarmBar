@@ -11,6 +11,7 @@ import Testing
 ///
 /// After every snapshot, whatever was left out and why:
 /// - a file the snapshot vouches for is the host's, byte for byte,
+/// - an answer read from the mirror is told the same of each file,
 /// - no home that is read holds a byte of another's,
 /// - the mirror is inside its budget,
 /// - and a small home that did nothing odd has all of its files.
@@ -48,6 +49,8 @@ struct RemoteMirrorModelTests {
             let snapshot = host.snapshot()
             try mirror.apply(snapshot)
             let index = RemoteStateVouch.index(snapshot, mirror: mirror)
+            let told = mirror.betweenSnapshots { $0 }
+            #expect(told.listed == index.listed && told.omitted == index.omitted, "poll \(poll)")
             let read = snapshot.homes.filter { !mirror.sharedHomes(in: snapshot).contains($0.path) }
             for home in read {
                 let directory = try #require(mirror.home(home.path))

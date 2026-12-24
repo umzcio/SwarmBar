@@ -46,7 +46,8 @@ struct RemoteMirror: Sendable {
     /// follows for such a file, an "unchanged" listing or only what was
     /// appended since, says nothing about the copy here, and is left out
     /// too until the file ships whole again (`reset`). RemoteStateVouch
-    /// reads each as omitted, so no row drawn from one takes keys.
+    /// reads each as omitted, so a row whose request is told from one, a
+    /// Codex, Grok or Antigravity row, takes no keys.
     ///
     /// Only what the newest snapshot listed. The helper forgets a file it
     /// did not list, and ships it whole when it comes back.
@@ -401,10 +402,33 @@ struct RemoteMirror: Sendable {
     /// Discards the whole mirror. The next snapshot from a fresh helper
     /// stream ships every file anew.
     func reset() throws {
-        notes.current = StreamNotes.Notes()
-        var info = stat()
-        guard lstat(root.path, &info) == 0 else { return }
-        try FileManager.default.removeItem(at: root)
+        try notes.turn.withLock {
+            notes.current = StreamNotes.Notes()
+            var info = stat()
+            guard lstat(root.path, &info) == 0 else { return }
+            try FileManager.default.removeItem(at: root)
+        }
+    }
+
+    /// What `read` makes of the mirror while no snapshot is being written to
+    /// it, told what the newest one read on the host.
+    ///
+    /// An answer that is aimed by files here, outside a poll, reads them
+    /// through this. A snapshot is written one file after another, and an
+    /// answer can rest on two: read as they landed, a Grok session's new
+    /// events stood beside its older calls, and the press went to a command
+    /// the row never showed. In here every file is as one snapshot left it,
+    /// and the index says which of them that snapshot read and which are
+    /// only kept (RemoteStateVouch). It holds nothing before the first
+    /// snapshot, nor after one that failed part way.
+    ///
+    /// Waits for as long as a snapshot takes to write, so never call it on
+    /// the main actor.
+    func betweenSnapshots<T>(_ read: (RemoteStateVouch.Index) -> T) -> T {
+        notes.turn.withLock {
+            read(notes.current.whole.map { RemoteStateVouch.index($0, mirror: self) }
+                ?? RemoteStateVouch.Index(listed: [], omitted: []))
+        }
     }
 
     /// Writes one snapshot into the mirror. Throwing leaves the mirror in an
@@ -420,8 +444,14 @@ struct RemoteMirror: Sendable {
     /// them beside the helper's own.
     @discardableResult
     func apply(_ snapshot: RemoteSnapshot) throws -> [String] {
+        try notes.turn.withLock { try write(snapshot) }
+    }
+
+    private func write(_ snapshot: RemoteSnapshot) throws -> [String] {
         let fm = FileManager.default
         let earlier = notes.current
+        // Until this one is written whole, what is here is no snapshot's.
+        notes.current.whole = nil
         // Every home's files went at once, which is this Mac's doing (a
         // cleaner emptied Caches) and no home's. What follows on the stream
         // cannot bring them back, so it has to start over.
@@ -744,8 +774,12 @@ struct RemoteMirror: Sendable {
         if let count = skipped[nil], count > Self.maxNamedSkips {
             warnings.append("skipped \(counted(count - Self.maxNamedSkips, "more record")) of no home listed")
         }
+        // What it listed, for betweenSnapshots, and not the bytes it
+        // carried, which are here. Any record refused for those is behind.
+        var listing = snapshot
+        listing.files = snapshot.files.map(\.asListed)
         notes.current = StreamNotes.Notes(
-            begun: true, behind: behind, sharedHomes: shared, writers: writers)
+            begun: true, whole: listing, behind: behind, sharedHomes: shared, writers: writers)
         return warnings
     }
 
@@ -1403,6 +1437,10 @@ private final class StreamNotes: Sendable {
     struct Notes {
         /// Whether a snapshot of this stream has been applied.
         var begun = false
+        /// What the newest snapshot listed, while the files here are as it
+        /// left them. Nil as the next one is written, and after one that
+        /// failed.
+        var whole: RemoteSnapshot?
         /// See RemoteMirror.behind.
         var behind: Set<String> = []
         /// The homes the newest snapshot listed that are not read
@@ -1420,6 +1458,11 @@ private final class StreamNotes: Sendable {
         /// Its directory here.
         let place: String
     }
+
+    /// Held by whoever writes a snapshot to the mirror, and by whoever reads
+    /// one there outside a poll (RemoteMirror.betweenSnapshots). The notes
+    /// themselves need no turn.
+    let turn = NSLock()
 
     private let stored = Mutex(Notes())
 

@@ -249,6 +249,20 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(offset + len(data), item["size"])
         self.assertLessEqual(len(data), helper.TAIL_BYTES)
 
+    def test_a_grok_sessions_events_are_read_before_its_calls(self):
+        # Two sessions, since each file's pattern takes in every session.
+        paths = [[self.put(".grok/sessions/s1/%s/%s.jsonl" % (session, name), self.many_records(3))
+                  for name in ("events", "updates")] for session in ("abc", "abd")]
+        read, chunks = [], helper.file_chunks
+
+        def noted(spec, path, *rest, **named):
+            read.append(path)
+            return chunks(spec, path, *rest, **named)
+        with mock.patch.object(helper, "file_chunks", side_effect=noted):
+            helper.snapshot()
+        for events, updates in paths:
+            self.assertLess(read.index(events), read.index(updates))
+
     def test_second_snapshot_ships_nothing_for_unchanged_file(self):
         path = self.put(self.EVENTS, self.many_records(10))
         helper.snapshot()

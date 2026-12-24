@@ -1,7 +1,7 @@
 import Foundation
 
-/// Which remote Codex and Antigravity rows were built from state files the
-/// snapshot that built them actually read.
+/// Which remote Codex, Grok and Antigravity rows were built from state files
+/// the snapshot that built them actually read.
 ///
 /// A file the helper lists in `omitted` ("too large", "ships later", "cannot
 /// read"), or one the mirror refuses as oversized, keeps whatever copy the
@@ -15,7 +15,8 @@ import Foundation
 /// such a snapshot (RemoteMonitorSupervisor.performAnswer).
 ///
 /// The state files are the ones the request is read from: a Codex session's
-/// rollout, and an Antigravity conversation's database and its WAL.
+/// rollout, an Antigravity conversation's database and its WAL, and all of
+/// what a Grok prompt is told from (readsGrokPrompt).
 enum RemoteStateVouch {
     /// What one snapshot read, by remote path.
     struct Index: Sendable {
@@ -24,6 +25,17 @@ enum RemoteStateVouch {
         /// Paths whose mirror copy, or subtree, is kept as it was: the
         /// helper's omissions and the records the mirror refused.
         var omitted: Set<String>
+
+        /// Whether the snapshot read the file at `path`, and left out no
+        /// directory above it: that keeps a whole subtree as it was.
+        nonisolated func reads(_ path: String) -> Bool {
+            guard listed.contains(path), !omitted.contains(path) else { return false }
+            let bytes = path.utf8
+            return !bytes.indices.contains { slash in
+                bytes[slash] == UInt8(ascii: "/")
+                    && (omitted.contains(String(path[..<slash])) || omitted.contains(String(path[...slash])))
+            }
+        }
     }
 
     /// With `mirror`, a record whose name it cannot hold counts as omitted
@@ -98,9 +110,48 @@ enum RemoteStateVouch {
                 return StableID.uuid(for: String(conversation)) == localID
                     ? .state(primary: primary) : .other
             }
-        case .claudeCode, .kimiCode, .bearCode, .openCode, .grokBuild:
+        case .grokBuild:
+            return grokSessions(index, home: home).contains(localID)
+        case .claudeCode, .kimiCode, .bearCode, .openCode:
             return true
         }
+    }
+
+    /// The Grok sessions of `home` that `vouches` holds for, by row id.
+    /// Grok names a session's directory for it, and two of one name, under
+    /// two projects, cannot say which is asking.
+    ///
+    /// All of a home's at once, because the home's owner decides both how
+    /// many sessions there are and how many files to look for them among.
+    nonisolated static func grokSessions(_ index: Index, home: String) -> Set<UUID> {
+        let root = directory(home, ".grok/sessions")
+        var directories: [UUID: [String]] = [:]
+        for path in [index.listed, index.omitted].joined() where path.hasPrefix(root) {
+            let below = path.dropFirst(root.count).split(separator: "/")
+            guard below.count == 3, below[2] == "events.jsonl" else { continue }
+            let name = String(below[1])
+            directories[UUID(uuidString: name) ?? StableID.uuid(for: name), default: []]
+                .append(root + below[0] + "/" + name)
+        }
+        return Set(directories.filter { _, found in
+            found.count == 1 && readsGrokPrompt(index, home: home, directory: found[0])
+        }.keys)
+    }
+
+    /// Whether the snapshot read every file that says what the Grok session
+    /// in `directory`, its path on the host, is asking.
+    ///
+    /// Grok's record of an open prompt, in events.jsonl, names a tool and no
+    /// call. Which call it is about is told from updates.jsonl, as the one
+    /// of that tool not finished, and the keys are held to events.jsonl
+    /// alone (GrokAnswerCheck.remoteBinding). So with new events beside
+    /// older calls, the row showed the command before and Approve ran the
+    /// next. summary.json says which session the directory is, and
+    /// active_sessions.json which process it is in: one process moves from
+    /// session to session, and the keys go to whatever that one shows.
+    nonisolated static func readsGrokPrompt(_ index: Index, home: String, directory: String) -> Bool {
+        index.reads(Self.directory(home, ".grok") + "active_sessions.json")
+            && ["summary.json", "events.jsonl", "updates.jsonl"].allSatisfy { index.reads(directory + "/" + $0) }
     }
 
     /// What a file name under a tool's state directory is to one session.
@@ -135,11 +186,7 @@ enum RemoteStateVouch {
         // Exactly one, as CodexAnswerCheck.livePending requires: two files
         // claiming one session cannot say which is asking.
         guard primary.count == 1 else { return false }
-        return state.allSatisfy { path in
-            index.listed.contains(path) && !index.omitted.contains { kept in
-                path == kept || path.hasPrefix(kept.hasSuffix("/") ? kept : kept + "/")
-            }
-        }
+        return state.allSatisfy(index.reads)
     }
 
     private nonisolated static func directory(_ home: String, _ relative: String) -> String {
