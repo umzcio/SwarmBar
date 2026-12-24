@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import SwarmBar
 
@@ -1690,6 +1691,65 @@ struct RemoteMirrorTests {
         // The head's block, and the tail's and what it grew by.
         let needed = 4096 * (1 + (tail.utf8.count + grown.utf8.count) / 4096 + 2)
         #expect(try allocated(local) <= needed)
+    }
+
+    /// A reader learns from the size how much of a file is there, so the
+    /// size moves only with the bytes. Holds for every look or it is broken,
+    /// so nothing here depends on when the reader gets its turn.
+    @Test("a file is never seen longer than the bytes written to it")
+    func sizeNeverRunsAheadOfTheBytes() throws {
+        let mirror = makeMirror()
+        defer { try? mirror.reset() }
+        let path = "/home/u/.grok/sessions/c/s/events.jsonl", line = String(repeating: "x", count: 199) + "\n"
+        try mirror.apply(snapshot(files: [file(path, size: 200, chunks: [(0, line)])]))
+        let descriptor = open(try #require(mirror.local(path)).path, O_RDONLY)
+        defer { close(descriptor) }
+        let looking = DispatchSemaphore(value: 0), done = DispatchSemaphore(value: 0), ended = DispatchSemaphore(value: 0)
+        let empty = Mutex(0)
+        Thread.detachNewThread {
+            var info = stat(), last = [UInt8](repeating: 0, count: 200)
+            repeat {
+                fstat(descriptor, &info)
+                if pread(descriptor, &last, 200, info.st_size - 200) != 200 || last.contains(0) { empty.withLock { $0 += 1 } }
+                looking.signal()
+            } while done.wait(timeout: .now()) == .timedOut
+            ended.signal()
+        }
+        looking.wait()
+        for poll in 1...400 {
+            try mirror.apply(snapshot(files: [
+                file(path, size: 200 * (poll + 1), reset: false, chunks: [(200 * poll, line)])
+            ]))
+        }
+        done.signal()
+        ended.wait()
+        #expect(empty.withLock { $0 } == 0)
+    }
+
+    /// Extending the file to give it the room is what showed a size whose
+    /// bytes read as zeros until the write that followed.
+    @Test("the room a file grows into is set aside without the file getting longer")
+    func roomIsReservedUnseen() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("reserve-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data(repeating: UInt8(ascii: "x"), count: 5000).write(to: url)
+        let handle = try FileHandle(forUpdating: url)
+        defer { try? handle.close() }
+        #expect(try allocated(url) == 2 * 4096)
+
+        RemoteMirror.reserve(handle, from: 5000, to: 105_000)
+        #expect(try handle.seekToEnd() == 5000, "the size moved before the bytes")
+        #expect(try allocated(url) == 26 * 4096)
+
+        // Many small growths fit the block the file already ends in, and
+        // each is given nothing: a block apiece would add up to far more
+        // than a session ever writes.
+        try handle.truncate(atOffset: 5000)
+        let held = try allocated(url)
+        for end in stride(from: UInt64(5000), to: 8000, by: 200) {
+            RemoteMirror.reserve(handle, from: end, to: end + 200)
+        }
+        #expect(try allocated(url) == held && handle.seekToEnd() == 5000)
     }
 
     @Test("a home past its share of bytes leaves out only its own files")

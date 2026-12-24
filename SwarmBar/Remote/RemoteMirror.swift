@@ -1255,10 +1255,9 @@ struct RemoteMirror: Sendable {
                 // written. Past the file's end, APFS gives even a small
                 // write an extent of 64 KB or more, and keeps it once the
                 // times below are set (measured: 82 KB of a transcript took
-                // 1.1 MB after twelve such writes). Only for a chunk that
-                // ends the file, since room left after one is zero-filled.
-                if present, !record.reset, offset == end, chunkEnd == UInt64(record.size) {
-                    try handle.truncate(atOffset: chunkEnd)
+                // 1.1 MB after twelve such writes).
+                if present, !record.reset, offset == end {
+                    Self.reserve(handle, from: end, to: chunkEnd)
                 }
                 try handle.seek(toOffset: offset)
                 try handle.write(contentsOf: chunk.data)
@@ -1284,6 +1283,26 @@ struct RemoteMirror: Sendable {
             try fm.setAttributes(attributes, ofItemAtPath: url.path)
         }
         return refusals
+    }
+
+    /// Sets aside the blocks a file ending at `end` needs to reach `newEnd`,
+    /// past the one it ends in, and no more: a block for every growth,
+    /// whatever its size, comes to more than writing without any of this.
+    ///
+    /// The file does not get longer. Extending it gives the same room, but
+    /// shows its new size before the bytes are there, and the size is what
+    /// a reader takes for how much of the file it has. Best effort, like
+    /// punchHole: where it is refused, the write takes what it would have.
+    static func reserve(_ handle: FileHandle, from end: UInt64, to newEnd: UInt64) {
+        var info = stat()
+        guard fstat(handle.fileDescriptor, &info) == 0 else { return }
+        let block = UInt64(max(info.st_blksize, 512))
+        let covered = (end + block - 1) / block * block
+        guard newEnd > covered else { return }
+        var room = fstore_t(
+            fst_flags: UInt32(F_ALLOCATEALL), fst_posmode: F_PEOFPOSMODE, fst_offset: 0,
+            fst_length: off_t(newEnd - covered), fst_bytesalloc: 0)
+        _ = fcntl(handle.fileDescriptor, F_PREALLOCATE, &room)
     }
 
     /// The times to stamp on a mirror entry. The readers date sessions by
