@@ -234,6 +234,10 @@ struct RemoteMirror: Sendable {
     /// that still folds goes by its capital. Characters that never show are
     /// dropped, as HFS+ drops them when it compares.
     static func foldedKey(_ path: String) -> [UInt8] {
+        // Nearly every path, and each is asked about on every poll.
+        if path.utf8.allSatisfy({ $0 < 0x80 }) {
+            return path.utf8.map { UInt8(ascii: "A")...UInt8(ascii: "Z") ~= $0 ? $0 | 0x20 : $0 }
+        }
         var folded = String.UnicodeScalarView()
         for scalar in path.folding(options: [.caseInsensitive], locale: nil).unicodeScalars {
             if scalar.isASCII {
@@ -526,10 +530,29 @@ struct RemoteMirror: Sendable {
             }
             return url
         }
-        let omitted = Set(omissions.map(\.path) + oversized + homes.filter(\.isShared).map(\.url.path))
-        let filePaths = Set(files.map(\.url.path))
+        let omitted = Set((omissions.map(\.path) + oversized + homes.filter(\.isShared).map(\.url.path))
+            .map(Self.foldedKey))
+        let fileKeys = Set(files.map { Self.foldedKey($0.url.path) })
+        let homeKeys = homes.map { Self.foldedKey($0.url.path) }
+        let keep = Kept(keys: Array(fileKeys) + dirs.map { Self.foldedKey($0.url.path) } + omitted + homeKeys)
 
-        let keep = Kept(files.map(\.url.path) + dirs.map(\.url.path) + omitted + homes.map(\.url.path))
+        // A home that is gone goes first, where one listed now folds onto
+        // its name. The sweep would take its files for that home's, and
+        // they are another account's state.
+        let listed = Set(homes.map { Array($0.path.utf8) })
+        var writers: [[UInt8]: StreamNotes.Writer] = [:]
+        for (home, key) in zip(homes, homeKeys) {
+            if let writer = earlier.writers[key] {
+                if listed.contains(writer.home) {
+                    writers[key] = writer
+                } else if try clearLinks(to: writer.place, including: true), lstat(writer.place, &rootInfo) == 0 {
+                    try fm.removeItem(atPath: writer.place)
+                }
+            }
+            if !home.isShared {
+                writers[key] = StreamNotes.Writer(home: Array(home.path.utf8), place: home.url.path)
+            }
+        }
 
         // Sweep first, from the root, so whatever this snapshot does not
         // account for goes wherever it sits, a home no longer listed
@@ -537,25 +560,7 @@ struct RemoteMirror: Sendable {
         // never pass through one. A home the helper could not list is
         // omitted, which keeps it whole: "could not look" is not "nothing
         // there".
-        try sweep(root.path, keep: keep, omitted: omitted, files: filePaths)
-
-        // The sweep goes by canonical spelling, so it keeps what another
-        // home left at this one's place when their names differ only in how
-        // their accents are composed. That is the other account's state,
-        // whichever snapshot it went in.
-        var writtenFor: [String: [UInt8]] = [:]
-        for home in homes {
-            let place = home.url.path, name = Array(home.path.utf8)
-            if home.isShared {
-                writtenFor[place] = earlier.writtenFor[place]
-                continue
-            }
-            if let writer = earlier.writtenFor[place], writer != name,
-               try clearLinks(to: place, including: true), lstat(place, &rootInfo) == 0 {
-                try fm.removeItem(atPath: place)
-            }
-            writtenFor[place] = name
-        }
+        try sweep(root.path, keep: keep, omitted: omitted, files: fileKeys)
 
         // A growth chunk starts where the helper believes the copy here
         // ends. Where it does not (the file is gone, or holds something
@@ -578,7 +583,7 @@ struct RemoteMirror: Sendable {
         // share, or among the largest when all of them would pass the total,
         // has its own left out, and everything else is written. First with
         // each held to its share alone, which is all an honest host needs.
-        let places = homeOf.compactMapValues { $0 }
+        let places = Dictionary(zip(homeKeys, homes.indices), uniquingKeysWith: { $1 })
         var holding = holdings(homes: places)
         func planned() -> [Write] {
             dirs.map { Write(home: $0.home, directory: $0.url.path, cost: Amount()) }
@@ -590,7 +595,7 @@ struct RemoteMirror: Sendable {
         // What a home has already can be over what is left for it, when
         // others need the room. Its oldest files go, and it is behind on
         // them as on any the mirror left out.
-        var evicted = Set<String>()
+        var evicted = Set<[UInt8]>()
         for home in homes.indices where !(holding[home] ?? Amount()).fits(limit) {
             let gone = evict(home, homes: places, holding: &holding[home, default: Amount()], to: limit)
             evicted.formUnion(gone)
@@ -598,7 +603,7 @@ struct RemoteMirror: Sendable {
         }
         if !evicted.isEmpty {
             files.removeAll { record, url, _ in
-                guard !record.reset, evicted.contains(url.path) else { return false }
+                guard !record.reset, evicted.contains(Self.foldedKey(url.path)) else { return false }
                 behind.insert(record.path)
                 return true
             }
@@ -689,7 +694,7 @@ struct RemoteMirror: Sendable {
                 + "\(DisplayText.line(homes[home].path)), over its share of this Mac's mirror")
         }
         notes.current = StreamNotes.Notes(
-            begun: true, behind: behind, sharedHomes: shared, writtenFor: writtenFor)
+            begun: true, behind: behind, sharedHomes: shared, writers: writers)
         return warnings
     }
 
@@ -881,8 +886,8 @@ struct RemoteMirror: Sendable {
     }
 
     /// What the mirror holds now for each home, and under nil for what is
-    /// in none. `homes` gives each home's index by its directory's path.
-    private func holdings(homes: [String: Int]) -> [Int?: Amount] {
+    /// in none. `homes` gives each home's index by its directory's key.
+    private func holdings(homes: [[UInt8]: Int]) -> [Int?: Amount] {
         var held: [Int?: Amount] = [:]
         walk(homes: homes) { _, info, home in
             held[home, default: Amount()].entries += 1
@@ -894,7 +899,7 @@ struct RemoteMirror: Sendable {
     /// Every entry of the mirror and the home it is in, a home's own
     /// directory included, read with lstat so nothing outside the mirror is
     /// ever looked at.
-    private func walk(homes: [String: Int], _ visit: (String, stat, Int?) -> Void) {
+    private func walk(homes: [[UInt8]: Int], _ visit: (String, stat, Int?) -> Void) {
         func descend(_ directory: String, _ home: Int?) {
             guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory) else { return }
             for name in names {
@@ -902,7 +907,7 @@ struct RemoteMirror: Sendable {
                 var info = stat()
                 guard lstat(path, &info) == 0 else { continue }
                 let isDirectory = info.st_mode & S_IFMT == S_IFDIR
-                let inside = isDirectory ? homes[path] ?? home : home
+                let inside = isDirectory ? homes[Self.foldedKey(path)] ?? home : home
                 visit(path, info, inside)
                 if isDirectory { descend(path, inside) }
             }
@@ -912,10 +917,10 @@ struct RemoteMirror: Sendable {
 
     /// Takes a home's oldest files out of the mirror, and then directories
     /// left empty, until what it holds is within `limit`. Returns the files
-    /// removed. The ones it used last stay, and only its own go.
+    /// removed, by key. The ones it used last stay, and only its own go.
     private func evict(
-        _ home: Int, homes: [String: Int], holding: inout Amount, to limit: Amount
-    ) -> Set<String> {
+        _ home: Int, homes: [[UInt8]: Int], holding: inout Amount, to limit: Amount
+    ) -> Set<[UInt8]> {
         var files: [(path: String, bytes: Int, modified: Int)] = [], directories: [String] = []
         walk(homes: homes) { path, info, inside in
             guard inside == home else { return }
@@ -925,10 +930,10 @@ struct RemoteMirror: Sendable {
                 files.append((path, Int(info.st_blocks) * 512, info.st_mtimespec.tv_sec))
             }
         }
-        var removed = Set<String>()
+        var removed = Set<[UInt8]>()
         for file in files.sorted(by: { $0.modified < $1.modified }) where !holding.fits(limit) {
             guard unlink(file.path) == 0 else { continue }
-            removed.insert(file.path)
+            removed.insert(Self.foldedKey(file.path))
             holding.bytes -= file.bytes
             holding.entries -= 1
         }
@@ -946,32 +951,23 @@ struct RemoteMirror: Sendable {
     /// this costs the paths' own bytes and finds an ancestor by binary
     /// search.
     ///
-    /// Compared as canonically decomposed UTF-8, which is equal exactly
-    /// when two Strings are (String equality is canonical equivalence), so
-    /// a name the snapshot spells precomposed still matches the decomposed
-    /// spelling Foundation stored it under. A slash never decomposes or
+    /// Compared by `foldedKey`, so an entry is found under whatever spelling
+    /// it was stored. An entry is stored under its first one, and a
+    /// directory can be two of the host's here (projects named App and
+    /// app), each with files listed under its own. A slash never folds or
     /// reorders, so the key of an ancestor is a prefix of the key of
     /// anything beneath it, cut at a slash, even when the next component
     /// opens with a combining mark.
     private struct Kept {
         private let keys: [[UInt8]]
 
-        init(_ paths: [String]) {
-            self.init(keys: paths.map(Self.key))
-        }
-
         init(keys: [[UInt8]]) {
             self.keys = keys.sorted { $0.lexicographicallyPrecedes($1) }
         }
 
-        static func key(_ path: String) -> [UInt8] {
-            Array(path.decomposedStringWithCanonicalMapping.utf8)
-        }
-
         /// True for a path listed or for any directory above one.
-        func contains(_ path: String) -> Bool {
-            let key = Self.key(path)
-            return count(key) > 0 || hasBeneath(key)
+        func contains(_ key: [UInt8]) -> Bool {
+            count(key) > 0 || hasBeneath(key)
         }
 
         /// How many times `key` itself is listed, counted only as far as 2.
@@ -1005,9 +1001,10 @@ struct RemoteMirror: Sendable {
     /// subtree, because the helper could not look there this time and that
     /// is not the same as there being nothing to see. A kept path that is
     /// neither a directory nor a file this snapshot ships or omits is a file
-    /// standing where a directory belongs, and goes too.
+    /// standing where a directory belongs, and goes too. All of them by
+    /// key, as for Kept.
     private func sweep(
-        _ directory: String, keep: Kept, omitted: Set<String>, files: Set<String>
+        _ directory: String, keep: Kept, omitted: Set<[UInt8]>, files: Set<[UInt8]>
     ) throws {
         guard directory == root.path || Self.isBeneath(Array(directory.utf8), Array(root.path.utf8)) else {
             throw RemoteMirrorError.outsideMirror(directory)
@@ -1026,14 +1023,14 @@ struct RemoteMirror: Sendable {
             let path = directory + "/" + name
             var info = stat()
             guard lstat(path, &info) == 0 else { continue }
-            let type = info.st_mode & S_IFMT
-            if type == S_IFLNK || !keep.contains(path) {
+            let type = info.st_mode & S_IFMT, key = Self.foldedKey(path)
+            if type == S_IFLNK || !keep.contains(key) {
                 try fm.removeItem(atPath: path)
             } else if type == S_IFDIR {
-                if !omitted.contains(path) {
+                if !omitted.contains(key) {
                     try sweep(path, keep: keep, omitted: omitted, files: files)
                 }
-            } else if !files.contains(path) && !omitted.contains(path) {
+            } else if !files.contains(key) && !omitted.contains(key) {
                 try fm.removeItem(atPath: path)
             }
         }
@@ -1320,9 +1317,17 @@ private final class StreamNotes: Sendable {
         /// The homes the newest snapshot listed that are not read
         /// (RemoteMirror.sharedHomes).
         var sharedHomes: Set<String> = []
-        /// Which home each home directory here was written for: its exact
-        /// remote path in UTF-8, by the directory's own path.
-        var writtenFor: [String: [UInt8]] = [:]
+        /// Which home each home directory here was last written for, by the
+        /// directory's key.
+        var writers: [[UInt8]: Writer] = [:]
+    }
+
+    struct Writer {
+        /// The home's exact path on the host, in UTF-8, since a String
+        /// equals another whose accents are composed differently.
+        let home: [UInt8]
+        /// Its directory here.
+        let place: String
     }
 
     private let stored = Mutex(Notes())

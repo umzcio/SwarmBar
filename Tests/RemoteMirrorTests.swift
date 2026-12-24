@@ -1132,6 +1132,42 @@ struct RemoteMirrorTests {
         #expect(mirror.usage().entries == (together ? 1 : 6))
     }
 
+    /// Directories fold together too, inside one home (two projects named
+    /// alike) or above two (/Srv/a and /srv/b), and hold files that do not.
+    /// Swept by spelling, whichever file was listed under the other one's
+    /// went on every poll, and came back as zeros.
+    @Test("files in directories that fold together are all kept", arguments: [
+        ["/home/u/.claude/projects/-home-u-App", "/home/u/.claude/projects/-home-u-app"],
+        ["/home/u/.claude/projects/caf\u{C9}", "/home/u/.claude/projects/cafe\u{301}"],
+        ["/Srv/a/.claude/projects/p", "/srv/b/.claude/projects/p"],
+    ])
+    func filesInFoldedDirectoriesAreKept(directories: [String]) throws {
+        let mirror = makeMirror()
+        defer { try? mirror.reset() }
+        let homes = Array(Set(directories.map { String($0.prefix(upTo: $0.range(of: "/.claude")!.lowerBound)) }))
+        let paths = directories.enumerated().map { "\($1)/\($0).jsonl" }
+        for poll in 0..<4 {
+            // Shipped whole, then only what was appended, then nothing new.
+            let next = snapshot(homes: homes, files: paths.map { path in
+                switch poll {
+                case 0: file(path, size: 4, chunks: [(0, "one\n")])
+                case 1: file(path, size: 8, reset: false, chunks: [(4, "two\n")])
+                default: file(path, size: 8, reset: false, chunks: [])
+                }
+            }, dirs: directories.map { RemoteDirRecord(path: $0, mtime: 1_792_000_000, created: nil) })
+            #expect(mirror.sharedHomes(in: next).isEmpty)
+            #expect(try mirror.apply(next).isEmpty)
+            for path in paths {
+                #expect(try bytes(try #require(mirror.local(path))) == Data((poll == 0 ? "one\n" : "one\ntwo\n").utf8))
+            }
+            #expect(RemoteStateVouch.index(next, mirror: mirror).listed == Set(paths))
+        }
+        // One that is gone from the host still goes.
+        try mirror.apply(snapshot(homes: homes, files: [file(paths[0], size: 8, reset: false, chunks: [])]))
+        #expect(exists(try #require(mirror.local(paths[0]))))
+        #expect(!exists(try #require(mirror.local(paths[1]))))
+    }
+
     /// The rule is only as good as the key it compares by. Every character
     /// that has a case or a decomposition is put on this volume, and any
     /// two the file system holds as one entry must share a key.
