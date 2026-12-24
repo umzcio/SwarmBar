@@ -5598,6 +5598,7 @@ def handle_tmux(request):
 STEP_SOURCE = r'''
 import base64
 import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -5699,15 +5700,27 @@ def step_clear(directory, umask_lock):
     ~/.swarmbar. Anything else in it, such as a bridge script Undo has not
     removed, stays, and so does the directory, which is reported as an
     error so root never has to look inside the home to learn it. Returns
-    []."""
+    [].
+
+    Nothing goes while anyone holds the lock. That is a helper which has come
+    since, and it would go on serving sockets that no agent could find."""
     try:
         dir_fd = os.open(directory, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0))
     except FileNotFoundError:
         return []
+    lock_fd = None
     try:
         info = os.fstat(dir_fd)
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
             raise StepError(".swarmbar is not this user's own directory")
+        try:
+            lock_fd = os.open(HOOK_LOCK, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise StepError("another SwarmBar is using it")
+        except OSError:
+            # None there, or nothing a helper could have locked.
+            pass
         for name in (HOOK_SOCKET, BROKER_SOCKET, HOOK_LOCK):
             try:
                 entry = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
@@ -5718,6 +5731,8 @@ def step_clear(directory, umask_lock):
         left = os.listdir(dir_fd)
     finally:
         os.close(dir_fd)
+        if lock_fd is not None:
+            os.close(lock_fd)
     if left:
         raise StepError("other files are still in it")
     os.rmdir(directory)
@@ -6784,25 +6799,33 @@ def supplementary_groups(user, gid):
 STEP_NAME = "step"
 
 
-def spawn_step(owner, kind, directory, child):
+def spawn_step(owner, kind, directory, child, *held):
     """A step child: STEP_SOURCE run with `kind`, or CODEX_SOURCE for
     CODEX_STEP, as the owner when this is root (uid, gid and the owner's
     groups, always all three), in a session of its own, umask 177, no
     environment to speak of and nothing on stdio. `child` is its end of the
-    socketpair."""
+    socketpair, and `held` are descriptors it has open for as long as it
+    lives."""
     user, uid, gid = owner
     ids = {}
     if os.geteuid() == 0:
         ids = {"user": uid, "group": gid, "extra_groups": supplementary_groups(user, gid)}
     source = CODEX_SOURCE if kind == CODEX_STEP else STEP_SOURCE
-    # A copy, since start_child closes what it passes on in its own time.
-    passed = os.dup(child.fileno())
+    # Copies, since start_child closes what it passes on in its own time.
+    passed = []
+    try:
+        for fd in (child.fileno(),) + held:
+            passed.append(os.dup(fd))
+    except OSError:
+        for fd in passed:
+            os.close(fd)
+        raise
     return start_child(
-        [sys.executable, "-I", "-S", "-c", source, kind, directory, str(passed)],
+        [sys.executable, "-I", "-S", "-c", source, kind, directory, str(passed[0])],
         USER_STEP_SECONDS, (uid, STEP_NAME),
         umask=0o177, cwd="/", env={"PATH": "/usr/bin:/bin"},
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL, pass_fds=(passed,), close_fds=True,
+        stderr=subprocess.DEVNULL, pass_fds=passed, close_fds=True,
         start_new_session=True, **ids)
 
 
@@ -6849,7 +6872,7 @@ def end_step(proc, key):
         kill_child(proc, key)
 
 
-def run_as_user(owner, kind, directory):
+def run_as_user(owner, kind, directory, *held):
     """Runs one step ("prepare", "bind", "connect" or "clear") as the home's owner
     and returns the descriptors it produced.
 
@@ -6857,6 +6880,10 @@ def run_as_user(owner, kind, directory):
     started as the owner, which passes the descriptors back over a
     socketpair. Otherwise the helper already is the owner and runs the same
     step in-process, or the home is not its to serve.
+
+    The child may outlive this process, so whatever has to stay locked until
+    the step is over is in `held`: it has those descriptors too, and a lock
+    on one lasts until the last of them is closed.
     """
     user, uid, gid = owner
     root = os.geteuid() == 0
@@ -6876,7 +6903,7 @@ def run_as_user(owner, kind, directory):
     parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         try:
-            proc = spawn_step(owner, kind, directory, child)
+            proc = spawn_step(owner, kind, directory, child, *held)
         except (OSError, subprocess.SubprocessError, ValueError) as error:
             raise HookHomeError("cannot start a step as the owner: %s" % error_text(error))
         finally:
@@ -8844,11 +8871,13 @@ class HookHome(object):
     def become_owner(self):
         """Binds and serves both sockets, or neither: a home with a loop for
         only one of them would seem to be served and never be tried again.
-        Only the lock holder ever gets here, so the stale ones its step
-        removes are never a live owner's. The caller holds `transition`."""
+        Only the lock holder ever gets here, and its step holds the lock with
+        it, so the stale ones that removes are never a live owner's, even
+        when this helper has gone before the step is done. The caller holds
+        `transition`."""
         if self.closing:
             return
-        fds = run_as_user(self.owner(), "bind", self.directory)
+        fds = run_as_user(self.owner(), "bind", self.directory, self.lock_fd)
         servers = []
         try:
             for name, handler in ((HOOK_SOCKET, HookHandler), (BROKER_SOCKET, BrokerHandler)):

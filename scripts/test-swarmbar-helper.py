@@ -8987,6 +8987,27 @@ class WatchedLock(object):
         self.release()
 
 
+# A whole helper whose child that binds one home's sockets is held up until a
+# file is there. argv: the helper, that home, where the child is to write its
+# pid, and the file it waits for.
+BIND_HELD_UP = r"""
+import importlib.util, sys
+helper_path, home, said, go = sys.argv[1:]
+spec = importlib.util.spec_from_file_location("swarmbar_helper", helper_path)
+helper = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(helper)
+helper.STEP_SOURCE = helper.STEP_SOURCE.replace("def run_child(argv):\n", '''def run_child(argv):
+    if argv[1] == "bind" and argv[2].startswith(%r):
+        import time
+        with open(%r, "w") as out:
+            out.write("%%d\\n" %% os.getpid())
+        while not os.path.exists(%r):
+            time.sleep(0.01)
+''' % (home + "/", said, go))
+helper.main()
+"""
+
+
 class RelayEndsTests(unittest.TestCase):
     """The end of a helper, or of one of its homes, in the middle of another
     home's beginning. A helper that does not go keeps the lock of every home
@@ -9183,6 +9204,66 @@ class RelayEndsTests(unittest.TestCase):
             self.assertTrue(stuck.wait(10))
             self.comes_back(relay.close)
             self.assert_served_by_the_next(self.homes)
+
+    def test_a_step_that_outlives_its_helper_takes_nothing_from_the_next(self):
+        # The next helper had bound the home's sockets by the time this one's
+        # child got round to it. The child removed them as a dead owner's and
+        # made two that nobody listened on, so no hook of that home was heard
+        # again, and nothing said so.
+        said, go = os.path.join(self.base, "said"), os.path.join(self.base, "go")
+        self.addCleanup(lambda: os.path.isdir(self.base) and open(go, "w").close())
+        gone = subprocess.Popen(
+            [sys.executable, "-I", "-B", "-c", BIND_HELD_UP, helper.__file__, self.b, said, go],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+            env=dict(os.environ, SWARMBAR_HELPER_STEP_CHILD="1"))
+        self.addCleanup(gone.kill)
+        self.assertTrue(wait_until(lambda: os.path.exists(said) and os.path.getsize(said), 30))
+        with open(said) as handle:
+            child = int(handle.read())
+        gone.stdin.close()
+        gone.wait(30)
+        relay, sink = self.relay()
+        self.assertEqual(relay.refresh(), [])
+        self.assert_told(sink, [self.a])
+
+        def ended():
+            try:
+                os.kill(child, 0)
+                return False
+            except ProcessLookupError:
+                return True
+        self.assertFalse(ended())
+        # It gets round to it now, and goes.
+        open(go, "w").close()
+        self.assertTrue(wait_until(ended, 30))
+        self.assertTrue(wait_until(lambda: relay.hubs[self.b].role == "owner"))
+        self.assert_told(sink, self.homes)
+
+    def test_a_removal_leaves_the_sockets_of_a_helper_that_has_come_since(self):
+        # The same Mac back again, or another. It took each home over as soon
+        # as this helper let go of it, and served sockets that were then
+        # removed from under it.
+        def come(relay, seconds):
+            came.append(self.assert_served_by_the_next(self.homes))
+            return settle(relay, seconds)
+        settle = helper.settle_refresh
+        for child in (False, True):
+            relay, came = self.relay()[0], []
+            with mock.patch.object(helper, "STEP_CHILD", child), \
+                    mock.patch.object(helper, "USER_STEP_SECONDS", 20):
+                self.assertEqual(relay.refresh(), [])
+                with mock.patch.object(helper, "settle_refresh", come), \
+                        mock.patch.object(helper, "other_watchers", return_value=0), \
+                        mock.patch.object(helper, "remove_own_helper", return_value=(None, None)), \
+                        mock.patch.object(helper, "remove_sudoers_rule", return_value=(None, None)):
+                    result = helper.uninstall(relay)
+                self.assertEqual(result["removed"], [])
+                self.assertEqual(result["kept"], [
+                    {"path": home + "/.swarmbar", "reason": "another SwarmBar is using it"}
+                    for home in self.homes])
+                ((since, sink),) = came
+                self.assert_told(sink, self.homes)
+                self.comes_back(since.close)
 
     def test_followers_that_do_not_read_keep_nobody_waiting_at_the_end(self):
         # Anyone in the home can follow it, and leave no room for the word
@@ -11142,7 +11223,7 @@ class StandInStep(object):
         self.thread = None
         self.sock = None
 
-    def __call__(self, owner, kind, directory, child):
+    def __call__(self, owner, kind, directory, child, *held):
         self.sock = child.dup()
         self.thread = threading.Thread(target=self.run)
         self.thread.daemon = True
@@ -11408,7 +11489,7 @@ class StuckStep(object):
         self.children = []
         self.ended = False
 
-    def __call__(self, owner, kind, directory, child):
+    def __call__(self, owner, kind, directory, child, *held):
         if not any(directory.startswith(home + "/") for home in self.stuck):
             fds = helper.STEP_BY_KIND[kind](directory, helper._UMASK_LOCK)
             socket.send_fds(child, [b"ok"], fds)
@@ -11791,12 +11872,12 @@ class UnreapedChildTests(unittest.TestCase):
         gate, begun, real = threading.Event(), threading.Event(), helper.spawn_step
         self.addCleanup(gate.set)
 
-        def spawn(owner, kind, directory, child):
+        def spawn(owner, kind, directory, child, *held):
             if directory.startswith(home + "/"):
                 begun.set()
                 gate.wait(20)
                 raise OSError(110, "the step was stopped")
-            return real(owner, kind, directory, child)
+            return real(owner, kind, directory, child, *held)
         patch = mock.patch.object(helper, "spawn_step", spawn)
         patch.start()
         self.addCleanup(patch.stop)
@@ -11855,11 +11936,11 @@ class UnreapedChildTests(unittest.TestCase):
         gate = threading.Event()
         self.addCleanup(gate.set)
 
-        def spawn(owner, kind, directory, child):
+        def spawn(owner, kind, directory, child, *held):
             if directory.startswith(self.a + "/") and kind == "bind" and not begun.is_set():
                 begun.set()
                 gate.wait(20)
-            return real(owner, kind, directory, child)
+            return real(owner, kind, directory, child, *held)
         for home in self.homes:
             os.unlink(os.path.join(home, ".swarmbar", "swarmbar-remote-hook.sh"))
         settle = helper.settle_refresh
