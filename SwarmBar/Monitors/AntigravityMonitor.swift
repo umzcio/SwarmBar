@@ -66,7 +66,7 @@ struct AntigravityMonitor: SessionMonitor {
             home: home, live: live, history: history,
             transcript: { transcript(at: $0) },
             cwd: { context.processes.cwd(pid: $0) },
-            now: now, budget: context.budget
+            now: now, hostNow: context.hostNow ?? now, budget: context.budget
         )
         // Read last, from what the live conversations left of the budget:
         // these are over, and a long history must not cost a prompt.
@@ -93,7 +93,8 @@ struct AntigravityMonitor: SessionMonitor {
         budget: SQLiteSnapshot.Budget = SQLiteSnapshot.Budget()
     ) -> [AgentSession] {
         let running = running(
-            home: home, live: live, history: history, transcript: transcript, cwd: cwd, now: now, budget: budget)
+            home: home, live: live, history: history, transcript: transcript, cwd: cwd,
+            now: now, hostNow: now, budget: budget)
         return listing(running, live: live, ended: rows, history: history, now: now, budget: budget)
     }
 
@@ -111,7 +112,8 @@ struct AntigravityMonitor: SessionMonitor {
     /// there is no request to approve.
     private nonisolated static func running(
         home: URL, live: [String: Int], history: [String: AntigravityReader.HistoryEntry],
-        transcript: (URL) -> String?, cwd: (Int) -> String?, now: Date, budget: SQLiteSnapshot.Budget
+        transcript: (URL) -> String?, cwd: (Int) -> String?,
+        now: Date, hostNow: Date, budget: SQLiteSnapshot.Budget
     ) -> [AgentSession] {
         // Newest first, and by id where nothing dates them, so what a pass
         // does not get to is what has been still the longest, and the same
@@ -137,7 +139,8 @@ struct AntigravityMonitor: SessionMonitor {
                         steps = transcript(
                             AntigravityReader.transcriptPath(home: home, conversationID: id)
                         ).map { AntigravityTranscript.steps(in: $0, budget: budget) } ?? []
-                        return status(home: home, id: id, live: live, steps: steps, entry: entry, budget: budget)
+                        return status(
+                            home: home, id: id, live: live, steps: steps, entry: entry, now: hostNow, budget: budget)
                     }
                 }
             }
@@ -223,10 +226,11 @@ struct AntigravityMonitor: SessionMonitor {
         live: [String: Int],
         steps: [AntigravityTranscript.Step],
         entry: AntigravityReader.HistoryEntry?,
+        now: Date,
         budget: SQLiteSnapshot.Budget
     ) -> SessionStatus? {
         let dbPath = AntigravityConversation.conversationPath(home: home, conversationID: id).path
-        let look = AntigravityConversation.look(dbPath: dbPath, budget: budget)
+        let look = AntigravityConversation.look(dbPath: dbPath, budget: budget, now: now)
         switch look {
         case .value, .refused: break
         case .unreadable, .broken, .overBudget: return nil

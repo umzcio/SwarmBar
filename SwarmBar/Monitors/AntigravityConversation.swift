@@ -20,10 +20,11 @@ import SQLite3
 ///
 /// The status is. Its numbers are agy's own, read out of the schema that
 /// the 1.6.1 binary carries: 9 is WAITING, and agy too takes that and
-/// nothing else for a step that asks somebody. Any number but 3 once counted
-/// as a call that might be waiting, with the terminal to say whether it was.
-/// So a call that had failed, or one cleared out of a long conversation, kept
-/// its session at "Running tool" for good, and beside a call that did wait it
+/// nothing else for a step that asks somebody, though it answers some of
+/// those itself (`ownAnswerTime`). Any number but 3 once counted as a call
+/// that might be waiting, with the terminal to say whether it was. So a call
+/// that had failed, or one cleared out of a long conversation, kept its
+/// session at "Running tool" for good, and beside a call that did wait it
 /// made two.
 enum AntigravityConversation {
     /// WAITING, for a person.
@@ -32,6 +33,15 @@ enum AntigravityConversation {
     nonisolated static let goingStatuses = [1, 2, 8, 11]
     /// DONE, INVALID, CLEARED, CANCELED, ERROR, HALTED and INTERRUPTED.
     nonisolated static let overStatuses = [3, 4, 5, 6, 7, 10, 12]
+
+    /// How long a step has to have waited before it asks a person.
+    ///
+    /// agy has every call that needs permission wait, and then answers some by
+    /// itself: file writes in one of its modes, everything in another. A look
+    /// that fell in between raised an alert for something nobody was asked.
+    /// Of some four hundred waits in real databases agy ended four in five,
+    /// each within twenty milliseconds, and nobody ended one within a second.
+    nonisolated static let ownAnswerTime: TimeInterval = 0.5
 
     /// Past this a step's metadata is not read at all: the step counts as a
     /// call SwarmBar cannot read, and the row offers the terminal. A file
@@ -135,11 +145,16 @@ enum AntigravityConversation {
     /// What it is doing, on the budget of a pass, or what came of trying to
     /// tell: a database given up for what it costs says nothing about what is
     /// waiting. Nil inside it when no step says.
+    ///
+    /// `now` is the time of the look, by the clock of the machine that wrote
+    /// the database. With it a wait that has only begun asks nobody yet.
+    /// Without, whatever waits counts, as it does for a click on a row that
+    /// asked already.
     nonisolated static func look(
-        dbPath: String, budget: SQLiteSnapshot.Budget
+        dbPath: String, budget: SQLiteSnapshot.Budget, now: Date? = nil
     ) -> SQLiteSnapshot.Outcome<State?> {
         guard FileManager.default.fileExists(atPath: dbPath) else { return .value(nil) }
-        return SQLiteSnapshot.outcome(dbPath: dbPath, tables: ["steps"], budget: budget) { state(in: $0, budget) }
+        return SQLiteSnapshot.outcome(dbPath: dbPath, tables: ["steps"], budget: budget) { state(in: $0, budget, now: now) }
     }
 
     /// One step that is not over: what of it was read, nil for what is not
@@ -150,7 +165,9 @@ enum AntigravityConversation {
         let isMetadataCut: Bool, isPayloadCut: Bool
     }
 
-    private nonisolated static func state(in db: OpaquePointer, _ budget: SQLiteSnapshot.Budget) -> State?? {
+    private nonisolated static func state(
+        in db: OpaquePointer, _ budget: SQLiteSnapshot.Budget, now: Date?
+    ) -> State?? {
         // Which steps count is told without a look at what they hold, which
         // is read up to a size.
         func upTo(_ bytes: Int, _ column: String, if condition: String = "TRUE") -> String {
@@ -210,6 +227,7 @@ enum AntigravityConversation {
             return .some(other.flatMap(call).map { .running($0.summary) })
         }
         let found = call(asking) ?? unreadableCall(summary: nil)
+        if askingCount == 1, let now, hasOnlyBegun(asking, at: now) { return .some(.running(found.summary)) }
         // agy asks about one call at a time, and nothing says which of two
         // that wait. A step in a state nobody knows may be waiting too.
         guard askingCount == 1, !isUnsure, !cursor.isCut else {
@@ -217,6 +235,16 @@ enum AntigravityConversation {
         }
         guard found.takesAnswer, startedSubagent(db, budget) else { return .some(.asking(found)) }
         return .some(.asking(found.withheld(subagentReason)))
+    }
+
+    /// Whether a step that waits may be one agy is about to answer itself.
+    ///
+    /// A look takes a while, so a step can have begun to wait after the look
+    /// did. A time further ahead than that is none to go by. By such a time,
+    /// or by none, it asks.
+    private nonisolated static func hasOnlyBegun(_ step: OpenStep, at now: Date) -> Bool {
+        guard let since = step.metadata.flatMap(AntigravityRequest.lastChange) else { return false }
+        return (-60..<ownAnswerTime).contains(now.timeIntervalSince(since))
     }
 
     /// What a step holds, or nil when that is no call.

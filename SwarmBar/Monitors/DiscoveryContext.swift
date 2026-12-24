@@ -134,6 +134,10 @@ struct DiscoveryContext: Sendable {
     /// for a directory, something right in it. What is there is then older
     /// than the rest, or less than there was. Never on this Mac.
     var isLeftOut: @Sendable (String) -> Bool = { _ in false }
+    /// When the home was looked at, by the clock of the machine it is on.
+    /// That stamped what is in it, and a host's need not agree with this
+    /// Mac's. Nil on this Mac.
+    var hostNow: Date?
     /// Whether discovery should look up a pid for tools with no session to
     /// pid registry (Kimi, BearCode, OpenCode). That lookup costs a pgrep
     /// and an lsof per live session, and locally nothing reads `pid` from

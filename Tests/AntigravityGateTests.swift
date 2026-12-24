@@ -26,6 +26,15 @@ enum AgyProto {
         field(21, field(1, field(1, action) + field(2, target)) + more)
     }
 
+    /// The states a step was in, and since when.
+    static func changes(_ changes: [(status: Int, at: Date)]) -> Data {
+        changes.map { change in
+            let seconds = Int(change.at.timeIntervalSince1970.rounded(.down))
+            let nanoseconds = Int((change.at.timeIntervalSince1970 - Double(seconds)) * 1e9)
+            return field(1, field(1, change.status) + field(2, field(1, seconds) + field(2, nanoseconds)))
+        }.reduce(Data(), +)
+    }
+
     typealias Question = (text: String, options: [String], isMulti: Bool)
 
     static func questions(_ questions: [Question]) -> Data {
@@ -46,6 +55,8 @@ struct AgyStep {
     var arguments = "{}"
     /// What it asks: field 56 of the payload, which agy sets with WAITING.
     var asks: Data?
+    /// Since when it is in this state, where agy's list of them says so.
+    var since: Date?
 
     static let command = AgyStep(
         tool: "run_command", arguments: #"{"CommandLine":"make test","Cwd":"/work/p"}"#,
@@ -64,10 +75,19 @@ struct AgyStep {
         return step
     }
 
-    /// When it was made, then the call.
+    func since(_ since: Date?) -> AgyStep {
+        var step = self
+        step.since = since
+        return step
+    }
+
+    /// When it was made, then the call, then its states.
     var metadata: Data {
         AgyProto.field(1, AgyProto.field(1, 1_790_000_000))
             + (tool.map { AgyProto.field(4, agyCall($0, arguments)) } ?? Data())
+            + (since.map {
+                AgyProto.field(26, AgyProto.changes([(1, $0 - 60), (2, $0 - 30), (status ?? 0, $0)]))
+            } ?? Data())
     }
 
     var payload: Data {
@@ -88,6 +108,9 @@ struct AgyConversation {
     var sql = ""
     /// The process's screen, as a host's helper captured it.
     var screen: String?
+    /// When it is looked at: by this Mac's clock, and by the host's.
+    var now = Date.now
+    var hostNow: Date?
 
     /// What becomes of it: its row, and what waits in it when the row is
     /// answered.
@@ -138,12 +161,13 @@ struct AgyConversation {
         let facts = RemoteProcessFacts(processes: processes(home: ""), failed: false, mirror: RemoteMirror(root: here))
         var context = DiscoveryContext(home: here, processes: facts, locate: { URL(fileURLWithPath: $0) })
         context.budget = budget
-        let row = AntigravityMonitor.discover(now: .now, context: context).first { $0.id == session }?.status
+        let row = AntigravityMonitor.discover(now: now, context: context).first { $0.id == session }?.status
 
         let mirror = RemoteMirror(root: base.appendingPathComponent("host"))
         let data = try Data(contentsOf: database)
         let snapshot = RemoteSnapshot(
-            ok: true, protocolVersion: 3, stream: "s", hostname: "example-host", system: "Linux", now: 0,
+            ok: true, protocolVersion: 3, stream: "s", hostname: "example-host", system: "Linux",
+            now: (hostNow ?? now).timeIntervalSince1970,
             homes: [RemoteHome(path: "/home/a", user: "a"), RemoteHome(path: "/home/b", user: "b")],
             files: [RemoteFileRecord(
                 path: "/home/a/.gemini/antigravity-cli/conversations/\(Self.id).db", size: data.count,
@@ -152,7 +176,7 @@ struct AgyConversation {
         try mirror.apply(snapshot)
         let onHost = RemoteIdentity.sessionID(hostID: Self.host, home: "/home/a", localID: session)
         let found = RemoteDiscovery.discover(
-            snapshot: snapshot, mirror: mirror, hostID: Self.host, hostName: "example-host", now: .now,
+            snapshot: snapshot, mirror: mirror, hostID: Self.host, hostName: "example-host", now: now,
             budgetPerHome: { budget })
         return Seen(
             row: row,
@@ -227,6 +251,68 @@ struct AntigravityGateTests {
         }
         // A step at work on something that is no call, such as an answer.
         #expect(try seen(AgyStep(status: 8)).says(Self.atWork))
+    }
+
+    /// agy has every call that needs permission wait, and then answers some
+    /// by itself, all within some milliseconds: file writes in one mode,
+    /// everything in another. A look that fell in between raised an alert for
+    /// something nobody was asked. agy's list of a step's states says since
+    /// when it waits.
+    @Test func aWaitThatHasOnlyBegunAsksNobody() throws {
+        let now = Date(timeIntervalSince1970: Date.now.timeIntervalSince1970.rounded()), running = SessionStatus.runningTool(activity: "Run command")
+        func seen(_ step: AgyStep, hostNow: Date? = nil) throws -> AgyConversation.Seen {
+            try AgyConversation(steps: [step], now: now, hostNow: hostNow).read()
+        }
+        // Ahead of the look is after it began.
+        for waited in [0.001, 0.02, 0.4, -3] {
+            let seen = try seen(.command.since(now - waited))
+            #expect(seen.row == running && seen.hostRow == running, "\(waited) \(seen)")
+            // What a row that asked is answered with is read whenever it began.
+            #expect(seen.press?.prompt == AgyStep.commandShown && seen.hostPress == seen.press, "\(waited) \(seen)")
+        }
+        // A person takes longer, and a time that cannot be says nothing.
+        for waited in [0.6, 5, 100_000, -120] {
+            #expect(try seen(.command.since(now - waited)).asks(AgyStep.commandShown, Self.asked), "\(waited)")
+        }
+        // A question is asked of nobody else, but waits the same way.
+        let question = AgyStep(tool: "ask_question", arguments: #"{"questions":[{"question":"Which one?","options":["a","b"]}]}"#)
+        #expect(try seen(question.since(now - 5)).row == .waitingInput(prompt: "Which one?"))
+        // Beside one that waits for a person nothing is hidden.
+        let both = AgyConversation(steps: [.command.since(now - 60), .command.since(now - 0.01)], now: now)
+        #expect(try both.read().withholds(AntigravityConversation.severalReason))
+
+        // A host's steps are timed by its own clock.
+        for ahead in [3600.0, -3600] {
+            let hostNow = now + ahead
+            #expect(try seen(.command.since(hostNow - 0.02), hostNow: hostNow).hostRow == running, "\(ahead)")
+            #expect(try seen(.command.since(hostNow - 5), hostNow: hostNow).hostRow == .waitingApproval(command: AgyStep.commandShown), "\(ahead)")
+        }
+    }
+
+    /// The same through the store: a write that agy allows itself raises no
+    /// alert, and one that a person is asked about raises one.
+    @Test func aCallAgyAnswersItselfRaisesNoAlert() throws {
+        let write = AgyStep(tool: "write_file", arguments: #"{"Path":"/work/p/a","Content":"hi"}"#)
+        func alerts(_ steps: [(status: Int, waited: TimeInterval)]) throws -> Int {
+            let store = SessionStore(defaults: TestPreferences())
+            var alerts = 0
+            store.attentionAlertHandler = { _ in alerts += 1 }
+            let home = FileManager.default.temporaryDirectory.appendingPathComponent("agy-alert-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: home) }
+            // The step before it, whose time is the row's.
+            let last = #"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"\#(ISO8601DateFormatter().string(from: .now))"}"#
+            for (index, step) in steps.enumerated() {
+                let now = Date.now.addingTimeInterval(Double(5 * index))
+                let database = AntigravityConversation.conversationPath(home: home, conversationID: AgyConversation.id)
+                try? FileManager.default.removeItem(at: database)
+                try AgyConversation(steps: [write.at(step.status).since(now - step.waited)]).write(to: database)
+                store.sync(tool: .antigravity, sessions: AntigravityMonitor.discover(
+                    home: home, live: [AgyConversation.id: 7], transcript: { _ in last }, cwd: { _ in "/work/p" }, now: now))
+            }
+            return alerts
+        }
+        #expect(try alerts([(2, 1), (9, 0.004), (2, 0.01), (3, 4)]) == 0)
+        #expect(try alerts([(2, 1), (9, 0.3), (9, 5.3), (9, 10.3), (3, 1)]) == 1)
     }
 
     /// Only what may be waiting too makes it unclear which call the gate is

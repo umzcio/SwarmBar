@@ -254,6 +254,7 @@ enum RemoteDiscovery {
                 },
                 rolloutsLeftOut: RemoteStateVouch.rolloutsLeftOut(read, home: home.path).compactMap(mirror.local),
                 isLeftOut: { RemoteStateVouch.leavesOut(read, home: home.path, path: $0) },
+                hostNow: Date(timeIntervalSince1970: snapshot.now),
                 resolvesPids: true,
                 budget: budgetPerHome())
             let discovered = discoverAll(now: now, context: context)

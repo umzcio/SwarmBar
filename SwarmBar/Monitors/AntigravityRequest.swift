@@ -68,7 +68,7 @@ enum AntigravityRequest {
         do {
             guard let request = try only(56, in: Bytes(payload)) else { return true }
             var kind: (number: Int, bytes: Bytes)?
-            try fields(of: request) { number, bytes in
+            try fields(of: request) { number, bytes, _ in
                 guard kind == nil, let bytes else { throw Unreadable() }
                 kind = (number, bytes)
             }
@@ -87,7 +87,7 @@ enum AntigravityRequest {
         _ permission: Bytes, _ call: AntigravityConversation.Frame
     ) throws -> Bool {
         var resource: Bytes?
-        try fields(of: permission) { number, bytes in
+        try fields(of: permission) { number, bytes, _ in
             switch number {
             case 1:
                 guard resource == nil, let bytes else { throw Unreadable() }
@@ -146,7 +146,7 @@ enum AntigravityRequest {
         var asked: Bytes?
         var isSame = true
         var left = options[...]
-        try fields(of: question) { number, bytes in
+        try fields(of: question) { number, bytes, _ in
             switch (number, bytes) {
             case (1, let bytes?) where asked == nil:
                 asked = bytes
@@ -161,13 +161,37 @@ enum AntigravityRequest {
         return isSame && left.isEmpty && asked?.elementsEqual(text.utf8) == true
     }
 
+    /// Since when a step is in the state it is in, by the list of its states
+    /// that agy keeps in its metadata and writes with the state itself:
+    ///
+    ///     26 { 1 { 1 status, 2 { 1 seconds, 2 nanoseconds } } ... }
+    ///
+    /// Nil where there is no such list, or none that can be read.
+    nonisolated static func lastChange(in metadata: Data) -> Date? {
+        var last: Bytes?
+        var seconds: UInt64 = 0, nanoseconds: UInt64 = 0
+        do {
+            guard let states = try only(26, in: Bytes(metadata)) else { return nil }
+            try fields(of: states) { number, bytes, _ in
+                if number == 1 { last = bytes }
+            }
+            guard let last, let time = try only(2, in: last) else { return nil }
+            try fields(of: time) { number, _, value in
+                if number == 1 { seconds = value } else if number == 2 { nanoseconds = value }
+            }
+        } catch {
+            return nil
+        }
+        return PlausibleDate.epoch(Double(seconds) + Double(nanoseconds) / 1_000_000_000)
+    }
+
     // MARK: - Protobuf
 
     /// The bytes of the one field `wanted` of a message, nil when it has
     /// none. Two of them have no one reading.
     private nonisolated static func only(_ wanted: Int, in message: Bytes) throws -> Bytes? {
         var found: Bytes?
-        try fields(of: message) { number, bytes in
+        try fields(of: message) { number, bytes, _ in
             guard number == wanted else { return }
             guard found == nil, let bytes else { throw Unreadable() }
             found = bytes
@@ -176,8 +200,8 @@ enum AntigravityRequest {
     }
 
     /// Hands over the fields of a message in order: the number of each, and
-    /// its bytes, or nil for one that is a number itself.
-    private nonisolated static func fields(of message: Bytes, _ take: (Int, Bytes?) throws -> Void) throws {
+    /// its bytes, or for one that is a number itself nil and its value.
+    private nonisolated static func fields(of message: Bytes, _ take: (Int, Bytes?, UInt64) throws -> Void) throws {
         var rest = message
         func varint() throws -> UInt64 {
             var value: UInt64 = 0
@@ -193,8 +217,7 @@ enum AntigravityRequest {
             let length: UInt64
             switch tag & 7 {
             case 0:
-                _ = try varint()
-                try take(number, nil)
+                try take(number, nil, try varint())
                 continue
             case 1: length = 8
             case 2: length = try varint()
@@ -204,7 +227,7 @@ enum AntigravityRequest {
             guard length <= UInt64(rest.count) else { throw Unreadable() }
             let bytes = rest.prefix(Int(length))
             rest = rest.dropFirst(Int(length))
-            try take(number, tag & 7 == 2 ? bytes : nil)
+            try take(number, tag & 7 == 2 ? bytes : nil, 0)
         }
     }
 }
