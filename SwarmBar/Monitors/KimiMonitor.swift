@@ -455,7 +455,7 @@ struct KimiMonitor: SessionMonitor {
     /// wire still parses as working for a while. Only as many sessions per
     /// directory can be non-idle as there are kimi processes running
     /// there; the newest win.
-    private nonisolated static func capLive(
+    nonisolated static func capLive(
         _ sessions: [AgentSession],
         counts: [String: Int]
     ) -> [AgentSession] {
@@ -473,6 +473,7 @@ struct KimiMonitor: SessionMonitor {
                 var demoted = session
                 demoted.status = .idle
                 demoted.processAlive = false
+                demoted.pid = nil
                 return demoted
             }
     }

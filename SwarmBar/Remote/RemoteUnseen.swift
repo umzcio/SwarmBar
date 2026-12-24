@@ -291,7 +291,7 @@ struct RemoteUnseen: Sendable {
         }
         let room = max(0, RemoteDiscovery.maxSessionsPerToolAndHome - found.count)
         let beside = RemoteDiscovery.capped(missed, limit: room).filter(stands)
-        return (rows + beside, unread.union(beside.map(\.id)))
+        return (processes.capLive(rows + beside, of: tool), unread.union(beside.map(\.id)))
     }
 
     /// `found`, with what `earlier` says of the session wherever only a file

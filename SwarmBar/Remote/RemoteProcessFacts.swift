@@ -68,19 +68,40 @@ struct RemoteProcessFacts: ProcessFacts {
     /// says, as when one of them is somewhere the helper could not see. The
     /// table is gone through once, however many rows are asked of.
     nonisolated func hasEnded(_ tool: AgentTool) -> (AgentSession) -> Bool {
-        let running = processes.filter {
+        switch tool {
+        case .claudeCode, .codex, .grokBuild, .antigravity:
+            let pids = Set(running(tool).map(\.pid))
+            return { row in row.processAlive && row.pid.map { !pids.contains(Int($0)) } ?? false }
+        case .kimiCode, .bearCode, .openCode:
+            guard let directories = directories(of: tool) else { return { _ in false } }
+            return { row in row.processAlive && row.projectPath.map { directories[$0.path] == nil } ?? false }
+        }
+    }
+
+    /// `rows` of `tool` in the home, some read and some only kept, with no
+    /// more of them open in a folder than it has processes there: the newest
+    /// are, and the rest are over. The tool's own reader has it so when it
+    /// reads them all. The other tools say themselves which process has which
+    /// session.
+    nonisolated func capLive(_ rows: [AgentSession], of tool: AgentTool) -> [AgentSession] {
+        switch tool {
+        case .claudeCode, .codex, .grokBuild, .antigravity: rows
+        case .kimiCode, .bearCode, .openCode: directories(of: tool).map { KimiMonitor.capLive(rows, counts: $0) } ?? rows
+        }
+    }
+
+    private nonisolated func running(_ tool: AgentTool) -> [RemoteProcessRecord] {
+        processes.filter {
             ProbeResult.tool(forProcess: $0.comm) == tool
                 || tool == .bearCode && $0.args.contains(KimiMonitor.BearCode.commandPattern)
         }
-        switch tool {
-        case .claudeCode, .codex, .grokBuild, .antigravity:
-            let pids = Set(running.map(\.pid))
-            return { row in row.processAlive && row.pid.map { !pids.contains(Int($0)) } ?? false }
-        case .kimiCode, .bearCode, .openCode:
-            let directories = Set(running.map(\.cwd))
-            guard !directories.contains("") else { return { _ in false } }
-            return { row in row.processAlive && row.projectPath.map { !directories.contains($0.path) } ?? false }
-        }
+    }
+
+    /// How many processes of `tool` run in each directory, or nil when one of
+    /// them is somewhere the helper could not see.
+    private nonisolated func directories(of tool: AgentTool) -> [String: Int]? {
+        let running = running(tool)
+        return running.contains(where: \.cwd.isEmpty) ? nil : counts(running)
     }
 
     nonisolated func directoryCounts(processNames: [String]) -> [String: Int] {

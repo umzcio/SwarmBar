@@ -83,6 +83,13 @@ enum RemoteDiscovery {
     /// whatever only the others tell (RemoteUnseen). One that asks what was
     /// not read now, or goes by a process that was not, takes no keys either.
     ///
+    /// A process is in one session at a time, for the tools that say which,
+    /// and is one account's, for all of them. So a row that was not read, and
+    /// goes by the process of one that was, is over: the person went on to
+    /// another session there, or the number has gone to somebody else's
+    /// agent. Left as it was, it would have kept the other from taking keys
+    /// too, since two rows that go by one process cannot be told apart.
+    ///
     /// No row stands for ever. A home can be left out for good, by its owner
     /// or for want of time, so a row that nobody has read in eight hours goes,
     /// whatever it says. `since` is what this gave of that the last time: for
@@ -128,8 +135,12 @@ enum RemoteDiscovery {
         var byHome: [String: [AgentTool: [AgentSession]]] = [:]
         var unknown: [String: Set<AgentTool>] = [:]
         var read: [UUID: String] = [:]
+        var holders: [AgentTool: [pid_t: AgentSession]] = [:]
         for (tool, rows) in result.sessions where !result.unverifiedTools.contains(tool) {
-            for row in rows { read[row.id] = result.owners[row.id] }
+            for row in rows {
+                read[row.id] = result.owners[row.id]
+                if let pid = row.pid { holders[tool, default: [:]][pid] = row }
+            }
         }
         /// The rows that were read, with what was not here to be read put
         /// back in them.
@@ -183,7 +194,14 @@ enum RemoteDiscovery {
                 }
             }
         }
-        return (sessions.mapValues { $0.map { completed[$0.id] ?? $0 } }, byHome, read, carried)
+        func settled(_ row: AgentSession) -> AgentSession {
+            let row = completed[row.id] ?? row
+            guard carried[row.id] != nil, let holder = row.pid.flatMap({ holders[row.tool]?[$0] }), holder.id != row.id,
+                  RemoteMonitorSupervisor.pidFromOwnRecord(row.tool) || holder.remoteOwner != row.remoteOwner
+            else { return row }
+            return RemoteUnseen.over(row)
+        }
+        return (sessions.mapValues { $0.map(settled) }, byHome.mapValues { $0.mapValues { $0.map(settled) } }, read, carried)
     }
 
     /// How long a row stands that nobody can read: as long as discovery

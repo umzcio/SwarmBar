@@ -883,6 +883,30 @@ struct RemoteUnseenTests {
             #expect(!hasEnded(tool, at: nil))
         }
     }
+
+    @Test("in a folder no more sessions are open than it has processes, where nothing says which")
+    func howManyAreOpen() {
+        let start = Date.now
+        func open(_ tool: AgentTool, _ running: (String, String)...) -> [String] {
+            let facts = RemoteProcessFacts(
+                processes: running.enumerated().map { process(70 + $0, $1.0, cwd: $1.1, started: start) }, failed: false,
+                mirror: RemoteMirror(root: URL(fileURLWithPath: "/nowhere")))
+            let rows = ["old", "new"].enumerated().map { place, name in
+                AgentSession(
+                    id: StableID.uuid(for: name), tool: tool, projectName: name, projectPath: URL.workingDirectory("/w/demo"),
+                    status: .waitingInput(prompt: "?"), lastActivityAt: start + Double(place), pid: 70, processAlive: true)
+            }
+            let capped = facts.capLive(rows, of: tool)
+            #expect(capped.allSatisfy { rows.contains($0) || $0.status == .idle && !$0.processAlive && $0.pid == nil })
+            return capped.filter(\.processAlive).map(\.projectName).sorted()
+        }
+        for (tool, comm) in [(AgentTool.kimiCode, "kimi-code"), (.bearCode, "bearcode"), (.openCode, "opencode")] {
+            #expect(open(tool, (comm, "/w/demo"), (comm, "/elsewhere")) == ["new"])
+            #expect(open(tool, (comm, "/w/demo"), (comm, "/w/demo")) == ["new", "old"])
+            #expect(open(tool, (comm, "/w/demo"), (comm, "")) == ["new", "old"], "nobody could see where that one is")
+        }
+        for tool in [AgentTool.claudeCode, .codex, .grokBuild, .antigravity] { #expect(open(tool) == ["new", "old"], "it says so itself") }
+    }
 }
 
 // MARK: - Sessions that are here in part
@@ -1348,7 +1372,7 @@ struct RemotePartTests {
     /// that up as it was, still asking, and with its process; and a process
     /// that two rows claim takes no keys and no reply for either.
     @Test("a session its process has left is over, though nothing of it is here", arguments: [
-        Asking.codex, .grokGate, .grokQuestion, .agyQuestion,
+        Asking.claude, .codex, .kimi, .bearCode, .grokGate, .grokQuestion, .agyQuestion,
     ])
     fileprivate func aSessionThatWasLeft(asking: Asking) throws {
         let start = Date.now, watcher = Watcher(), old = asking.files(from: start)
@@ -1378,7 +1402,7 @@ struct RemotePartTests {
     /// What that comes to for the person: the row of the session that is open
     /// takes the answer and the reply, as it would beside no other.
     @Test("the session that is open takes keys and a reply, whatever is kept of the one before it",
-          arguments: [Asking.codex, .grokGate, .agyQuestion])
+          arguments: [Asking.claude, .codex, .grokGate, .agyQuestion])
     fileprivate func theOpenSessionTakesReplies(asking: Asking) throws {
         let start = Date.now, watcher = Watcher(), host = RemoteHost(id: Watcher.hostID, alias: "devbox")
         defer { watcher.remove() }
@@ -1465,6 +1489,32 @@ struct RemotePartTests {
         if asking.tool != .antigravity { #expect(named.alerts == whole.alerts) }
     }
 
+    /// Where the process table can only say that there are two of them in a
+    /// folder, two sessions there can both be open.
+    @Test("a question kept beside a session read in the same folder stands while there is a process for each",
+          arguments: [Asking.kimi, .bearCode])
+    fileprivate func twoInOneFolder(asking: Asking) throws {
+        let start = Date.now, watcher = Watcher(), old = asking.files(from: start)
+        defer { watcher.remove() }
+        var host = Host()
+        host.hold(old)
+        host.processes = [Asking.pid, Asking.pid + 1].map { asking.process(pid: $0, from: start) }
+        host.hold(asking.files(Asking.two, from: start + 20))
+        try watcher.poll(host.snapshot(), at: start)
+        let id = asking.row(Asking.one), other = asking.row(Asking.two)
+        #expect(watcher.store.sessions.allSatisfy { $0.status.needsAttention && $0.processAlive })
+        host.restart()
+        try watcher.restart()
+        let left = old.map(\.path).filter { $0.contains(asking.name(Asking.one)) }
+        try watcher.poll(host.snapshot(omitting: left), at: start + 10)
+        #expect(watcher.row(id)?.status.needsAttention == true && watcher.row(other)?.status.needsAttention == true)
+        // One of them closes, and the newer session is the one that is left.
+        host.processes.removeLast()
+        try watcher.poll(host.snapshot(omitting: left), at: start + 20)
+        #expect(watcher.row(id)?.status == .idle && watcher.row(id)?.pid == nil)
+        #expect(watcher.row(other)?.status.needsAttention == true && watcher.row(other)?.pid == pid_t(Asking.pid))
+    }
+
     /// Left and opened again meanwhile, in another process.
     @Test("a session that is open in another process now is still open", arguments: [Asking.codex, .agyQuestion])
     fileprivate func aSessionOpenedAgain(asking: Asking) throws {
@@ -1486,5 +1536,39 @@ struct RemotePartTests {
         host.processes = []
         try watcher.poll(host.snapshot(omitting: [asking.folder]), at: start + 30)
         #expect(watcher.row(id)?.status == .idle && watcher.row(id)?.processAlive == false)
+    }
+
+    /// The same of a home that is not looked at at all. Its rows go by the
+    /// processes of an older table, and a number there can be somebody else's
+    /// agent by now: two rows that claim one take no keys, so whoever could
+    /// keep his own home from being read could have kept another's prompt
+    /// from being answered.
+    @Test("a row of a home not looked at gives up a process that has become another account's")
+    func aProcessThatIsAnothersNow() {
+        let start = Date.now
+        func row(_ name: String, _ tool: AgentTool, home: String, pid: pid_t = 70, status: SessionStatus = .waitingInput(prompt: "?")) -> AgentSession {
+            AgentSession(
+                id: StableID.uuid(for: name), tool: tool, projectName: name, status: status, lastActivityAt: start, pid: pid,
+                processAlive: true, host: "devbox", remoteHome: "/home/" + home, remoteOwner: home)
+        }
+        for tool in AgentTool.allCases {
+            let theirs = row("theirs", tool, home: "u"), done = row("done", tool, home: "u", status: .done(summary: "Tidied."))
+            let elsewhere = row("elsewhere", tool, home: "u", pid: 71), mine = row("mine", tool, home: "v")
+            // Not looked at with an earlier reading to keep, and with none.
+            for kept in [["/home/u": [tool: [theirs, done, elsewhere]]], [:]] {
+                let result = RemoteDiscovery.Result(
+                    sessions: [tool: [mine]], warnings: [], processesFailed: false, unverifiedTools: [],
+                    byHome: ["/home/v": [tool: [mine]]], frozenHomes: ["/home/u"], owners: [mine.id: "v"],
+                    listedHomes: ["/home/u", "/home/v"])
+                let carried = RemoteDiscovery.carryingFrozenHomes(
+                    result, previous: kept, existing: [theirs, done, elsewhere, mine], now: start)
+                let rows = Dictionary(uniqueKeysWithValues: (carried.sessions[tool] ?? []).map { ($0.id, $0) })
+                #expect(rows.count == 4 && rows[mine.id] == mine && rows[elsewhere.id] == elsewhere, "\(tool)")
+                #expect(rows[theirs.id] == RemoteUnseen.over(theirs) && rows[theirs.id]?.status == .idle, "\(tool)")
+                #expect(rows[done.id]?.status == done.status && rows[done.id]?.pid == nil, "\(tool)")
+                #expect(carried.read == [mine.id: "v"])
+                #expect((carried.byHome["/home/u"]?[tool] ?? []) == (kept.isEmpty ? [] : [theirs, done, elsewhere].compactMap { rows[$0.id] }))
+            }
+        }
     }
 }
