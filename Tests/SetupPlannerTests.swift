@@ -467,7 +467,7 @@ import Testing
         view.configs["/root"] = [Self.config("claude", "/root/.claude/settings.json", "{\"x\": \"\(Self.noise(9_000))\"}\n")]
         // One that fits in no command, and one that would take a whole one.
         view.configs["/home/a"] = [Self.config("claude", "/home/a/.claude/settings.json", "{\"x\": \"\(Self.noise(110 * 1024))\"}\n")]
-        view.configs["/home/z"] = [Self.config("claude", "/home/z/.claude/settings.json", "{\"x\": \"\(Self.noise(60 * 1024))\"}\n")]
+        view.configs["/home/z"] = [Self.config("claude", "/home/z/.claude/settings.json", "{\"x\": \"\(Self.noise(70 * 1024))\"}\n")]
 
         func made() throws -> (plan: SetupPlan, command: SetupCommand.Command, homes: Set<String>) {
             let plan = try Self.planFromRoot(view)
@@ -478,7 +478,7 @@ import Testing
             #expect((operations.first?["op"] as? String == "install_helper") == plan.installHelper)
             let paths = operations.compactMap { $0["path"] as? String }
             let carried = plan.changes.indices.filter { !command.omitted.contains($0) }
-            #expect(paths == carried.map { plan.changes[$0].path })
+            #expect(paths.count == carried.count && Set(paths) == Set(carried.map { plan.changes[$0].path }))
             for index in carried {
                 #expect(plan.changes[index].dependsOn.allSatisfy(carried.contains), "\(plan.changes[index].path)")
             }
@@ -529,6 +529,30 @@ import Testing
             .reduce(0) { $0 + $1.utf8.count }
         #expect(pasted <= SetupCommand.maxPasteTotal)
         #expect(!prompt.omitted.isEmpty)
+    }
+
+    /// An agent is told to stop at the first check that fails, as `apply`
+    /// does by itself, so neither gets to an account that could make one
+    /// fail before root's and the login user's own changes are made.
+    @Test func onesOwnChangesAreMadeFirst() throws {
+        let homes = ["/home/a": "a", "/home/u": "u", "/home/z": "z", "/root": "root"]
+        let probe = Self.probe(homes: homes, tools: homes.mapValues { _ in ["claude", "kimi"] },
+                               claudeDirs: Dictionary(uniqueKeysWithValues: homes.keys.map { ($0, Self.missing("\($0)/.claude")) }))
+        let plan = try SetupPlanner.plan(probe: probe, watchAs: .everyUser, bundled: Self.bridges, kimiEvents: [:],
+                                         loginEUID: 1000, loginUser: "u")
+        #expect(plan.changes.first?.path.hasPrefix("/home/a/") == true)
+        let prompt = SetupCommand.prompt(plan: plan, hostName: "devbox").text
+        let pasted = prompt.components(separatedBy: "\n").filter { $0.hasPrefix("File: '") }.map { String($0.dropFirst(7).dropLast()) }
+        let run = try Self.operations(in: try Self.command(plan)).compactMap { $0["path"] as? String }
+        for made in [pasted, run] {
+            #expect(made.count == 16 && Set(made) == Set(plan.changes.map(\.path)))
+            #expect(made.prefix(8).allSatisfy { $0.hasPrefix("/root/") || $0.hasPrefix("/home/u/") })
+            // Within each half as planned, so a file is there before the
+            // config that names it.
+            for half in [made.prefix(8), made.suffix(8)] {
+                #expect(Array(half) == plan.changes.map(\.path).filter(half.contains))
+            }
+        }
     }
 
     /// The total was handed out in the order the host lists its homes, so
@@ -1902,19 +1926,11 @@ import Testing
         #expect(FileManager.default.fileExists(atPath: script))
     }
 
-    /// The command's blob, run through the real helper's `apply`, which
-    /// is the only reader that matters for Foundation's raw deflate.
-    @Test func commandBlobAppliesWithTheRealHelper() throws {
-        try #require(FileManager.default.isExecutableFile(atPath: Self.python))
+    /// The command's own pipe, run by a real shell and the real helper's
+    /// `apply`, for these homes and no other.
+    private static func run(_ plan: SetupPlan, homes: [Home]) throws -> (status: Int32, said: String) {
+        try #require(FileManager.default.isExecutableFile(atPath: python))
         let script = try #require(Bundle.main.url(forResource: "swarmbar-helper", withExtension: "py"))
-        let home = try Home()
-        defer { try? FileManager.default.removeItem(at: home.url) }
-
-        let probe = SetupPlannerTests.probe(
-            user: NSUserName(), sudo: false, homes: [home.path: NSUserName()], tools: [home.path: ["claude"]],
-            claudeDirs: [home.path: SetupPlannerTests.missing("\(home.path)/.claude")])
-        let plan = try SetupPlanner.plan(
-            probe: probe, watchAs: .loginUser, bundled: try #require(BundledBridges.load()), kimiEvents: [:])
         let command = try SetupCommand.command(plan: plan, system: "Darwin", version: "0.2.0", helperSHA256: "x").get().text
         // The command's own pipe, run by a real shell, with the downloaded
         // copy standing in as the bundled script.
@@ -1928,18 +1944,58 @@ import Testing
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         process.arguments = ["-c", pipeline]
-        process.environment = ["SWARMBAR_HELPER_HOMES": home.path, "HOME": home.path, "PATH": "/usr/bin:/bin"]
+        process.environment = ["SWARMBAR_HELPER_HOMES": homes.map(\.path).joined(separator: ":"),
+                               "HOME": homes[0].path, "PATH": "/usr/bin:/bin"]
         let output = Pipe()
         process.standardOutput = output
         try process.run()
         process.waitUntilExit()
         let said = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        #expect(process.terminationStatus == 0, "\(said)")
+        return (process.terminationStatus, said)
+    }
+
+    /// The command's blob, run through the real helper's `apply`, which
+    /// is the only reader that matters for Foundation's raw deflate.
+    @Test func commandBlobAppliesWithTheRealHelper() throws {
+        let home = try Home()
+        defer { try? FileManager.default.removeItem(at: home.url) }
+        let probe = SetupPlannerTests.probe(
+            user: NSUserName(), sudo: false, homes: [home.path: NSUserName()], tools: [home.path: ["claude"]],
+            claudeDirs: [home.path: SetupPlannerTests.missing("\(home.path)/.claude")])
+        let plan = try SetupPlanner.plan(
+            probe: probe, watchAs: .loginUser, bundled: try #require(BundledBridges.load()), kimiEvents: [:])
+        let (status, said) = try Self.run(plan, homes: [home])
+        #expect(status == 0, "\(said)")
         #expect(said.components(separatedBy: "\n").filter { $0.hasPrefix("ok: write_file") }.count == 2)
         let settings = try home.read("\(home.path)/.claude/settings.json")
         #expect(settings.contains("\(home.path)/.swarmbar/swarmbar-remote-hook.sh"))
         let attributes = try FileManager.default.attributesOfItem(atPath: "\(home.path)/.swarmbar/swarmbar-remote-hook.sh")
         #expect((attributes[.posixPermissions] as? Int) == 0o700)
+    }
+
+    /// `apply` stops at the first change that fails, and anyone can see to
+    /// it that one in their own home does. Whatever they do there, root's
+    /// and the login user's own changes have been made by then.
+    @Test func anotherAccountsHomeCannotStopTheCommandBeforeOnesOwn() throws {
+        let other = try Home(), own = try Home()
+        defer { for home in [other, own] { try? FileManager.default.removeItem(at: home.url) } }
+        // Listed first, as an account name that sorts first is.
+        var probe = SetupPlannerTests.probe(
+            homes: [other.path: "a", own.path: "u"], tools: [other.path: ["claude"], own.path: ["claude"]],
+            claudeDirs: [other.path: SetupPlannerTests.missing("\(other.path)/.claude"),
+                         own.path: SetupPlannerTests.missing("\(own.path)/.claude")])
+        probe.homes.sort { $0.user < $1.user }
+        let plan = try SetupPlanner.plan(probe: probe, watchAs: .everyUser, bundled: SetupPlannerTests.bridges,
+                                         kimiEvents: [:], loginEUID: 1000, loginUser: "u", loginSudoOK: true)
+        #expect(plan.changes.first?.home?.user == "a")
+        // The script the plan was to put there turns up on its own.
+        _ = try other.put(".swarmbar/swarmbar-remote-hook.sh", "#!/bin/sh\n")
+        var unprivileged = plan
+        unprivileged.useSudo = false
+        let (status, said) = try Self.run(unprivileged, homes: [other, own])
+        #expect(status == 1, "\(said)")
+        #expect(try own.read("\(own.path)/.claude/settings.json").contains("swarmbar-remote-hook.sh"))
+        #expect(!FileManager.default.fileExists(atPath: "\(other.path)/.claude/settings.json"))
     }
 
     /// The prompt's lines, run by a real shell: the write goes through a

@@ -110,6 +110,21 @@ enum SetupCommand {
         return text.utf8.count
     }
 
+    /// Whether a change is in root's home or the login user's, which belong
+    /// to who is setting the host up. Any other account's is that account's
+    /// to fill, and to change at any moment.
+    private static func isOwn(_ change: PlannedChange, _ plan: SetupPlan) -> Bool {
+        change.home?.user == "root" || change.home?.user == plan.loginUser
+    }
+
+    /// Changes in the order they are made: those in one's own homes, then
+    /// the rest, each as planned. `apply` stops at the first that fails, as
+    /// an agent is told to, and an account can make one in its own home fail
+    /// just by changing the file.
+    private static func ownFirst(_ changes: [Int], _ plan: SetupPlan) -> [Int] {
+        changes.filter { isOwn(plan.changes[$0], plan) } + changes.filter { !isOwn(plan.changes[$0], plan) }
+    }
+
     /// The changes to carry when `fits` says not all of them can be. They
     /// are taken home by home, root's and the login user's own first and
     /// then the smallest, and one there is no room for is passed over, so
@@ -127,9 +142,8 @@ enum SetupCommand {
         // By place in the plan within a home, where what a change waits for
         // comes before it.
         let order = sent.map { index -> (Int, Int, String, Int) in
-            let home = plan.changes[index].home, path = home?.path ?? ""
-            let isOwn = home?.user == "root" || home?.user == plan.loginUser
-            return (isOwn ? 0 : 1, bytes[path] ?? 0, path, index)
+            let change = plan.changes[index], path = change.home?.path ?? ""
+            return (isOwn(change, plan) ? 0 : 1, bytes[path] ?? 0, path, index)
         }.sorted(by: <).map(\.3)
         var taken: Set<Int> = []
         var next = 0, step = 1, refused = 0, isGrowing = true
@@ -170,7 +184,8 @@ enum SetupCommand {
         if let user = plan.sudoersUser {
             operations.append(.object(["op": .string("sudoers"), "user": .string(user)]))
         }
-        for (index, change) in plan.changes.enumerated() where changes.contains(index) {
+        for index in ownFirst(changes.sorted(), plan) {
+            let change = plan.changes[index]
             switch change.action {
             case .write(let text, let mode):
                 operations.append(.object([
@@ -384,7 +399,8 @@ enum SetupCommand {
         var finalChecks: [String] = []
         var madeFolder = false
         var number = 0
-        for (index, change) in plan.changes.enumerated() where change.isSent {
+        for index in ownFirst(plan.changes.indices.filter { plan.changes[$0].isSent }, plan) {
+            let change = plan.changes[index]
             number += 1
             // Before anything names the file: its description and every
             // line below carry the path.
