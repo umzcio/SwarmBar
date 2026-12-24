@@ -426,26 +426,22 @@ extension RemoteMonitorSupervisor: RemoteActing {
     /// the newest snapshot left them, when it is what the row showed. For
     /// Grok also the events it was read from. Read off the main actor: that
     /// waits while a snapshot is written.
+    ///
+    /// Only the row's own home is looked in. The mirror waits for whoever
+    /// reads it, and another account's files can take seconds to go through.
     private func waitingCall(
         of session: AgentSession, showing shown: ApprovalPrompt, on connection: RemoteHostConnection
     ) async throws(NothingSent) -> (call: WaitingCall, events: RemoteEventsAnchor?) {
         let mirror = connection.mirror, hostID = connection.host.id, id = session.id, tool = session.tool
-        let homes = connection.lastSnapshot?.homes.map(\.path) ?? []
-        let found: (call: WaitingCall?, events: RemoteEventsAnchor?) = await Task.detached {
-            switch tool {
-            case .codex:
-                (CodexAnswerCheck.remoteWaiting(sessionID: id, hostID: hostID, homes: homes, mirror: mirror), nil)
-            case .grokBuild:
-                GrokAnswerCheck.remoteWaiting(sessionID: id, hostID: hostID, homes: homes, mirror: mirror)
-                    .map { ($0.call, $0.events) } ?? (nil, nil)
-            case .antigravity:
-                (AntigravityAnswerCheck.remoteWaiting(sessionID: id, hostID: hostID, homes: homes, mirror: mirror), nil)
-            case .claudeCode, .kimiCode, .bearCode, .openCode:
-                (nil, nil)
-            }
+        let homes = session.remoteHome.map { [$0] } ?? connection.lastSnapshot?.homes.map(\.path) ?? []
+        let found = await Task.detached {
+            Self.waiting(inRow: id, of: tool, hostID: hostID, homes: homes, mirror: mirror)
         }.value
+        guard let found else {
+            throw refusal(session, RemoteAnswerMessage.unread, "its files were not read this time, or not in time")
+        }
         guard let call = found.call else {
-            throw refusal(session, RemoteAnswerMessage.notFound, "nothing waits by its files, or they were not read")
+            throw refusal(session, RemoteAnswerMessage.notFound, "nothing waits by its files")
         }
         guard call.isWhat(shown) else {
             let why = switch call.prompt.fidelity {
@@ -455,6 +451,36 @@ extension RemoteMonitorSupervisor: RemoteActing {
             throw refusal(session, why, "its files do not name the request the row showed")
         }
         return (call, found.events)
+    }
+
+    /// What the files of a Codex, Grok or Antigravity row say it has waiting:
+    /// no call when that is nothing, and nil when they do not say, because the
+    /// newest snapshot did not read all of them or there was no time to go
+    /// through them. The row must not be told that its request is gone then:
+    /// somebody who believes it walks away from an agent that waits.
+    nonisolated static func waiting(
+        inRow id: UUID, of tool: AgentTool, hostID: UUID, homes: [String], mirror: RemoteMirror,
+        uptime: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    ) -> (call: WaitingCall?, events: RemoteEventsAnchor?)? {
+        let call: WaitingCall?, hadTime: Bool
+        switch tool {
+        case .codex:
+            let budget = CodexCellLedger.Budget(uptime: uptime)
+            call = CodexAnswerCheck.remoteWaiting(
+                sessionID: id, hostID: hostID, homes: homes, mirror: mirror, budget: budget)
+            hadTime = budget.hasTime
+        case .grokBuild:
+            return GrokAnswerCheck.remoteWaiting(sessionID: id, hostID: hostID, homes: homes, mirror: mirror)
+        case .antigravity:
+            let began = uptime()
+            call = AntigravityAnswerCheck.remoteWaiting(sessionID: id, hostID: hostID, homes: homes, mirror: mirror)
+            hadTime = uptime() - began < SQLiteSnapshot.pressTimeBudget
+        case .claudeCode, .kimiCode, .bearCode, .openCode:
+            return nil
+        }
+        if let call { return (call, nil) }
+        let wasRead = RemoteStateVouch.stateFile(ofRow: id, tool: tool, hostID: hostID, homes: homes, mirror: mirror) != nil
+        return hadTime && wasRead ? (nil, nil) : nil
     }
 
     /// Hands the answer to Codex's own server for the session's home on its

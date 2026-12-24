@@ -1401,7 +1401,8 @@ struct RemoteAnswerTests {
             #expect(await rig.supervisor.performAnswer(shown, allow: true) == false, "\(tool)")
             #expect(!(await rig.helper.commands.contains("keys")), "\(tool)")
             #expect(rig.supervisor.answerability(for: shown) == .terminalOnly, "\(tool)")
-            #expect(rig.said == RemoteAnswerMessage.notFound, "\(tool)")
+            // Which is not to say that it asks nothing any more.
+            #expect(rig.said == RemoteAnswerMessage.unread, "\(tool)")
         }
     }
 
