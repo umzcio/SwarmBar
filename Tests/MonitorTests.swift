@@ -1052,6 +1052,21 @@ struct TailCacheTests {
         }
         #expect(!recomputed)
     }
+
+    /// Every store used to go through all there was to find the version it
+    /// replaced. Each cache is shared by this Mac and every host, so one
+    /// home with thousands of files that change made a pass cost the square
+    /// of their number, and slowed every other home's besides.
+    @Test func aStoreCostsTheSameHoweverMuchIsKept() {
+        let cache = TailCache<Int>()
+        let modified = Date()
+        let took = processorSeconds {
+            for index in 0..<8000 {
+                _ = cache.value(for: URL(fileURLWithPath: "/tmp/kept/\(index)"), size: 1, modified: modified) { index }
+            }
+        }
+        #expect(took < 1, "\(took) s for 8000 stores")
+    }
 }
 
 /// The Kimi-family engine changed state.json's shape in 0.34.0. These are
