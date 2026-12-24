@@ -561,6 +561,93 @@ struct KeysAnsweredTests {
         }
     }
 
+    /// Seven monitors poll, each at a pace of its own, and a host's poll syncs
+    /// every tool in turn. What another tool's poll says is no news of this
+    /// row: an approved command asked again some seconds later, with both its
+    /// buttons, while it was running.
+    @Test func anotherToolsPollForgetsNoAnswer() {
+        let outcomes: [AnswerOutcome] = [.confirmed, .sent, .unconfirmed("a"), .lost("b"), .refused("c")]
+        for tool in [AgentTool.codex, .grokBuild, .antigravity] {
+            for outcome in outcomes {
+                for host in [nil, "example-host"] {
+                    let store = SessionStore(defaults: TestPreferences())
+                    var now = Date(timeIntervalSinceReferenceDate: 1_000_000)
+                    store.clock = { now }
+                    func row(_ number: Int) -> AgentSession {
+                        AgentSession(
+                            id: UUID(), tool: tool, projectName: "p\(number)", projectPath: URL(fileURLWithPath: "/tmp/p"),
+                            status: .waitingApproval(command: ApprovalPrompt("make \(number)")), processAlive: true, host: host,
+                            attentionEventID: tool == .codex ? "call:\(number)" : nil)
+                    }
+                    let asked = row(1), other = row(2)
+                    func poll() {
+                        for each in AgentTool.allCases {
+                            store.sync(tool: each, host: host, sessions: each == tool ? [asked, other] : [])
+                        }
+                    }
+                    poll()
+                    store.noteAnswer(outcome, to: asked, allow: true)
+                    let said = store.sessions.first { $0.id == asked.id }?.status, place = store.attention.map(\.id)
+                    #expect(said != asked.status)
+                    for _ in 1...3 {
+                        now += 2
+                        poll()
+                        #expect(store.sessions.first { $0.id == asked.id }?.status == said, "\(tool) \(outcome)")
+                        #expect(!store.isStillAsking(asked), "\(tool) \(outcome)")
+                        #expect(store.attention.map(\.id) == place, "\(tool) \(outcome)")
+                    }
+                }
+            }
+        }
+    }
+
+    /// An answer nobody will ever say more of, because its host went away
+    /// with it. The request may still wait there, and what takes an answer
+    /// looks at everything afresh, so it is offered again after a while.
+    @Test func aRequestWhoseAnswerWasLostIsOfferedAgain() {
+        let store = SessionStore(defaults: TestPreferences())
+        var now = Date(timeIntervalSinceReferenceDate: 1_000_000)
+        store.clock = { now }
+        let row = codexRow(UUID(), event: "call:c1")
+        store.sync(tool: .codex, sessions: [row])
+        store.noteAnswer(.lost("It may have gone in."), to: row, allow: true)
+        now += SessionStore.lossShown - 1
+        store.sync(tool: .codex, sessions: [row])
+        #expect(store.sessions.first?.status == .waitingApproval(command: .unreadable("It may have gone in.")))
+        #expect(!store.isStillAsking(row))
+        now += 1
+        store.sync(tool: .codex, sessions: [row])
+        #expect(store.sessions.first?.status == row.status)
+        #expect(store.isStillAsking(row))
+    }
+
+    /// The same command asked for again is another request, and the outcome is
+    /// not about it. The same request read as one nobody can tell apart is
+    /// still the one that was answered.
+    @Test func anOutcomeGoesByTheRequestNotItsWords() {
+        for outcome in [AnswerOutcome.confirmed, .sent, .unconfirmed("a"), .lost("b"), .refused("c")] {
+            let store = SessionStore(defaults: TestPreferences())
+            let first = codexRow(UUID(), event: "call:c1"), again = codexRow(first.id, event: "call:c2")
+            store.sync(tool: .codex, sessions: [first])
+            store.sync(tool: .codex, sessions: [again])
+            store.noteAnswer(outcome, to: first, allow: true)
+            #expect(store.sessions.first?.status == again.status, "\(outcome)")
+            #expect(store.isStillAsking(again), "\(outcome)")
+        }
+        for outcome in [AnswerOutcome.confirmed, .sent, .unconfirmed("a")] {
+            let store = SessionStore(defaults: TestPreferences())
+            let asked = codexRow(UUID(), event: "call:c1")
+            var doubted = asked
+            doubted.status = .waitingApproval(command: .unreadable(CodexMonitor.otherThreadReason))
+            store.sync(tool: .codex, sessions: [asked])
+            store.sync(tool: .codex, sessions: [doubted])
+            store.noteAnswer(outcome, to: asked, allow: true)
+            store.sync(tool: .codex, sessions: [asked])
+            #expect(store.sessions.first?.status != asked.status, "\(outcome)")
+            #expect(!store.isStillAsking(asked), "\(outcome)")
+        }
+    }
+
     /// The answer took a moment, and the row may have moved on. What became
     /// of it is then no news about the request that is there now.
     @Test func anOutcomeIsForTheRequestItAnswered() {

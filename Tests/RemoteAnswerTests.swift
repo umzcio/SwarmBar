@@ -23,9 +23,21 @@ actor FakeHelper: RemoteRequesting {
         self.delay = delay
     }
 
+    /// No helper runs, and none can be started: the host is out of reach.
+    private(set) var isGone = false
+    func go() { isGone = true }
+
+    func requestIfRunning(
+        _ command: String, _ arguments: [String: JSONValue], timeout: Duration
+    ) async throws -> Data {
+        guard !isGone else { throw SSHChannelError.notRunning }
+        return try await request(command, arguments, timeout: timeout)
+    }
+
     func request(
         _ command: String, _ arguments: [String: JSONValue], timeout: Duration
     ) async throws -> Data {
+        guard !isGone else { throw SSHChannelError.closed("ssh: Network is unreachable") }
         calls.append((command, arguments))
         if let change = meanwhile[command] { await change() }
         if let delay { try await Task.sleep(for: delay) }

@@ -160,7 +160,8 @@ final class GrokSessions {
         let entries = ids.flatMap { active?.byID[$0] ?? [] }
         guard case .open(let request) = GrokPrompt.read(in: directory), isShown(request.asked, by: entries)
         else { return nil }
-        let call = GrokBuildMonitor.call(of: request, in: directory)
+        var call = GrokBuildMonitor.call(of: request, in: directory)
+        call.eventID = request.asked.map { "asked:\($0.timeIntervalSince1970)" }
         guard call.prompt.offersApprove else { return call }
         if let below = lastAskedBelow(directory, depth: 0), isShown(below, by: entries) {
             return .unreadable(Self.subagentReason)

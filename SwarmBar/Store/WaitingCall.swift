@@ -14,12 +14,17 @@ struct WaitingCall: Equatable, Sendable {
     /// Nil where the record cannot say exactly what an answer would allow,
     /// and then nothing is answered.
     var asked: Asked?
+    /// The record's own name for the request, as a Codex row carries it too
+    /// (AgentSession.attentionEventID). An agent can ask for the same words
+    /// again, and that is another request. Nil where the record gives none.
+    var eventID: String?
 
     /// `prompt` as the row shows it, with buttons only for a request that an
     /// answer could reach.
-    init(prompt: ApprovalPrompt, asked: Asked? = nil) {
+    init(prompt: ApprovalPrompt, asked: Asked? = nil, eventID: String? = nil) {
         self.prompt = (asked?.terminalReason).map { prompt.answeredInTerminal(because: $0) } ?? prompt
         self.asked = asked
+        self.eventID = eventID
     }
 
     enum Asked: Equatable, Sendable {
@@ -59,9 +64,10 @@ struct WaitingCall: Equatable, Sendable {
     static func unreadable(_ reason: String) -> WaitingCall { WaitingCall(prompt: .unreadable(reason)) }
 
     /// Whether answering this is answering `shown`, the request on the row
-    /// that was clicked.
-    func isWhat(_ shown: ApprovalPrompt) -> Bool {
+    /// that was clicked, which the row may name by its `eventID` as well.
+    func isWhat(_ shown: ApprovalPrompt, eventID shownID: String? = nil) -> Bool {
         shown.offersApprove && prompt == shown && asked != nil
+            && (shownID == nil || eventID == nil || shownID == eventID)
     }
 
     /// The keys that give this answer in a terminal drawn as `screen`,
@@ -96,6 +102,11 @@ enum AnswerOutcome: Equatable, Sendable {
     /// again: the row says so and offers neither button until the tool asks
     /// about something else.
     case unconfirmed(String)
+    /// It went out, and the way to its host was gone before anything came
+    /// back, so nobody will say what came of it. The row says so for a while.
+    /// A request that still waits after that is offered again: whatever takes
+    /// an answer looks at it afresh, and refuses one that is settled.
+    case lost(String)
     /// Nothing was sent, and the row says why.
     case refused(String)
     /// Nothing was sent, and nothing more is to be said: the terminal is in

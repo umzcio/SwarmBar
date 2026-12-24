@@ -71,7 +71,7 @@ enum LocalAnswer {
     private static func answer(
         _ shown: ApprovalPrompt, of session: AgentSession, allow: Bool, through channels: Channels
     ) throws(Stop) -> AnswerOutcome {
-        guard let call = channels.waiting(session), call.isWhat(shown) else {
+        guard let call = channels.waiting(session), call.isWhat(shown, eventID: session.attentionEventID) else {
             throw Stop("its record does not have the row's request waiting")
         }
         if case .codex(let request) = call.asked {

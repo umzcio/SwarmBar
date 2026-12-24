@@ -97,6 +97,8 @@ enum AntigravityConversation {
         /// call that could not be read, and for a question that choosing one
         /// option does not answer.
         var asked: AgyPromptScreen.Request? = nil
+        /// The step's number in the conversation, where it was read from one.
+        var step: Int64? = nil
 
         /// `prompt` with buttons only where an answer could reach what is
         /// `asked`, as for any other record's (`WaitingCall`).
@@ -239,7 +241,8 @@ enum AntigravityConversation {
             }
             return .some(other.flatMap(call).map { .running($0.summary) })
         }
-        let found = call(asking) ?? unreadableCall(summary: nil)
+        var found = call(asking) ?? unreadableCall(summary: nil)
+        found.step = asking.index
         if askingCount == 1, let now, hasOnlyBegun(asking, at: now) { return .some(.running(found.summary)) }
         // agy asks about one call at a time, and nothing says which of two
         // that wait. A step in a state nobody knows may be waiting too.
@@ -610,7 +613,8 @@ enum AntigravityAnswerCheck {
     private nonisolated static func waiting(_ pending: AntigravityConversation.Pending) -> WaitingCall {
         WaitingCall(
             prompt: pending.prompt,
-            asked: pending.takesAnswer ? pending.asked.map(WaitingCall.Asked.antigravity) : nil)
+            asked: pending.takesAnswer ? pending.asked.map(WaitingCall.Asked.antigravity) : nil,
+            eventID: pending.step.map { "step:\($0)" })
     }
 
     /// The one live conversation under `home` whose row's local id is

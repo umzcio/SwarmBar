@@ -383,6 +383,10 @@ final class SessionStore {
     /// would be some seconds at most, too short to read a sentence in.
     static let refusalShown: TimeInterval = 15
 
+    /// How long a row says that an answer was lost on its way. Longer than a
+    /// helper may take to give one, so nothing of it can still be coming.
+    static let lossShown: TimeInterval = 30
+
     /// How long a request must have been on its row, unchanged and in one
     /// place, before Approve is honoured for it. A held request answered by
     /// Approve can be replaced by the agent's next one at once (two tool
@@ -522,12 +526,18 @@ final class SessionStore {
     /// Shows what became of an answer on the row it was given on. The answer
     /// took a moment, so only while the row still asks the same question: a
     /// poll that has seen the request settle knows better than this does, and
-    /// one that has taken its place was not answered.
+    /// one that has taken its place was not answered. By the request's own
+    /// name where it has one, since an agent can ask for the same words again.
     func noteAnswer(_ outcome: AnswerOutcome, to session: AgentSession, allow: Bool) {
         guard case .waitingApproval(let answered) = session.status,
               let current = sessions.first(where: { $0.id == session.id }),
-              case .waitingApproval(let prompt) = current.status, prompt == answered
+              case .waitingApproval(let prompt) = current.status
         else { return }
+        if let asked = session.attentionEventID, let asks = current.attentionEventID {
+            guard asked == asks else { return }
+        } else {
+            guard prompt == answered else { return }
+        }
         switch outcome {
         case .confirmed:
             show(statusAfterAnswer(prompt, allow: allow), for: prompt, on: current)
@@ -535,6 +545,9 @@ final class SessionStore {
             noteKeysAnswered(session.id, allow: allow, answered: prompt)
         case .unconfirmed(let why):
             show(.waitingApproval(command: .unreadable(why)), for: prompt, on: current)
+        case .lost(let why):
+            show(.waitingApproval(command: .unreadable(why)), for: prompt, on: current,
+                 until: clock() + Self.lossShown)
         case .refused(let why):
             show(.waitingApproval(command: .unreadable(why)), for: prompt, on: current,
                  until: clock() + Self.refusalShown)
@@ -547,7 +560,7 @@ final class SessionStore {
         _ status: SessionStatus, for prompt: ApprovalPrompt, on session: AgentSession, until: Date? = nil
     ) {
         answeredPrompts[session.id] = GivenAnswer(
-            eventID: session.attentionEventID, prompt: prompt, status: status, until: until)
+            eventID: session.attentionEventID, prompt: prompt, status: status.forDisplay, until: until)
         update(id: session.id) { $0.status = status }
     }
 
@@ -566,8 +579,11 @@ final class SessionStore {
 
     private func holdAnsweredPrompts() {
         for (id, answered) in answeredPrompts {
-            guard let session = sessions.first(where: { $0.id == id }),
-                  case .waitingApproval(let prompt) = session.status,
+            let session = sessions.first { $0.id == id }
+            // This runs at every tool's poll. A row that still says what the
+            // answer put there has not been read since, so there is no news.
+            if let session, session.status == answered.status { continue }
+            guard let session, case .waitingApproval(let prompt) = session.status,
                   answered.isTo(prompt, eventID: session.attentionEventID),
                   answered.until.map({ clock() < $0 }) ?? true
             else {

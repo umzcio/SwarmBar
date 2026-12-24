@@ -938,7 +938,7 @@ enum CodexAnswerCheck {
                     threadID: sessionID.uuidString, callID: call.callID, command: call.command, directory: folder))
             }
         }
-        return WaitingCall(prompt: prompt, asked: asked)
+        return WaitingCall(prompt: prompt, asked: asked, eventID: parsed.attentionEventID)
     }
 
     /// The threads with a rollout in `home`, by the id each file's name ends

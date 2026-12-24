@@ -38,9 +38,20 @@ protocol RemoteRequesting: Sendable {
     func request(
         _ command: String, _ arguments: [String: JSONValue], timeout: Duration
     ) async throws -> Data
+    /// The same to a helper that runs already, or to nobody, which throws
+    /// SSHChannelError.notRunning.
+    func requestIfRunning(
+        _ command: String, _ arguments: [String: JSONValue], timeout: Duration
+    ) async throws -> Data
 }
 
-extension SSHChannel: RemoteRequesting {}
+extension SSHChannel: RemoteRequesting {
+    func requestIfRunning(
+        _ command: String, _ arguments: [String: JSONValue], timeout: Duration
+    ) async throws -> Data {
+        try await request(command, arguments, timeout: timeout, only: generation)
+    }
+}
 
 private let remoteAnswerLog = Logger(subsystem: "app.swarmbar.SwarmBar", category: "remote")
 
@@ -375,10 +386,23 @@ extension RemoteMonitorSupervisor: RemoteActing {
     private func answerCall(
         _ session: AgentSession, shown: ApprovalPrompt, allow: Bool
     ) async throws(NothingSent) -> AnswerOutcome {
-        guard let connection = answerTarget(for: session)?.connection else { throw .rowMovedOn }
-        let (call, before) = try await waitingCall(of: session, showing: shown, on: connection)
+        guard let holder = answerTarget(for: session) else { throw .rowMovedOn }
+        let connection = holder.connection
+        var (call, before) = try await waitingCall(of: session, showing: shown, on: connection)
+        if case .codex(let request)? = call.asked, request.callID == nil, holder.process.isServer {
+            // In code mode Codex names the command itself, and its rollout
+            // never holds that name. So the server cannot tell this request
+            // from the same words asked for again since the last poll, and
+            // one click ran both. The files can, once they are from after
+            // the click.
+            guard await freshState(connection, session.tool) else {
+                throw refusal(session, RemoteAnswerMessage.unread, "no poll since the click")
+            }
+            (call, before) = try await waitingCall(of: session, showing: shown, on: connection)
+        }
         if case .codex(let request)? = call.asked {
             switch try await askCodexServer(request, for: session, allow: allow, on: connection) {
+            case nil: return .lost(RemoteAnswerMessage.lostReply)
             case .answered: return .confirmed
             case .unconfirmed(let why): return .unconfirmed(why)
             case .refused(let why): throw refusal(session, why, "Codex's server refused it: \(why)")
@@ -446,10 +470,10 @@ extension RemoteMonitorSupervisor: RemoteActing {
         guard let call = found.call else {
             throw refusal(session, RemoteAnswerMessage.notFound, "nothing waits by its files")
         }
-        guard call.isWhat(shown) else {
+        guard call.isWhat(shown, eventID: session.attentionEventID) else {
             let why = switch call.prompt.fidelity {
             case .unreadable(let reason): reason
-            case .exact: call.prompt == shown ? RemoteAnswerMessage.unclear : RemoteAnswerMessage.moved
+            case .exact: call.asked == nil ? RemoteAnswerMessage.unclear : RemoteAnswerMessage.moved
             }
             throw refusal(session, why, "its files do not name the request the row showed")
         }
@@ -496,11 +520,15 @@ extension RemoteMonitorSupervisor: RemoteActing {
 
     /// Hands the answer to Codex's own server for the session's home on its
     /// host, through the helper, which runs CodexServer's twin there. Only
-    /// after `notServed` may anything be typed. A request that was lost may
-    /// have been carried out.
+    /// after `notServed` may anything be typed. Nil when the reply was lost:
+    /// the request may have been carried out.
+    ///
+    /// Only the helper that runs is asked. This is the first thing a click
+    /// sends, and on a Mac that has just woken up the host still reads as
+    /// reachable. With no helper there nothing was sent, and that is known.
     private func askCodexServer(
         _ request: CodexServer.Request, for session: AgentSession, allow: Bool, on connection: RemoteHostConnection
-    ) async throws(NothingSent) -> CodexServer.Outcome {
+    ) async throws(NothingSent) -> CodexServer.Outcome? {
         guard rowStillAsks(session) else { throw .rowMovedOn }
         // The home as the helper spells it, found by the row's own id. The
         // request names it in a URL, which may spell it otherwise.
@@ -515,14 +543,16 @@ extension RemoteMonitorSupervisor: RemoteActing {
             // a request it does not know, and `call` is null in code mode,
             // where Codex names the call itself. It answers within some ten
             // seconds.
-            return RemoteAnswerPlan.codexOutcome(from: try await requester(connection).request("codex_answer", [
+            return RemoteAnswerPlan.codexOutcome(from: try await requester(connection).requestIfRunning("codex_answer", [
                 "home": .string(home), "thread": .string(request.threadID),
                 "call": request.callID.map(JSONValue.string) ?? .null, "command": .string(request.command),
                 "cwd": .string(request.directory), "allow": .bool(allow),
             ], timeout: .seconds(30)))
+        } catch SSHChannelError.notRunning {
+            throw refusal(session, RemoteAnswerMessage.lostPlace, "no helper runs on its host")
         } catch {
             log(session, "codex_answer failed: \(error)")
-            return .unconfirmed(RemoteAnswerMessage.lostReply)
+            return nil
         }
     }
 
@@ -558,16 +588,18 @@ extension RemoteMonitorSupervisor: RemoteActing {
             // pid and comm let the helper re-read its process table at press
             // time and refuse if that pid is gone, is another agent, or is
             // not the one that takes what is typed into this pane.
-            reply = try await requester(target.connection).request("keys", [
+            reply = try await requester(target.connection).requestIfRunning("keys", [
                 "pane": Self.value(of: target.pane),
                 "keys": .array(command.keys.map(JSONValue.string)),
                 "expect": command.expectJSON,
                 "pid": .int(target.process.pid),
                 "comm": .string(target.process.comm),
             ], timeout: .seconds(30))
+        } catch SSHChannelError.notRunning {
+            throw refusal(session, RemoteAnswerMessage.lostPlace, "no helper runs on its host")
         } catch {
             log(session, "keys failed: \(error)")
-            return .unconfirmed(RemoteAnswerMessage.lostReply)
+            return .lost(RemoteAnswerMessage.lostReply)
         }
         switch RemoteAnswerPlan.keysOutcome(from: reply) {
         case .sent:

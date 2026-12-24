@@ -277,6 +277,12 @@ struct WaitingCallTests {
         #expect(!WaitingCall(prompt: "make test").isWhat("make test"))
         let unread = WaitingCall.unreadable("SwarmBar cannot tell.")
         #expect(!unread.isWhat(unread.prompt))
+        // The same words under another name are another request.
+        let named = WaitingCall(prompt: "make test", asked: Self.codex("make test"), eventID: "call:1")
+        #expect(named.isWhat("make test", eventID: "call:1") && named.isWhat("make test", eventID: nil))
+        #expect(!named.isWhat("make test", eventID: "call:2"))
+        #expect(call.isWhat("make test", eventID: "call:1"))
+        #expect(named != WaitingCall(prompt: "make test", asked: Self.codex("make test"), eventID: "call:2"))
         #expect(!WaitingCall(prompt: unread.prompt, asked: Self.codex("make test")).isWhat(unread.prompt))
     }
 

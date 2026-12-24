@@ -268,7 +268,9 @@ extension RemoteAnswerTests.Rig {
         let row = AgentSession(
             id: id, tool: asking.tool, projectName: "proj", projectPath: URL(fileURLWithPath: "/home/u/proj"),
             status: call.map { .waitingApproval(command: $0.prompt) } ?? .working(activity: "Working…"),
-            pid: pid_t(AskingHost.pid), host: "devbox", remoteHome: homes.first)
+            pid: pid_t(AskingHost.pid), host: "devbox",
+            // As the app's own rows have it: Codex's alone.
+            attentionEventID: asking.tool == .codex ? call?.eventID : nil, remoteHome: homes.first)
         store.upsert(row)
         return vouch(row)
     }
@@ -764,9 +766,9 @@ struct RemoteCallAnswerTests {
 
         #expect(await rig.supervisor.performAnswer(row, allow: allow))
         let calls = await rig.helper.calls
-        // With no wait for a poll: the server knows what it asks, and compares
-        // it with what the row showed.
-        #expect(calls.map(\.command) == ["codex_answer"])
+        // With no wait for a poll where the call has an id: the server knows
+        // what it asks, and compares it with what the row showed.
+        #expect(await rig.helper.commands == (codeMode ? ["poll"] : []) + ["codex_answer"])
         // All that the helper asks for and nothing else, or it carries out
         // nothing. In code mode Codex names the call itself.
         #expect(calls.last?.arguments == [
@@ -777,6 +779,76 @@ struct RemoteCallAnswerTests {
         // It said itself that it took the answer.
         #expect(rig.status == (allow ? .runningTool(activity: "Running make") : .working(activity: "Rethinking after deny…")))
         #expect(rig.store.attention.isEmpty)
+    }
+
+    /// The first is answered, and the agent asks for the very same command
+    /// again before the next poll. In code mode nothing Codex's server is told
+    /// tells the two apart, and one click ran the command twice.
+    @Test(arguments: [true, false], [true, false])
+    func theSameWordsAskedAgainAreAnotherRequest(inServer: Bool, codeMode: Bool) async throws {
+        var asking = AskingHost(.codex)
+        asking.inServer = inServer
+        asking.codeMode = codeMode
+        var again = asking
+        again.callID = "call_2"
+        // Found by the poll that the answer asked for.
+        var replies = Self.replies(asking.screen)
+        if inServer { replies["codex_answer"] = Self.answered }
+        let rig = Rig(replies: replies)
+        let row = try rig.read(asking), mirror = try #require(rig.connection).mirror
+        #expect(row.attentionEventID == "call:call_1")
+        let after = try again.snapshot()
+        rig.onFreshState { try mirror.apply(after) }
+        // With an id of its own the server is asked at once, about that one.
+        let asksAtOnce = inServer && !codeMode
+        #expect(await rig.supervisor.performAnswer(row, allow: true) == asksAtOnce)
+        let commands = await rig.helper.commands
+        #expect(!commands.contains("keys"))
+        #expect(commands.contains("codex_answer") == (asksAtOnce || !inServer))
+        if !asksAtOnce { #expect(rig.said == Message.moved) }
+
+        // And by a poll that the row has not caught up with.
+        let late = Rig(replies: replies)
+        late.onFreshState()
+        let shown = try late.read(asking)
+        try #require(late.connection).mirror.apply(after)
+        #expect(await late.supervisor.performAnswer(shown, allow: true) == false)
+        #expect(await late.helper.commands.isEmpty)
+        #expect(late.said == Message.moved)
+    }
+
+    /// A Mac that has just woken up still has the host down as reachable. The
+    /// answer goes nowhere, or into a connection that is dead, and the row
+    /// once said for good that it may have gone in.
+    @Test(arguments: [true, false])
+    func anAnswerThatNoHostTookIsNotTheEndOfIt(inServer: Bool) async throws {
+        var asking = AskingHost(.codex)
+        asking.inServer = inServer
+        // Lost on its way: nobody will say what came of it.
+        var replies = Self.replies(asking.screen)
+        replies[inServer ? "codex_answer" : "keys"] = nil
+        let rig = Rig(replies: replies)
+        rig.onFreshState()
+        var now = Date(timeIntervalSinceReferenceDate: 1_000_000)
+        rig.store.clock = { now }
+        let row = try rig.read(asking)
+        #expect(await rig.supervisor.performAnswer(row, allow: true) == false)
+        #expect(rig.said == Message.lostReply)
+        now += SessionStore.lossShown - 1
+        rig.store.sync(tool: .codex, host: "devbox", sessions: [row])
+        #expect(rig.said == Message.lostReply)
+        now += 1
+        rig.store.sync(tool: .codex, host: "devbox", sessions: [row])
+        #expect(rig.status == row.status && rig.store.isStillAsking(row))
+
+        // No helper to give it to: nothing was sent, and none is started.
+        let gone = Rig(replies: Self.replies(asking.screen))
+        gone.onFreshState()
+        let shown = try gone.read(asking)
+        await gone.helper.go()
+        #expect(await gone.supervisor.performAnswer(shown, allow: true) == false)
+        #expect(await gone.helper.commands.isEmpty)
+        #expect(gone.said == Message.lostPlace)
     }
 
     /// The home is the one string that has to be the helper's own. A path that
@@ -836,8 +908,8 @@ struct RemoteCallAnswerTests {
             (#"{"ok":true,"outcome":"maybe","reason":null}"#, reasons.unconfirmed, false),
             (#"{"ok":true}"#, reasons.unconfirmed, false),
             ("garbage", reasons.unconfirmed, false),
-            // No reply at all.
-            (nil, Message.lostReply, false),
+            // No reply at all, and there never will be one.
+            (nil, Message.lostReply, true),
         ]
         for inServer in [true, false] {
             for (reply, said, offeredAgain) in cases {
@@ -853,7 +925,7 @@ struct RemoteCallAnswerTests {
                 #expect(await rig.helper.commands == ["codex_answer"], "\(reply ?? "none")")
                 #expect(rig.said == said)
                 // The request comes back once the person has read why, but
-                // never one that may have been answered.
+                // never one that the server may have answered.
                 now += 3_600
                 rig.store.sync(tool: .codex, host: "devbox", sessions: [row])
                 #expect((rig.status == row.status) == offeredAgain, "\(reply ?? "none")")

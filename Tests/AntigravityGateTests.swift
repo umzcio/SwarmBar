@@ -127,7 +127,9 @@ struct AgyConversation {
 
         /// It asks for approval of `prompt`, held to `asked` at the press.
         func asks(_ prompt: ApprovalPrompt, _ asked: AgyPromptScreen.Request?) -> Bool {
-            let call = WaitingCall(prompt: prompt, asked: asked.map(WaitingCall.Asked.antigravity))
+            // The press names the step as well, the same one here and there.
+            let call = WaitingCall(
+                prompt: prompt, asked: asked.map(WaitingCall.Asked.antigravity), eventID: press?.eventID)
             return row == .waitingApproval(command: prompt) && hostRow == row && press == call && hostPress == call
         }
 
@@ -492,7 +494,7 @@ struct AntigravityGateTests {
         for questions in several {
             let seen = try seen(step(questions))
             #expect(seen.row == .waitingInput(prompt: "Ship it?") && seen.hostRow == seen.row, "\(seen)")
-            #expect(seen.press == WaitingCall(prompt: "Ship it?") && seen.hostPress == seen.press, "\(seen)")
+            #expect(seen.press == WaitingCall(prompt: "Ship it?", eventID: seen.press?.eventID) && seen.hostPress == seen.press, "\(seen)")
         }
         // Names are matched whatever their case, in a question too.
         let hidden = #"{"questions":[{"question":"Ship it?","options":["Approve","Deny"],"Is_Multi_Select":true}]}"#
