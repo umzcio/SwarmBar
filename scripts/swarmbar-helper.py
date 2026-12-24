@@ -339,13 +339,25 @@ def owned_home(path):
     """
     try:
         import pwd
-        real = os.path.realpath(path)
+        real = real_path(path)
         info = os.stat(real)
         if not stat_module.S_ISDIR(info.st_mode) or not only_owner_can_write(info):
             return False
-        return os.path.realpath(pwd.getpwuid(info.st_uid).pw_dir) == real
+        return real_path(pwd.getpwuid(info.st_uid).pw_dir) == real
     except (ImportError, KeyError, OSError):
         return False
+
+
+def resolved_home(path):
+    """Where a home really is, or the path as it stands when that cannot be
+    told. An account's home may lie where another user can write, a bot's in
+    its keeper's say, and a chain of links put in its way there may cost
+    that account its home, never every other home its place in the reply
+    (real_path)."""
+    try:
+        return real_path(path)
+    except OSError:
+        return path
 
 
 def home_refusal(path):
@@ -358,9 +370,9 @@ def home_refusal(path):
         return None
     try:
         import pwd
-        real = os.path.realpath(path)
+        real = resolved_home(path)
         owners = [entry for entry in pwd.getpwall()
-                  if entry.pw_dir and os.path.realpath(entry.pw_dir) == real]
+                  if entry.pw_dir and resolved_home(entry.pw_dir) == real]
     except (ImportError, OSError):
         return None
     if not owners:
@@ -432,7 +444,7 @@ def home_dirs():
     named = collections.OrderedDict()
     for path in home_candidates():
         if owned_home(path):
-            named.setdefault(os.path.realpath(path), []).append(path)
+            named.setdefault(resolved_home(path), []).append(path)
     return [names[0] if len(names) == 1 else home_name(real, names)
             for real, names in named.items()]
 
@@ -512,15 +524,14 @@ def claude_roots(warnings, walks=None, deadline=None):
     # A host's only home has all the time there is, as in candidates: one
     # with many profiles on a slow disk was cut here with nearly all of it
     # left, and then nothing of the home was listed, on any snapshot.
-    share, total = (ROOT_SECONDS_PER_HOME, ROOT_BUDGET_SECONDS) if len(walks) > 1 \
-        else (FILE_BUDGET_SECONDS, FILE_BUDGET_SECONDS)
-    ends = time.monotonic() + total
+    ends = time.monotonic() + (ROOT_BUDGET_SECONDS if len(walks) > 1 else FILE_BUDGET_SECONDS)
     if deadline is not None:
         ends = min(ends, deadline)
     found, said = {}, {}
-    for home in in_turn(walks):
+    for index, home in enumerate(in_turn(walks)):
         said[home] = []
-        with walks[home].turn(min(share, ends - time.monotonic()), share):
+        seconds = part_of(ends - time.monotonic(), len(walks) - index, ROOT_SECONDS_PER_HOME)
+        with walks[home].turn(seconds, ROOT_SECONDS_PER_HOME):
             found[home] = home_claude_roots(home, walks[home], said[home])
     # In the homes' own order, whichever was looked at first: the Mac logs
     # the warnings again whenever they change.
@@ -668,10 +679,13 @@ class NotShipped(OSError):
 
 
 class LeadsOutside(NotShipped):
-    """A path in another user's home that a link takes out of it."""
+    """A path in another user's home that a link takes out of it. `where` is
+    the path it goes on to, from the words of the link alone: nothing there
+    was looked at."""
 
-    def __init__(self, code=errno.EPERM, reason="leads outside its home"):
+    def __init__(self, code=errno.EPERM, reason="leads outside its home", where=None):
         NotShipped.__init__(self, code, reason)
+        self.where = where
 
 
 # What a walk keeps of a directory it could not place: what it takes to raise
@@ -954,10 +968,12 @@ def created_time(stat):
 # "head_tail"; `gate`, when set, is a predicate a matched path must pass;
 # `stamped_head` makes a "head_tail" head run to the first timestamped line;
 # `kept`, when set, is a predicate that lists a windowed file whatever its age;
-# `empty` lists a "tail" file with nothing in it as read, and not as omitted.
+# `empty` lists a "tail" file with nothing in it as read, and not as omitted;
+# `newest` has the directories its first wildcard finds gone through by when
+# they last changed, the newest first (HomeWalk.newest_first).
 Spec = collections.namedtuple(
-    "Spec", "tool pattern mode windowed tail_start gate stamped_head kept empty",
-    defaults=(TAIL_BYTES, None, False, None, False))
+    "Spec", "tool pattern mode windowed tail_start gate stamped_head kept empty newest",
+    defaults=(TAIL_BYTES, None, False, None, False, False))
 
 # Patterns under this prefix expand only beneath the Claude config dirs
 # that claude_roots accepts, so backups are skipped and a symlinked second
@@ -1041,8 +1057,10 @@ _AGY = ".gemini/antigravity-cli/"
 # SQLiteSnapshot copies the pair and lets sqlite rebuild the index.
 SPECS = (
     [
+        # There can be hundreds of projects, most of them long past, and one's
+        # folder last changed when a session started there.
         Spec("claude", CLAUDE_PREFIX + "projects/*/*.jsonl", "head_tail", True,
-             stamped_head=True),
+             stamped_head=True, newest=True),
         Spec("claude", CLAUDE_PREFIX + "sessions/*.json", "whole", False),
         # CodexMonitor.parsedStatus falls back from 64 KB to 1 MB to 4 MB
         # when the newest records are ones its parser skips, so the mirror
@@ -1090,15 +1108,31 @@ SPECS = (
 )
 
 # What this process has shipped, per path: Shipped(size, mtime, covered,
-# last_newline). `covered` is where the mirror's tail begins and
-# `last_newline` the offset of the last newline shipped; both are None for
-# whole files. Per process on purpose: a new helper has a new STREAM_ID, the
-# Mac discards its mirror on seeing one, and everything ships fresh. A path
-# that leaves the manifest leaves this too, so if it comes back it ships
-# fresh rather than as growth against bytes the Mac no longer holds. Only
-# snapshot() replaces it, and only once the response is fully built.
-Shipped = collections.namedtuple("Shipped", "size mtime covered last_newline")
+# last_newline, end). `covered` is where the mirror's tail begins,
+# `last_newline` the offset of the last newline shipped, and `end` what the
+# shipped bytes end in (end_of); all three are None for whole files. Per
+# process on purpose: a new helper has a new STREAM_ID, the Mac discards its
+# mirror on seeing one, and everything ships fresh. A path that leaves the
+# manifest leaves this too, so if it comes back it ships fresh rather than as
+# growth against bytes the Mac no longer holds. Only snapshot() replaces it,
+# and only once the response is fully built.
+Shipped = collections.namedtuple("Shipped", "size mtime covered last_newline end", defaults=(None,))
 SHIPPED = {}
+
+# The same for each file that the last snapshot left out (still_kept). That it
+# was not looked at does not say it is gone, and the Mac keeps its copy of all
+# that is in `omitted`, so the file goes on from there when its turn comes
+# again. Forgotten, everything in a home that was cut short shipped whole each
+# time the home was reached, and homes that take turns sent the same
+# megabytes for good.
+#
+# But the Mac remembers nothing of a file it is not told of, and may have let
+# the copy go for want of room. So the first record after a gap has `since`:
+# when the file had last changed as it was sent before. The Mac looks whether
+# that is what it has, and if not waits for the file to ship whole. An older
+# one would take its copy on trust, so this is only for a Mac whose request
+# says that it looks.
+KEPT = {}
 
 # Files read to no purpose, per path: Barren(size, mtime, reason). One with
 # no complete record costs up to MAX_TAIL_BYTES to find that out and ships
@@ -1113,13 +1147,26 @@ BARREN = {}
 PLACE_IN_TURN = {}
 
 
+# How much of the end of what was shipped has to be there still for what
+# follows it to pass for growth.
+END_BYTES = 4096
+
+
+def end_of(data):
+    """(count, digest) of the last END_BYTES of `data`, or of all of it."""
+    last = data[-END_BYTES:]
+    return len(last), hashlib.sha256(last).digest()
+
+
 def ship_decision(prev_size, prev_mtime, size, mtime):
     """What to ship for a file: "none", "growth" or "fresh".
 
     Growth is only trusted when the file got longer by no more than one
     tail's ceiling; a shrink, a same-size rewrite or a huge jump means the
     bytes the Mac holds may no longer be a prefix of the file, so it starts
-    over with a reset.
+    over with a reset. A file written over and past its old size looks just
+    like growth, the more so after snapshots that left it out (KEPT), so
+    file_chunks also looks whether what was shipped still ends where it did.
     """
     if prev_size is None:
         return "fresh"
@@ -1208,13 +1255,16 @@ def file_chunks(spec, path, size, mtime, prev, opener=None, meter=None):
         return omission_reason(found) or (
             True, [found], Shipped(size, mtime, None, None))
     if decision == "growth":
-        found = growth_chunk(path, prev.size, size, opener, meter)
+        known, digest = prev.end or (0, None)
+        found = growth_chunk(path, prev.size - known, size, opener, meter)
         reason = omission_reason(found)
         if reason:
             return reason
-        if growth_is_mirrored(prev, size, found[1], spec.tail_start):
-            return False, [found], Shipped(
-                size, mtime, prev.covered, last_newline_in([found], prev.last_newline))
+        data, grown = found[1], (prev.size, found[1][known:])
+        if (digest is None or end_of(data[:known]) == prev.end) \
+                and growth_is_mirrored(prev, size, grown[1], spec.tail_start):
+            return False, [grown], Shipped(
+                size, mtime, prev.covered, last_newline_in([grown], prev.last_newline), end_of(data))
     tail = tail_chunk(path, size, spec.tail_start, opener, meter)
     if tail is INCOMPLETE and size == 0 and spec.empty:
         return True, [(0, b"")], Shipped(size, mtime, 0, -1)
@@ -1232,7 +1282,7 @@ def file_chunks(spec, path, size, mtime, prev, opener=None, meter=None):
         if reason:
             return reason
         chunks = [head, chunk]
-    return True, chunks, Shipped(size, mtime, covered, last_newline_in([chunk], -1))
+    return True, chunks, Shipped(size, mtime, covered, last_newline_in([chunk], -1), end_of(chunk[1]))
 
 
 def has_magic(part):
@@ -1281,7 +1331,7 @@ class HomeWalk(object):
         self.home = home.rstrip("/") or "/"
         self.unreadable = {}
         self.foreign = cross_user(home)
-        self.real_home = os.path.realpath(home)
+        self.real_home = resolved_home(home)
         self.left = MAX_WALK_ENTRIES
         # When this turn at looking ends and whether that is a full share of
         # the time, and the most of a share that any turn has used.
@@ -1290,6 +1340,9 @@ class HomeWalk(object):
         # Which limit of its own, if any, left some of the home out, and
         # whether a total ran out where the home's own share had not.
         self.short, self.cut_off = None, False
+        # The tools that were gone through to the end, and those of which
+        # something could not be looked at (candidates).
+        self.done, self.failed = set(), set()
         # The home as spelled and as it really is, by components: a link
         # may name it either way (/home/u when /home is itself a link).
         self.spelled = [part for part in self.home.split("/") if part]
@@ -1309,7 +1362,7 @@ class HomeWalk(object):
     @contextlib.contextmanager
     def turn(self, seconds, share):
         """Within it the home may be looked at for `seconds`, which are
-        fewer than its `share` only when the total ends first."""
+        fewer than its `share` only when the total ends first (part_of)."""
         began = time.monotonic()
         self.until, self.full = began + seconds, seconds >= share
         try:
@@ -1359,11 +1412,13 @@ class HomeWalk(object):
                 os.close(self.held.pop(0)[1])
         return fd
 
-    def follow(self, place, name):
+    def follow(self, place, name, missing=False):
         """(components below the home, links, names, lstat result) of where
         `name` leads in a directory already placed, the links and names
         counted from the home down. Past LINK_HOPS_MAX links or
-        MAX_RESOLVED_NAMES names it is ELOOP."""
+        MAX_RESOLVED_NAMES names it is ELOOP. With `missing` a name that is
+        not there, or cannot be examined, is taken as it stands, and there
+        may be no lstat result."""
         at, links, names = place
         names += 1
         # How far above the home a ".." has climbed. The way back down is
@@ -1382,12 +1437,18 @@ class HomeWalk(object):
                 continue
             if above:
                 if part != self.real[-above]:
-                    raise LeadsOutside()
+                    raise self.leaves(above, [part] + pending[::-1])
                 above -= 1
                 continue
-            info = os.stat(part, dir_fd=self.directory(at), follow_symlinks=False)
+            try:
+                info = os.stat(part, dir_fd=self.directory(at), follow_symlinks=False)
+            except OSError as error:
+                if not missing or isinstance(error, NotShipped):
+                    raise
+                at, info = at + (part,), None
+                continue
             if not stat_module.S_ISLNK(info.st_mode):
-                if pending and not stat_module.S_ISDIR(info.st_mode):
+                if pending and not stat_module.S_ISDIR(info.st_mode) and not missing:
                     raise OSError(errno.ENOTDIR, os.strerror(errno.ENOTDIR))
                 at += (part,)
                 continue
@@ -1405,10 +1466,16 @@ class HomeWalk(object):
                     steps, above = steps[len(self.spelled):], 0
             pending.extend(reversed(steps))
         if above:
-            raise LeadsOutside()
-        if info is None:
+            raise self.leaves(above, [])
+        if info is None and not missing:
             info = os.fstat(self.directory(at))
         return at, links, names, info
+
+    def leaves(self, above, names):
+        """LeadsOutside for a path that goes on to `names` from so many
+        directories `above` the home."""
+        return LeadsOutside(where="/" + "/".join(
+            self.real[:-above] + [name for name in names if name not in ("", ".")]))
 
     def place(self, directory):
         """Where a directory leads, as `places` holds it, each directory
@@ -1454,11 +1521,37 @@ class HomeWalk(object):
         does."""
         return os.stat(path) if self.foreign is None else self.find(path)[1]
 
+    def lstat(self, path):
+        """os.lstat, which in another user's home looks only in a directory
+        that `find` leads to."""
+        if self.foreign is None:
+            return os.lstat(path)
+        directory, name = os.path.split(path)
+        return os.stat(name, dir_fd=self.directory(self.place(directory)[0]), follow_symlinks=False)
+
     def leads_to(self, path):
         """The real path of a path in the home, as `stat` may look."""
         if self.foreign is None:
             return real_path(path)
         return os.path.join(self.real_home, *self.find(path)[0])
+
+    def target(self, path):
+        """Where a path in the home leads, or would: what real_path says,
+        with a name that is missing or cannot be examined taken as it
+        stands. In another user's home it goes no further than `find` does,
+        and says (LeadsOutside.where) where a link out of it goes on to."""
+        if self.foreign is None:
+            return real_path(path)
+        if not inside(path, self.home):
+            raise LeadsOutside(where=path)
+        place, names = ((), 0, 0), path[len(self.home):].split("/")[::-1]
+        while names:
+            try:
+                place = self.follow(place, names.pop(), missing=True)[:3]
+            except LeadsOutside as error:
+                error.where = "/".join([error.where] + names[::-1])
+                raise
+        return os.path.join(self.real_home, *place[0])
 
     def holds(self, path):
         """Whether `path` exists, as `stat` may look."""
@@ -1533,6 +1626,23 @@ class HomeWalk(object):
             self.over_budget(directory, "only partly looked at")
         return sorted(names)
 
+    def newest_first(self, paths):
+        """Returns `paths`, what one directory lists, by when each last
+        changed, the newest first. One that cannot be looked at comes last,
+        to be looked at again there and said to be so. Yields None after
+        each look, as expand_pattern does after a listing: there may be so
+        many that the other tools' part of the time would go to it."""
+        changed = []
+        for path in paths:
+            if not self.going():
+                return []
+            try:
+                changed.append((-self.stat(path).st_mtime, path))
+            except OSError:
+                changed.append((0, path))
+            yield None
+        return [path for _, path in sorted(changed)]
+
     def over_budget(self, directory, how):
         self.short = self.short or "over its home's walk budget"
         self.unreadable[directory] = "over its home's walk budget, " + how
@@ -1601,9 +1711,10 @@ def subdirectories(directory, walk):
         pending.extend((path, depth + 1) for path in children)
 
 
-def expand_pattern(base, pattern, walk):
+def expand_pattern(base, pattern, walk, newest=False):
     """Candidate paths for a glob pattern under `base`, each as it is
-    found, so a walk stopped on the way has given the first of them.
+    found, so a walk stopped on the way has given the first of them, or with
+    `newest` those in the directories that changed last (see Spec).
 
     glob.glob would do, except that it reads a directory it may not open
     as an empty one, and "found nothing" must never look like "could not
@@ -1620,13 +1731,15 @@ def expand_pattern(base, pattern, walk):
         found = subdirectories(base, walk)
     elif has_magic(part):
         found = matching(base, part, walk)
+        if newest:
+            found, newest = (yield from walk.newest_first(found)), False
     else:
         found = [os.path.join(base, part)]
     for path in found:
         if not walk.going():
             return
         if rest:
-            yield from expand_pattern(path, rest, walk)
+            yield from expand_pattern(path, rest, walk, newest)
         else:
             yield path
     if has_magic(part):
@@ -1653,7 +1766,7 @@ def expand(specs, walk, claude_dirs):
             # base the rest of this one pattern, reported as not looked at,
             # never the snapshot.
             try:
-                for path in expand_pattern(base, rest, walk):
+                for path in expand_pattern(base, rest, walk, spec.newest):
                     yield spec, path
             except Exception as error:
                 walk.unreadable[base] = "cannot expand %s: %s" % (rest, type(error).__name__)
@@ -1678,33 +1791,52 @@ def next_place(home, used, cut_off):
     return waited if cut_off else max(min(int(used * 4), 4), waited)
 
 
+def part_of(left, homes, share):
+    """How long the next of so many `homes` may be looked at, with `left`
+    seconds for all of them: its `share` at least, for as long as there is
+    any time, and an even part of what is left where that is more.
+
+    A share alone is not enough for an honest home on a slow disk. It was cut
+    on every snapshot, and at the same place, with most of the time unused.
+    Homes that take long come last (in_turn), so they have what the others
+    did not need, and a home that takes all it can get still leaves the rest
+    of them as much each as it had."""
+    return min(left, max(share, left / homes))
+
+
 def candidates(walks, claude_dirs, deadline):
     """(spec, home, path) for every candidate of every spec, a home at a
-    time, each for as long as its share of the time lasts and none past
-    `deadline`. The share is there for the other homes, whose keys and
-    replies wait as well, so a host with one home gives it all there is.
-    `claude_dirs` maps each home to its own.
+    time, each for as long as its part of the time lasts (part_of) and none
+    past `deadline`. `claude_dirs` maps each home to its own.
 
     Of a home's time every tool has an even part, and one with more to look
     at than fits in it goes on when the others have had theirs. Gone
     through one after the other, whatever came after a tool that was slow
-    to look through was left out, and the same tools every time. Nor can
-    they take turns from one snapshot to the next: a file not listed is
-    forgotten and ships whole again, so a home that is slow to ship would
-    never have shipped everything."""
-    share = FILE_SECONDS_PER_HOME if len(walks) > 1 else FILE_BUDGET_SECONDS
+    to look through was left out, and the same tools every time. Nor do
+    they take turns from one snapshot to the next, since a row is only as
+    new as the last snapshot that listed its files.
+
+    Each walk is told which tools were gone through to the end before it
+    stopped, and of which of them something could not be looked at, for
+    left_out."""
     tools = collections.OrderedDict()
     for spec in SPECS:
         tools.setdefault(spec.tool, []).append(spec)
-    for home in in_turn(walks):
+    for index, home in enumerate(in_turn(walks)):
         walk = walks[home]
-        with walk.turn(min(share, deadline - time.monotonic()), share):
-            waiting = [expand(specs, walk, claude_dirs.get(home, ())) for specs in tools.values()]
+        if walk.unreadable:
+            # A Claude profile could not be looked at, and nothing that a
+            # stopped home is named with would say which.
+            walk.failed.update(tools)
+        seconds = part_of(deadline - time.monotonic(), len(walks) - index, FILE_SECONDS_PER_HOME)
+        with walk.turn(seconds, FILE_SECONDS_PER_HOME):
+            waiting = [(tool, expand(specs, walk, claude_dirs.get(home, ())))
+                       for tool, specs in tools.items()]
             while waiting:
                 looking, waiting = waiting, []
-                for index, found in enumerate(looking):
-                    began = time.monotonic()
-                    part = (walk.until - began) / (len(looking) - index)
+                for place, (tool, found) in enumerate(looking):
+                    began, failed = time.monotonic(), len(walk.unreadable)
+                    part = (walk.until - began) / (len(looking) - place)
                     for spec, path in found:
                         if path is not None:
                             yield spec, home, path
@@ -1712,8 +1844,62 @@ def candidates(walks, claude_dirs, deadline):
                         # may be a database with its WAL to come: the further
                         # apart the two are read, the less they match.
                         if has_magic(spec.pattern) and time.monotonic() - began >= part:
-                            waiting.append(found)
+                            waiting.append((tool, found))
                             break
+                    else:
+                        if walk.stopped is None:
+                            walk.done.add(tool)
+                    if len(walk.unreadable) > failed:
+                        walk.failed.add(tool)
+
+
+def left_out(home, walk, claude_dirs):
+    """The one record for all that a stopped home was not looked at for. It
+    keeps the home's mirror as it was: could not look, not nothing there.
+
+    The Mac answers a row by keys only where every file the row is told from
+    was read, and beneath an omitted directory nothing counts as read
+    (RemoteStateVouch). With the home named as a whole, one with more Claude
+    history than there was time for had no Codex or Grok row that could be
+    answered, though all of theirs had been read. So where tools were gone
+    through to the end, and there was nothing of theirs that could not be
+    looked at, `only` names the directories of the rest: what was left out
+    is all in those. An older Mac goes by `path` alone, for the whole home."""
+    record = {"path": home, "reason": walk.stopped}
+    whole = walk.done - walk.failed
+    directories = dict((tool, [os.path.join(walk.home, relative)]) for tool, relative in TOOL_STATE_DIRS)
+    directories["claude"] = list(claude_dirs)
+    rest = [directory for tool in TOOL_ORDER if tool not in whole for directory in directories[tool]]
+    if whole and 0 < len(rest) <= MAX_LEFT_OUT_NAMED \
+            and sum(encoded_size(directory) for directory in rest) <= MAX_LEFT_OUT_BYTES:
+        record["only"] = rest
+    return record
+
+
+def still_kept(omitted, homes, listed, shipped, shipped_before):
+    """The KEPT to commit: what the Mac has of files that `shipped`, this
+    snapshot's, does not list and that `omitted` covers, by name or by a
+    directory above them. `homes` are the homes by their directories, and
+    `listed` counts what each lists. With that, no home is remembered for
+    more files than it may list, since its owner could have others left out
+    every time."""
+    names = set()
+    for record in omitted:
+        names.update(record.get("only", (record["path"],)))
+    kept, count = {}, collections.Counter(listed)
+    for memory in (shipped_before, KEPT):
+        for path, record in memory.items():
+            if path in shipped or path in kept:
+                continue
+            above, covered = path, path in names
+            while above not in homes and above != "/":
+                above = os.path.dirname(above)
+                covered = covered or above in names
+            home = homes.get(above)
+            if covered and home is not None and count[home] < MAX_FILES_PER_HOME:
+                kept[path] = record
+                count[home] += 1
+    return kept
 
 
 def stat_or_note(path, walk):
@@ -1782,18 +1968,23 @@ SNAPSHOT_RECORDS_BUDGET = 131072
 # look at and how slow each look is, while the Mac waits 30 seconds for a
 # snapshot and then kills the helper, and the next one starts the same work
 # over: one home that could use all of that up blinded the whole host. So
-# looking through the homes' files has a total and each home a share of it.
-# Finding the Claude roots, done for every home before any is walked, has a
-# smaller total and share within the same time. A share is there for the
-# other homes, so a host's only home has all ten seconds for both. Nor does
-# the helper look on in a home where so many paths could not be looked at.
-# Past any of these a home is summarised as one over its records is, and
-# in_turn sees that a total does not fall on the same homes every time.
+# looking through the homes' files has a total and each home a share of it,
+# or more where the others leave it more (part_of). Finding the Claude roots,
+# done for every home before any is walked, has a smaller total and share
+# within the same time, but a host's only home has all ten seconds for both.
+# Nor does the helper look on in a home where so many paths could not be
+# looked at. Past any of these a home is summarised as one over its records
+# is, and in_turn sees that a total does not fall on the same homes every time.
 FILE_BUDGET_SECONDS = 10
 FILE_SECONDS_PER_HOME = 2.5
 ROOT_BUDGET_SECONDS = 2.5
 ROOT_SECONDS_PER_HOME = 0.5
 MAX_FAILED_LOOKS_PER_HOME = 1024
+# How many directories a stopped home's one record may name, and in how many
+# bytes of the reply (left_out): six tools' own, and more Claude profiles than
+# anybody keeps. It lies outside the home's share, so both are small.
+MAX_LEFT_OUT_NAMED = 16
+MAX_LEFT_OUT_BYTES = 4096
 # From the start of a snapshot to the end of its files. The processes come
 # first, within limits of their own, and what they leave of this bounds the
 # files as well, since the Mac waits for the two together.
@@ -1978,14 +2169,16 @@ def fill_estimate(chunks):
     return fill
 
 
-def manifest(now, warnings, shipped_before, barren=None, turns=None, held=None, until=None):
+def manifest(now, warnings, shipped_before, barren=None, turns=None, held=None, until=None, kept=None):
     """files, dirs, omitted, and the SHIPPED map to commit if the snapshot
-    that asked for them completes. It never touches SHIPPED itself. `barren`
-    and `turns`, when given, are filled with the BARREN and PLACE_IN_TURN
-    to commit beside it. `held` is each home's part of held_rollouts, and
-    `until` the time by which the looking must be over, whatever is left of
-    its own budget."""
+    that asked for them completes. It never touches SHIPPED itself. `barren`,
+    `turns` and `kept`, when given, are filled with the BARREN, PLACE_IN_TURN
+    and KEPT to commit beside it, and without `kept` no file goes on from
+    KEPT either. `held` is each home's part of held_rollouts, and `until` the
+    time by which the looking must be over, whatever is left of its own
+    budget."""
     held = held or {}
+    kept_before = {} if kept is None else KEPT
     deadline = time.monotonic() + FILE_BUDGET_SECONDS
     if until is not None:
         deadline = min(deadline, until)
@@ -2105,7 +2298,7 @@ def manifest(now, warnings, shipped_before, barren=None, turns=None, held=None, 
                     if barren is not None:
                         barren[path] = known
                     continue
-                prev = shipped_before.get(path)
+                prev = shipped_before.get(path) or kept_before.get(path)
                 if not fits(home, path, "byte", read_cost(spec, info, prev)) \
                         or not fits(home, path, "fill", fill_cost(spec, info, prev)):
                     continue
@@ -2145,6 +2338,8 @@ def manifest(now, warnings, shipped_before, barren=None, turns=None, held=None, 
                     "chunks": [[offset, base64.b64encode(data).decode("ascii")]
                                for offset, data in chunks],
                 })
+                if prev is not None and path not in shipped_before and not reset:
+                    item["since"] = prev.mtime
                 files.append(item)
                 if record is not None:
                     shipped[path] = record
@@ -2165,11 +2360,11 @@ def manifest(now, warnings, shipped_before, barren=None, turns=None, held=None, 
             notes.append({"path": path, "reason": reason})
     omitted.extend(sorted(notes, key=lambda note: note["path"]))
     # One record for all the rest of each home that was stopped, outside its
-    # share: there is one per home, and the homes are root's to make. It
-    # keeps the home's whole mirror as it was: could not look, not nothing
-    # there.
-    omitted.extend({"path": home, "reason": walk.stopped}
+    # share: there is one per home, and the homes are root's to make.
+    omitted.extend(left_out(home, walk, claude_dirs.get(home, ()))
                    for home, walk in walks.items() if walk.stopped)
+    if kept is not None:
+        kept.update(still_kept(omitted, spelled, listed, shipped, shipped_before))
     # The Mac keeps what it has of whatever is omitted and says nothing of
     # it, so these are the one word a person can find about rows that are
     # old or missing. A home with more than a limit of its own allows is
@@ -2557,13 +2752,13 @@ ENVIRON_MAX = 1024 * 1024
 def kill_marked(marker, uid):
     """SIGKILLs every process of `uid`, the user a run_command call ran as,
     whose environment carries that call's marker. The marker is random per
-    call, so only its descendants can carry it. Linux reads it from /proc;
-    elsewhere ps -E is asked, which shows it only where the system lets it,
-    so on Darwin this is a best effort. Only that user's processes are
-    looked at, and whatever they do to the look costs only its time."""
+    call, so only its descendants can carry it. Linux reads it from /proc.
+    On Darwin ps -E is asked, which shows it only where the system lets it,
+    so there this is a best effort. Only that user's processes are looked
+    at, and whatever they do to the look costs only its time."""
     needle = ("%s=%s" % (RUN_MARKER, marker)).encode("ascii")
     pids = []
-    if os.path.isdir("/proc/self"):
+    if platform.system() != "Darwin":
         pids = look_for((uid, "environment"), lambda: marked_in_proc(needle, uid), SWEEP_SECONDS) or []
     else:
         try:
@@ -2782,6 +2977,21 @@ TABLE_BYTES_MAX = 64 * 1024 * 1024
 MAX_ROWS_PER_USER = 16384
 MAX_ROWS = 131072
 
+# How ps is asked for a process's name on Linux, last, where a space in it
+# cannot shift another column, and how many characters of it that shows.
+# Never as comm. For that, ucomm, args and cmd alike, procps 4 reads the
+# arguments and the environment of every process on the host, up to 128 KB of
+# each, and holds them all before it picks out a terminal's processes or
+# prints a line: a few thousand idle ones of any account cost root's ps
+# gigabytes for every listing and every key press. fname is the start of the
+# same name, from what ps reads of a process whatever it is asked (as are the
+# other columns asked for here: looked up in procps 3.3.17, 4.0.2, 4.0.4,
+# 4.0.5 and what followed). It does not mark a process that has ended, as comm
+# does in most of those, so wherever it is asked for the state is as well.
+# Darwin's ps reads arguments only to print them.
+LINUX_NAME = ",fname="
+LINUX_NAME_SHOWN = 8
+
 # One process: its place in the listing, and what the table says of it.
 # `comm` is Linux's; Darwin's table has none (process_table).
 Listed = collections.namedtuple("Listed", "at pid ppid uid tty comm")
@@ -2807,22 +3017,46 @@ class ProcessTable(object):
         return len(self.rows.pop(uid))
 
 
+def whole_name(pid, shown):
+    """The name of a process on Linux, whose ps showed `shown` of it
+    (LINUX_NAME). It is read from /proc only where ps may have cut it and
+    what it showed begins a name looked for, so thousands of processes cost
+    a read for each of the few called like an agent. "" for one that has
+    ended. Raises OSError when it could not be looked at."""
+    if len(shown) < LINUX_NAME_SHOWN \
+            or not any(name.startswith(shown) for name in AGENT_COMMANDS + (HELPER_COMM,)):
+        return shown
+    try:
+        name = proc_bytes(pid, "comm", 64)
+    except OSError as error:
+        if error.errno in NOT_THERE:
+            return ""
+        raise
+    return name.decode("utf-8", "replace").strip().split("/")[-1]
+
+
 def process_table():
     """Every process on the host, from one ps that asks for no arguments,
     nor for anything else its user may write that ps prints as it is.
     Raises TableUnread.
 
-    Linux's comm is short and printed with its control characters replaced.
-    It goes last, where a space in it cannot shift another field. On Darwin
-    comm is argv[0], as long as its process makes it, and ucomm the name of
-    the file that runs, printed with any line break in it: a program named
-    for the purpose got a second row, which could give anybody's process
-    another parent or user. So no name is asked for there. Agents are told
-    by their arguments (agent_rows), and what else needs a name asks for it
-    apart from all this (pids_named)."""
+    Linux's name is short and printed with its control characters replaced
+    (LINUX_NAME). On Darwin comm is argv[0], as long as its process makes
+    it, and ucomm the name of the file that runs, printed with any line
+    break in it: a program named for the purpose got a second row, which
+    could give anybody's process another parent or user. So no name is asked
+    for there. Agents are told by their arguments (agent_rows), and what
+    else needs a name asks for it apart from all this (pids_named).
+
+    A process that has ended keeps its name until its parent takes note,
+    which some never do. On Linux that alone made an agent of it: a session
+    long over read as live, and its open files, by then only root's to look
+    at, as ones that could not be read. So there the state is asked for as
+    well, and one that has ended is left out. Darwin's ps has <defunct>
+    where its arguments were."""
     columns = "pid=,ppid=,uid=,ruid=,user=,tty="
     if platform.system() != "Darwin":
-        columns += ",comm="
+        columns += ",stat=" + LINUX_NAME
     try:
         # -axo is portable; GNU long flags are not, nor is its user:64= width.
         done = run_command(["ps", "-axo", columns], timeout=TABLE_SECONDS,
@@ -2834,7 +3068,7 @@ def process_table():
             done.returncode, done.stderr[:WORDS_MAX].decode("utf-8", "replace").strip()))
     table, total = ProcessTable(), 0
     for at, line in enumerate(done.stdout.split(b"\n")):
-        parts = line.decode("utf-8", "replace").split(None, 6)
+        parts = line.decode("utf-8", "replace").split(None, 7)
         if len(parts) < 6:
             continue
         try:
@@ -2842,11 +3076,16 @@ def process_table():
         except ValueError:
             continue
         table.names.setdefault(uid, parts[4])
-        if ruid in table.crowded:
+        # Linux's two. A name may be empty.
+        state, name = (parts[6:] + ["", ""])[:2]
+        if ruid in table.crowded or state[:1] in ("Z", "X"):
             continue
+        try:
+            name = whole_name(pid, name.strip().split("/")[-1])
+        except OSError as error:
+            raise TableUnread("cannot read the name of process %d: %s" % (pid, error.strerror))
         mine = table.rows.setdefault(ruid, [])
-        mine.append(Listed(at, pid, ppid, uid, terminal_name(parts[5]),
-                           parts[6].strip().split("/")[-1] if len(parts) > 6 else ""))
+        mine.append(Listed(at, pid, ppid, uid, terminal_name(parts[5]), name))
         total += 1
         if len(mine) > MAX_ROWS_PER_USER:
             total -= table.leave_out(ruid)
@@ -2965,6 +3204,8 @@ def find_agents(listed, user_name, seconds, first=()):
 
     Every process is asked, since an agent may run under any program's name:
     one that renamed itself, one started by a path, BearCode as a bare node.
+    On Linux that is one read of up to ARGS_MAX for each, in this process:
+    ps could only do it for everybody's, and all of them (LINUX_NAME).
     Only an agent's arguments are kept, and no more agents of a user than
     one past their share, which is enough to say they are over it.
 
@@ -3882,7 +4123,9 @@ def fit_process_text(processes, warnings, over):
     return [entry for entry in processes if entry.get("user") in kept]
 
 
-def snapshot():
+def snapshot(since=False):
+    """One look at the whole host. `since` is whether the Mac looks at what
+    a file goes on from after snapshots that left it out (KEPT)."""
     now, began = time.time(), time.monotonic()
     warnings = []
     home_omitted = []
@@ -3897,11 +4140,11 @@ def snapshot():
     processes = agent_processes(warnings, over=over, owners=owners)
     held = held_rollouts(processes)
     processes = fit_process_text(processes, warnings, over)
-    barren, turns = {}, {}
+    barren, turns, kept = {}, {}, {} if since else None
     files, dirs, omitted, shipped = manifest(
         now, warnings, SHIPPED, barren, turns,
         dict((home["path"], held.get(home["user"], {})) for home in homes),
-        began + SNAPSHOT_SECONDS)
+        began + SNAPSHOT_SECONDS, kept)
     # An unlistable home can also surface from the manifest's own walk, so
     # each path is reported once.
     named = set(item["path"] for item in home_omitted)
@@ -3940,7 +4183,7 @@ def snapshot():
     # Last, after everything that can raise. A snapshot that fails never
     # reaches the Mac, so it must not count its chunks as shipped either, or
     # the next one would send growth on top of bytes the mirror never got.
-    for memory, after in ((SHIPPED, shipped), (BARREN, barren), (PLACE_IN_TURN, turns)):
+    for memory, after in ((SHIPPED, shipped), (KEPT, kept or {}), (BARREN, barren), (PLACE_IN_TURN, turns)):
         memory.clear()
         memory.update(after)
     return payload
@@ -3991,7 +4234,7 @@ CONFIG_TOOLS = (
 # setup plan cannot edit what it did not read, and no real config is this big.
 CONFIG_TEXT_MAX = 256 * 1024
 # Each tool's state directory, which says the tool is in use in a home.
-# Claude is found the way discovery finds it, through claude_config_dirs.
+# Claude is found the way discovery finds it, through HomeLook.profiles.
 TOOL_STATE_DIRS = (
     ("codex", ".codex"),
     ("kimi", ".kimi-code"),
@@ -4033,31 +4276,13 @@ MAX_PROBE_PROFILES_PER_HOME = 32
 PROBE_TEXT_PER_HOME = 4 * 1024 * 1024
 PROBE_TEXT_TOTAL = 16 * 1024 * 1024
 MAX_PROBE_WARNINGS_PER_HOME = 16
-
-
-def claude_config_dirs(home):
-    """<home>/.claude* directories, backups left out by name, the same way
-    claude_roots leaves them out of discovery. Only a share of them
-    (claude_profiles)."""
-    return claude_profiles(home)[0]
-
-
-def claude_profiles(home):
-    """(dirs, whole): the first MAX_PROBE_PROFILES_PER_HOME of a home's
-    .claude* directories, from at most MAX_ROOT_LISTING names at its top
-    level, and whether that was all of them."""
-    try:
-        entries, whole = top_level(home)
-    except OSError:
-        return [], True
-    found = []
-    for entry in entries:
-        if entry.startswith(".claude") and not is_backup_name(entry) \
-                and os.path.isdir(os.path.join(home, entry)):
-            if len(found) >= MAX_PROBE_PROFILES_PER_HOME:
-                return found, False
-            found.append(os.path.join(home, entry))
-    return found, whole
+# How long all the homes may be looked at together (look_at_homes), and the
+# time from the start of the probe by which that ends. The processes come
+# before it, within limits of their own, and sudo, which may take
+# SUDO_SECONDS, after. The Mac gives up on a probe after 20 seconds, and a
+# host it gave up on can be neither checked nor set up, for anybody.
+PROBE_HOMES_SECONDS = 10
+PROBE_SECONDS = 13
 
 
 def fit_config_text(entries, budget):
@@ -4086,15 +4311,22 @@ def fit_config_text(entries, budget):
 PROBE_READ_MAX = WHOLE_MAX_BYTES
 PROBE_READ_BLOCK = 1024 * 1024
 
+# What a file holds, as far as the probe asks: its sha256, its bytes when
+# there are few enough, and whether BRIDGE_MARK is among them.
+Contents = collections.namedtuple("Contents", "sha256 data marked")
 
-def bounded_digest(handle, limit=None):
-    """(sha256, bytes or None) of what `handle` reads, hashed in blocks, or
-    None past PROBE_READ_MAX. The bytes come back only when there are at
-    most `limit` of them (any number up to the ceiling for None)."""
+
+def bounded_digest(handle, limit=None, over=None):
+    """The Contents of what `handle` reads, gone through in blocks, or None
+    past PROBE_READ_MAX or once `over()`. The bytes come back only when
+    there are at most `limit` of them (any number up to the ceiling for
+    None)."""
     digest = hashlib.sha256()
     kept = bytearray()
-    total = 0
+    total, marked, before = 0, False, b""
     while True:
+        if over is not None and over():
+            return None
         block = handle.read(min(PROBE_READ_BLOCK, PROBE_READ_MAX + 1 - total))
         if not block:
             break
@@ -4102,20 +4334,23 @@ def bounded_digest(handle, limit=None):
         if total > PROBE_READ_MAX:
             return None
         digest.update(block)
+        # Part of the mark may have come with the block before.
+        marked = marked or BRIDGE_MARK in before + block
+        before = block[1 - len(BRIDGE_MARK):]
         if kept is not None:
             if limit is not None and total > limit:
                 kept = None
             else:
                 kept.extend(block)
-    return digest.hexdigest(), bytes(kept) if kept is not None else None
+    return Contents(digest.hexdigest(), bytes(kept) if kept is not None else None, marked)
 
 
-def file_digest(path, limit=None, opener=None, uid=None):
-    """(sha256, bytes or None) of a regular file, or None when it cannot be
-    read, is not a regular file, is not `uid`'s when one is given, or is
-    larger than PROBE_READ_MAX. The bytes come back only when the file is
-    at most `limit`. Opened without blocking, so a FIFO is refused rather
-    than waited on, and through `opener` when one is given."""
+def file_digest(path, opener=None, uid=None, over=None):
+    """The sha256 of a regular file, or None when it cannot be read, is not
+    a regular file, is not `uid`'s when one is given, or is larger than
+    PROBE_READ_MAX or than can be read before `over()`. Opened without
+    blocking, so a FIFO is refused rather than waited on, and through
+    `opener` when one is given."""
     if opener is None:
         def opener(name, flags):
             return os.open(name, flags | os.O_NONBLOCK)
@@ -4124,23 +4359,10 @@ def file_digest(path, limit=None, opener=None, uid=None):
             info = os.fstat(handle.fileno())
             if not stat_module.S_ISREG(info.st_mode) or (uid is not None and info.st_uid != uid):
                 return None
-            return bounded_digest(handle, limit)
+            held = bounded_digest(handle, 0, over)
+            return held and held.sha256
     except OSError:
         return None
-
-
-def lookup_state(path):
-    """"absent", "present" or "unknown" for a path, not following a final
-    link. Absent only when lstat says there is no such entry: a directory
-    on the way that cannot be searched hides the file, and that is could
-    not look, never not there."""
-    try:
-        os.lstat(path)
-    except FileNotFoundError:
-        return "absent"
-    except OSError:
-        return "unknown"
-    return "present"
 
 
 def owner_only_path(home, resolved, uid):
@@ -4149,7 +4371,7 @@ def owner_only_path(home, resolved, uid):
     followed. Anything less and someone else chose what sits at that
     path: a hardlink to /etc/sudoers in a shared directory has exactly
     the right name."""
-    real_home = os.path.realpath(home).rstrip("/")
+    real_home = resolved_home(home).rstrip("/")
     if uid is None or not resolved.startswith(real_home + "/"):
         return False
     current = real_home
@@ -4165,159 +4387,319 @@ def owner_only_path(home, resolved, uid):
     return True
 
 
-def read_owned_bytes(path, uid, size=-1):
-    """Up to `size` bytes of a file that must be `uid`'s own regular file,
-    checked on the descriptor actually read, so a swap after the path was
-    checked is caught. None when it is not, or cannot be read."""
-    def opener(name, flags):
-        return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+# What a HomeLook says of a path in place of what is there: nothing is, or it
+# could not be looked at, or it is not its home's owner's own, as where a link
+# takes it out of the home, or there was no time left to look.
+ABSENT, UNKNOWN, REFUSED, UNSEEN = "absent", "unknown", "refused", "unseen"
+
+
+def is_there(found):
+    """Whether what a HomeLook has of a path is its lstat result."""
+    return isinstance(found, os.stat_result)
+
+
+class TurnOver(Exception):
+    """The time for a home is up, and it has another turn to come."""
+
+
+class HomeLook(object):
+    """One home as the probe looks at it.
+
+    The probe's questions overlap: whether a profile has its hooks, what its
+    settings say and whether it has any are three of them about one file. So
+    where a path leads and what a file holds is found out once, and answers
+    whatever else is asked about it.
+
+    In another user's home this goes no further than a snapshot does
+    (HomeWalk). What a link there leads out to is not touched, so nobody can
+    have root wait on a mount that has stalled, and it reads the same
+    whatever is there. This process's own home is looked at as its links
+    have it. Whoever makes one must `close` it, or look within a `turn`.
+
+    How long all of this takes is the home's owner's to choose as well, so
+    `over` is asked before every look. Past the time for the home nothing
+    more is looked at, and what was not is UNSEEN: it may be there.
+    """
+
+    def __init__(self, home):
+        self.home = home
+        self.uid = home_owner(home)[1]
+        self.walk = HomeWalk(home)
+        self.found = {}
+        # When this turn at looking ends, whether it is the last, and whether
+        # there was more to look at than fitted in it.
+        self.until, self.last, self.cut = None, True, False
+
+    def close(self):
+        self.walk.close()
+
+    @contextlib.contextmanager
+    def turn(self, seconds, last):
+        """Within it the home may be looked at for `seconds`. One that is
+        not its last ends with TurnOver when they are up, and what was found
+        by then stands for the next."""
+        self.until, self.last = time.monotonic() + seconds, last
+        try:
+            yield
+        except TurnOver:
+            # A home that waits for its next turn holds no more text than one
+            # that is done, which is what has room in the reply.
+            texts = [held.data for held in self.found.values() if isinstance(held, Contents) and held.data]
+            if sum(map(len, texts)) > PROBE_TEXT_PER_HOME:
+                self.found.clear()
+            raise
+        finally:
+            self.close()
+
+    def over(self):
+        """Whether the time for this home is up, which in a turn that is not
+        its last raises TurnOver."""
+        if self.until is None or time.monotonic() < self.until:
+            return False
+        if not self.last:
+            raise TurnOver()
+        self.cut = True
+        return True
+
+    def once(self, look, path, unseen=UNSEEN):
+        # By name: a method kept here would hold this look in a circle.
+        key = look.__name__, path
+        if key not in self.found:
+            if self.over():
+                return unseen
+            self.found[key] = look(path)
+        return self.found[key]
+
+    def profiles(self):
+        """(dirs, whole): the first MAX_PROBE_PROFILES_PER_HOME of a home's
+        .claude* directories (may_be_directory), from at most
+        MAX_ROOT_LISTING names at its top level, and whether that was all of
+        them. Backups are left out by name, the same way claude_roots leaves
+        them out of discovery, and so is .claude.json, which is Claude Code's
+        own file. With no time to look for any the usual one stands for them:
+        with none listed, Undo would take away the script their hooks run."""
+        return self.once(self.look_for_profiles, self.home, ([os.path.join(self.home, ".claude")], False))
+
+    def look_for_profiles(self, home):
+        try:
+            entries, whole = top_level(home)
+        except OSError:
+            return [], True
+        found = []
+        for entry in entries:
+            if not entry.startswith(".claude") or entry.startswith(".claude.json") or is_backup_name(entry):
+                continue
+            if self.may_be_directory(os.path.join(home, entry)):
+                if len(found) >= MAX_PROBE_PROFILES_PER_HOME:
+                    return found, False
+                found.append(os.path.join(home, entry))
+        return found, whole
+
+    def lead(self, path):
+        """(where, found): the real path of what `path` leads to, and its
+        lstat result or ABSENT, UNKNOWN, REFUSED or UNSEEN."""
+        return self.once(self.look_where, path, (path, UNSEEN))
+
+    def look_where(self, path):
+        try:
+            if self.walk.foreign is None:
+                where = real_path(path)
+                return where, os.lstat(where)
+            at, info = self.walk.find(path)
+            return os.path.join(self.walk.real_home, *at), info
+        except NotShipped:
+            found = REFUSED
+        except FileNotFoundError:
+            found = ABSENT
+        except OSError:
+            # Could not resolve is could not look, never absent.
+            found = UNKNOWN
+        try:
+            return self.walk.target(path), found
+        except LeadsOutside as error:
+            # By which the Mac tells that it is not this home's to set up.
+            return error.where, found
+        except OSError:
+            return path, found
+
+    def itself(self, path):
+        """The lstat result of `path`, a link there not followed, or ABSENT,
+        UNKNOWN, REFUSED or UNSEEN. Absent only when there is no such entry:
+        a directory on the way that cannot be searched hides the file, and
+        that is could not look, never not there."""
+        return self.once(self.look_at, path)
+
+    def look_at(self, path):
+        try:
+            return self.walk.lstat(self.spelled(path))
+        except NotShipped:
+            return REFUSED
+        except FileNotFoundError:
+            return ABSENT
+        except OSError:
+            return UNKNOWN
+
+    def spelled(self, where):
+        """A real path in another user's home as the walk takes it, by the
+        name the home goes by."""
+        if self.walk.foreign is None or not inside(where, self.walk.real_home):
+            return where
+        return os.path.join(self.walk.home, *self.below(where))
+
+    def may_be_directory(self, path):
+        """Whether `path` leads to a directory, or to what may be one for all
+        that can be told. In another user's home a link that leads out may
+        lead to a profile, and is not to read as none."""
+        found = self.lead(path)[1]
+        if is_there(found):
+            return stat_module.S_ISDIR(found.st_mode)
+        return found == UNSEEN or (found != ABSENT and self.walk.foreign is not None)
+
+    def owns(self, directory):
+        """Whether a tool's state directory belongs to the home it was found
+        in, or may for want of time to look. In another user's home it must
+        resolve inside that home to a directory that user owns, the rule
+        claude_roots applies, so a link cannot pass off someone else's
+        profile as theirs and have setup write there in their name. This
+        process's own home is taken as it is."""
+        found = self.lead(directory)[1]
+        if not is_there(found):
+            return found == UNSEEN
+        return stat_module.S_ISDIR(found.st_mode) and self.walk.foreign in (None, found.st_uid)
+
+    def read(self, where):
+        """The Contents of the file at a real path, with no more than
+        CONFIG_TEXT_MAX of its bytes. REFUSED unless it is the home owner's
+        own all the way down: run as root, reading it would hand its
+        contents to whoever planted it. UNKNOWN when it cannot be read, is no
+        regular file or is larger than PROBE_READ_MAX, and UNSEEN."""
+        return self.once(self.look_into, where)
+
+    def look_into(self, where):
+        try:
+            if not self.owned_down_to(where):
+                return REFUSED
+            with open(where, "rb", opener=self.opener) as handle:
+                info = os.fstat(handle.fileno())
+                if info.st_uid != self.uid or not only_owner_can_write(info):
+                    return REFUSED
+                if not stat_module.S_ISREG(info.st_mode):
+                    return UNKNOWN
+                return bounded_digest(handle, CONFIG_TEXT_MAX, self.over) or UNKNOWN
+        except NotShipped:
+            return REFUSED
+        except OSError:
+            return UNKNOWN
+
+    def owned_down_to(self, where):
+        """owner_only_path of a real path. In another user's home that is
+        told by the descriptors of the directories above it."""
+        if self.walk.foreign is None:
+            return owner_only_path(self.home, where, self.uid)
+        parts = self.below(where)
+        return all(only_owner_can_write(os.fstat(self.walk.directory(parts[:count])))
+                   for count in range(len(parts)))
+
+    def opener(self, where, flags):
+        """Opens a real path: through no link, though it may have become one
+        since, and never blocking."""
+        flags |= os.O_NOFOLLOW | os.O_NONBLOCK
+        if self.walk.foreign is None:
+            return os.open(where, flags)
+        parts = self.below(where)
+        return os.open(parts[-1], flags, dir_fd=self.walk.directory(parts[:-1]))
+
+    def below(self, where):
+        """The components of a real path below the home."""
+        return tuple(where[len(self.walk.real_home):].strip("/").split("/"))
+
+
+def text_of(held):
+    """The text of a file a HomeLook read, or None when it could not be
+    read, holds more than CONFIG_TEXT_MAX or is not UTF-8."""
+    if not isinstance(held, Contents) or held.data is None:
+        return None
     try:
-        with open(path, "rb", opener=opener) as handle:
-            info = os.fstat(handle.fileno())
-            if not stat_module.S_ISREG(info.st_mode) or info.st_uid != uid:
-                return None
-            return handle.read(size)
-    except OSError:
+        return held.data.decode("utf-8")
+    except UnicodeDecodeError:
         return None
 
 
-def read_owned(path, uid, limit=None):
-    """file_digest of `uid`'s own regular file, opened as read_owned_bytes
-    opens it: not through a final link, and never blocking. None as well
-    past PROBE_READ_MAX, read in blocks, so no user's file can make the
-    probe hold more than that."""
-    def opener(name, flags):
-        return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
-    return file_digest(path, limit, opener, uid)
-
-
-def home_configs(home, warnings):
+def home_configs(look, warnings):
     """The agent config files in a home that exist, each once by realpath.
 
-    Each readable one carries backup_text: its .backup-swarmbar, if any.
-    One that is there and could not be read adds "backup_unreadable": true,
-    or the Mac would take it for a config that never had one.
+    Each readable one carries backup_text: its .backup-swarmbar, if any,
+    read just as carefully. Undo writes those bytes back when they mean what
+    removing SwarmBar's entries made, so the user gets their own file,
+    formatting and all. One that is there and could not be read adds
+    "backup_unreadable": true, or the Mac would take it for a config that
+    never had one.
 
     One that exists but cannot be read is still listed, with a null hash
     and text and a warning: dropping it would make the plan create a file
     that is already there, and could-not-read would read as absent. So is
-    one that is not the home owner's own all the way down (owner_only_path):
-    run as root, reading it would hand its contents to whoever planted it.
+    one that is not the home owner's own all the way down (HomeLook.read).
 
     Each entry carries the file's dev and ino, so the Mac can plan one
     write for profiles that share one file by hardlink: two realpaths, one
     file, and a second write would find the hash it expected already gone."""
     configs = []
     seen = set()
-    uid = home_owner(home)[1]
     for tool, pattern in CONFIG_TOOLS:
         if pattern.startswith(".claude*/"):
-            candidates = [os.path.join(d, pattern[len(".claude*/"):])
-                          for d in claude_config_dirs(home)]
+            candidates = [os.path.join(d, pattern[len(".claude*/"):]) for d in look.profiles()[0]]
         else:
-            candidates = [os.path.join(home, pattern)]
+            candidates = [os.path.join(look.home, pattern)]
         for candidate in candidates:
-            try:
-                resolved = real_path(candidate)
-                state = lookup_state(resolved)
-            except OSError:
-                # Could not resolve is could not look, never absent.
-                resolved, state = candidate, "unknown"
-            if resolved in seen:
+            path, found = look.lead(candidate)
+            there = is_there(found)
+            if path in seen or found == ABSENT or (there and not stat_module.S_ISREG(found.st_mode)):
                 continue
-            if state == "absent" or (state == "present" and not os.path.isfile(resolved)):
-                continue
-            seen.add(resolved)
-            if state == "unknown":
-                warnings.append("cannot read %s config %s: cannot look in its directory"
-                                % (tool, resolved))
-                configs.append({"tool": tool, "path": resolved, "sha256": None, "text": None,
-                                "dev": None, "ino": None})
-                continue
-            # stat reads no contents, so it is safe even on a refused file.
-            try:
-                info = os.stat(resolved)
-                identity = {"dev": info.st_dev, "ino": info.st_ino}
-            except OSError:
-                identity = {"dev": None, "ino": None}
-            entry = {"tool": tool, "path": resolved, "sha256": None, "text": None}
-            entry.update(identity)
-            if not owner_only_path(home, resolved, uid):
-                warnings.append("refusing %s config %s: it is not the home owner's own"
-                                % (tool, resolved))
-                configs.append(entry)
-                continue
-            digest = read_owned(resolved, uid, CONFIG_TEXT_MAX)
-            if digest is None:
-                warnings.append("cannot read %s config %s" % (tool, resolved))
-                configs.append(entry)
-                continue
-            text = None
-            if digest[1] is not None:
-                try:
-                    text = digest[1].decode("utf-8")
-                except UnicodeDecodeError:
-                    text = None
-            entry["sha256"], entry["text"] = digest[0], text
-            entry["backup_text"] = config_backup_text(home, resolved, uid)
-            if entry["backup_text"] is None and lookup_state(resolved + BACKUP_SUFFIX) != "absent":
-                entry["backup_unreadable"] = True
+            seen.add(path)
+            entry = {"tool": tool, "path": path, "sha256": None, "text": None,
+                     "dev": found.st_dev if there else None, "ino": found.st_ino if there else None}
             configs.append(entry)
+            held = look.read(path) if there else found
+            if held == REFUSED:
+                warnings.append("refusing %s config %s: it is not the home owner's own" % (tool, path))
+                continue
+            if held in (UNKNOWN, UNSEEN):
+                warnings.append("cannot read %s config %s%s"
+                                % (tool, path, "" if there else ": cannot look in its directory"))
+                continue
+            entry["sha256"], entry["text"] = held.sha256, text_of(held)
+            backup = look.itself(path + BACKUP_SUFFIX)
+            if is_there(backup):
+                backup = look.read(path + BACKUP_SUFFIX)
+            entry["backup_text"] = text_of(backup)
+            if entry["backup_text"] is None and backup != ABSENT:
+                entry["backup_unreadable"] = True
     return configs
 
 
-def config_backup_text(home, resolved, uid):
-    """The text of the config's .backup-swarmbar, or None when there is
-    none or it cannot be read just as carefully as the config itself. Undo
-    writes these bytes back when they mean what removing SwarmBar's entries
-    made, so the user gets their own file, formatting and all."""
-    path = resolved + BACKUP_SUFFIX
-    if lookup_state(path) != "present" or not owner_only_path(home, path, uid):
-        return None
-    digest = read_owned(path, uid, CONFIG_TEXT_MAX)
-    if digest is None or digest[1] is None:
-        return None
-    try:
-        return digest[1].decode("utf-8")
-    except UnicodeDecodeError:
-        return None
-
-
-def owned_state(home, path, uid):
+def owned_state(look, path):
     """("absent", None), ("present", sha256) or ("unreadable", None) for a
     file the setup plan may write. Absent only when lstat says there is no
     such file: anything else that stops the read is unreadable, which must
     never plan as a new file. The read is the configs' own: refused unless
     the file is the home owner's all the way down."""
-    try:
-        os.lstat(path)
-    except FileNotFoundError:
+    if look.itself(path) == ABSENT:
         return "absent", None
-    except OSError:
-        return "unreadable", None
-    try:
-        resolved = real_path(path)
-    except OSError:
-        return "unreadable", None
-    if not owner_only_path(home, resolved, uid):
-        return "unreadable", None
-    digest = read_owned(resolved, uid, 0)
-    if digest is None:
-        return "unreadable", None
-    return "present", digest[0]
+    where, found = look.lead(path)
+    held = look.read(where) if is_there(found) else None
+    return ("present", held.sha256) if isinstance(held, Contents) else ("unreadable", None)
 
 
-def home_bridges(home, warnings):
+def home_bridges(look, warnings):
     """SwarmBar's three remote bridge files in a home, each {"path",
     "sha256"}, the sha256 null when the file is absent. One there that
     cannot be read adds "unreadable": true and a warning, so the plan can
     replace a current copy, skip an identical one, and never take a file it
     could not read for a missing one."""
-    uid = home_owner(home)[1]
     found = []
     for relative in BRIDGE_PATHS:
-        path = os.path.join(home, relative)
-        state, digest = owned_state(home, path, uid)
+        path = os.path.join(look.home, relative)
+        state, digest = owned_state(look, path)
         entry = {"path": path, "sha256": digest}
         if state == "unreadable":
             entry["unreadable"] = True
@@ -4326,19 +4708,21 @@ def home_bridges(home, warnings):
     return found
 
 
-def home_claude_dirs(home, warnings):
+def home_claude_dirs(look, warnings):
     """Every Claude config dir in use in a home (one with projects/), once
     by realpath, each {"path", "settings": "present" | "missing" |
     "unreadable"}. A profile with no settings.json still needs hooks, and
     only this says where it is."""
-    uid = home_owner(home)[1]
-    foreign = cross_user(home)
-    found = []
+    dirs = []
     seen = set()
-    for directory in claude_config_dirs(home):
-        if not os.path.isdir(os.path.join(directory, "projects")):
+    for directory in look.profiles()[0]:
+        if not look.may_be_directory(os.path.join(directory, "projects")):
             continue
-        if not own_state_dir(home, directory, foreign):
+        real, found = look.lead(directory)
+        if found == UNKNOWN:
+            warnings.append("cannot resolve Claude config dir %s" % directory)
+            continue
+        if not look.owns(directory):
             # A link to another account's profile, reported here, would
             # have setup create that account's settings.json running this
             # home's script as them. Only after this holds is a missing
@@ -4346,95 +4730,70 @@ def home_claude_dirs(home, warnings):
             warnings.append("skipped Claude config dir that leads outside its user's own files: %s"
                             % directory)
             continue
-        try:
-            real = real_path(directory)
-        except OSError:
-            warnings.append("cannot resolve Claude config dir %s" % directory)
-            continue
         if real in seen:
             continue
         seen.add(real)
-        state = owned_state(home, os.path.join(real, "settings.json"), uid)[0]
+        state = owned_state(look, os.path.join(directory, "settings.json"))[0]
         if state == "unreadable":
             warnings.append("cannot read Claude settings in %s" % real)
-        found.append({"path": real, "settings": "missing" if state == "absent" else state})
-    return found
+        dirs.append({"path": real, "settings": "missing" if state == "absent" else state})
+    return dirs
 
 
-def mentions_bridge(home, path, uid):
+def mentions_bridge(look, path):
     """True or False, or None when the file is there but cannot be read, or
-    is not the home owner's own all the way down (owner_only_path). Like
-    the config reads, it refuses rather than reads: one bit is still a
-    read of a file someone else planted."""
-    try:
-        resolved = real_path(path)
-    except OSError:
-        return None
-    state = lookup_state(resolved)
-    if state == "absent":
+    is not the home owner's own all the way down. Like the config reads, it
+    refuses rather than reads: one bit is still a read of a file someone
+    else planted."""
+    where, found = look.lead(path)
+    if found == ABSENT:
         return False
-    if state == "unknown" or not owner_only_path(home, resolved, uid):
-        return None
-    data = read_owned_bytes(resolved, uid, WHOLE_MAX_BYTES)
-    if data is None:
-        return None
-    return BRIDGE_MARK in data
+    held = look.read(where) if is_there(found) else None
+    return held.marked if isinstance(held, Contents) else None
 
 
-def own_state_dir(home, directory, foreign):
-    """Whether a tool's state directory belongs to the home it was found
-    in. In another user's home (`foreign`, from cross_user) it must resolve
-    inside that home to a directory that user owns, the rule claude_roots
-    applies, so a link cannot pass off someone else's profile as theirs and
-    have setup write there in their name. This process's own home is taken
-    as it is."""
-    if foreign is None:
-        return os.path.isdir(directory)
-    try:
-        resolved = real_path(directory)
-        info = os.stat(resolved)
-    except OSError:
-        return False
-    return stat_module.S_ISDIR(info.st_mode) and info.st_uid == foreign \
-        and inside(resolved, os.path.realpath(home))
-
-
-def home_tools(home):
+def home_tools(look):
     """Which tools have their state directory in a home, in TOOL_ORDER.
-    Each directory counts only where own_state_dir says it is the home's."""
-    foreign = cross_user(home)
+    Each directory counts only where HomeLook.owns says it is the home's,
+    and as well where there was no time to look: a tool that is not listed
+    reads as one with nothing to set up."""
     present = set()
-    if any(os.path.isdir(os.path.join(d, "projects")) and own_state_dir(home, d, foreign)
-           for d in claude_config_dirs(home)):
+    if any(look.may_be_directory(os.path.join(d, "projects")) and look.owns(d)
+           for d in look.profiles()[0]):
         present.add("claude")
     for tool, relative in TOOL_STATE_DIRS:
-        if own_state_dir(home, os.path.join(home, relative), foreign):
+        if look.owns(os.path.join(look.home, relative)):
             present.add(tool)
     return [tool for tool in TOOL_ORDER if tool in present]
 
 
-def home_installed(home, warnings):
+def home_installed(look, warnings):
     """(installed, unknown): which tools' remote bridges are in place in a
     home, and which could not be told because a config could not be read
     or the bridge file could not be looked for, each in TOOL_ORDER.
 
     Claude counts only when every config dir it is used from names the
-    bridge, so a second profile without hooks still reads as not set up."""
+    bridge, so a second profile without hooks still reads as not set up. One
+    that is known not to be the home's own (HomeLook.owns) is not asked: no
+    session of it is ever listed and setup may not write there, so a link
+    out of the home to a log folder, named like a profile, would have kept
+    the whole host from reading as set up. home_claude_dirs names it."""
     installed, unknown = set(), set()
-    uid = home_owner(home)[1]
     for tool, bridge in BRIDGE_FILES:
         if tool == "claude":
-            used = [d for d in claude_config_dirs(home)
-                    if os.path.isdir(os.path.join(d, "projects"))]
-            found = [mentions_bridge(home, os.path.join(d, "settings.json"), uid)
-                     for d in used]
+            dirs, whole = look.profiles()
+            found = [mentions_bridge(look, os.path.join(d, "settings.json")) for d in dirs
+                     if (look.owns(d) or look.lead(d)[1] == UNKNOWN)
+                     and look.may_be_directory(os.path.join(d, "projects"))]
+            if not whole:
+                # The rest may lack the hooks that the ones listed have.
+                found.append(None)
         else:
             # Only the configs that are there, or may be: a missing
             # opencode.json beside an .jsonc that cannot be read is could
             # not tell, and its False must not decide it.
-            paths = [os.path.join(home, pattern) for name, pattern in CONFIG_TOOLS if name == tool]
-            found = [mentions_bridge(home, path, uid) for path in paths
-                     if resolved_state(path) != "absent"]
+            paths = [os.path.join(look.home, pattern) for name, pattern in CONFIG_TOOLS if name == tool]
+            found = [mentions_bridge(look, path) for path in paths if look.lead(path)[1] != ABSENT]
             # One OpenCode config naming the bridge is enough, and one that
             # cannot be read leaves the rest unable to say no.
             if True in found:
@@ -4446,63 +4805,106 @@ def home_installed(home, warnings):
         # The configs name the bridge, or may. Whether the file they name
         # is there decides it, and a directory that cannot be searched
         # leaves that unknown rather than missing.
-        bridge_path = os.path.join(home, bridge)
-        state = lookup_state(bridge_path)
-        if state == "absent" or (state == "present" and not os.path.isfile(bridge_path)):
+        path = os.path.join(look.home, bridge)
+        there = look.lead(path)[1]
+        if there == ABSENT or (is_there(there) and not stat_module.S_ISREG(there.st_mode)):
             continue
-        if state == "unknown":
+        if not is_there(there):
             unknown.add(tool)
             warnings.append("cannot tell whether %s is set up in %s: cannot look for %s"
-                            % (tool, home, bridge_path))
+                            % (tool, look.home, path))
         elif None in found:
             unknown.add(tool)
             warnings.append("cannot tell whether %s is set up in %s: a config cannot be read "
-                            "or is not the home owner's own" % (tool, home))
+                            "or is not the home owner's own" % (tool, look.home))
         else:
             installed.add(tool)
     return ([tool for tool in TOOL_ORDER if tool in installed],
             [tool for tool in TOOL_ORDER if tool in unknown])
 
 
-def resolved_state(path):
-    """lookup_state of where `path` resolves; "unknown" when it cannot be
-    resolved, which is never absent."""
-    try:
-        return lookup_state(real_path(path))
-    except OSError:
-        return "unknown"
-
-
-def installed_helpers(homes):
-    """{"path", "sha256"} for each installed helper. sha256 is None when the
-    file is there but cannot be read, as the root helper (root's, mode 700)
-    cannot be by anyone else, or is not its owner's own regular file, or
-    is larger than any helper. A user's copy is opened as the snapshot
-    opens files in that home (shipped_opener), so in another user's home a
-    link out of it, to a file that never ends, is never read. Hashed in
-    bounded blocks."""
+def installed_helpers():
+    """{"path", "sha256"} for each helper installed for every user. sha256
+    is None when the file is there but cannot be read, as root's (mode 700)
+    cannot be by anyone else, or is not root's, or is larger than any
+    helper."""
+    def opener(name, flags):
+        return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
     found = []
-    candidates = [(path, None, 0) for path in HELPER_PATHS]
-    for home in homes:
-        candidates.append((os.path.join(home, USER_HELPER), home, home_owner(home)[1]))
-    for path, home, uid in candidates:
+    for path in HELPER_PATHS:
         try:
-            info = os.lstat(path)
+            if stat_module.S_ISREG(os.lstat(path).st_mode):
+                found.append({"path": path, "sha256": file_digest(path, opener, 0)})
         except OSError:
             continue
-        if stat_module.S_ISDIR(info.st_mode):
-            continue
-        if home is None:
-            if not stat_module.S_ISREG(info.st_mode):
-                continue
-
-            def opener(name, flags):
-                return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
-        else:
-            opener = shipped_opener(home)
-        digest = file_digest(path, opener=opener, uid=uid) if uid is not None else None
-        found.append({"path": path, "sha256": digest[0] if digest else None})
     return found
+
+
+def home_helper(look):
+    """The same, in a list, for the copy in a home, or [] when there is
+    none. Opened as the snapshot opens files in that home (HomeWalk.opener),
+    so in another user's home a link out of it, to a file that never ends, is
+    never read."""
+    path = os.path.join(look.home, USER_HELPER)
+    found = look.itself(path)
+    if found in (ABSENT, UNKNOWN) or (is_there(found) and stat_module.S_ISDIR(found.st_mode)):
+        return []
+    digest = file_digest(path, look.walk.opener, look.uid, look.over) if look.uid is not None else None
+    return [{"path": path, "sha256": digest}]
+
+
+def home_report(look):
+    """(what the probe says of one home, by the reply's names for it, how
+    many bytes of the reply its config texts take, and its warnings). Which
+    tools are there comes first, since that decides what else matters should
+    the home be cut short."""
+    noted = []
+    report = {"tools": home_tools(look)}
+    report["installed"], report["installed_unknown"] = home_installed(look, noted)
+    report["configs"] = home_configs(look, noted)
+    report["bridges"] = home_bridges(look, noted)
+    report["claude_dirs"] = home_claude_dirs(look, noted)
+    report["helper"] = home_helper(look)
+    if look.cut:
+        noted.insert(0, "home %s only partly looked at, and the rest reads as could not tell: out of time"
+                     % look.home)
+    elif not look.profiles()[1]:
+        noted.insert(0, "Claude profiles in %s only partly looked at: more than %d"
+                     % (look.home, MAX_PROBE_PROFILES_PER_HOME))
+    size, cut = fit_config_text(report["configs"], PROBE_TEXT_PER_HOME)
+    if cut:
+        noted.insert(0, "texts of %d configs in %s not sent: over the home's share" % (cut, look.home))
+    return report, size, noted
+
+
+def look_at_homes(homes, ends):
+    """{home: its home_report}, all of them looked at by `ends`. What the
+    probe says of a home whose look raised is None.
+
+    Each has an even part of the time that is left, so no home can cost
+    another its own. A home that could use more goes on once all have had
+    their turn, with what the rest did not need: a probe is made once, and
+    one cut short here has no next time, as it would in a snapshot (in_turn),
+    to come first. After that the rest of it is UNSEEN."""
+    said, looks = {}, collections.OrderedDict((home, None) for home in homes)
+    for last in (False, True):
+        waiting = list(looks)
+        for index, home in enumerate(waiting):
+            seconds = part_of(ends - time.monotonic(), len(waiting) - index, 0)
+            try:
+                looks[home] = look = looks[home] or HomeLook(home)
+                with look.turn(seconds, last):
+                    said[home] = home_report(look)
+            except TurnOver:
+                continue
+            except Exception as error:
+                # Every name read here is the home owner's to choose, so
+                # whatever the look raises costs that home, left out of the
+                # reply with a warning (not looked at, so nothing is planned
+                # there), never every other home's view.
+                said[home] = None, 0, ["home %s not looked at: %s" % (home, type(error).__name__)]
+            del looks[home]
+    return said
 
 
 def own_digest():
@@ -4511,8 +4913,7 @@ def own_digest():
     path = globals().get("__file__")
     if not path or not os.path.isfile(path):
         return None
-    digest = file_digest(path)
-    return digest[0] if digest else None
+    return file_digest(path)
 
 
 def sudo_ok():
@@ -4530,7 +4931,7 @@ def probe():
     probe` under the narrow sudo rule for the view of every user. It writes nothing and starts nothing that
     outlives it: no hook homes, sockets, ~/.swarmbar or writer thread.
     """
-    warnings = []
+    began, warnings = time.monotonic(), []
     homes = home_entries(warnings)
     paths = [home["path"] for home in homes]
     # Everybody's, since the login user is told what they would not see, but
@@ -4542,55 +4943,30 @@ def probe():
         user = pwd.getpwuid(os.geteuid()).pw_name
     except (ImportError, KeyError):
         user = ""
-    installed, unknown, configs, bridges, claude_dirs, tools = {}, {}, {}, {}, {}, {}
-    sizes = {}
-    for path in list(paths):
-        # Every name read here is the home owner's to choose, so whatever
-        # the look raises costs that home, left out of the reply with a
-        # warning (not looked at, so nothing is planned there), never
-        # every other home's view.
-        noted = []
-        try:
-            installed[path], unknown[path] = home_installed(path, noted)
-            configs[path] = home_configs(path, noted)
-            bridges[path] = home_bridges(path, noted)
-            claude_dirs[path] = home_claude_dirs(path, noted)
-            tools[path] = home_tools(path)
-            if not claude_profiles(path)[1]:
-                # The profiles not looked at may lack the hooks the ones
-                # listed have, so installed is not known.
-                noted.insert(0, "Claude profiles in %s only partly looked at: more than %d"
-                             % (path, MAX_PROBE_PROFILES_PER_HOME))
-                if "claude" in installed[path]:
-                    installed[path].remove("claude")
-                    unknown[path] = [tool for tool in TOOL_ORDER
-                                     if tool in unknown[path] or tool == "claude"]
-            sizes[path], cut = fit_config_text(configs[path], PROBE_TEXT_PER_HOME)
-            if cut:
-                noted.insert(0, "texts of %d configs in %s not sent: over the home's share"
-                             % (cut, path))
-        except Exception as error:
-            noted = ["home %s not looked at: %s" % (path, type(error).__name__)]
-            for table in (installed, unknown, configs, bridges, claude_dirs, tools, sizes):
-                table.pop(path, None)
-            paths.remove(path)
-            homes = [home for home in homes if home["path"] != path]
+    said = look_at_homes(paths, min(time.monotonic() + PROBE_HOMES_SECONDS, began + PROBE_SECONDS))
+    for path in paths:
+        noted = said[path][2]
         warnings.extend(noted[:MAX_PROBE_WARNINGS_PER_HOME])
         if len(noted) > MAX_PROBE_WARNINGS_PER_HOME:
             warnings.append("%d more warnings about %s not listed"
                             % (len(noted) - MAX_PROBE_WARNINGS_PER_HOME, path))
+    homes = [home for home in homes if said[home["path"]][0] is not None]
+    reports = collections.OrderedDict((home["path"], said[home["path"]][0]) for home in homes)
     # Smallest first, so one home's texts cannot crowd out the rest.
     total = 0
-    for path in sorted(sizes, key=lambda path: sizes[path]):
-        if total + sizes[path] <= PROBE_TEXT_TOTAL:
-            total += sizes[path]
+    for path in sorted(reports, key=lambda path: said[path][1]):
+        if total + said[path][1] <= PROBE_TEXT_TOTAL:
+            total += said[path][1]
             continue
-        fit_config_text(configs[path], 0)
+        fit_config_text(reports[path]["configs"], 0)
         warnings.append("config texts in %s not sent: over the probe's total" % path)
     if len(warnings) > MAX_WARNINGS:
         left = len(warnings) - (MAX_WARNINGS - 1)
         warnings = warnings[:MAX_WARNINGS - 1] + ["%d more warnings not listed" % left]
     warnings = [bounded_warning(warning) for warning in warnings]
+
+    def table(key):
+        return dict((path, report[key]) for path, report in reports.items())
     return {
         "ok": True,
         "protocol": PROTOCOL_VERSION,
@@ -4603,17 +4979,17 @@ def probe():
         "homes": homes,
         "processes": processes if processes is not None else [],
         "processes_failed": processes is None,
-        "tools": tools,
-        "installed": installed,
-        "installed_unknown": unknown,
-        "configs": configs,
-        "bridges": bridges,
-        "claude_dirs": claude_dirs,
+        "tools": table("tools"),
+        "installed": table("installed"),
+        "installed_unknown": table("installed_unknown"),
+        "configs": table("configs"),
+        "bridges": table("bridges"),
+        "claude_dirs": table("claude_dirs"),
         # Every path above is a realpath. The Mac relates each to its home
         # by these, since a home can be spelled through a link (Darwin's
         # /var/root is /private/var/root).
-        "real_homes": dict((path, os.path.realpath(path)) for path in paths),
-        "helper": installed_helpers(paths),
+        "real_homes": dict((path, resolved_home(path)) for path in reports),
+        "helper": installed_helpers() + [copy for report in reports.values() for copy in report["helper"]],
         "self_sha256": own_digest(),
         "warnings": warnings,
     }
@@ -5190,7 +5566,7 @@ def on_terminal(terminal, uid, seconds):
     columns = "pid=,ppid=,uid=,pgid=,tpgid=,sess=,stat="
     if platform.system() != "Darwin":
         # As in process_table: Darwin's could be more than a name.
-        columns += ",comm="
+        columns += LINUX_NAME
     try:
         done = run_command(["ps", "-o", columns, "-t", terminal], timeout=seconds,
                            line_limit=TABLE_LINE_MAX)
@@ -5207,9 +5583,12 @@ def on_terminal(terminal, uid, seconds):
             continue
         if len(parts) < 7:
             return None
+        try:
+            name = whole_name(pid, parts[7].strip().split("/")[-1]) if len(parts) > 7 else ""
+        except OSError:
+            return None
         rows[pid] = {"pid": pid, "ppid": ppid, "uid": owner, "pgid": pgid, "tpgid": tpgid,
-                     "sess": parts[5], "stat": parts[6],
-                     "comm": parts[7].strip().split("/")[-1] if len(parts) > 7 else ""}
+                     "sess": parts[5], "stat": parts[6], "comm": name}
     if len(rows) > MAX_ON_TERMINAL:
         return None
     pids = sorted(rows)
@@ -6231,16 +6610,18 @@ FILE_BY_KIND = {"write": file_write, "remove": file_remove}
 
 
 def read_job(channel):
-    chunks, size = [], 0
-    while True:
-        chunk = channel.recv(65536)
-        if not chunk:
-            break
-        size += len(chunk)
+    """The job the parent sends, behind its length in eight bytes (as_job in
+    the helper), so that nothing here waits to see the stream end. macOS
+    has a blocked reader miss that a few times in a hundred thousand: the
+    child sat with a whole job in hand until the write was given up."""
+    with channel.makefile("rb") as pipe:
+        size = int.from_bytes(pipe.read(8), "big")
         if size > MAX_JOB_BYTES:
             raise StepError("job too large")
-        chunks.append(chunk)
-    return json.loads(b"".join(chunks).decode("utf-8"))
+        job = pipe.read(size)
+    if len(job) < size or not size:
+        raise StepError("job cut short")
+    return json.loads(job.decode("utf-8"))
 
 
 def run_child(argv):
@@ -6551,7 +6932,7 @@ def grok_session(home, session_id, turn=contextlib.nullcontext()):
         return True
     foreign = cross_user(home)
     if foreign is not None:
-        return grok_session_walked(os.path.realpath(home), foreign, session_id, turn)
+        return grok_session_walked(resolved_home(home), foreign, session_id, turn)
     grok = os.path.join(home, ".grok")
     try:
         # Not followed, and never blocking on a FIFO: this may run as root
@@ -7010,6 +7391,14 @@ def spawn_step(owner, kind, directory, child):
         start_new_session=True, **ids)
 
 
+def as_job(data):
+    """`data` as a step child is sent it: its length first, for the child
+    must not depend on seeing the end of the stream (read_job). Nor is the
+    stream shut behind it: a child that has answered may be gone by then,
+    and macOS makes an error of shutting one with nobody at the other end."""
+    return len(data).to_bytes(8, "big") + data
+
+
 # What each step hands back, slot by slot: "dir" and "file" are the
 # owner's own, "socket" a Unix stream socket.
 STEP_FDS = {"prepare": ("dir", "file"), "bind": ("socket", "socket"),
@@ -7154,25 +7543,27 @@ def allowed_target(path, patterns=ALLOWED):
     (one profile linked to another) but never out of it. The realpath,
     relative to that home, must match a pattern. home is as home_dirs()
     spells it, matching the probe and the snapshot.
+
+    In another user's home a link that leaves it is not followed to find
+    that out (HomeWalk.target). Its owner chooses where it leads, a mount
+    that has stalled say, and every other home's requests wait for this one.
     """
     if not isinstance(path, str) or not path or "\x00" in path or not os.path.isabs(path):
         return None
     if ".." in path.split("/"):
         return None
-    try:
-        resolved = real_path(path)
-    except OSError:
-        return None
     lexical = os.path.normpath(path)
     for home in home_dirs():
-        real_home = os.path.realpath(home)
-        spellings = set(h.rstrip("/") + "/" for h in (home, real_home))
-        if not any(lexical.startswith(prefix) for prefix in spellings):
+        named = next((name for name in (home, resolved_home(home)) if inside(lexical, name)), None)
+        if named is None:
             continue
-        inside = real_home.rstrip("/") + "/"
-        if not resolved.startswith(inside):
-            continue
-        if matches_allowed(resolved[len(inside):], patterns):
+        with contextlib.closing(HomeWalk(home)) as walk:
+            try:
+                resolved = walk.target(os.path.join(walk.home, lexical[len(named):].lstrip("/")))
+            except OSError:
+                continue
+        if inside(resolved, walk.real_home) \
+                and matches_allowed(resolved[len(walk.real_home):].lstrip("/"), patterns):
             return home, resolved
     return None
 
@@ -7214,8 +7605,7 @@ def run_file_step(owner, kind, job):
         try:
             deadline = time.monotonic() + FILE_STEP_SECONDS
             parent.settimeout(FILE_STEP_SECONDS)
-            parent.sendall(json.dumps(job).encode("utf-8"))
-            parent.shutdown(socket.SHUT_WR)
+            parent.sendall(as_job(json.dumps(job).encode("utf-8")))
             while True:
                 # The child runs as the home's owner, so how much it says
                 # and how slowly are the owner's to choose.
@@ -7292,7 +7682,7 @@ def write_file(request):
     if target is None:
         return {"ok": False, "error": "not allowed"}
     home, resolved = target
-    job = {"path": path, "target": resolved, "home": os.path.realpath(home),
+    job = {"path": path, "target": resolved, "home": resolved_home(home),
            "content_b64": content, "expect_sha256": expect, "mode": mode}
     return run_file_step(home_owner(home), "write", job)
 
@@ -7305,7 +7695,7 @@ def remove_file(request):
     if target is None:
         return {"ok": False, "error": "not allowed"}
     home, resolved = target
-    job = {"path": path, "target": resolved, "home": os.path.realpath(home)}
+    job = {"path": path, "target": resolved, "home": resolved_home(home)}
     return run_file_step(home_owner(home), "remove", job)
 
 
@@ -8142,13 +8532,14 @@ def masked(code, payload):
 
 
 def run_child(argv):
-    """The child's whole life: the request off the pipe, the exchange, and one
-    word back. A "!" goes ahead of an answer, so that whatever becomes of this
-    process then, it is known that the answer may have gone out; and when there
-    is nobody to tell, none does."""
+    """The child's whole life: the request off the pipe, behind its length
+    (read_job in STEP_SOURCE says why), the exchange, and one word back. A "!"
+    goes ahead of an answer, so that whatever becomes of this process then, it
+    is known that the answer may have gone out; and when there is nobody to
+    tell, none does."""
     channel = socket.socket(fileno=int(argv[3]))
     with channel.makefile("rb") as pipe:
-        ask = json.loads(pipe.read().decode("utf-8"))
+        ask = json.loads(pipe.read(int.from_bytes(pipe.read(8), "big")).decode("utf-8"))
     word = exchange(ask, lambda: channel.sendall(b"!"), ask["base"])
     channel.sendall(word.encode("ascii") + b"\n")
 
@@ -8232,7 +8623,7 @@ def codex_answer(request):
         return {"ok": False, "error": "malformed request"}
     # Compared with each home as text, so that nothing is ever looked up by a
     # path the request names.
-    home = next((each for each in home_dirs() if request["home"] in (each, os.path.realpath(each))), None)
+    home = next((each for each in home_dirs() if request["home"] in (each, resolved_home(each))), None)
     owner = home_owner(home) if home is not None else (None, None, None)
     if owner[1] is None or os.geteuid() not in (0, owner[1]):
         return {"ok": False, "error": "not allowed"}
@@ -8300,8 +8691,7 @@ def codex_exchange(owner, job):
             child.close()
         try:
             parent.settimeout(left())
-            parent.sendall(job)
-            parent.shutdown(socket.SHUT_WR)
+            parent.sendall(as_job(job))
             listen()
         except Exception:
             # An error from here on does not tell whether an answer went out.
@@ -8539,10 +8929,10 @@ def kimi_events(request):
             return {"events": None, "error": "%s is not on PATH" % binary}
         return {"events": None, "error": "not a Kimi-family binary"}
     home = request.get("home")
-    homes = dict((os.path.realpath(h), h) for h in home_dirs())
-    if not isinstance(home, str) or "\x00" in home or os.path.realpath(home) not in homes:
+    homes = dict((resolved_home(h), h) for h in home_dirs())
+    home = homes.get(resolved_home(home)) if isinstance(home, str) and "\x00" not in home else None
+    if home is None:
         return {"events": None, "error": "not a home"}
-    home = homes[os.path.realpath(home)]
     # The sudo rule lets its login send any request, and the Mac never
     # asks this through it, so a program the request names runs only as
     # the login who invoked sudo.
@@ -8556,7 +8946,7 @@ def kimi_events(request):
     except OSError as error:
         return {"events": None, "error": "cannot make a config for doctor: %s" % error_text(error)}
     try:
-        real_home = os.path.realpath(home)
+        real_home = resolved_home(home)
         if ids:
             # Never root's PATH for another user: the system's, then the
             # owner's own, where kimi and bun-installed builds live.
@@ -10659,7 +11049,7 @@ def serve_requests(stdin, relay):
         try:
             if command == "snapshot":
                 hook_warnings = refresh_hooks(relay)
-                response = snapshot()
+                response = snapshot(request.get("since") is True)
                 response["warnings"] = response["warnings"] + hook_warnings
             elif command == "hook_reply":
                 response = relay.handle_reply(request)

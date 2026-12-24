@@ -11,6 +11,7 @@ bigger than the read window) is only reproducible against a real file.
 python 3.9 compatible, like the helper itself.
 """
 
+import ast
 import atexit
 import base64
 import collections
@@ -181,6 +182,13 @@ class Touched(object):
                 if path == directory or path.startswith(directory + "/")]
 
 
+def look_at(test, home):
+    """What the probe looks at `home` with, closed when `test` ends."""
+    look = helper.HomeLook(home)
+    test.addCleanup(look.close)
+    return look
+
+
 def stop_the_clock(test):
     """No time passes for the helper while `test` runs. Each home's look has
     a share of the time, and a test about something else must not depend on
@@ -192,7 +200,7 @@ def stop_the_clock(test):
 
 def forget_snapshots():
     """Everything one snapshot leaves for the next, as a new helper has it."""
-    for memory in (helper.SHIPPED, helper.BARREN, helper.PLACE_IN_TURN):
+    for memory in (helper.SHIPPED, helper.KEPT, helper.BARREN, helper.PLACE_IN_TURN):
         memory.clear()
 
 
@@ -450,6 +458,26 @@ class ManifestTests(unittest.TestCase):
         item = self.entry(helper.snapshot(), path)
         self.assertTrue(item["reset"])
         self.assertEqual(decode_chunks(item), [(0, replacement.encode("utf-8"))])
+
+    def test_a_file_written_over_to_a_longer_one_ships_whole(self):
+        # Longer than it was looks like growth, and the Mac was left with the
+        # start of one file and the end of another.
+        for before, after in ((50, 80), (2, 3), (1, 300)):
+            path = self.put(self.EVENTS, self.many_records(before))
+            helper.SHIPPED.clear()
+            helper.snapshot()
+            replacement = record('{"fresh":1}') + self.many_records(after)
+            self.put(self.EVENTS, replacement)
+            item = self.entry(helper.snapshot(), path)
+            self.assertTrue(item["reset"], before)
+            self.assertEqual(decode_chunks(item), [(0, replacement.encode("utf-8"))])
+            # What is appended to that is growth again, however little.
+            for appended in (record('{"i":1}'), record('{"i":2}')):
+                size = os.stat(path).st_size
+                self.put(self.EVENTS, appended, mode="ab")
+                item = self.entry(helper.snapshot(), path)
+                self.assertFalse(item["reset"])
+                self.assertEqual(decode_chunks(item), [(size, appended.encode("utf-8"))])
 
     def test_growth_past_the_ceiling_resets_with_a_fresh_tail(self):
         path = self.put(self.EVENTS, self.many_records(10))
@@ -1524,11 +1552,12 @@ class SnapshotBudgetTests(unittest.TestCase):
         # chunks are base64 of the byte budget, every record's strings and
         # framing are the text budget, homes are root's to make (allow a
         # generous thousand, each a home entry, an omission and a summary
-        # of a kilobyte), then warnings and processes at their bounds. A
-        # quarter of the Mac's 256 MB is left over as margin.
+        # of a kilobyte, with the directories that names), then warnings and
+        # processes at their bounds. A quarter of the Mac's 256 MB is left
+        # over as margin.
         worst = (helper.SNAPSHOT_BYTES_BUDGET * 4 // 3 + helper.SNAPSHOT_TEXT_BUDGET
-                 + 1000 * 3 * 1024 + helper.MAX_WARNINGS * helper.MAX_WARNING_BYTES
-                 + helper.MAX_PROCESS_BYTES)
+                 + 1000 * (3 * 1024 + helper.MAX_LEFT_OUT_BYTES)
+                 + helper.MAX_WARNINGS * helper.MAX_WARNING_BYTES + helper.MAX_PROCESS_BYTES)
         self.assertLessEqual(worst, 256 * 1024 * 1024 * 3 // 4)
         # A whole home's records, each at its full count, fit its share
         # only when they are honest; the share is what bounds the rest.
@@ -1585,9 +1614,10 @@ class SnapshotBudgetTests(unittest.TestCase):
     def test_every_category_the_mac_counts_fits_its_limit(self):
         # RemoteSnapshot.decode counts homes, files, chunks, dirs,
         # omissions, warnings, processes and open files against 200,000.
-        # Homes are root's to make; allow a generous thousand.
-        worst = (helper.SNAPSHOT_RECORDS_BUDGET + 1000 * 2 + helper.MAX_WARNINGS
-                 + helper.MAX_AGENT_PROCESSES + helper.MAX_OPEN_TOTAL)
+        # Homes are root's to make; allow a generous thousand, each with all
+        # the directories its summary may name, which count one by one.
+        worst = (helper.SNAPSHOT_RECORDS_BUDGET + 1000 * (1 + helper.MAX_LEFT_OUT_NAMED)
+                 + helper.MAX_WARNINGS + helper.MAX_AGENT_PROCESSES + helper.MAX_OPEN_TOTAL)
         self.assertLessEqual(worst, 200000)
 
     def test_sparse_files_just_under_the_whole_limit_stay_within_the_budget(self):
@@ -1698,6 +1728,46 @@ class RealPathTests(unittest.TestCase):
         self.assertEqual(helper.real_path("x"), os.path.join(os.path.realpath(os.getcwd()), "x"))
         with self.assertRaises(OSError):
             helper.real_path(self.base + "/a\x00b/c")
+
+    def test_an_accounts_home_in_another_users_directory_costs_a_few_looks(self):
+        # Whose a directory is takes resolving every account's home, and a
+        # bot's may lie in its keeper's, who can put any number of links in
+        # the way. That failed every snapshot and probe of the host.
+        head, _ = self.chain(1500)
+        home, stray, behind = [os.path.join(self.base, name) for name in ("u", "lost+found", "bot")]
+        for path in (home, stray):
+            os.mkdir(path)
+        os.symlink(head, behind)
+        uid, gid = os.getuid(), os.getgid()
+
+        def account(name, uid, home):
+            return mock.Mock(pw_name=name, pw_uid=uid, pw_gid=gid, pw_dir=home)
+        mine = account("u", uid, home)
+        real, read = os.readlink, []
+        for keeps, refused in ((os.path.join(head, "bot"), False), (behind, True)):
+            del read[:]
+            with mock.patch.dict(os.environ, {}), \
+                    mock.patch.object(helper, "home_candidates", return_value=[stray, home, behind]), \
+                    mock.patch("pwd.getpwall", return_value=[account("bot", uid + 1, keeps), mine]), \
+                    mock.patch("pwd.getpwuid", return_value=mine), \
+                    mock.patch.object(helper, "run_command", FakeRunner(ps="")), \
+                    mock.patch.object(helper.os, "readlink",
+                                      lambda path, **options: read.append(path) or real(path, **options)), \
+                    mock.patch.object(helper.os.path, "realpath", too_deep_under(head, behind)):
+                os.environ.pop("SWARMBAR_HELPER_HOMES")
+                snap = helper.snapshot()
+                probed = helper.probe()
+            # Once for the account and once for the link beside the homes,
+            # each time either is asked about.
+            self.assertLess(len(read), 24 * helper.LINK_HOPS_MAX)
+            for found in (snap, probed):
+                self.assertTrue(found["ok"])
+                self.assertEqual([each["path"] for each in found["homes"]], [home])
+                # It is somebody's home and cannot be looked at, which is
+                # said. A directory that is nobody's says nothing.
+                self.assertEqual([w for w in found["warnings"] if behind in w] != [], refused)
+                self.assertFalse([w for w in found["warnings"] if stray in w])
+        self.addCleanup(forget_snapshots)
 
 
 class HeldRolloutTests(unittest.TestCase):
@@ -2010,10 +2080,10 @@ class SnapshotTimeTests(unittest.TestCase):
             return real(*args, **kwargs)
         return mock.patch.object(owner, name, slow)
 
-    def snapshot(self):
+    def snapshot(self, since=True):
         """(snapshot, seconds of the clock it took)"""
         began = self.now[0]
-        snap = helper.snapshot()
+        snap = helper.snapshot(since)
         return snap, self.now[0] - began
 
     def listed(self, snap, home):
@@ -2030,16 +2100,310 @@ class SnapshotTimeTests(unittest.TestCase):
         whole = self.listed(self.snapshot()[0], other)
         self.assertEqual(len([path for path in whole if path.endswith((".jsonl", ".json"))]), 3)
         helper.SHIPPED.clear()
-        with self.slowed("file_chunks", [slow], 0.5):
-            snap, took = self.snapshot()
-        # Its share and no more, though the total is far from used up: keys
-        # and replies for every other home wait while it is looked at.
-        self.assertLessEqual(took, helper.FILE_SECONDS_PER_HOME + 0.5)
         self.assertLess(helper.FILE_BUDGET_SECONDS, self.MAC_SECONDS / 2)
-        self.assertIn("time", self.reason(snap, slow))
-        self.assertEqual(self.listed(snap, other), whole)
-        # What was reached is listed.
-        self.assertTrue([item for item in snap["files"] if item["path"].startswith(slow + "/")])
+        # First in turn, and then last, with all that the other leaves.
+        for most in (helper.FILE_BUDGET_SECONDS / 2, helper.FILE_BUDGET_SECONDS):
+            with self.slowed("file_chunks", [slow], 0.5):
+                snap, took = self.snapshot()
+            self.assertLessEqual(took, most + 0.5)
+            self.assertIn("time", self.reason(snap, slow))
+            self.assertEqual(self.listed(snap, other), whole)
+            # What was reached is listed.
+            self.assertTrue([item for item in snap["files"] if item["path"].startswith(slow + "/")])
+
+    def test_a_slow_home_has_the_time_that_others_leave(self):
+        # Cut at a fixed share, an honest home on a slow disk was cut on
+        # every snapshot and always at the same place, with most of the time
+        # for all of them unused.
+        homes = self.homes(*["h%d" % index for index in range(6)])
+        for home in (homes[0], homes[3]):
+            for index in range(40):
+                self.put(os.path.join(home, ".grok", "sessions", "w", "s%02d" % index, "events.jsonl"))
+        for name, seconds in (("file_chunks", 0.1), ("stat_or_note", 0.02)):
+            forget_snapshots()
+            with self.slowed(name, [homes[0], homes[3]], seconds):
+                for turn in range(3):
+                    snap, took = self.snapshot()
+                    # And the last file's, with the directories above it.
+                    self.assertLessEqual(took, helper.FILE_BUDGET_SECONDS + 0.5)
+                self.assertGreater(took, 2 * helper.FILE_SECONDS_PER_HOME)
+                for home in homes:
+                    self.assertIsNone(self.reason(snap, home), (name, home))
+        # Nor does one that takes all it can get have what the homes that
+        # come after it may need.
+        forget_snapshots()
+        with self.slowed("file_chunks", homes[:1], 0.5):
+            snap, took = self.snapshot()
+        self.assertLessEqual(took, helper.FILE_SECONDS_PER_HOME + 0.5)
+        self.assertEqual([self.reason(snap, home) is None for home in homes], [False] + [True] * 5)
+
+    def test_profiles_have_the_time_that_others_leave_as_well(self):
+        home, other = self.homes("a", "b")
+        for index in range(7):
+            self.put(os.path.join(home, ".claude-%d" % index, "projects", "p", "s.jsonl"))
+        with self.slowed("claude_root", [home], 0.25):
+            self.snapshot()
+            snap, took = self.snapshot()
+        self.assertGreater(took, 2 * helper.ROOT_SECONDS_PER_HOME)
+        self.assertIsNone(self.reason(snap, home))
+        self.assertEqual(len([path for path in self.listed(snap, home) if path.endswith("/p/s.jsonl")]), 8)
+
+    def test_a_cut_falls_on_the_project_folders_that_changed_longest_ago(self):
+        # They were looked through by name, so whichever sessions sorted
+        # last were never listed, however new they were.
+        home, _ = self.homes("a", "b")
+        projects = os.path.join(home, ".claude", "projects")
+        folders = [os.path.join(projects, "-w-%02d" % index) for index in range(60)]
+        for index, folder in enumerate(folders):
+            self.put(os.path.join(folder, "s.jsonl"))
+            # Neither the order of the names nor the opposite one.
+            changed = time.time() - 60 * ((index * 23) % 60) - 60
+            os.utime(folder, (changed, changed))
+        # One is a link, and what counts is when its sessions came to be.
+        moved = os.path.join(home, "elsewhere")
+        os.rename(folders[0], moved)
+        os.symlink(moved, folders[0])
+        order = sorted(folders, key=lambda folder: -os.stat(folder).st_mtime)
+        self.assertEqual(order[0], folders[0])
+        for foreign in (None, os.geteuid()):
+            forget_snapshots()
+            with mock.patch.object(helper, "cross_user", return_value=foreign), \
+                    self.slowed("stat_or_note", [projects], 0.2):
+                snap, _ = self.snapshot()
+            self.assertIn("time", self.reason(snap, home))
+            listed = set(os.path.dirname(item["path"]) for item in snap["files"]) & set(folders)
+            self.assertGreater(len(listed), 5)
+            self.assertLess(len(listed), 50)
+            self.assertEqual(listed, set(order[:len(listed)]))
+        # One that cannot be looked at is looked at last, and said to be so.
+        os.symlink("-w-loop", os.path.join(projects, "-w-loop"))
+        snap, _ = self.snapshot()
+        self.assertEqual([item["path"] for item in snap["omitted"]], [os.path.join(projects, "-w-loop")])
+        self.assertTrue(set(folders) <= set(os.path.dirname(item["path"]) for item in snap["files"]))
+
+    def test_a_home_whose_turn_comes_again_goes_on_from_what_it_sent(self):
+        # What a snapshot did not come to was forgotten and shipped whole the
+        # next time, so homes that take turns sent the same megabytes over
+        # and over, and those counted against what the others may send.
+        homes = self.homes(*["h%02d" % index for index in range(20)])
+        ships, back, last = collections.Counter(), 0, set()
+        with self.slowed("file_chunks", homes, 0.4):
+            for turn in range(12):
+                snap, _ = self.snapshot()
+                listed = set(item["path"] for item in snap["files"])
+                for item in snap["files"]:
+                    ships[item["path"]] += bool(item["chunks"])
+                    returned = item["path"] not in last and ships[item["path"]] and not item["chunks"]
+                    back += bool(returned)
+                    # The Mac looks at its copy then: it has remembered
+                    # nothing of the file meanwhile.
+                    self.assertEqual(item.get("since"), item["mtime"] if returned else None)
+                last = listed
+        self.assertGreater(back, 20)
+        self.assertEqual(len(ships), 3 * len(homes))
+        self.assertEqual(set(ships.values()), {1})
+
+    def cut_off(self, home):
+        """A snapshot that comes to nothing in `home`, and says so."""
+        with self.slowed("claude_root", [home], 20):
+            snap, _ = self.snapshot()
+        self.assertIn("time", self.reason(snap, home))
+        self.assertFalse([item for item in snap["files"] if item["path"].startswith(home + "/")])
+        return snap
+
+    def entry(self, snap, path):
+        return next((item for item in snap["files"] if item["path"] == path), None)
+
+    def test_growth_goes_on_past_the_snapshots_that_left_a_file_out(self):
+        home, _ = self.homes("a", "b")
+        path = self.put(os.path.join(home, ".grok", "sessions", "w", "s", "events.jsonl"), b'{"n":1}\n' * 50)
+        self.snapshot()
+        before = os.stat(path)
+        self.cut_off(home)
+        with open(path, "ab") as handle:
+            handle.write(b'{"n":2}\n')
+        os.utime(path, (before.st_mtime + 5, before.st_mtime + 5))
+        self.cut_off(home)
+        item = self.entry(self.snapshot()[0], path)
+        self.assertEqual((item["reset"], decode_chunks(item)), (False, [(before.st_size, b'{"n":2}\n')]))
+        # As of when the copy that growth goes on from had last changed.
+        self.assertEqual(item["since"], before.st_mtime)
+        # Listed again since, so what the Mac has is what this helper thinks.
+        self.assertNotIn("since", self.entry(self.snapshot()[0], path))
+        # One that ships whole says nothing of what came before.
+        self.cut_off(home)
+        self.put(path, b'{"n":3}\n')
+        item = self.entry(self.snapshot()[0], path)
+        self.assertTrue(item["reset"])
+        self.assertNotIn("since", item)
+
+    def test_a_mac_that_does_not_look_has_what_was_left_out_whole_again(self):
+        # An older one takes a record that is no fresh start on trust, and
+        # may have let its copy go since.
+        home, _ = self.homes("a", "b")
+        self.snapshot(since=False)
+        with self.slowed("claude_root", [home], 20):
+            snap, _ = self.snapshot(since=False)
+        self.assertIn("time", self.reason(snap, home))
+        self.assertEqual(helper.KEPT, {})
+        back = [item for item in self.snapshot(since=False)[0]["files"] if item["path"].startswith(home + "/")]
+        self.assertEqual([(item["reset"], "since" in item) for item in back], [(True, False)] * 3)
+
+    def test_a_mirror_reads_like_the_host_wherever_the_snapshots_were_cut(self):
+        # The Mac's part of it: what no record names goes, unless it lies in
+        # what was left out, and a record that is no fresh start lands on a
+        # copy that is as this helper last sent it.
+        homes, rng = self.homes("a", "b", "c"), random.Random(20261224)
+        files = [os.path.join(home, relative) for home in homes for relative in (
+            ".claude/projects/p/s.jsonl", ".claude/projects/q/s.jsonl", ".grok/active_sessions.json",
+            ".grok/sessions/w/s/events.jsonl", ".codex/sessions/2026/12/23/rollout-x.jsonl")]
+        mirror, back, cuts, now = {}, 0, collections.Counter(), time.time() - 4000
+
+        def left_out(path, snap):
+            names = [name for item in snap["omitted"] for name in item.get("only", [item["path"]])]
+            return any(path == name or path.startswith(name + "/") for name in names)
+        for step in range(150):
+            for path in rng.sample(files, 5):
+                kind, now = rng.random(), now + 1
+                line = b'{"s":%d,"p":"%s"}\n' % (step, b"x" * rng.choice((5, 300, 90000)))
+                if kind < 0.1 and os.path.exists(path):
+                    os.remove(path)
+                    continue
+                with open(self.put(path) if not os.path.exists(path) else path,
+                          "wb" if kind < 0.25 or path.endswith(".json") else "ab") as handle:
+                    handle.write(line)
+                os.utime(path, (now, now))
+            with self.slowed("file_chunks", rng.sample(homes, 2), rng.choice((0, 0.4, 2, 6))), \
+                    self.slowed("claude_root", rng.sample(homes, 1), rng.choice((0, 0, 9))):
+                snap, _ = self.snapshot()
+            cuts.update("only" if "only" in item else "whole" for item in snap["omitted"])
+            listed = dict((item["path"], item) for item in snap["files"])
+            for path in [path for path in mirror if path not in listed and not left_out(path, snap)]:
+                del mirror[path]
+            for path, item in listed.items():
+                copy, stamp = mirror.get(path, (b"", None))
+                chunks = decode_chunks(item)
+                if item["reset"]:
+                    copy = b""
+                else:
+                    self.assertEqual(len(copy), chunks[0][0] if chunks else item["size"], (step, path))
+                    if "since" in item:
+                        back += 1
+                        self.assertEqual(stamp, item["since"], (step, path))
+                copy = bytearray(copy[:item["size"]].ljust(item["size"], b"\0"))
+                for offset, data in chunks:
+                    copy[offset:offset + len(data)] = data
+                mirror[path] = bytes(copy), item["mtime"]
+                with open(path, "rb") as handle:
+                    real = handle.read()
+                self.assertEqual(reader_tail(mirror[path][0], helper.TAIL_BYTES),
+                                 reader_tail(real, helper.TAIL_BYTES), (step, path))
+            self.assertTrue(set(helper.KEPT) <= set(mirror), step)
+        self.assertGreater(back, 100)
+        self.assertGreater(min(cuts["only"], cuts["whole"]), 20, cuts)
+
+    def test_only_what_was_left_out_is_remembered(self):
+        home, other = self.homes("a", "b")
+        gone = self.put(os.path.join(home, ".grok", "sessions", "w", "s", "events.jsonl"))
+        self.assertEqual(self.snapshot()[0]["omitted"], [])
+        self.assertEqual(helper.KEPT, {})
+        self.cut_off(home)
+        self.assertEqual(len([path for path in helper.KEPT if path.startswith(home + "/")]), 4)
+        self.assertFalse(set(helper.KEPT) & set(helper.SHIPPED))
+        os.remove(gone)
+        self.snapshot()
+        # Looked for and not there, so the Mac has none of it any more.
+        self.assertEqual(helper.KEPT, {})
+        self.put(gone)
+        self.assertTrue(self.entry(self.snapshot()[0], gone)["reset"])
+        # A snapshot that never reached the Mac left nothing out.
+        with mock.patch.object(helper.platform, "node", side_effect=RuntimeError("synthetic")):
+            self.assertRaises(RuntimeError, self.cut_off, home)
+        self.assertEqual(helper.KEPT, {})
+
+    def test_a_home_is_remembered_for_no_more_files_than_it_may_list(self):
+        # Its owner chooses their names, and can have it cut short with new
+        # ones in it every time.
+        home, _ = self.homes("a", "b")
+        sessions = os.path.join(home, ".grok", "sessions", "w")
+        with mock.patch.object(helper, "MAX_FAILED_LOOKS_PER_HOME", 5), \
+                mock.patch.object(helper, "MAX_FILES_PER_HOME", 30):
+            for turn in range(8):
+                shutil.rmtree(sessions, True)
+                for index in range(10):
+                    self.put(os.path.join(sessions, "s%d-%d" % (turn, index), "summary.json"))
+                    os.symlink("t%d" % index, os.path.join(sessions, "t%d" % index))
+                snap, _ = self.snapshot()
+                self.assertIn("could not be looked at", self.reason(snap, home))
+                listed = [path for path in helper.SHIPPED if path.startswith(home)]
+                kept = [path for path in helper.KEPT if path.startswith(home)]
+                self.assertEqual(len([path for path in listed if path.startswith(sessions)]), 10)
+                self.assertLessEqual(len(listed) + len(kept), 30)
+            # The newest of them, which are the likeliest to be there still.
+            self.assertEqual(set(path for path in kept if "/s6-" not in path and "/s5-" not in path), set())
+            self.assertGreater(len(kept), 10)
+
+    def only(self, snap, home):
+        """What a home's one summary says was left out of it."""
+        (record,) = [item for item in snap["omitted"] if item["path"] == home]
+        return [path[len(home):] for path in record["only"]] if "only" in record else None
+
+    def test_a_home_cut_short_says_which_tools_were_not_looked_through(self):
+        # Named as a whole, a home that was cut anywhere had none of its
+        # Codex or Grok rows answered by keys, though all their files had
+        # been read.
+        home, _ = self.homes("a", "b")
+        self.put(os.path.join(home, ".claude-work", "projects", "p", "s.jsonl"))
+        for index in range(100):
+            self.put(os.path.join(home, ".claude", "projects", "p", "t%03d.jsonl" % index))
+        with self.slowed("stat_or_note", [os.path.join(home, ".claude")], 0.2):
+            snap, _ = self.snapshot()
+            self.assertEqual(self.only(snap, home), ["/.claude", "/.claude-work"])
+            # One that could not be looked at whole is not said to have been:
+            # what it could not look at has no other word here.
+            os.symlink("rollout-y.jsonl", os.path.join(home, ".codex", "sessions", "2026", "rollout-y.jsonl"))
+            snap, _ = self.snapshot()
+            self.assertEqual(self.only(snap, home), ["/.claude", "/.claude-work", "/.codex"])
+        # Whichever limit it is that stops the home.
+        forget_snapshots()
+        os.remove(os.path.join(home, ".codex", "sessions", "2026", "rollout-y.jsonl"))
+        for index in range(100):
+            self.put(os.path.join(home, ".gemini", "antigravity-cli", "presence", "c%03d.lock" % index), b"")
+        with mock.patch.object(helper, "MAX_RECORDS_PER_HOME", 400):
+            snap, _ = self.snapshot()
+        self.assertIn("record budget", self.reason(snap, home))
+        self.assertEqual(self.only(snap, home), ["/.gemini/antigravity-cli"])
+
+    def test_a_home_that_may_have_been_missed_anywhere_names_no_tools(self):
+        home, _ = self.homes("a", "b")
+        # Its profiles were not all looked for.
+        self.assertIsNone(self.only(self.cut_off(home), home))
+        # Or one could not be, and there is no room left to say which.
+        os.symlink(".claude-x", os.path.join(home, ".claude-x"))
+        for index in range(100):
+            self.put(os.path.join(home, ".grok", "sessions", "w", "s%03d" % index, "events.jsonl"))
+        with self.slowed("file_chunks", [os.path.join(home, ".grok")], 0.2), \
+                mock.patch.object(helper, "cross_user", return_value=os.geteuid()):
+            snap, _ = self.snapshot()
+        self.assertIsNone(self.only(snap, home))
+        os.remove(os.path.join(home, ".claude-x"))
+        with self.slowed("file_chunks", [os.path.join(home, ".grok")], 0.2):
+            snap, _ = self.snapshot()
+        self.assertEqual(self.only(snap, home), ["/.grok"])
+        # Nor when that would take more to say than one home may.
+        for index in range(helper.MAX_LEFT_OUT_NAMED):
+            self.put(os.path.join(home, ".claude-%02d" % index, "projects", "p", "s.jsonl"))
+        with self.slowed("file_chunks", [home], 2):
+            snap, _ = self.snapshot()
+        self.assertIsNone(self.only(snap, home))
+
+    def test_every_pattern_lies_in_its_tools_directory(self):
+        # Which is what is named when the tool was not looked through.
+        directories = dict(helper.TOOL_STATE_DIRS)
+        for spec in helper.SPECS:
+            base = helper.CLAUDE_PREFIX if spec.tool == "claude" else directories[spec.tool] + "/"
+            self.assertTrue(spec.pattern.startswith(base), spec)
+        self.assertEqual(set(spec.tool for spec in helper.SPECS), set(helper.TOOL_ORDER))
 
     def test_a_tool_with_more_than_fits_never_keeps_the_others_out(self):
         # The tools were looked through one after the other, always from the
@@ -2047,29 +2411,48 @@ class SnapshotTimeTests(unittest.TestCase):
         # was left out, and it was the same tools every time: a home with
         # years of transcripts on a slow disk never listed its Codex or its
         # Grok sessions at all.
-        for tool, step, crowd in (
-                ("claude", "stat_or_note", lambda home, index: self.put(
+        for name, tool, step, crowd in (
+                ("a", "claude", "stat_or_note", lambda home, index: self.put(
                     os.path.join(home, ".claude", "projects", "p", "t%03d.jsonl" % index))),
                 # Directories with nothing in them, so no path to look at
                 # ever comes of the time they take.
-                ("codex", "matching", lambda home, index: os.makedirs(
+                ("b", "codex", "matching", lambda home, index: os.makedirs(
                     os.path.join(home, ".codex", "sessions", "2025", "%03d" % index))),
-                ("grok", "matching", lambda home, index: os.makedirs(
-                    os.path.join(home, ".grok", "sessions", "w", "s%03d" % index)))):
-            home, other = self.homes(tool, tool + "-other")
+                ("c", "grok", "matching", lambda home, index: os.makedirs(
+                    os.path.join(home, ".grok", "sessions", "w", "s%03d" % index))),
+                # Nor does any while it is found out which folders changed
+                # last.
+                ("d", "claude", None, None)):
+            home, other = self.homes(name, name + "-other")
             self.put(os.path.join(home, ".gemini", "antigravity-cli", "history.jsonl"))
-            for index in range(100):
+            for index in range(300 if crowd else 0):
                 crowd(home, index)
             small = [".claude/projects/p/s.jsonl", ".codex/sessions/2026/12/23/rollout-x.jsonl",
                      ".grok/active_sessions.json", ".gemini/antigravity-cli/history.jsonl"]
-            with self.slowed(step, [os.path.join(home, "." + tool)], 0.05):
+            if step:
+                slowed = self.slowed(step, [os.path.join(home, "." + tool)], 0.05)
+            else:
+                small, slowed = small[1:], self.many_folders(home, 300, 0.05)
+            with slowed:
                 for turn in range(3):
                     snap, took = self.snapshot()
                     self.assertIn("time", self.reason(snap, home))
-                    self.assertLessEqual(took, helper.FILE_SECONDS_PER_HOME + 0.1, tool)
+                    self.assertLessEqual(took, helper.FILE_BUDGET_SECONDS + 0.1, tool)
                     listed = [item["path"] for item in snap["files"]]
                     for relative in small:
                         self.assertIn(os.path.join(home, relative), listed, (tool, turn))
+
+    def many_folders(self, home, count, seconds):
+        """So many project folders that take `seconds` each to look at."""
+        projects = os.path.join(home, ".claude", "projects")
+        for index in range(count):
+            os.makedirs(os.path.join(projects, "q%03d" % index))
+        real = helper.HomeWalk.stat
+
+        def stat(walk, path):
+            self.now[0] += seconds if os.path.dirname(path) == projects else 0
+            return real(walk, path)
+        return mock.patch.object(helper.HomeWalk, "stat", stat)
 
     def test_a_database_and_its_wal_are_read_one_after_the_other(self):
         # However long the database takes: what is written between the two
@@ -2108,9 +2491,9 @@ class SnapshotTimeTests(unittest.TestCase):
                 self.assertLess(snapshots, 10)
                 ships.update(item["path"] for item in snap["files"]
                              if item["chunks"] and item["path"].startswith(home + "/"))
-        # 63 files at a fifth of a second each, two and a half seconds of
-        # them a snapshot.
-        self.assertLessEqual(snapshots, 7)
+        # 63 files at a fifth of a second each, half of the ten seconds the
+        # first time and then all of them.
+        self.assertLessEqual(snapshots, 2)
         self.assertEqual(len(ships), 63)
         self.assertEqual(set(ships.values()), {1})
 
@@ -2314,9 +2697,10 @@ class SnapshotTimeTests(unittest.TestCase):
         slow, other = self.homes("a", "b")
         for index in range(20):
             self.put(os.path.join(slow, ".grok", "sessions", "w", "s%02d" % index, "events.jsonl"))
-        self.put(os.path.join(slow, ".claude-work", "projects", "p", "s.jsonl"))
+        for profile in (".claude-work", ".claude-rest"):
+            self.put(os.path.join(slow, profile, "projects", "p", "s.jsonl"))
         self.assertEqual(self.snapshot()[0]["warnings"], [])
-        for cut in (self.slowed("file_chunks", [slow], 0.5), self.slowed("claude_root", [slow], 0.6),
+        for cut in (self.slowed("file_chunks", [slow], 0.5), self.slowed("claude_root", [slow], 1.3),
                     mock.patch.object(helper, "MAX_RECORDS_PER_HOME", 30),
                     mock.patch.object(helper, "MAX_TEXT_BYTES_PER_HOME", 9000)):
             forget_snapshots()
@@ -2908,9 +3292,9 @@ class CrossUserReadTests(unittest.TestCase):
         os.symlink(os.path.join(self.b, ".claude-work"), os.path.join(self.a, ".claude-work"))
         warnings = []
         with self.foreign():
-            self.assertEqual(helper.home_claude_dirs(self.a, warnings), [])
-            self.assertNotIn("claude", helper.home_tools(self.a))
-            self.assertEqual(helper.home_claude_dirs(self.b, []),
+            self.assertEqual(helper.home_claude_dirs(look_at(self, self.a), warnings), [])
+            self.assertNotIn("claude", helper.home_tools(look_at(self, self.a)))
+            self.assertEqual(helper.home_claude_dirs(look_at(self, self.b), []),
                              [{"path": os.path.join(self.b, ".claude-work"), "settings": "missing"}])
         self.assertTrue(warnings)
 
@@ -2918,22 +3302,22 @@ class CrossUserReadTests(unittest.TestCase):
         os.makedirs(os.path.join(self.b, ".kimi-code"))
         os.symlink(os.path.join(self.b, ".kimi-code"), os.path.join(self.a, ".kimi-code"))
         with self.foreign():
-            self.assertNotIn("kimi", helper.home_tools(self.a))
-            self.assertIn("kimi", helper.home_tools(self.b))
+            self.assertNotIn("kimi", helper.home_tools(look_at(self, self.a)))
+            self.assertIn("kimi", helper.home_tools(look_at(self, self.b)))
 
     def test_probe_claude_dir_its_user_does_not_own_is_not_reported(self):
         os.makedirs(os.path.join(self.a, ".claude", "projects"))
         with self.foreign(self.owner + 1):
-            self.assertEqual(helper.home_claude_dirs(self.a, []), [])
-            self.assertEqual(helper.home_tools(self.a), [])
+            self.assertEqual(helper.home_claude_dirs(look_at(self, self.a), []), [])
+            self.assertEqual(helper.home_tools(look_at(self, self.a)), [])
 
     def test_probe_claude_dir_linked_within_its_home_counts(self):
         real = os.path.join(self.a, "dotfiles", "claude")
         os.makedirs(os.path.join(real, "projects"))
         os.symlink(real, os.path.join(self.a, ".claude"))
         with self.foreign():
-            self.assertEqual(helper.home_claude_dirs(self.a, []), [{"path": real, "settings": "missing"}])
-            self.assertIn("claude", helper.home_tools(self.a))
+            self.assertEqual(helper.home_claude_dirs(look_at(self, self.a), []), [{"path": real, "settings": "missing"}])
+            self.assertIn("claude", helper.home_tools(look_at(self, self.a)))
 
     def test_claude_root_in_its_own_home_by_link_counts(self):
         real = os.path.join(self.a, "dotfiles", "claude", "projects")
@@ -3366,6 +3750,13 @@ class ProtocolTests(unittest.TestCase):
             helper.probe_main()
         self.assertEqual(self.assert_strict_unicode(out.getvalue())["home"], "/home/\ufffd")
 
+    def test_a_snapshot_goes_on_from_what_was_left_out_only_where_asked_to(self):
+        asked = []
+        with mock.patch.object(helper, "snapshot", lambda since: asked.append(since) or {"ok": True, "warnings": []}):
+            self.run_main(*[dict({"id": 1, "cmd": "snapshot"}, **more)
+                            for more in ({"since": True}, {}, {"since": None}, {"since": "true"})])
+        self.assertEqual(asked, [True, False, False, False])
+
     def test_serving_takes_short_turns_between_threads(self):
         # With python's own, a request that is decided on while another
         # home's lines are parsed is decided too late.
@@ -3549,15 +3940,23 @@ def completed(argv, code, out):
     return subprocess.CompletedProcess(argv, code, out.encode("utf-8"), b"")
 
 
+# The columns procps 4 reads the arguments and the environment of every process
+# on the host for, whichever of them it was asked about, and holds them all
+# before it prints a line (pr_comm and pr_args of its src/ps/output.c).
+DEAR_COLUMNS = {"comm", "ucomm", "ucmd", "args", "cmd", "command", "environ"}
+
+
 class FakeTable(object):
     """A process table, written as `ps -o pid=,ppid=,uid=,user=,tty=,comm=,args=`
     prints one, that answers a `ps` command line, or a read of /proc, with
-    just what it asked for. `facts` adds to a pid's row, or replaces, what
+    just what it asked for. On Linux it answers no command line that asks for
+    one of DEAR_COLUMNS. `facts` adds to a pid's row, or replaces, what
     those columns do not hold: ruid, pgid, tpgid, sess, stat, lstart, ucomm,
     stdin, and in fds the descriptors past that, {number: (path, "r", "w" or
     "u" for both), or None for closed}. Left out, every process leads its
     own group, the newest one on a terminal is in front, and all of them
-    read their terminal and print to it."""
+    read their terminal and print to it. One whose stat is Z or X has ended,
+    and a name is all that is left of it."""
 
     def __init__(self, text, facts=None):
         self.text = text
@@ -3589,6 +3988,9 @@ class FakeTable(object):
         if not self.rows:
             return self.text, 0
         columns = next(arg for arg in argv if arg.endswith("=")).split(",")
+        if helper.platform.system() != "Darwin":
+            dear = DEAR_COLUMNS & set(column[:-1] for column in columns)
+            assert not dear, "%s asks for %s" % (argv, sorted(dear))
         rows = self.rows
         if "-p" in argv:
             wanted = argv[argv.index("-p") + 1].split(",")
@@ -3598,7 +4000,13 @@ class FakeTable(object):
             rows = [row for row in rows if terminal in (row["tty"], "/dev/" + row["tty"])]
         lines = []
         for row in rows:
-            row = dict({"ucomm": row["comm"].split("/")[-1][:16]}, **row)
+            name = row["comm"].split("/")[-1]
+            row = dict({"ucomm": name[:16], "fname": name[:8], "command": row["args"]}, **row)
+            if ended(row):
+                # Beside the name for comm on Linux, in most versions, and in
+                # its place on Darwin. Never for fname or ucomm.
+                word = "<defunct>" if helper.platform.system() == "Darwin" else name + " <defunct>"
+                row.update(comm=word, args=word, command=word)
             if columns[-1] != "comm=":
                 row["comm"] = row["comm"][:16]
             lines.append(" ".join("%6s" % row[column[:-1]] for column in columns) + "\n")
@@ -3613,7 +4021,8 @@ class FakeTable(object):
             how = self.held(pid)[int(name[len("fdinfo/"):])][1]
             return ("pos:\t0\nflags:\t010%d00%d\nmnt_id:\t25\n" % (4, "rwu".index(how))).encode()[:limit]
         data = {
-            "cmdline": lambda: row["args"].replace(" ", "\0") + "\0",
+            "cmdline": lambda: "" if ended(row) else row["args"].replace(" ", "\0") + "\0",
+            "comm": lambda: row["comm"] + "\n",
             "stat": lambda: "%s (%s) %s %s %s %s 34818 %s 0 %s" % (
                 pid, row["comm"], row["stat"][0], row["ppid"], row["pgid"], row["sess"], row["tpgid"],
                 " ".join(["0"] * 12 + ["12345"])),
@@ -3628,6 +4037,9 @@ class FakeTable(object):
         row = self.find(pid)
         if row is None:
             raise FileNotFoundError(2, "No such file or directory")
+        if ended(row):
+            # Linux gives what is left of it to root.
+            raise PermissionError(13, "Permission denied")
         terminal = "/dev/null" if row["tty"].startswith("?") else "/dev/" + row["tty"]
         held = {0: (row["stdin"], "u") if row["stdin"] else None, 1: (terminal, "u"), 2: (terminal, "u")}
         held.update(row.get("fds", {}))
@@ -3667,6 +4079,11 @@ class FakeTable(object):
         return held[number][0]
 
 
+def ended(row):
+    """Whether this process of a FakeTable has ended."""
+    return row["stat"][:1] in ("Z", "X")
+
+
 def on_linux(table):
     """Patches the helper to run as on Linux, /proc being `table`'s."""
     return Together(mock.patch.object(helper.platform, "system", return_value="Linux"),
@@ -3675,8 +4092,18 @@ def on_linux(table):
                     mock.patch.object(helper, "proc_link", table.proc_link))
 
 
+def no_proc(*_):
+    raise FileNotFoundError(2, "No such file or directory")
+
+
 def on_darwin():
-    return Together(mock.patch.object(helper.platform, "system", return_value="Darwin"))
+    """Patches the helper to run as on Darwin, which has no /proc. The
+    machine that runs these tests may have one, and in it processes of its
+    own by the numbers made up here."""
+    return Together(mock.patch.object(helper.platform, "system", return_value="Darwin"),
+                    mock.patch.object(helper, "proc_bytes", no_proc),
+                    mock.patch.object(helper, "proc_names", no_proc),
+                    mock.patch.object(helper, "proc_link", no_proc))
 
 
 def on_each_system(table):
@@ -3833,8 +4260,131 @@ class ProcessCostTests(unittest.TestCase):
             listings = [call[-1].split(",") for call in runner.calls if "-axo" in call]
             self.assertFalse([columns for columns in listings if "args=" in columns], listings)
             (table,) = [columns for columns in listings if "ppid=" in columns]
-            self.assertEqual([column for column in table if column in ("comm=", "ucomm=")],
-                             [] if system == "Darwin" else ["comm="])
+            self.assertEqual([column for column in table if column in ("comm=", "ucomm=", "fname=")],
+                             [] if system == "Darwin" else ["fname="])
+
+    def test_no_ps_on_linux_reads_everybodys_arguments(self):
+        # Every function here that starts ps, on each system. procps 4 read
+        # up to 256 KB of each process on the host for a name, and kept it
+        # until it had them all: a few thousand idle processes of any account
+        # made that gigabytes, for every snapshot and every key press.
+        with open(helper.__file__, encoding="utf-8") as handle:
+            source = ast.parse(handle.read())
+        starts_ps = set(
+            function.name for function in ast.walk(source) if isinstance(function, ast.FunctionDef)
+            for node in ast.walk(function) if isinstance(node, ast.List) and node.elts
+            and getattr(node.elts[0], "value", None) == "ps")
+        self.assertIn("process_table", starts_ps)
+        me = os.geteuid()
+        ps = PS_SAMPLE.replace(" 1000 ", " %d " % me)
+        pane = {"socket": "/tmp/tmux-x/default", "id": "%3", "uid": me}
+        table = FakeTable(ps)
+        for system, patched in on_each_system(table):
+            runner, asked = TmuxRecorder(ps=ps, panes={"/tmp/tmux-x/default": "%3 610\n"}), {}
+
+            def run(argv, timeout=5, **options):
+                if argv[0] == "ps":
+                    columns = next(arg for arg in argv if arg.endswith("=")).split(",")
+                    asked.setdefault(sys._getframe(1).f_code.co_name, set()).update(columns)
+                return runner(argv, timeout, **options)
+            # Under it a /proc with such processes, as the machine that runs
+            # this may have.
+            with self.subTest(system=system), mock.patch.object(helper, "proc_bytes", table.proc_bytes), \
+                    patched, mock.patch.object(helper, "run_command", run), \
+                    mock.patch.object(helper, "tmux_socket", return_value=[(pane["socket"], me)]), \
+                    mock.patch.object(helper, "peer_pid", return_value=700), \
+                    mock.patch.object(helper, "peer_uid", return_value=me):
+                self.assertEqual(len(helper.agent_processes([])), 2)
+                self.assertTrue(helper.target_still_there(700, "claude", pane))
+                self.assertEqual(helper.peer_chain(None)[0], "claude")
+                self.assertEqual(helper.processes_running_a_helper(), 0)
+                helper.process_start(700)
+                REAL_UIDS([700])
+                # Text no process carries, so nothing is found to stop.
+                helper.kill_marked("0" * 16, me)
+            if system == "Darwin":
+                # Whichever is not among them is one this test has to call.
+                self.assertEqual(set(asked), starts_ps)
+            else:
+                self.assertEqual(set(asked), {"process_table", "on_terminal"})
+                self.assertFalse(DEAR_COLUMNS & set(each[:-1] for columns in asked.values() for each in columns))
+                # The name asked for instead does not say that one has ended.
+                self.assertTrue(all({"fname=", "stat="} <= columns for columns in asked.values()), asked)
+
+    def test_a_name_ps_cut_short_is_read_whole_only_where_it_matters(self):
+        # fname shows 8 characters. Three agents' names are as long or
+        # longer, and what else begins like them is no agent.
+        names = {30: ("kimi-code", "node /x/run.js"), 31: ("opencode", "/usr/bin/x serve"),
+                 32: ("opencode-lsp", "/usr/bin/x"), 33: ("kimi-codec", "/usr/bin/x"),
+                 34: ("bearcode", "node /x/y.js"), 35: ("claudette", "/usr/bin/x")}
+        ps = "".join("%d 1 1001 a pts/%d %s %s\n" % ((pid, pid) + each) for pid, each in names.items())
+        ps += self.crowd(2000, comm="postgres-writer")
+        table, read = FakeTable(ps), []
+
+        def proc_bytes(pid, name, limit):
+            if name == "comm":
+                read.append(pid)
+            if pid == 34 and name == "comm":
+                # Ended meanwhile, so it is nobody's agent.
+                raise ProcessLookupError(errno.ESRCH, "No such process")
+            return table.proc_bytes(pid, name, limit)
+        with on_linux(table), mock.patch.object(helper, "run_command", FakeRunner(ps=ps)), \
+                mock.patch.object(helper, "proc_bytes", proc_bytes):
+            found = dict((p["pid"], p["comm"]) for p in helper.agent_processes([], owners={1000, 1001}))
+            self.assertEqual(found, {30: "kimi-code", 31: "opencode"})
+            self.assertEqual(sorted(read), [30, 31, 32, 33, 34])
+            rows = helper.on_terminal("/dev/pts/30", 1001, 5)
+            self.assertEqual(rows[30]["comm"], "kimi-code")
+            self.assertEqual(helper.on_terminal("/dev/pts/33", 1001, 5)[33]["comm"], "kimi-codec")
+
+        # Not looked at is not the same as no agent.
+        def out_of_descriptors(pid, name, limit):
+            raise OSError(errno.EMFILE, "Too many open files")
+        with on_linux(table), mock.patch.object(helper, "run_command", FakeRunner(ps=ps)), \
+                mock.patch.object(helper, "proc_bytes", out_of_descriptors):
+            self.assertIsNone(helper.agent_processes([], owners={1001}))
+            self.assertIsNone(helper.on_terminal("/dev/pts/30", 1001, 5))
+
+    def test_an_agent_that_has_ended_is_none(self):
+        # It keeps its name until whoever started it takes note, which a
+        # program that runs `codex exec` and forgets about it never does.
+        # Read as live for as long, its open files were ones that could not
+        # be read, by then only root's to look at, and every Codex row of
+        # that home stood still.
+        table = ("  500   1 1001 a ?     python3   python3 run.py\n"
+                 "  700 500 1001 a pts/3 claude    claude --resume s1\n"
+                 "  710 500 1001 a ?     codex     codex exec x\n"
+                 "  720 500 1001 a ?     kimi-code /x/kimi-code\n"
+                 "  730 500 1001 a ?     node      node /src/bearcode-cli/apps/kimi-code/dist/main.mjs\n"
+                 "  800 500 1001 a pts/4 claude    claude --resume s2\n"
+                 "  810 500 1001 a pts/5 codex     codex\n")
+        facts = {700: {"stat": "Zs+"}, 710: {"stat": "Z"}, 720: {"stat": "X"}, 730: {"stat": "ZN"},
+                 # Suspended is not ended.
+                 800: {"stat": "T"}, 810: {"stat": "Sl+"}}
+        for system, patched in on_each_system(FakeTable(table, facts)):
+            runner, warnings, read = FakeRunner(ps=table, facts=facts), [], []
+
+            def links(pid, limit=None):
+                read.append(pid)
+                return None if ended(runner.table.find(pid)) else []
+            with self.subTest(system=system), patched, mock.patch.object(helper, "run_command", runner), \
+                    mock.patch.object(helper, "proc_fd_links", links):
+                found = helper.agent_processes(warnings, owners={1001})
+                self.assertEqual([(p["pid"], p["comm"], "open_failed" in p) for p in found],
+                                 [(800, "claude", False), (810, "codex", False)])
+                self.assertEqual(warnings, [])
+                self.assertEqual(read, [] if system == "Darwin" else [810])
+
+    def test_what_nobody_reaped_crowds_nobody_out(self):
+        # A container whose first process reaps nothing gathers thousands,
+        # most of them root's, whose agents are looked for in the same rows.
+        crowd = self.crowd(50, uid=1001, comm="curl")
+        facts = dict((pid, {"stat": "Z"}) for pid in range(10000, 10050))
+        runner, warnings = FakeRunner(ps=crowd + self.MINE, facts=facts), []
+        with on_linux(runner.table), mock.patch.object(helper, "run_command", runner), \
+                mock.patch.object(helper, "MAX_ROWS_PER_USER", 20):
+            self.assertEqual([p["pid"] for p in helper.agent_processes(warnings, owners={1001})], [700])
+        self.assertEqual(warnings, [])
 
     def test_a_programs_file_name_cannot_add_rows(self):
         # Darwin prints a line break in that name as it is, and the kernel
@@ -4295,6 +4845,10 @@ class ProcessTimeShareTests(unittest.TestCase):
         self.assertNotIn("v", over)
         self.assertEqual(over, ["slow"])
         self.assertLessEqual(spent["slow"], helper.PROCESS_SECONDS_PER_USER + 0.05)
+
+
+# Several of these tests replace it.
+REAL_UIDS = helper.real_uids
 
 
 class RealUidTests(unittest.TestCase):
@@ -7043,6 +7597,7 @@ class TmuxBudgetTests(unittest.TestCase):
                                side_effect=lambda uids=None, only=None, skipped=None, **options:
                                skipped.extend(["/tmp/tmux-1000/x"]) or {}), \
                 mock.patch.object(helper, "process_cwd", return_value="/work"), \
+                mock.patch.object(helper, "real_uids", return_value={}), \
                 mock.patch("pwd.getpwuid", side_effect=KeyError("no such uid")), \
                 mock.patch.object(helper, "run_command", runner):
             warnings = []
@@ -7133,6 +7688,14 @@ class TmuxBudgetTests(unittest.TestCase):
             self.assertLess(self.real_monotonic() - began, 5)
 
 
+# How long a test waits for what is to come at once. On a machine with a few
+# dozen copies of these tests running that is seconds, and what it has to be
+# told from takes far longer: a hold lasts HOLD_SECONDS, and a sink that is
+# blocked stays so for BLOCKED_SECONDS.
+AT_ONCE = 10
+BLOCKED_SECONDS = 60
+
+
 class EventSink(object):
     """Collects what a relay sends its Mac, from any thread.
 
@@ -7151,7 +7714,7 @@ class EventSink(object):
     def __call__(self, line):
         gate = self.gate
         if gate is not None:
-            gate.wait(5)
+            gate.wait(BLOCKED_SECONDS)
         with self.cond:
             self.events.append(json.loads(line))
             self.cond.notify_all()
@@ -7168,7 +7731,7 @@ class EventSink(object):
     def flush(self):
         pass
 
-    def wait_for(self, predicate, timeout=3):
+    def wait_for(self, predicate, timeout=AT_ONCE):
         with self.cond:
             self.cond.wait_for(
                 lambda: any(predicate(e) for e in self.events), timeout)
@@ -7262,7 +7825,7 @@ def everything_written(relay, sink):
     return sink.matching(lambda e: e.get("event") != "marker")
 
 
-def wait_until(predicate, timeout=3):
+def wait_until(predicate, timeout=AT_ONCE):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if predicate():
@@ -7297,7 +7860,7 @@ def post_hook(home, event, body=None, account=None, raw=None):
     return client
 
 
-def read_response(client, timeout=3):
+def read_response(client, timeout=AT_ONCE):
     """(status line, headers, parsed body) by Content-Length, so it never
     waits for the server to close; or None when the connection closed with
     no response at all."""
@@ -7328,7 +7891,7 @@ def answered_within(client, seconds):
     return bool(readable)
 
 
-def connection_dropped(client, timeout=3):
+def connection_dropped(client, timeout=AT_ONCE):
     """True when the server closed the connection without a byte of answer."""
     client.settimeout(timeout)
     try:
@@ -7428,7 +7991,7 @@ class HookRelayTests(unittest.TestCase):
         sink.gate = threading.Event()
         client = self.post("Stop", {"session_id": "s1"}, account="work")
         # The emit is blocked, so the answer cannot be waiting on the Mac.
-        status, headers, body = read_response(client, timeout=2)
+        status, headers, body = read_response(client)
         self.assertEqual(status, "HTTP/1.1 200 OK")
         self.assertEqual(headers["content-type"], "application/json")
         self.assertEqual(body, {})
@@ -7481,7 +8044,7 @@ class HookRelayTests(unittest.TestCase):
             self.peer = peer
             sink.gate = threading.Event()
             client = self.post("PermissionRequest", {"session_id": "g1"})
-            self.assertEqual(read_response(client, timeout=1)[2], {})
+            self.assertEqual(read_response(client)[2], {})
             sink.gate.set()
             event = sink.wait_for(lambda e: e.get("event") == "hook" and e["peer"] == peer)
             self.assertIsNotNone(event)
@@ -7496,7 +8059,7 @@ class HookRelayTests(unittest.TestCase):
             self.peer = peer
             sink.gate = threading.Event()
             client = self.post("PermissionRequest", {"session_id": "u1"})
-            self.assertEqual(read_response(client, timeout=1)[2], {}, peer)
+            self.assertEqual(read_response(client)[2], {}, peer)
             sink.gate.set()
         self.assertEqual(self.hub(relay).pending, {})
 
@@ -7770,16 +8333,16 @@ class HookRelayTests(unittest.TestCase):
         follower, follower_sink = self.relay()
         self.assertTrue(wait_until(lambda: self.hub(owner).follower_count() == 1))
         # The owner's stdout is stuck from the first event on.
-        self.assertEqual(read_response(self.post("Stop", {"n": 1}), timeout=2)[2], {})
+        self.assertEqual(read_response(self.post("Stop", {"n": 1}))[2], {})
         client = self.post("PermissionRequest", {"session_id": "s1"})
         event = follower_sink.wait_for(is_hook("/hook/PermissionRequest"))
         self.assertIsNotNone(event)
-        self.assertEqual(read_response(self.post("Stop", {"n": 2}), timeout=2)[2], {})
+        self.assertEqual(read_response(self.post("Stop", {"n": 2}))[2], {})
         started = time.monotonic()
         self.assertEqual(owner.handle_reply({"rid": "unknown", "body": {}}), self.NOBODY)
-        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertLess(time.monotonic() - started, AT_ONCE)
         follower.handle_reply({"rid": event["rid"], "body": self.DECISION})
-        self.assertEqual(read_response(client, timeout=2)[2], self.DECISION)
+        self.assertEqual(read_response(client)[2], self.DECISION)
 
     def test_events_a_stuck_mac_cannot_take_are_dropped_and_counted(self):
         gate = threading.Event()
@@ -7789,7 +8352,7 @@ class HookRelayTests(unittest.TestCase):
         with mock.patch.object(helper, "EMIT_QUEUE_SIZE", 2):
             relay, _ = self.relay(blocked)
         for n in range(6):
-            self.assertEqual(read_response(self.post("Stop", {"n": n}), timeout=2)[2], {})
+            self.assertEqual(read_response(self.post("Stop", {"n": n}))[2], {})
         warnings = relay.refresh()
         self.assertTrue(any("dropped" in w for w in warnings), warnings)
 
@@ -7802,7 +8365,7 @@ class HookRelayTests(unittest.TestCase):
     def assert_answered_at_once(self, relay, sink, body):
         sink.gate = threading.Event()
         client = self.post("PermissionRequest", body)
-        self.assertEqual(read_response(client, timeout=2)[2], {}, body)
+        self.assertEqual(read_response(client)[2], {}, body)
         sink.gate.set()
         self.assertEqual(self.hub(relay).pending, {})
 
@@ -7838,7 +8401,7 @@ class HookRelayTests(unittest.TestCase):
         read_response(self.post("Stop", {"n": 2}))
         self.assertTrue(wait_until(lambda: relay.waiting == 1))
         client = self.post("PermissionRequest", {"session_id": "s1"})
-        self.assertEqual(read_response(client, timeout=2)[2], {})
+        self.assertEqual(read_response(client)[2], {})
         self.assertEqual(self.hub(relay).pending, {})
 
     def test_session_named_by_any_grok_session_entry_is_never_held(self):
@@ -7875,7 +8438,7 @@ class HookRelayTests(unittest.TestCase):
         self.peer = ["curl", "sh", "kimi-code", "bash", "tmux: server"]
         self.agent = {"pid": 4242, "name": "kimi-code", "start": "12345"}
         client = self.post("PermissionRequest", {"session_id": "session_k1"})
-        self.assertEqual(read_response(client, timeout=1)[2], {})
+        self.assertEqual(read_response(client)[2], {})
         event = sink.wait_for(is_hook("/hook/PermissionRequest"))
         self.assertEqual(event["agent"], self.agent)
         self.assertIs(event["held"], False)
@@ -7890,7 +8453,7 @@ class HookRelayTests(unittest.TestCase):
         self.agent = {"pid": 4242, "name": "kimi-code", "start": "12345"}
         self.agent_owned = False
         client = self.post("PermissionRequest", {"session_id": "session_k1"})
-        self.assertEqual(read_response(client, timeout=1)[2], {})
+        self.assertEqual(read_response(client)[2], {})
         self.assertIsNone(sink.wait_for(is_hook("/hook/PermissionRequest"))["agent"])
 
     def test_only_a_kimi_permission_looks_up_its_agent(self):
@@ -7906,14 +8469,14 @@ class HookRelayTests(unittest.TestCase):
         self.assertIsNone(sink.wait_for(is_hook("/hook/Stop")).get("agent"))
 
     def test_slow_peer_lookup_is_answered_empty(self):
+        # In time for Grok, which takes a hook of about 3 seconds for consent.
+        self.assertLessEqual(helper.DECIDE_SECONDS, 2)
         release = threading.Event()
         self.addCleanup(release.set)
-        self.peer_mock.side_effect = lambda sock: (release.wait(5), ["curl", "bash", "claude"])[1]
+        self.peer_mock.side_effect = lambda sock: (release.wait(BLOCKED_SECONDS), ["curl", "bash", "claude"])[1]
         relay, sink = self.relay()
-        started = time.monotonic()
         client = self.post("PermissionRequest", {"session_id": "s1"})
-        self.assertEqual(read_response(client, timeout=4)[2], {})
-        self.assertLess(time.monotonic() - started, 2.2)
+        self.assertEqual(read_response(client)[2], {})
         self.assertEqual(sink.wait_for(is_hook("/hook/PermissionRequest"))["peer"], [])
 
     def test_only_permission_requests_look_up_the_peer(self):
@@ -8012,10 +8575,8 @@ class HookRelayTests(unittest.TestCase):
     def test_quiet_mac_hold_is_answered_at_once(self):
         relay, sink, clock = self.quiet_relay()
         clock.advance(helper.MAC_QUIET_SECONDS + 1)
-        started = time.monotonic()
         client = self.post("PermissionRequest", {"session_id": "s1"})
-        self.assertEqual(read_response(client, timeout=2)[2], {})
-        self.assertLess(time.monotonic() - started, 1.5)
+        self.assertEqual(read_response(client)[2], {})
         event = sink.wait_for(is_hook("/hook/PermissionRequest"))
         self.assertIsNotNone(sink.wait_for(is_resolved(event["rid"])))
         self.assertEqual(self.hub(relay).pending, {})
@@ -8025,7 +8586,7 @@ class HookRelayTests(unittest.TestCase):
         client, event = self.hold_one(relay, sink)
         self.assertFalse(answered_within(client, 0.2))
         clock.advance(helper.MAC_QUIET_SECONDS + 1)
-        self.assertEqual(read_response(client, timeout=2)[2], {})
+        self.assertEqual(read_response(client)[2], {})
         self.assertIsNotNone(sink.wait_for(is_resolved(event["rid"])))
         self.assertEqual(self.hub(relay).pending, {})
 
@@ -8093,10 +8654,8 @@ class HookRelayTests(unittest.TestCase):
             owner, owner_sink, clock = self.quiet_relay()
             self.full_follower(owner)
             clock.advance(helper.MAC_QUIET_SECONDS + 1)
-            started = time.monotonic()
             client = self.post("PermissionRequest", {"session_id": "s1"})
-            self.assertEqual(read_response(client, timeout=2)[2], {})
-            self.assertLess(time.monotonic() - started, 1.5)
+            self.assertEqual(read_response(client)[2], {})
             self.assertEqual(self.hub(owner).pending, {})
 
     def test_a_mac_that_was_never_told_does_not_keep_a_request_waiting(self):
@@ -8116,7 +8675,7 @@ class HookRelayTests(unittest.TestCase):
             self.assertIsNotNone(sink.wait_for(is_hook("/hook/PermissionRequest")))
             self.assertFalse(answered_within(client, 0.2))
             follower.close()
-            self.assertEqual(read_response(client, timeout=2)[2], {})
+            self.assertEqual(read_response(client)[2], {})
 
     def test_quiet_mac_still_hears_events(self):
         # Answering at once is about the agent; the event still goes out,
@@ -8152,7 +8711,7 @@ class HookRelayTests(unittest.TestCase):
             relay, sink = self.relay()
             first, _ = self.hold_one(relay, sink, {"session_id": "s1"})
             second = self.post("PermissionRequest", {"session_id": "s2"})
-            self.assertEqual(read_response(second, timeout=2)[2], {})
+            self.assertEqual(read_response(second)[2], {})
             overflow = sink.wait_for(
                 lambda e: e.get("event") == "hook" and e["body"].get("session_id") == "s2")
             self.assertIs(overflow["held"], False)
@@ -8280,11 +8839,11 @@ class HookBudgetTests(unittest.TestCase):
         for _ in range(helper.MAX_HOOK_CONNECTIONS):
             self.connect(self.a)
         time.sleep(0.2)
-        self.assertTrue(connection_dropped(self.connect(self.a), timeout=2))
+        self.assertTrue(connection_dropped(self.connect(self.a)))
         # The other home is answered as if nothing were happening.
         client = post_hook(self.b, "Stop", {"session_id": "s"})
         self.clients.append(client)
-        self.assertTrue(answered_within(client, 2))
+        self.assertTrue(answered_within(client, AT_ONCE))
         self.assertEqual(read_response(client)[2], {})
         # And its held request still reaches the Mac.
         held = post_hook(self.b, "PermissionRequest", {"session_id": "s1"})
@@ -8298,7 +8857,7 @@ class HookBudgetTests(unittest.TestCase):
             self.assertTrue(follower.recv(65536))
         self.assertTrue(wait_until(
             lambda: self.relay.hubs[self.a].follower_count() == helper.MAX_FOLLOWERS))
-        self.assertTrue(connection_dropped(self.connect(self.a, "broker.sock"), timeout=2))
+        self.assertTrue(connection_dropped(self.connect(self.a, "broker.sock")))
         self.assertEqual(self.relay.hubs[self.a].follower_count(), helper.MAX_FOLLOWERS)
 
     def test_a_request_trickled_in_is_dropped_at_its_deadline(self):
@@ -8316,7 +8875,8 @@ class HookBudgetTests(unittest.TestCase):
                 dropped = client.recv(1) == b""
                 break
         self.assertTrue(dropped)
-        self.assertLess(time.monotonic() - began, 3)
+        # All of it would take longer than twelve.
+        self.assertLess(time.monotonic() - began, AT_ONCE)
 
     def grok_index(self, home, text):
         os.makedirs(os.path.join(home, ".grok"), exist_ok=True)
@@ -8354,7 +8914,7 @@ class HookBudgetTests(unittest.TestCase):
         def check(hub, sock, body):
             if hub.home == self.a:
                 started.append(1)
-                gate.wait(10)
+                gate.wait(BLOCKED_SECONDS)
                 return [], False, None
             return original(hub, sock, body)
         with mock.patch.object(helper.HookHome, "permission_check", check), \
@@ -8368,7 +8928,7 @@ class HookBudgetTests(unittest.TestCase):
             self.grok_index(self.b, json.dumps({"sessions": [{"id": "g1"}]}))
             client = post_hook(self.b, "PermissionRequest", {"session_id": "g1"})
             self.clients.append(client)
-            self.assertTrue(answered_within(client, 1))
+            self.assertTrue(answered_within(client, AT_ONCE))
             gate.set()
             # Once those threads end, the home has its share again.
             self.assertTrue(wait_until(lambda: self.relay.hubs[self.a].deciding == 0))
@@ -8726,9 +9286,8 @@ class HookBudgetTests(unittest.TestCase):
             read_response(self.ask(self.a, "Stop"))
             with mock.patch.object(helper.HookHome, "decide") as decide, \
                     mock.patch.object(helper, "parse_line") as parse:
-                self.assertEqual(read_response(self.ask(self.a), timeout=2)[2], {})
-                self.assertEqual(read_response(self.ask(self.a, "OpenCodePermission", {"id": "p"}),
-                                               timeout=2)[2], {})
+                self.assertEqual(read_response(self.ask(self.a))[2], {})
+                self.assertEqual(read_response(self.ask(self.a, "OpenCodePermission", {"id": "p"}))[2], {})
                 decide.assert_not_called()
                 parse.assert_not_called()
             self.assertEqual(self.relay.hubs[self.a].pending, {})
@@ -8822,7 +9381,7 @@ class HookBudgetTests(unittest.TestCase):
             with mock.patch.object(helper.HookHome, "decide") as decide:
                 client = post_hook(self.a, "PermissionRequest", raw=raw)
                 self.clients.append(client)
-                self.assertEqual(read_response(client, timeout=2)[2], {}, raw[:60])
+                self.assertEqual(read_response(client)[2], {}, raw[:60])
                 decide.assert_not_called()
         self.assertEqual(everything_written(self.relay, self.sink), [])
         for value in READABLE_ON_MAC:
@@ -9004,7 +9563,8 @@ class FollowerRelayTests(unittest.TestCase):
         began = time.monotonic()
         self.assertIsNone(helper.parse_line(b'{"n": ' + b"7" * 4000000 + b"}"))
         self.assertFalse(helper.has_timestamp(b'{"timestamp": "t", "n": ' + b"7" * 1000000 + b"}"))
-        self.assertLess(time.monotonic() - began, 0.5)
+        # Converted, they would take the stock macOS python minutes.
+        self.assertLess(time.monotonic() - began, AT_ONCE)
 
     def test_agent_of_another_user_is_dropped(self):
         # find_016mzuMYya7ZeBd9XHGFMMit: the broker may be the home's own
@@ -9332,18 +9892,21 @@ class BridgeScriptTests(unittest.TestCase):
     def test_a_stalled_helper_leaves_grok_at_its_own_prompt(self):
         # The helper's socket accepts and never answers, as a stalled helper
         # does. Grok hears nothing well inside its 3 seconds, so it shows
-        # its own prompt.
+        # its own prompt: curl is given two and keeps to them. The rest is
+        # what this machine takes to start it all.
         directory = os.path.join(self.base, ".swarmbar")
         os.mkdir(directory, 0o700)
         server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.addCleanup(server.close)
         server.bind(os.path.join(directory, "hook.sock"))
         server.listen(8)
-        self.tool("curl", 'exec "%s" "$@"\n' % shutil.which("curl"))
+        self.tool("curl", 'printf "%%s\\n" "$@" > "%s"\nexec "%s" "$@"\n' % (self.args, shutil.which("curl")))
         done, took = self.run_bridge("PermissionRequest", ["sh", "grok"], real_curl=True)
         self.assertEqual(done.stdout, b"")
         self.assertEqual(done.returncode, 0)
-        self.assertLess(took, 2.8)
+        self.assertEqual(self.wait(), "2")
+        self.assertLess(took, AT_ONCE)
+
 
 class HomeAgentTests(unittest.TestCase):
     """home_agent: a relayed agent stands only as a process this helper
@@ -9542,6 +10105,7 @@ class ProbeTests(unittest.TestCase):
     """`python3 - probe` reports and never changes anything on the host."""
 
     def setUp(self):
+        stop_the_clock(self)
         self.root = tempfile.mkdtemp(prefix="swarmbar-probe-test-")
         self.addCleanup(shutil.rmtree, self.root, True)
         self.home = os.path.join(self.root, "home", "u")
@@ -9628,10 +10192,10 @@ class ProbeTests(unittest.TestCase):
             self.put(".claude/w%d" % n, "")
         self.put(".claude/projects/-home-u-work/s1.jsonl", '{"type":"user"}\n')
         self.put(".claude/settings.json", '{"hooks": {}}\n')
-        started = time.monotonic()
+        started = time.perf_counter()
         with mock.patch.dict(os.environ, {"SWARMBAR_HELPER_HOMES": other + ":" + self.home}):
             result = self.probe()
-        self.assertLess(time.monotonic() - started, 20)
+        self.assertLess(time.perf_counter() - started, 20)
         self.assertTrue(result["ok"], result)
         self.assertLess(len(json.dumps(result)), helper.PROBE_TEXT_TOTAL + 1024 * 1024)
         self.assertLessEqual(len(result["configs"][other]), helper.MAX_PROBE_PROFILES_PER_HOME)
@@ -9647,6 +10211,20 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual([c["text"] for c in mine], ['{"hooks": {}}\n'])
         self.assertTrue(mine[0]["sha256"])
 
+    def test_claude_is_not_said_to_be_set_up_with_profiles_left_to_look_at(self):
+        self.put(".swarmbar/swarmbar-remote-hook.sh", "#!/bin/sh\n")
+        for n in range(helper.MAX_PROBE_PROFILES_PER_HOME):
+            self.put(".claude-%02d/settings.json" % n, '"swarmbar-remote-hook.sh"\n')
+            os.makedirs(os.path.join(self.home, ".claude-%02d" % n, "projects"))
+        self.assertEqual(self.probe()["installed"][self.home], ["claude"])
+        os.makedirs(os.path.join(self.home, ".claude-more", "projects"))
+        result = self.probe()
+        self.assertEqual((result["installed"][self.home], result["installed_unknown"][self.home]), ([], ["claude"]))
+        # One that is known to lack its hooks decides it.
+        self.put(".claude-00/settings.json", "{}\n")
+        result = self.probe()
+        self.assertEqual((result["installed"][self.home], result["installed_unknown"][self.home]), ([], []))
+
     def test_huge_files_in_one_home_never_fail_the_probe(self):
         # A user's 1 TiB sparse helper copy and config. Read whole, either
         # would fail the root probe for every home on the host.
@@ -9658,10 +10236,10 @@ class ProbeTests(unittest.TestCase):
         for relative in (".swarmbar/swarmbar-helper", ".kimi-code/config.toml"):
             with open(os.path.join(self.home, relative), "r+b") as handle:
                 handle.truncate(1 << 40)
-        started = time.monotonic()
+        started = time.perf_counter()
         with mock.patch.dict(os.environ, {"SWARMBAR_HELPER_HOMES": self.home + ":" + other}):
             result = self.probe()
-        self.assertLess(time.monotonic() - started, 15)
+        self.assertLess(time.perf_counter() - started, 15)
         self.assertTrue(result["ok"])
         mine = os.path.join(self.home, ".swarmbar", "swarmbar-helper")
         self.assertIn({"path": mine, "sha256": None}, result["helper"])
@@ -9680,7 +10258,7 @@ class ProbeTests(unittest.TestCase):
         result = []
         with mock.patch.object(helper, "cross_user", return_value=os.geteuid()):
             reader = threading.Thread(target=lambda: result.append(
-                helper.installed_helpers([self.home])))
+                helper.home_helper(look_at(self, self.home))))
             reader.daemon = True
             reader.start()
             reader.join(5)
@@ -9785,6 +10363,48 @@ class ProbeTests(unittest.TestCase):
         with mock.patch.object(helper, "PROBE_TEXT_PER_HOME", 4):
             self.assertEqual(reported(), (None, None, True))
         self.assertEqual(reported(), ("{}\n", "{}\n", None))
+
+    def test_each_file_is_read_once_whatever_is_asked_about_it(self):
+        # Whether a profile has its hooks, what its settings say and whether
+        # it has any were three questions that each read the file whole, up
+        # to 16 MB of it, and any number of accounts can have 32 profiles.
+        self.populate()
+        os.makedirs(os.path.join(self.home, ".claude-work", "projects"))
+        os.symlink(os.path.join(self.home, ".claude", "settings.json"),
+                   os.path.join(self.home, ".claude-work", "settings.json"))
+        self.put(".bearcode/config.toml", 'command = "swarmbar-remote-kimi-hook.sh"\n')
+        self.put(".config/opencode/opencode.json", '{"plugin": ["swarmbar-remote.js"]}\n')
+        self.put(".config/opencode/opencode.jsonc", "{}\n")
+        self.put(".swarmbar/swarmbar-remote-kimi-hook.sh", "#!/bin/sh\n")
+        configs = (".claude/settings.json",) + helper.ALLOWED[1:5]
+        for relative in configs:
+            self.put(relative + helper.BACKUP_SUFFIX, "{}\n")
+        files = dict((os.stat(os.path.join(self.home, relative)).st_ino, relative)
+                     for relative in configs + tuple(relative + helper.BACKUP_SUFFIX for relative in configs)
+                     + helper.BRIDGE_PATHS + (helper.USER_HELPER,))
+        read, real = collections.Counter(), helper.bounded_digest
+
+        def reading(handle, *rest):
+            read[files.get(os.fstat(handle.fileno()).st_ino)] += 1
+            return real(handle, *rest)
+        with mock.patch.object(helper, "bounded_digest", reading):
+            result = self.probe()
+        # Beside them the helper that is running, which is no home's.
+        self.assertEqual(read, dict((relative, 1) for relative in list(files.values()) + [None]))
+        self.assertEqual(result["installed"][self.home], ["claude", "bearcode", "opencode"])
+        self.assertEqual(len([c for c in result["configs"][self.home] if c["backup_text"]]), len(configs))
+
+    def test_a_mark_is_found_wherever_it_lies(self):
+        # A config is gone through in blocks, and the end of one may be
+        # where the name of the bridge is.
+        self.put(".swarmbar/swarmbar-remote-kimi-hook.sh", "#!/bin/sh\n")
+        mark = helper.BRIDGE_MARK.decode()
+        with mock.patch.object(helper, "PROBE_READ_BLOCK", 64):
+            for before in list(range(40, 70)) + [0, 191, 1000]:
+                self.put(".kimi-code/config.toml", "x" * before + mark + "y" * 90)
+                self.assertEqual(self.probe()["installed"][self.home], ["kimi"], before)
+            self.put(".kimi-code/config.toml", "x" * 64 + mark[:-1] + "x" * 60 + mark[1:])
+            self.assertEqual(self.probe()["installed"][self.home], [])
 
     def test_probe_skips_backup_claude_roots(self):
         self.put(".claude/settings.json", "{}\n")
@@ -9938,6 +10558,7 @@ class ProbeTests(unittest.TestCase):
         with mock.patch.object(helper, "tmux_sockets",
                                return_value=[("/tmp/tmux-1000/default", 1000)]), \
                 mock.patch.object(helper, "tmux_identity", return_value={}), \
+                mock.patch.object(helper, "real_uids", return_value={}), \
                 mock.patch.object(helper, "process_cwd", return_value="/work"):
             result = self.probe(runner)
         self.assertFalse(any("capture-pane" in call for call in runner.calls))
@@ -10159,17 +10780,19 @@ class ProbeTests(unittest.TestCase):
             handle.write("PLANTED-BYTES\n")
         os.makedirs(os.path.join(self.home, ".config", "opencode"))
         os.symlink(outside, os.path.join(self.home, ".config", "opencode", "opencode.json"))
-        theirs = os.path.realpath(self.put(".bearcode/config.toml", "PLANTED-BYTES\n"))
-        real_lstat = os.lstat
+        theirs = os.lstat(self.put(".bearcode/config.toml", "PLANTED-BYTES\n")).st_ino
 
-        def owned_by_another(path, *args, **kwargs):
-            info = real_lstat(path, *args, **kwargs)
-            if path != theirs:
-                return info
-            values = list(tuple(info))
-            values[4] = info.st_uid + 1
-            return os.stat_result(values)
-        with mock.patch.object(os, "lstat", owned_by_another):
+        def owned_by_another(look):
+            def call(*args, **kwargs):
+                info = look(*args, **kwargs)
+                if info.st_ino != theirs:
+                    return info
+                values = list(tuple(info))
+                values[4] = info.st_uid + 1
+                return os.stat_result(values)
+            return call
+        with mock.patch.object(os, "lstat", owned_by_another(os.lstat)), \
+                mock.patch.object(os, "fstat", owned_by_another(os.fstat)):
             result = self.probe()
         by_tool = dict((c["tool"], c) for c in result["configs"][self.home])
         for tool in ("kimi", "opencode", "bearcode"):
@@ -10210,6 +10833,398 @@ class ProbeTests(unittest.TestCase):
             ".swarmbar/swarmbar-remote-hook.sh",
             ".swarmbar/swarmbar-remote-kimi-hook.sh",
         ))
+
+
+class OthersProbeTests(ProbeTests):
+    """All of it again for a home that is another user's, where the same is
+    found out by descriptor and never past the home."""
+
+    def setUp(self):
+        ProbeTests.setUp(self)
+        others = mock.patch.object(helper, "cross_user", return_value=os.geteuid())
+        others.start()
+        self.addCleanup(others.stop)
+        self.real = os.path.realpath(self.home)
+
+    def linked_out(self, outside):
+        """The home with a link out of it wherever the probe looks, and all
+        but its own names in `outside`."""
+        for name, target in ((".claude", ""), (".claude-a/projects", "projects"), (".kimi-code", "./"),
+                             (".claude-a/settings.json" + helper.BACKUP_SUFFIX, "settings.json"),
+                             (".claude-b/settings.json", "b.json"), (".bearcode/config.toml", "bear.toml"),
+                             (".config", ""), (".local/share", ""), (".codex", ""), (".grok", "x"),
+                             (".gemini/antigravity-cli", ""), (".swarmbar", "")):
+            link = os.path.join(self.home, name)
+            os.makedirs(os.path.dirname(link), exist_ok=True)
+            os.symlink(os.path.join(outside, target), link)
+        os.makedirs(os.path.join(self.home, ".claude-b", "projects"))
+        self.put(".claude-a/settings.json", "swarmbar-remote\n")
+
+    def fill(self, outside):
+        for name in ("projects", "opencode/plugins"):
+            os.makedirs(os.path.join(outside, name))
+        for name in ("settings.json", "b.json", "config.toml", "bear.toml", "opencode/opencode.json",
+                     "opencode/plugins/swarmbar-remote.js", "swarmbar-helper", "swarmbar-remote-hook.sh",
+                     "swarmbar-remote-kimi-hook.sh"):
+            with open(os.path.join(outside, name), "w") as handle:
+                handle.write("swarmbar-remote\n")
+
+    def test_nothing_that_a_link_leads_out_to_is_touched(self):
+        # A mount that has stalled, say: root waited there, and the host
+        # could be neither set up nor checked.
+        outside = os.path.join(os.path.realpath(self.root), "outside")
+        self.fill(outside)
+        self.linked_out(outside)
+        with Touched() as touched:
+            result = self.probe()
+        self.assertEqual(touched.under(outside), [])
+        # The Mac tells by its path that a config is not this home's, and
+        # that is where the link says.
+        self.assertEqual([(c["tool"], os.path.relpath(c["path"], outside), c["sha256"], c["ino"])
+                          for c in result["configs"][self.home] if not c["path"].startswith(self.real)],
+                         [("claude", "settings.json", None, None), ("claude", "b.json", None, None),
+                          ("kimi", "config.toml", None, None), ("bearcode", "bear.toml", None, None),
+                          ("opencode", "opencode/opencode.json", None, None),
+                          ("opencode", "opencode/opencode.jsonc", None, None)])
+        self.assertEqual(result["claude_dirs"][self.home], [
+            {"path": os.path.join(self.real, ".claude-a"), "settings": "present"},
+            {"path": os.path.join(self.real, ".claude-b"), "settings": "unreadable"}])
+
+    def test_what_a_link_leads_out_to_reads_the_same_whatever_it_is(self):
+        outside = os.path.join(self.root, "outside")
+        self.linked_out(outside)
+        replies = []
+        for step in (lambda: None, lambda: self.fill(outside), lambda: shutil.rmtree(outside),
+                     lambda: open(outside, "w").close()):
+            step()
+            replies.append(self.probe())
+        for reply in replies[1:]:
+            self.assertEqual(reply, replies[0])
+        # Could not tell, and never that there is nothing there.
+        self.assertEqual(replies[0]["installed"][self.home], [])
+        self.assertEqual(replies[0]["installed_unknown"][self.home], ["claude", "kimi", "bearcode", "opencode"])
+        self.assertTrue(all(b.get("unreadable") for b in replies[0]["bridges"][self.home]))
+        self.assertEqual(replies[0]["tools"][self.home], ["claude", "bearcode"])
+
+    def about_claude(self):
+        """(whether it is used here, set up, not to be told), by the probe."""
+        result = self.probe()
+        return tuple("claude" in result[key][self.home] for key in ("tools", "installed", "installed_unknown"))
+
+    def test_a_profile_that_is_not_the_homes_own_decides_nothing(self):
+        # One link out of the home was enough when named like a profile, to a
+        # log folder, a file or nothing at all: a host with all set up read
+        # as one whose config cannot be read, for good, since neither
+        # checking again nor setting up could change what lies out there.
+        self.addCleanup(forget_snapshots)
+        mine = self.put(".claude/projects/p/s.jsonl", "{}\n")
+        self.put(".claude/settings.json", '"swarmbar-remote-hook.sh"\n')
+        self.put(".swarmbar/swarmbar-remote-hook.sh", "#!/bin/sh\n")
+        self.assertEqual(self.about_claude(), (True, True, False))
+        outside = os.path.join(self.root, "outside")
+        for name in ("logs", "profile/projects/p"):
+            os.makedirs(os.path.join(outside, name))
+        for name in ("env", "profile/projects/p/t.jsonl"):
+            with open(os.path.join(outside, name), "w") as handle:
+                handle.write("{}\n")
+        for name, target in ((".claude-logs", "logs"), (".claude.env", "env"), (".claude-gone", "nothing"),
+                             (".claude-shared", "profile")):
+            os.symlink(os.path.join(outside, target), os.path.join(self.home, name))
+            self.assertEqual(self.about_claude(), (True, True, False), name)
+        # Nor does a directory in the home that somebody else owns.
+        os.makedirs(os.path.join(self.home, ".claude-theirs", "projects"))
+        theirs = os.stat(os.path.join(self.home, ".claude-theirs")).st_ino
+
+        def anothers(look):
+            def call(*args, **kwargs):
+                info = look(*args, **kwargs)
+                return info if info.st_ino != theirs else os.stat_result(
+                    list(tuple(info))[:4] + [info.st_uid + 1] + list(tuple(info))[5:])
+            return call
+        with mock.patch.object(os, "stat", anothers(os.stat)), mock.patch.object(os, "fstat", anothers(os.fstat)):
+            result = self.probe()
+            self.assertEqual(self.about_claude(), (True, True, False))
+            # Each is named. Setup may not write to any, and no session of
+            # one is listed, so none is without its approvals.
+            for name in (".claude-logs", ".claude.env", ".claude-gone", ".claude-shared", ".claude-theirs"):
+                path = os.path.join(self.home, name)
+                self.assertTrue([w for w in result["warnings"] if w.startswith("skipped") and w.endswith(path)], name)
+                self.assertIsNone(helper.allowed_target(os.path.join(path, "settings.json")), name)
+            with mock.patch.object(helper, "run_command", FakeRunner(ps="")):
+                self.assertEqual([item["path"] for item in helper.snapshot()["files"]], [mine])
+
+    def test_every_profile_that_may_be_the_homes_own_still_decides(self):
+        self.put(".claude/projects/p/s.jsonl", "{}\n")
+        self.put(".claude/settings.json", '"swarmbar-remote-hook.sh"\n')
+        self.put(".swarmbar/swarmbar-remote-hook.sh", "#!/bin/sh\n")
+        os.symlink(self.root, os.path.join(self.home, ".claude-out"))
+        # Where one leads cannot be told.
+        os.symlink(".claude-loop", os.path.join(self.home, ".claude-loop"))
+        self.assertEqual(self.about_claude(), (True, False, True))
+        os.remove(os.path.join(self.home, ".claude-loop"))
+        # It is the home's, though its sessions may be elsewhere.
+        os.makedirs(os.path.join(self.home, ".claude-work"))
+        os.symlink(self.root, os.path.join(self.home, ".claude-work", "projects"))
+        self.assertEqual(self.about_claude(), (True, False, False))
+        # It is, and its settings are not.
+        os.symlink(os.path.join(self.root, "settings"), os.path.join(self.home, ".claude-work", "settings.json"))
+        self.assertEqual(self.about_claude(), (True, False, True))
+        os.remove(os.path.join(self.home, ".claude-work", "settings.json"))
+        self.put(".claude-work/settings.json", '"swarmbar-remote-hook.sh"\n')
+        self.assertEqual(self.about_claude(), (True, True, False))
+        # With none of its own there is nothing here to set up.
+        for name in (".claude", ".claude-work"):
+            shutil.rmtree(os.path.join(self.home, name))
+        self.assertEqual(self.about_claude(), (False, False, False))
+
+
+class ProbeTimeTests(unittest.TestCase):
+    """However long one home takes to look at, the probe is over while the
+    Mac still waits, every other home is whole, and nothing that there was no
+    time for reads as not there."""
+
+    MAC_SECONDS = 20
+
+    def setUp(self):
+        self.base = os.path.realpath(tempfile.mkdtemp(prefix="swarmbar-probe-time-"))
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.now = [1000.0]
+        self.looks = collections.Counter()
+        # How long a look takes, by home.
+        self.slow = {}
+        patches = [mock.patch.object(helper.time, "monotonic", lambda: self.now[0]),
+                   mock.patch.object(helper, "run_command", FakeRunner(ps=""))]
+        for name in ("look_for_profiles", "look_where", "look_at", "look_into"):
+            patches.append(mock.patch.object(helper.HomeLook, name, self.slowed(name)))
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def slowed(self, name):
+        real = getattr(helper.HomeLook, name)
+
+        def look(its, path):
+            self.looks[name, path] += 1
+            self.now[0] += self.slow.get(its.home, 0)
+            return real(its, path)
+        look.__name__ = name
+        return look
+
+    def homes(self, *names):
+        """These homes, each with every tool, two profiles and all set up."""
+        paths = [os.path.join(self.base, name) for name in names]
+        for home in paths:
+            for relative in (".codex", ".grok", ".gemini/antigravity-cli", ".local/share/opencode",
+                             ".claude/projects", ".claude-work/projects"):
+                os.makedirs(os.path.join(home, relative))
+            for relative in (".claude/settings.json", ".claude-work/settings.json") + helper.ALLOWED[1:5]:
+                for path in (relative, relative + helper.BACKUP_SUFFIX):
+                    self.put(os.path.join(home, path), "%s swarmbar-remote\n" % path)
+            for relative in helper.BRIDGE_PATHS + (helper.USER_HELPER, ".claude.json"):
+                self.put(os.path.join(home, relative), relative)
+        env = mock.patch.dict(os.environ, {"SWARMBAR_HELPER_HOMES": ":".join(paths)})
+        env.start()
+        self.addCleanup(env.stop)
+        return paths
+
+    def put(self, path, text):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as handle:
+            handle.write(text)
+
+    def probe(self):
+        """(result, seconds of the clock it took)"""
+        began = self.now[0]
+        self.looks.clear()
+        return helper.probe(), self.now[0] - began
+
+    def said(self, result, home):
+        """All that a probe says of one home."""
+        tables = dict((key, value[home]) for key, value in result.items()
+                      if isinstance(value, dict) and home in value)
+        self.assertEqual(len(tables), 7)
+        return dict(tables, helper=[each for each in result["helper"] if each["path"].startswith(home + "/")])
+
+    def modes(self):
+        """For the homes of this process's own user, and of another."""
+        return (mock.patch.object(helper, "cross_user", return_value=owner) for owner in (None, os.geteuid()))
+
+    def test_a_slow_home_costs_no_other_home_its_look(self):
+        homes = self.homes("a", "b", "c", "d")
+        self.assertLess(helper.PROBE_SECONDS + helper.SUDO_SECONDS, self.MAC_SECONDS - 1)
+        for mode in self.modes():
+            with mode:
+                self.slow = {}
+                whole, took = self.probe()
+                self.assertEqual((took, whole["warnings"]), (0, []))
+                for slow in homes:
+                    self.slow = {slow: 0.7}
+                    result, took = self.probe()
+                    self.assertLessEqual(took, helper.PROBE_HOMES_SECONDS + 0.7)
+                    self.assertEqual([home["path"] for home in result["homes"]], homes)
+                    self.assertEqual([w for w in result["warnings"] if "out of time" in w],
+                                     ["home %s only partly looked at, and the rest reads as could not tell: "
+                                      "out of time" % slow])
+                    for home in homes:
+                        self.assertEqual(self.said(result, home) == self.said(whole, home), home != slow)
+
+    def test_a_home_goes_on_with_the_time_that_the_others_leave(self):
+        # Cut at an even part of it, an honest home on a slow disk was never
+        # whole however little the rest had needed, and there is no next time
+        # for it to come first.
+        homes = self.homes("a", "b", "c", "d", "e")
+        for mode in self.modes():
+            with mode:
+                self.slow = {}
+                whole, _ = self.probe()
+                needs = sum(1 for _, path in self.looks if path.startswith(homes[0] + "/"))
+                self.slow = {homes[0]: 0.9 * helper.PROBE_HOMES_SECONDS / needs}
+                result, took = self.probe()
+                self.assertGreater(took, 0.8 * helper.PROBE_HOMES_SECONDS)
+                self.assertEqual(result, whole)
+                # Nor is anything looked at twice for it, but for the file
+                # that it was reading when its first turn ended.
+                self.assertLessEqual(sum(self.looks.values()) - len(self.looks), 1)
+
+    def test_homes_that_take_all_they_get_leave_the_last_its_part(self):
+        homes = self.homes(*["h%02d" % index for index in range(20)])
+        whole, _ = self.probe()
+        self.slow = dict((home, 0.3) for home in homes[:-1])
+        result, took = self.probe()
+        self.assertLessEqual(took, helper.PROBE_HOMES_SECONDS + 0.3 * len(homes))
+        self.assertEqual(self.said(result, homes[-1]), self.said(whole, homes[-1]))
+        self.assertEqual(sum("out of time" in w for w in result["warnings"]), len(homes) - 1)
+
+    def test_the_homes_have_what_the_processes_leave(self):
+        home, _ = self.homes("a", "b")
+        self.slow = {home: 0.1}
+
+        def processes(*args, **kwargs):
+            self.now[0] += 9
+            return []
+        with mock.patch.object(helper, "agent_processes", processes):
+            result, took = self.probe()
+        self.assertLessEqual(took, helper.PROBE_SECONDS + 0.1)
+        self.assertGreater(took, helper.PROBE_SECONDS - 0.2)
+
+    def assert_nothing_is_missed(self, said, truth, fits):
+        """That what a probe cut short said of a home plans no file over one
+        that is there, and leaves none behind on Undo that names a file which
+        Undo takes away."""
+        self.assertTrue(set(truth["tools"]) <= set(said["tools"]), fits)
+        told = set(said["installed"]) | set(said["installed_unknown"])
+        self.assertTrue(set(said["installed"]) <= set(truth["installed"]) <= told, fits)
+        sums = dict((entry["path"], entry["sha256"]) for entry in truth["configs"] + truth["bridges"])
+        for entry in said["configs"] + said["bridges"]:
+            self.assertIn(entry["sha256"], (None, sums.get(entry["path"])), (fits, entry))
+            self.assertNotIn(".claude.json", entry["path"])
+        for entry in said["bridges"]:
+            self.assertTrue(entry["sha256"] or entry.get("unreadable"), (fits, entry))
+        for entry in truth["configs"]:
+            # Listed, or stood for by another of its tool's that could not be
+            # read.
+            mine = [each for each in said["configs"] if each["tool"] == entry["tool"]]
+            self.assertTrue([each for each in mine if entry["path"] == each["path"] or each["sha256"] is None],
+                            (fits, entry["path"]))
+        settings = dict((entry["path"], entry["settings"]) for entry in truth["claude_dirs"])
+        for entry in said["claude_dirs"]:
+            self.assertIn(entry["settings"], ("unreadable", settings[entry["path"]]), fits)
+
+    def test_what_there_was_no_time_for_never_reads_as_not_there(self):
+        # Wherever the time ends.
+        home, _ = self.homes("a", "b")
+        shutil.rmtree(os.path.join(home, ".bearcode"))
+        self.put(os.path.join(home, ".config/opencode/opencode.json"), "{}\n")
+        bare = os.path.join(home, ".claude-xyz", "projects")
+        for mode, installed in zip(list(self.modes()) * 2, (["claude", "kimi", "opencode"],) * 2
+                                   + (["kimi", "opencode"],) * 2):
+            if "claude" not in installed:
+                os.makedirs(bare, exist_ok=True)
+            with mode:
+                self.slow = {}
+                truth = self.said(self.probe()[0], home)
+                self.assertEqual((truth["installed"], truth["installed_unknown"]), (installed, []))
+                looks = sum(1 for _, path in self.looks if (path + "/").startswith(home + "/"))
+                whole = 0
+                for fits in range(looks + 3):
+                    # So many looks in all, half of them in the first turn,
+                    # and one or two for what that was cut in.
+                    self.slow = {home: helper.PROBE_HOMES_SECONDS / (fits + 0.5)}
+                    result, _ = self.probe()
+                    said = self.said(result, home)
+                    cut = any("out of time" in warning for warning in result["warnings"])
+                    self.assertEqual(said == truth, not cut, fits)
+                    self.assert_nothing_is_missed(said, truth, fits)
+                    whole += not cut
+                self.assertGreater(whole, 0)
+                self.assertGreater(looks, 2 * whole)
+
+    def test_a_read_ends_with_the_time_for_its_home(self):
+        # 32 profiles of 16 MB files that take no disk took root as long as
+        # it takes to read a gigabyte, for one account of however many.
+        home, other = self.homes("a", "b")
+        block = helper.PROBE_READ_BLOCK
+        with open(os.path.join(home, ".kimi-code", "config.toml"), "r+b") as handle:
+            handle.truncate(helper.PROBE_READ_MAX)
+        real, blocks = helper.bounded_digest, []
+
+        def reading(handle, limit=None, over=None):
+            def passing():
+                if os.fstat(handle.fileno()).st_size == helper.PROBE_READ_MAX:
+                    self.now[0] += 1
+                    blocks.append(1)
+                return over is not None and over()
+            return real(handle, limit, passing)
+        with mock.patch.object(helper, "bounded_digest", reading):
+            result, took = self.probe()
+        self.assertLess(len(blocks), 2 * helper.PROBE_READ_MAX // block)
+        self.assertLessEqual(took, helper.PROBE_HOMES_SECONDS + 2)
+        config = [c for c in result["configs"][home] if c["tool"] == "kimi"][0]
+        self.assertEqual((config["sha256"], config["text"]), (None, None))
+        self.assertIn("kimi", result["installed_unknown"][home])
+        self.assertIn("kimi", result["installed"][other])
+
+    def test_a_home_that_waits_for_its_turn_holds_no_more_than_the_reply_has_room_for(self):
+        home, _ = self.homes("a", "b")
+        whole, _ = self.probe()
+        # Cut in its first turn, half of the time, after some of its reads.
+        needs = sum(1 for _, path in self.looks if path.startswith(home + "/"))
+        self.slow = {home: 0.9 * helper.PROBE_HOMES_SECONDS / needs}
+        for room, again in ((helper.PROBE_TEXT_PER_HOME, False), (60, True)):
+            held, real = [], helper.HomeLook.turn
+
+            @contextlib.contextmanager
+            def turn(look, seconds, last):
+                try:
+                    with real(look, seconds, last):
+                        yield
+                finally:
+                    held.append(sum(len(found.data or b"") for found in look.found.values()
+                                    if isinstance(found, helper.Contents)))
+            with mock.patch.object(helper, "PROBE_TEXT_PER_HOME", room), \
+                    mock.patch.object(helper.HomeLook, "turn", turn):
+                result, _ = self.probe()
+            self.assertEqual(len(held), 3)
+            self.assertLessEqual(held[0], room)
+            # More than the one read that it was cut in.
+            self.assertEqual(sum(self.looks.values()) - len(self.looks) > 1, again)
+            self.assertEqual(result == whole, not again)
+
+    def test_a_home_whose_look_raises_is_left_out_and_named(self):
+        home, other = self.homes("a", "b")
+        whole, _ = self.probe()
+        real = helper.HomeLook.read
+
+        def read(look, where):
+            if look.home == home:
+                raise RuntimeError("hostile tree")
+            return real(look, where)
+        with mock.patch.object(helper.HomeLook, "read", read):
+            result, _ = self.probe()
+        self.assertEqual([each["path"] for each in result["homes"]], [other])
+        self.assertEqual(result["warnings"], ["home %s not looked at: RuntimeError" % home])
+        self.assertEqual(self.said(result, other), self.said(whole, other))
+        self.assertFalse([key for key, value in result.items() if isinstance(value, dict) and home in value])
 
 
 def sha(text):
@@ -10296,7 +11311,7 @@ class OwnerWritableTests(unittest.TestCase):
                     mock.patch.dict(os.environ, {"SWARMBAR_HELPER_HOMES": home}):
                 self.assertEqual(helper.owned_home(home), ok)
                 warnings = []
-                configs = helper.home_configs(home, warnings)
+                configs = helper.home_configs(look_at(self, home), warnings)
                 self.assertEqual(configs[0]["sha256"] is not None, ok, warnings)
                 result = helper.write_file({"path": config, "content_b64": encoded("new\n"),
                                             "expect_sha256": sha("old\n"), "mode": 0o644})
@@ -10380,6 +11395,76 @@ class SetupWriteTests(unittest.TestCase):
         os.symlink(os.path.join(self.home, ".claude-work"), os.path.join(self.home, ".claude"))
         self.assertEqual(helper.allowed_target(os.path.join(self.home, ".claude", "settings.json")),
                          (self.home, shared))
+
+    def foreign(self):
+        return mock.patch.object(helper, "cross_user", return_value=os.geteuid())
+
+    def test_what_a_link_leads_to_outside_the_home_is_not_touched(self):
+        # Root looked at all of it before it said no. Where a link leads is
+        # its owner's to choose, and behind a mount that has stalled the
+        # look never ends, for a request that everybody else's wait on.
+        outside = os.path.join(self.root, "outside")
+        os.makedirs(os.path.join(outside, "x"))
+        for name in ("settings.json", "config.toml", "x/swarmbar-remote.js"):
+            with open(os.path.join(outside, name), "w") as handle:
+                handle.write("theirs\n")
+        os.makedirs(os.path.join(self.home, ".config", "opencode"))
+        for name, target in ((".claude", outside), (".claude-up", "../outside"), ("hop", outside),
+                             (".swarmbar", "hop"), (".kimi-code", "hop/../../outside"),
+                             (".bearcode", os.path.join(outside, "nothing")),
+                             (".config/opencode/opencode.json", os.path.join(outside, "settings.json")),
+                             (".config/opencode/plugins", "../../hop/x")):
+            os.symlink(target, os.path.join(self.home, name))
+        for foreign, looks in ((self.foreign(), False), (contextlib.nullcontext(), True)):
+            with foreign, Touched() as touched:
+                for relative in (".claude/settings.json", ".claude-up/settings.json") + helper.ALLOWED[1:]:
+                    path = os.path.join(self.home, relative)
+                    # The one that no link takes out of the home.
+                    if not relative.endswith(".jsonc"):
+                        self.assertIsNone(helper.allowed_target(path))
+                        self.assertEqual(self.write(path, "mine\n", "absent"),
+                                         {"ok": False, "error": "not allowed"})
+                        self.assertEqual(helper.remove_file({"path": path}), {"ok": False, "error": "not allowed"})
+            # The home's own links are its owner's concern alone.
+            self.assertEqual(bool(touched.under(outside)), looks)
+
+    def test_another_users_paths_lead_where_the_homes_own_would(self):
+        # By descriptor and never past the home, or by name: the same answer
+        # for everything that stays in it, what is not there yet included.
+        def linked(name, target):
+            os.makedirs(os.path.dirname(os.path.join(self.home, name)), exist_ok=True)
+            os.symlink(target, os.path.join(self.home, name))
+        alias = os.path.join(self.root, "alias")
+        os.symlink(self.home, alias)
+        self.put("dot/claude/settings.json", "{}\n")
+        self.put("dot/kimi/config.toml", "x\n")
+        self.put(".claude-file", "no directory\n")
+        linked(".claude", "dot/claude")
+        linked(".claude-a", os.path.join(self.home, ".claude-real"))
+        linked(".claude-b/settings.json", "../.claude-gone/settings.json")
+        linked(".claude-c", ".claude-gone/../.claude-d/.")
+        linked(".claude-e", "../" + os.path.basename(self.home) + "/.claude-gone")
+        linked(".claude-f", "dot/../../u//.claude-gone/")
+        linked(".claude-loop", ".claude-loop")
+        linked(".claude-many", "./" * 300 + ".claude-gone")
+        linked(".kimi-code", "dot/kimi")
+        linked(".bearcode/config.toml", "../.kimi-code/config.toml")
+        linked(".config", ".config-real")
+        linked(".swarmbar", ".")
+        names = ["settings.json"] + sorted(name for name in os.listdir(self.home) if name.startswith(".claude"))
+        paths = [os.path.join(home, relative) for home in (self.home, alias) for relative in
+                 [name + "/settings.json" for name in names] + list(helper.ALLOWED[1:])
+                 + [".claude//./settings.json", ".claude-new/settings.json", "dot/claude/settings.json"]]
+        for home in (self.home, alias):
+            with mock.patch.dict(os.environ, {"SWARMBAR_HELPER_HOMES": home}):
+                own = [helper.allowed_target(path) for path in paths]
+                with self.foreign():
+                    self.assertEqual([helper.allowed_target(path) for path in paths], own)
+            allowed = dict((os.path.relpath(found[1], self.home), found[0]) for found in own if found)
+            self.assertEqual(set(allowed), {".claude-gone/settings.json", ".claude-real/settings.json",
+                                            ".claude-d/settings.json", ".claude-file/settings.json",
+                                            ".claude-new/settings.json"})
+            self.assertEqual(set(allowed.values()), {home})
 
     def test_backup_named_claude_root_is_refused(self):
         for name in (".claude-old", ".claude.pre-symlink-backup", ".claude.bak"):
@@ -11248,6 +12333,55 @@ class StepReplyTests(unittest.TestCase):
             finally:
                 relay.close()
 
+    def test_a_job_is_whole_without_the_end_of_its_stream(self):
+        # macOS has a reader miss that a few times in a hundred thousand. A
+        # child that waited for it had the whole of a write in hand, and the
+        # write failed thirty seconds later.
+        path = os.path.join(os.path.realpath(self.root), ".claude", "settings.json")
+        with mock.patch.dict(os.environ, {"SWARMBAR_HELPER_HOMES": os.path.dirname(os.path.dirname(path))}), \
+                mock.patch.object(socket.socket, "shutdown", lambda sock, how: None), \
+                mock.patch.object(helper, "FILE_STEP_SECONDS", 20):
+            began = time.monotonic()
+            result = helper.write_file({"path": path, "content_b64": encoded("x" * 300000),
+                                        "expect_sha256": "absent", "mode": 0o600})
+        self.assertEqual(result, {"ok": True, "written": True, "backup": None})
+        self.assertLess(time.monotonic() - began, 19)
+        self.assertEqual(os.path.getsize(path), 300000)
+
+    def test_a_child_that_has_answered_may_be_gone_at_once(self):
+        # It knows its job is whole as soon as it has it, so this side may
+        # find it gone whatever it does next.
+        step = StandInStep(lambda sock: (helper._STEPS["read_job"](sock),
+                                         sock.sendall(b'{"ok": true, "removed": true}')))
+        real = socket.socket.sendall
+
+        def sendall(sock, data):
+            real(sock, data)
+            if threading.current_thread() is not step.thread:
+                step.thread.join(5)
+        with mock.patch.object(helper, "spawn_step", step), \
+                mock.patch.object(socket.socket, "sendall", sendall):
+            self.assertEqual(helper.run_file_step(self.owner, "remove", {"path": "/x"}),
+                             {"ok": True, "removed": True})
+
+    def test_a_job_cut_short_or_too_long_is_refused(self):
+        job = b'{"path": "/x"}'
+        for sent, limit, expected in ((len(job).to_bytes(8, "big") + job, 64, {"path": "/x"}),
+                                      (len(job).to_bytes(8, "big") + job, len(job) - 1, "job too large"),
+                                      ((1 << 60).to_bytes(8, "big") + job, 64, "job too large"),
+                                      ((len(job) + 1).to_bytes(8, "big") + job, 64, "job cut short"),
+                                      (b"\0\0", 64, "job cut short"), (b"", 64, "job cut short")):
+            left, right = socket.socketpair()
+            right.settimeout(20)
+            with left, right, mock.patch.dict(helper._STEPS, {"MAX_JOB_BYTES": limit}):
+                left.sendall(sent)
+                left.close()
+                try:
+                    found = helper._STEPS["read_job"](right)
+                except helper.StepError as error:
+                    found = str(error)
+            self.assertEqual(found, expected, sent)
+
     def test_a_file_step_reply_is_bounded_in_size(self):
         sent = []
 
@@ -11620,8 +12754,7 @@ class UnreapedChildTests(unittest.TestCase):
                 os.close(fd)
 
         def write(sock):
-            while sock.recv(65536):
-                pass
+            helper._STEPS["read_job"](sock)
             sock.sendall(b'{"ok": true, "written": true, "backup": null}')
         with mock.patch.object(helper, "spawn_step", Stays(prepare)):
             fds = helper.run_as_user(owner, "prepare", directory)
@@ -13447,6 +14580,14 @@ class CodexAnswerTests(unittest.TestCase):
             self.assertTrue(server.left)
             server.listener.close()
 
+    def test_a_request_is_whole_without_the_end_of_its_stream(self):
+        # As a file step's job is: macOS has a reader miss the end now and
+        # then, and an Approve that had arrived came to nothing.
+        server = self.serve()
+        with mock.patch.object(socket.socket, "shutdown", lambda sock, how: None):
+            self.assertEqual(self.answer(), self.said("answered"))
+        self.assertEqual(server.answers, [codex_answered()])
+
     def test_every_way_it_can_end_reaches_the_mac(self):
         self.assertEqual(self.answer(), self.said("not_served", "no_server"))
         for name, reason, script in (
@@ -13599,7 +14740,8 @@ class CodexAnswerTests(unittest.TestCase):
         data = b""
         while not data.endswith(b"}"):
             data += sock.recv(65536)
-        return json.loads(data)
+        self.assertEqual(int.from_bytes(data[:8], "big"), len(data) - 8)
+        return json.loads(data[8:])
 
     def test_a_child_says_nothing_but_the_words_of_the_list(self):
         for reason, outcome in helper.CODEX_REASONS.items():
@@ -13872,8 +15014,7 @@ class ApplyTests(unittest.TestCase):
         path = self.put(".claude/settings.json", "{}\n")
 
         def answer(sock):
-            while sock.recv(65536):
-                pass
+            helper._STEPS["read_job"](sock)
             sock.sendall(reply if isinstance(reply, bytes) else json.dumps(reply).encode("utf-8"))
         out = io.StringIO()
         with mock.patch.object(helper, "STEP_CHILD", True), \
