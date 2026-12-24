@@ -19,11 +19,11 @@ struct SSHChannelTests {
         var lines = LineSplitter()
         lines.append(Data("{\"a\":".utf8))
         #expect(lines.next() == nil)
-        #expect(lines.unfinished == Data("{\"a\":".utf8))
         lines.append(Data("1}\n{\"b\"".utf8))
         #expect(lines.next() == Data("{\"a\":1}".utf8))
         #expect(lines.next() == nil)
-        #expect(lines.unfinished == Data("{\"b\"".utf8))
+        lines.append(Data(":2}\n".utf8))
+        #expect(lines.next() == Data("{\"b\":2}".utf8))
     }
 
     /// Copying the rest of the chunk for each line made a chunk of blank
@@ -56,19 +56,34 @@ struct SSHChannelTests {
         #expect(lines.touchedBytes <= 3 * (256 * 1024 + 1))
     }
 
-    /// stderr goes through the same splitter, and only its last line counts.
     @Test("the stderr tail keeps the last line said, and stays small with no newline")
     func stderrTailKeepsItsLastLine() {
         let tail = StderrTail()
-        tail.append(Data((String(repeating: "\n", count: 32 * 1024) + "first\nsecond\n\n").utf8))
+        #expect(tail.hint == "")
+        tail.append(Data((String(repeating: "\n", count: 32 * 1024) + "first\nsecond\n \n\n").utf8))
         #expect(tail.hint == "second")
-        tail.append(Data("still going".utf8))
+        tail.append(Data("still ".utf8))
+        tail.append(Data("going".utf8))
         #expect(tail.hint == "still going")
         for _ in 0..<8 { tail.append(Data(repeating: UInt8(ascii: "x"), count: 4096)) }
         #expect(tail.hint == String(repeating: "x", count: 200))
-        #expect(tail.unfinishedBytes <= 4096)
+        #expect(tail.keptBytes <= 4096)
         tail.append(Data("\nlast\n".utf8))
         #expect(tail.hint == "last")
+    }
+
+    /// Nothing cuts stderr off, so a host can send it for as long as it is
+    /// connected, and turning every line into text let a few megabytes a
+    /// second of short ones keep a core busy. This many took seconds.
+    @Test("stderr costs next to nothing to read, whatever is on it")
+    func stderrIsCheapToRead() {
+        let tail = StderrTail()
+        let chunk = Data(String(repeating: "x\n", count: 32 * 1024).utf8)
+        let elapsed = ContinuousClock().measure {
+            for _ in 0..<512 { tail.append(chunk) }
+        }
+        #expect(tail.hint == "x")
+        #expect(elapsed < .seconds(1), "took \(elapsed)")
     }
 
     /// The report must not wait for the reader. A flood of short lines took

@@ -392,9 +392,6 @@ struct LineSplitter {
     /// linear.
     private(set) var touchedBytes = 0
 
-    /// The last line's bytes so far, while its newline has not come.
-    var unfinished: Data { Data(bytes[start...]) }
-
     mutating func append(_ chunk: Data) {
         bytes.append(chunk)
         touchedBytes += chunk.count
@@ -413,7 +410,15 @@ struct LineSplitter {
         }
         guard let end = found else {
             touchedBytes += bytes.count - from
-            keepOnly(bytes.count - start)
+            // The rest, all of it searched, in storage of its own size, so
+            // that what a large reply took is given back at once and not
+            // when the helper next speaks.
+            if start > 0 {
+                bytes = Data(bytes[start...])
+                touchedBytes += bytes.count
+                start = 0
+            }
+            searched = bytes.count
             return nil
         }
         // A copy, not a slice: a slice would keep the whole chunk in memory
@@ -424,24 +429,6 @@ struct LineSplitter {
         searched = start
         return line
     }
-
-    /// Cuts an unfinished line down to its last `limit` bytes, for a stream
-    /// that may never send a newline.
-    mutating func keepLast(_ limit: Int) {
-        if bytes.count - start > limit { keepOnly(limit) }
-    }
-
-    /// Keeps the last `count` bytes, all of them searched already. In
-    /// storage of their own size, so that what a large reply took is given
-    /// back at once and not when the helper next speaks.
-    private mutating func keepOnly(_ count: Int) {
-        if count < bytes.count {
-            bytes = Data(bytes.suffix(count))
-            touchedBytes += count
-        }
-        start = 0
-        searched = bytes.count
-    }
 }
 
 /// The tail end of a helper's stderr, drained as it arrives. Draining keeps
@@ -449,10 +436,16 @@ struct LineSplitter {
 /// last line is the one worth showing: ssh's final word before it gives up
 /// is what separates a missing NOPASSWD rule from an unauthorized key from
 /// a host that is simply down.
+///
+/// Only the end is kept, and no line is looked at until one is asked for.
+/// Nothing cuts stderr off, and reading each line as it came let a host keep
+/// a core busy with a few megabytes a second of short ones.
 final class StderrTail: Sendable {
+    /// More than any one thing ssh has to say.
+    private static let limit = 4096
+
     private struct State {
-        var lines = LineSplitter()
-        var last = ""
+        var kept = Data()
         var finished = false
     }
 
@@ -460,13 +453,10 @@ final class StderrTail: Sendable {
 
     func append(_ chunk: Data) {
         state.withLock { state in
-            state.lines.append(chunk)
-            while let line = state.lines.next() {
-                let text = SSHChannel.firstLine(of: line)
-                if !text.isEmpty { state.last = text }
+            state.kept.append(chunk.suffix(Self.limit))
+            if state.kept.count > Self.limit {
+                state.kept = Data(state.kept.suffix(Self.limit))
             }
-            // A stream that never sends a newline must not grow forever.
-            state.lines.keepLast(4096)
         }
     }
 
@@ -477,14 +467,16 @@ final class StderrTail: Sendable {
     /// The last non-empty line, at most 200 characters. An unterminated
     /// line counts, since it is the newest thing said.
     var hint: String {
-        state.withLock { state in
-            let pending = SSHChannel.firstLine(of: state.lines.unfinished)
-            return pending.isEmpty ? state.last : pending
+        let kept = state.withLock { $0.kept }
+        for line in kept.split(separator: UInt8(ascii: "\n")).reversed() {
+            let text = SSHChannel.firstLine(of: Data(line))
+            if !text.isEmpty { return text }
         }
+        return ""
     }
 
-    /// How much of a line with no newline yet is held.
-    var unfinishedBytes: Int { state.withLock { $0.lines.unfinished.count } }
+    /// How much of it is held.
+    var keptBytes: Int { state.withLock { $0.kept.count } }
 
     /// stdout and stderr close together when a process exits, but nothing
     /// orders their handlers, so the stdout side waits briefly for stderr
