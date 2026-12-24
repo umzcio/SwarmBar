@@ -107,24 +107,28 @@ enum AntigravityRequest {
         }
         guard let resource, let action = try only(1, in: resource), let target = try only(2, in: resource)
         else { return false }
-        return names(call, String(decoding: action, as: UTF8.self), target)
+        return names(call, action, target)
     }
 
     /// Whether `action` on `target` is what `call` does, in agy's words for
-    /// it. Compared by its bytes, which is how a system tells two files
-    /// apart, and String is not.
+    /// it. Both compared by their bytes. That is how a system tells two files
+    /// apart, and String is not. And what a payload holds is for whoever owns
+    /// the home to say, up to megabytes of it, which as text can take minutes
+    /// to compare with one word (BoundedRead.name) while every other home of
+    /// the host waits.
     private nonisolated static func names(
-        _ call: AntigravityConversation.Frame, _ action: String, _ target: Bytes
+        _ call: AntigravityConversation.Frame, _ action: Bytes, _ target: Bytes
     ) -> Bool {
         func argument(_ name: String) -> String? { self.argument(name, in: call.arguments) as? String }
+        func isAction(_ name: String) -> Bool { name.utf8.elementsEqual(action) }
         let tool = call.tool ?? ""
         if let access = accesses[tool] {
-            guard access.action == action, let value = argument(access.argument) else { return false }
+            guard isAction(access.action), let value = argument(access.argument) else { return false }
             // For a page agy asks about its site.
-            let asked = action == "read_url" ? URLComponents(string: value)?.host?.lowercased() : value
+            let asked = access.action == "read_url" ? URLComponents(string: value)?.host?.lowercased() : value
             return asked?.utf8.elementsEqual(target) == true
         }
-        guard action == "mcp" else { return action == "custom" && "tool:\(tool)".utf8.elementsEqual(target) }
+        guard isAction("mcp") else { return isAction("custom") && "tool:\(tool)".utf8.elementsEqual(target) }
         // A server's tool is <server>/<tool> to the person and either
         // mcp_<server>_<tool> to the model or two arguments of a call that
         // reaches them all.
