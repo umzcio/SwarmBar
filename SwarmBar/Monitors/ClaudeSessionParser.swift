@@ -30,14 +30,15 @@ enum ClaudeSessionParser {
     /// Read from the end back, and no further than it takes. Any account on
     /// a watched host can write a transcript. Two million lines that say
     /// nothing held up everyone's rows there, as did one long run of
-    /// combining marks, and one line nested deep enough ended the app. So
-    /// only what can be a record is parsed, and only what is safe to
-    /// (StrictJSONObject.parsed).
+    /// combining marks where a word was looked for, and one line nested deep
+    /// enough ended the app. So only what can be a record is parsed, only
+    /// what is safe to (BoundedRead.json), and only what is short enough to
+    /// be a word is compared with one (BoundedRead.name).
     static func parse(tail: Data, now: Date = .now, isOver: () -> Bool) -> ParsedStatus? {
         var cwd: String?
         for record in BoundedRead.Records(tail) {
             guard !isOver() else { return nil }
-            guard let line = autoreleasepool(invoking: { StrictJSONObject.parsed(record) }) as? [String: Any],
+            guard let line = autoreleasepool(invoking: { BoundedRead.json(record) }) as? [String: Any],
                   let type = BoundedRead.name(line["type"])
             else { continue }
             if cwd == nil { cwd = BoundedRead.path(line["cwd"]) }
@@ -47,7 +48,7 @@ enum ClaudeSessionParser {
 
             switch type {
             case "assistant":
-                if let tool = contentItems(of: line)?.last(where: { ($0["type"] as? String) == "tool_use" }) {
+                if let tool = contentItems(of: line)?.last(where: { BoundedRead.name($0["type"]) == "tool_use" }) {
                     if let age, age > toolStaleAfter { return ParsedStatus(status: .idle, cwd: cwd) }
                     return ParsedStatus(status: .runningTool(activity: toolActivity(tool)), cwd: cwd)
                 }
@@ -63,7 +64,7 @@ enum ClaudeSessionParser {
             case "user":
                 if let age, age > staleAfter { return ParsedStatus(status: .idle, cwd: cwd) }
                 let hasToolResult = contentItems(of: line)?
-                    .contains { ($0["type"] as? String) == "tool_result" } ?? false
+                    .contains { BoundedRead.name($0["type"]) == "tool_result" } ?? false
                 return ParsedStatus(
                     status: .working(activity: hasToolResult ? "Working through tool results…" : "Thinking…"),
                     cwd: cwd
@@ -91,14 +92,14 @@ enum ClaudeSessionParser {
     private static func assistantText(of line: [String: Any]) -> String {
         if let items = contentItems(of: line) {
             return items
-                .compactMap { ($0["type"] as? String) == "text" ? $0["text"] as? String : nil }
+                .compactMap { BoundedRead.name($0["type"]) == "text" ? $0["text"] as? String : nil }
                 .joined(separator: " ")
         }
         return ((line["message"] as? [String: Any])?["content"] as? String) ?? ""
     }
 
     private static func toolActivity(_ tool: [String: Any]) -> String {
-        let name = tool["name"] as? String ?? "tool"
+        let name = BoundedRead.name(tool["name"]) ?? "tool"
         if name == "Bash",
            let command = (tool["input"] as? [String: Any])?["command"] as? String {
             return "Running \(truncate(command.replacingOccurrences(of: "\n", with: " "), to: 48))"
@@ -107,7 +108,7 @@ enum ClaudeSessionParser {
     }
 
     private static func prompt(from text: String) -> String {
-        let firstLine = text.split(separator: "\n").first.map(String.init) ?? text
+        let firstLine = text.utf8.split(separator: UInt8(ascii: "\n")).first.map { String(Substring($0)) } ?? text
         return truncate(firstLine.trimmingCharacters(in: .whitespaces), to: 90)
     }
 

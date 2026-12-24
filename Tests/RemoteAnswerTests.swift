@@ -1545,7 +1545,10 @@ struct RemoteAnswerTests {
         #expect(await silent.helper.commands == ["capture"])
     }
 
-    @Test func aSecondClickWhileAnsweringSendsNothing() async throws {
+    /// But for a Deny, which is given in the place of an Approve that has not
+    /// gone out.
+    @Test(arguments: [true, false])
+    func aSecondClickWhileAnsweringSendsNothing(isApprove: Bool) async throws {
         let rig = Rig(replies: ["capture": Self.kimiCapture, "keys": #"{"sent":true}"#],
                       delay: .milliseconds(200))
         rig.land(try Self.snapshot(pid: 4242, pane: Self.pane))
@@ -1556,10 +1559,13 @@ struct RemoteAnswerTests {
         while !rig.supervisor.answering.contains(session.id) && ContinuousClock.now < deadline {
             await Task.yield()
         }
-        #expect(await rig.supervisor.performAnswer(session, allow: false) == false)
+        #expect(await rig.supervisor.performAnswer(session, allow: isApprove) == false)
         #expect(await first.value)
-        #expect(await rig.helper.commands == ["capture", "keys"])
-        #expect(rig.supervisor.answering.isEmpty)
+        #expect(await rig.helper.commands == (isApprove ? [] : ["capture"]) + ["capture", "keys"])
+        let options = TuiPromptLayout.options(in: Self.kimiScreen("rm -rf build"))
+        let wanted = try #require(options.first { $0.label == (isApprove ? "Approve once" : "Reject") })
+        #expect(await rig.helper.calls.last?.arguments["keys"] == .array([.string("\(wanted.number)")]))
+        #expect(rig.supervisor.answering.isEmpty && rig.supervisor.overruled.isEmpty)
     }
 
     @Test func holdExpiryRedrawsTheRow() async throws {

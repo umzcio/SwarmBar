@@ -10596,19 +10596,23 @@ awk -v pid="$pid" '$1 == pid { sub(/^[^ ]+ /, ""); print }' <<'EOF'
 
     def test_grok_is_found_among_real_processes(self):
         # A shell by the name of grok, with one between it and the script, and
-        # the machine's own ps or /proc to say so.
+        # the machine's own ps or /proc to say so: by argv0 alone, and as a
+        # program of that name, where the system runs a copy of its shell.
         shell = next(each for each in ("/bin/bash", "/usr/bin/bash") if os.path.exists(each))
         grok = os.path.join(self.bin, "grok")
         shutil.copy(shell, grok)
         self.tool("curl", 'printf "%%s\\n" "$@" > "%s"\n' % self.args)
         env = {"PATH": self.bin + ":/usr/bin:/bin", "HOME": self.base}
-        for argv, expected in (([grok, "-c", 'sh -c \'sh "$0" PermissionRequest; :\' "$0"; :', self.SCRIPT], "2"),
-                               ([shell, "-c", 'sh "$0" PermissionRequest; :', self.SCRIPT], "350")):
+        asks = 'sh -c \'sh "$0" PermissionRequest; :\' "$0"; :'
+        for name, argv, expected in (
+                ("argv0", [shell, "-c", 'exec -a /opt/x/grok "$1" -c "$2" "$0"', self.SCRIPT, shell, asks], "2"),
+                ("program", [grok, "-c", asks, self.SCRIPT], "2"),
+                ("neither", [shell, "-c", asks, self.SCRIPT], "350")):
             done = subprocess.run(argv, input=b"{}", env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
-            if done.returncode < 0:
-                self.skipTest("this system runs no copy of its shell")
-            self.assertEqual(done.stderr, b"")
-            self.assertEqual(self.wait(), expected, argv[0])
+            if name == "program" and done.returncode < 0:
+                continue
+            self.assertEqual(done.stderr, b"", name)
+            self.assertEqual(self.wait(), expected, name)
             os.remove(self.args)
 
     def test_an_unreadable_process_table_keeps_the_long_wait(self):

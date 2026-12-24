@@ -98,7 +98,9 @@ struct GrokBuildMonitor: SessionMonitor {
         isLeftOut: @escaping (String) -> Bool = { _ in false }, budget: SQLiteSnapshot.Budget,
         clockOffset: TimeInterval = 0
     ) -> [AgentSession]? {
-        budget.timed {
+        // Where Grok never ran, that is known without looking far.
+        guard BoundedRead.facts(of: root.appendingPathComponent("sessions")) != nil else { return [] }
+        return budget.timed {
             sessions(root: root, now: now, isLive: isLive, isNamed: isNamed, isLeftOut: isLeftOut,
                      budget: budget, clockOffset: clockOffset)
         }
