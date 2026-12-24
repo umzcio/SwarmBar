@@ -266,7 +266,7 @@ enum AntigravityConversation {
         }
         return ApprovalPrompt(ApprovalPrompt.describe(
             tool: call.tool ?? "Tool call", arguments: arguments,
-            acting: ActingArguments.antigravity))
+            acting: ActingArguments.antigravity, ignoringCase: true))
     }
 
     typealias Frame = (tool: String?, arguments: [String: Any])
@@ -401,9 +401,16 @@ enum AntigravityConversation {
 
     /// The bytes as exactly one JSON object, read with the key rules, or
     /// nil: invalid UTF-8, anything after the object, or a repeated key.
+    ///
+    /// Two spellings of a key that differ only in letter case are a repeat
+    /// here, at every depth. agy keeps the arguments as the model wrote
+    /// them and decodes them itself, in Go, whose decoder matches a field's
+    /// name whatever its case and lets the last value win. A decoy
+    /// `CommandLine` once stood as the command while the `commandline`
+    /// beside it, the one agy may run, was listed below as if ignored.
     private nonisolated static func strictObject(_ slice: ArraySlice<UInt8>) -> [String: Any]? {
         guard let text = String(bytes: slice, encoding: .utf8),
-              let parsed = StrictJSONObject.parse(in: text, from: text.startIndex),
+              let parsed = StrictJSONObject.parse(in: text, from: text.startIndex, ignoringCase: true),
               parsed.end == text.unicodeScalars.endIndex
         else { return nil }
         return parsed.object
@@ -419,12 +426,13 @@ enum AntigravityConversation {
 /// same on every gate. So the press goes ahead only when the conversation's
 /// newest unsettled step, read again now, is the very call the row showed,
 /// and the screen ends in agy's own selector rather than a list the model
-/// wrote.
+/// wrote. A call the row could not read is never the call it showed: two
+/// such rows read alike whatever is behind them.
 enum AntigravityAnswerCheck {
     nonisolated static func mayAnswer(
         shown: ApprovalPrompt, screen: String, pending: AntigravityConversation.Pending?
     ) -> Bool {
-        guard TuiPromptLayout.endsInAgyGate(screen),
+        guard shown.offersApprove, TuiPromptLayout.endsInAgyGate(screen),
               let pending, pending.prompt == shown
         else { return false }
         return pending.question == nil || pending.isApproval

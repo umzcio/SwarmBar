@@ -6,11 +6,18 @@ import Foundation
 /// that acts on it and SwarmBar that shows it.
 enum StrictJSONObject {
     /// A JSON object starting exactly at `start` (after whitespace), with
-    /// where it ends. Refused when a top-level key is repeated or written
-    /// with an escape: JavaScript and a JSON parser need not agree on
-    /// which of two `cmd` keys wins, and `"cmd"` is `cmd` to both.
+    /// where it ends. Refused when any object in it, at any depth, gives a
+    /// name twice: JSONSerialization keeps the first of the two values
+    /// without a word, JavaScript and Go keep the last, and the row would
+    /// show one call while Approve allowed the other. An escaped name is
+    /// compared as it reads, since `"c\u006dd"` is `cmd` to both. At the top
+    /// level, where the names are the tool's own arguments, one written
+    /// with an escape is refused outright; nested data may hold one.
     /// `__proto__` is refused too, since in a JavaScript literal it sets
     /// the prototype rather than naming a field.
+    ///
+    /// `ignoringCase` is for text whose reader matches names whatever their
+    /// case, and takes two spellings of one for a repeat (`caseFolded`).
     ///
     /// Scanned scalar by scalar, never by Character. Both parsers read a
     /// quote wherever a U+0022 scalar is, but a quote fused into one
@@ -25,7 +32,7 @@ enum StrictJSONObject {
     /// `checkingKeys: false` keeps the scalar scan and drops the key rules,
     /// for text that is only ever context (a summary), never the request.
     nonisolated static func parse(
-        in text: String, from start: String.Index, checkingKeys: Bool = true
+        in text: String, from start: String.Index, checkingKeys: Bool = true, ignoringCase: Bool = false
     ) -> (object: [String: Any], end: String.Index)? {
         let scalars = text.unicodeScalars
         var index = start
@@ -34,16 +41,16 @@ enum StrictJSONObject {
         }
         guard index < scalars.endIndex, scalars[index] == "{" else { return nil }
         let open = index
-        var depth = 0
         var inString = false
         var escaped = false
         var stringStart = index
         var stringHasEscape = false
-        // Compared as Strings, which match by canonical equivalence: a
-        // superset of scalar equality, so two keys that differ only in
+        // The names met so far in each object and list still open, outermost
+        // first. Compared as Strings, which match by canonical equivalence:
+        // a superset of scalar equality, so two keys that differ only in
         // normalization are refused too rather than left to the bridge
         // into a Swift dictionary to pick between.
-        var keys = Set<String>()
+        var names: [Set<String>] = []
         while index < scalars.endIndex {
             let scalar = scalars[index]
             if inString {
@@ -54,17 +61,18 @@ enum StrictJSONObject {
                     stringHasEscape = true
                 } else if scalar == "\"" {
                     inString = false
-                    if depth == 1, checkingKeys {
-                        // A top-level string followed by a colon is a key.
+                    if checkingKeys {
+                        // A string followed by a colon is a key.
                         var next = scalars.index(after: index)
                         while next < scalars.endIndex, scalars[next].properties.isWhitespace {
                             next = scalars.index(after: next)
                         }
                         if next < scalars.endIndex, scalars[next] == ":" {
-                            let key = String(scalars[scalars.index(after: stringStart)..<index])
-                            guard !stringHasEscape,
+                            let written = String(scalars[scalars.index(after: stringStart)..<index])
+                            guard !stringHasEscape || names.count > 1,
+                                  let key = stringHasEscape ? unescaped(written) : written,
                                   key != "__proto__",
-                                  keys.insert(key).inserted
+                                  names[names.count - 1].insert(ignoringCase ? caseFolded(key) : key).inserted
                             else { return nil }
                         }
                     }
@@ -74,10 +82,11 @@ enum StrictJSONObject {
                 stringStart = index
                 stringHasEscape = false
             } else if scalar == "{" || scalar == "[" {
-                depth += 1
+                guard names.count < maxDepth else { return nil }
+                names.append([])
             } else if scalar == "}" || scalar == "]" {
-                depth -= 1
-                if depth == 0 {
+                names.removeLast()
+                if names.isEmpty {
                     let end = scalars.index(after: index)
                     let data = Data(String(scalars[open..<end]).utf8)
                     guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
@@ -88,6 +97,23 @@ enum StrictJSONObject {
             index = scalars.index(after: index)
         }
         return nil
+    }
+
+    /// What a key written with escapes reads as, or nil when JSON allows no
+    /// such string.
+    private nonisolated static func unescaped(_ written: String) -> String? {
+        let list = try? JSONSerialization.jsonObject(with: Data("[\"\(written)\"]".utf8))
+        return (list as? [String])?.first
+    }
+
+    /// A name in the form every spelling of it in another letter case
+    /// shares. Go's decoder matches a struct's fields by Unicode's simple
+    /// case folding, under which the long s is an "s" and the Kelvin sign a
+    /// "k", so lowercasing alone misses pairs it takes for one name. Down,
+    /// up and down again misses none of them; the few extra it equates
+    /// ("ß" with "ss") can only refuse more.
+    nonisolated static func caseFolded(_ name: String) -> String {
+        name.lowercased().uppercased().lowercased()
     }
 
     /// The deepest a call's arguments may nest and still be read. Nothing a
