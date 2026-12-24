@@ -1502,6 +1502,16 @@ def stat_entry(path, info):
 HOME_BYTES_BUDGET = 20 * 1024 * 1024
 SNAPSHOT_BYTES_BUDGET = 48 * 1024 * 1024
 MAX_FILES_PER_HOME = 4096
+# And what holding them costs the Mac. Its mirror is sparse, but its file
+# system allocates and zero-fills the gap before a chunk written less than
+# ZERO_FILL_REACH past what is there, so a file that ships a few hundred
+# bytes, a head and a far-off tail, costs up to that much writing. The Mac
+# bounds the same estimate with the same numbers (RemoteMirror), and a
+# snapshot past them, which one home of sparse files could make every time,
+# was refused whole.
+ZERO_FILL_REACH = 16 * 1024 * 1024
+HOME_FILL_BUDGET = 512 * 1024 * 1024
+SNAPSHOT_FILL_BUDGET = 1536 * 1024 * 1024
 # And the records it lists, per home and in all: each file and each of its
 # chunks, each directory, and each omission or path not looked at. Empty
 # files cost nothing against the byte budgets, and the Mac refuses a
@@ -1651,6 +1661,29 @@ def read_cost(spec, info, prev):
     return min(info.st_size, MAX_TAIL_BYTES) + head
 
 
+def fill_cost(spec, info, prev):
+    """The most a file's gap can be this snapshot, before it is read: one
+    that ships fresh, all of it past the first tail window, is a gap up to
+    ZERO_FILL_REACH ahead of its tail."""
+    if spec.mode not in ("tail", "head_tail") or info.st_size <= spec.tail_start \
+            or ship_decision(prev.size if prev else None, prev.mtime if prev else None,
+                             info.st_size, info.st_mtime) != "fresh":
+        return 0
+    return min(info.st_size, ZERO_FILL_REACH)
+
+
+def fill_estimate(chunks):
+    """What the Mac may have to fill to write a fresh file's chunks, by the
+    sum RemoteMirror.estimatedFill makes: each gap before one, in offset
+    order, up to ZERO_FILL_REACH. Growth lands where the mirror ends, so it
+    opens none."""
+    end = fill = 0
+    for offset, data in sorted(chunks, key=lambda chunk: chunk[0]):
+        fill += min(max(offset - end, 0), ZERO_FILL_REACH)
+        end = max(end, offset + len(data))
+    return fill
+
+
 def manifest(now, warnings, shipped_before, barren=None, places=None):
     """files, dirs, omitted, and the SHIPPED map to commit if the snapshot
     that asked for them completes. It never touches SHIPPED itself. `barren`
@@ -1668,7 +1701,12 @@ def manifest(now, warnings, shipped_before, barren=None, places=None):
     files, dirs, omitted = [], {}, []
     seen = set()
     shipped = {}
-    spent, listed, spent_total = collections.Counter(), collections.Counter(), 0
+    listed = collections.Counter()
+    # What a file costs, against each home's share and the total: used[what]
+    # is counted by home, and by None for all of them.
+    budgets = {"byte": (HOME_BYTES_BUDGET, SNAPSHOT_BYTES_BUDGET),
+               "fill": (HOME_FILL_BUDGET, SNAPSHOT_FILL_BUDGET)}
+    used = dict((what, collections.Counter()) for what in budgets)
     records, records_total = collections.Counter(), 0
     texts, text_total = collections.Counter(), 0
 
@@ -1695,6 +1733,21 @@ def manifest(now, warnings, shipped_before, barren=None, places=None):
         """Lists one omission of `home`'s, if its share allows."""
         if take(home, 1, path_text(path, reason)):
             omitted.append({"path": path, "reason": reason})
+
+    def fits(home, path, what, amount):
+        """Whether `amount` more fits the budget for `what`. A file that
+        does not is omitted, for a later snapshot to ship."""
+        share, total = budgets[what]
+        own = used[what][home] + amount > share
+        if not amount or not (own or used[what][None] + amount > total):
+            return True
+        walks[home].cut_off = walks[home].cut_off or not own
+        omit(home, path, "over this snapshot's %s budget, ships later" % what)
+        return False
+
+    def spend(home, what, amount):
+        used[what][home] += amount
+        used[what][None] += amount
 
     with contextlib.closing(candidates(walks, claude_dirs, deadline)) as looks:
         for spec, home, path in looks:
@@ -1750,11 +1803,9 @@ def manifest(now, warnings, shipped_before, barren=None, places=None):
                     if barren is not None:
                         barren[path] = known
                     continue
-                cost = read_cost(spec, info, shipped_before.get(path))
-                own = spent[home] + cost > HOME_BYTES_BUDGET
-                if cost and (own or spent_total + cost > SNAPSHOT_BYTES_BUDGET):
-                    walk.cut_off = walk.cut_off or not own
-                    omit(home, path, "over this snapshot's byte budget, ships later")
+                prev = shipped_before.get(path)
+                if not fits(home, path, "byte", read_cost(spec, info, prev)) \
+                        or not fits(home, path, "fill", fill_cost(spec, info, prev)):
                     continue
                 # One file's failure is that file's omission, never the
                 # snapshot's: a user who can plant a file must not be able
@@ -1762,11 +1813,10 @@ def manifest(now, warnings, shipped_before, barren=None, places=None):
                 meter = [0]
                 try:
                     result = file_chunks(spec, path, info.st_size, info.st_mtime,
-                                         shipped_before.get(path), walk.opener, meter)
+                                         prev, walk.opener, meter)
                 except Exception as error:
                     result = "cannot read: %s" % type(error).__name__
-                spent[home] += meter[0]
-                spent_total += meter[0]
+                spend(home, "byte", meter[0])
                 if result in (OVERSIZED, INCOMPLETE):
                     result = omission_reason(result)
                     if barren is not None:
@@ -1778,9 +1828,14 @@ def manifest(now, warnings, shipped_before, barren=None, places=None):
                     omit(home, path, result)
                     continue
                 reset, chunks, record = result
+                # Growth that had to ship fresh after all opens a gap too.
+                fill = fill_estimate(chunks) if reset else 0
+                if not fits(home, path, "fill", fill):
+                    continue
                 if not take(home, 1 + len(chunks),
                             path_text(path) + CHUNK_TEXT_OVERHEAD * len(chunks)):
                     continue
+                spend(home, "fill", fill)
                 item = stat_entry(path, info)
                 item.update({
                     "size": info.st_size,
@@ -1815,10 +1870,10 @@ def manifest(now, warnings, shipped_before, barren=None, places=None):
                    for home, walk in walks.items() if walk.stopped)
     if places is not None:
         for home, walk in walks.items():
-            used = max(walk.used, spent[home] / HOME_BYTES_BUDGET,
-                       records[home] / MAX_RECORDS_PER_HOME,
-                       texts[home] / MAX_TEXT_BYTES_PER_HOME)
-            places[home] = next_place(home, used, walk.cut_off)
+            most = max([walk.used, records[home] / MAX_RECORDS_PER_HOME,
+                        texts[home] / MAX_TEXT_BYTES_PER_HOME]
+                       + [used[what][home] / budgets[what][0] for what in budgets])
+            places[home] = next_place(home, most, walk.cut_off)
     return files, [dirs[path] for path in sorted(dirs)], omitted, shipped
 
 

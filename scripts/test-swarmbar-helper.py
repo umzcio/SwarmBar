@@ -1037,6 +1037,122 @@ class SnapshotBudgetTests(unittest.TestCase):
         self.assertEqual(reasons, {path: "too large"})
         self.assertEqual(reads.total(self.a), 0)
 
+    def transcripts(self, home, count, size, tail=b'\n{"last":1}\n'):
+        """Large transcripts with a short first and last line, sparse in
+        between, as a hostile one is and as a long honest one mirrors."""
+        made = []
+        for index in range(count):
+            path = self.put(os.path.join(home, ".claude", "projects", "p", "t%03d.jsonl" % index),
+                            b'{"type":"user","timestamp":"2026-10-01T10:00:00.000Z"}\n')
+            os.truncate(path, size - len(tail))
+            with open(path, "ab") as handle:
+                handle.write(tail)
+            made.append(path)
+        return made
+
+    def fill(self, snap, home=""):
+        """What RemoteMirror.estimatedFill charges for a snapshot whose
+        fresh files the mirror holds nothing of: each gap before a chunk,
+        in offset order, up to the reach past which the Mac's file system
+        makes a hole of it instead."""
+        total = 0
+        for item in snap["files"]:
+            end = 0 if item["reset"] else item["size"]
+            if item["path"].startswith(home):
+                for offset, data in sorted(decode_chunks(item)):
+                    total += min(max(offset - end, 0), 16 * 1024 * 1024)
+                    end = max(end, offset + len(data))
+        return total
+
+    def listed_under(self, snap, home):
+        return [item["path"] for item in snap["files"] if item["path"].startswith(home + "/")]
+
+    def test_the_fill_estimate_is_the_macs(self):
+        mib = 1024 * 1024
+        for chunks, fill in (([], 0), ([(0, b"whole")], 0), ([(5 * mib, b"tail")], 5 * mib),
+                             ([(16 * mib, b"tail")], 16 * mib), ([(900 * mib, b"tail")], 16 * mib),
+                             ([(0, b"head"), (5 * mib, b"tail")], 5 * mib - 4),
+                             ([(5 * mib, b"tail"), (0, b"head")], 5 * mib - 4),
+                             ([(0, b"head and tail"), (4, b" and tail")], 0),
+                             ([(0, b"head"), (4, b"tail")], 0)):
+            self.assertEqual(helper.fill_estimate(chunks), fill, chunks)
+
+    def test_fill_budgets_fit_the_macs(self):
+        # RemoteMirror's names and numbers for the same three.
+        self.assertEqual(helper.ZERO_FILL_REACH, 16 * 1024 * 1024)
+        self.assertEqual(helper.HOME_FILL_BUDGET, 512 * 1024 * 1024)
+        self.assertEqual(helper.SNAPSHOT_FILL_BUDGET, 1536 * 1024 * 1024)
+
+    def test_one_homes_sparse_transcripts_never_cost_the_mac_more_than_its_share(self):
+        # A few hundred bytes ship of each, so every byte budget passed
+        # them, while the gap between head and tail made the Mac allocate
+        # and free 16 MB for each, and refuse the whole host's snapshot.
+        planted = self.transcripts(self.a, 130, 17 * 1024 * 1024)
+        other = self.transcripts(self.b, 1, 17 * 1024 * 1024)
+        snap, _, reasons = self.counted()
+        self.assertLessEqual(self.fill(snap, self.a), helper.HOME_FILL_BUDGET)
+        self.assertGreater(self.fill(snap, self.a), helper.HOME_FILL_BUDGET * 3 // 4)
+        self.assertEqual(self.listed_under(snap, self.b), other)
+        self.assertEqual(sorted(self.listed_under(snap, self.a) + list(reasons)), planted)
+        self.assertTrue(all("ships later" in reason for reason in reasons.values()), reasons)
+        # Left for later without being read first.
+        shipped = len(self.listed_under(snap, self.a))
+        _, reads, _ = self.counted()
+        self.assertLessEqual(len([path for path in reads.read if path.startswith(self.a)]), shipped)
+
+    def test_a_home_of_long_transcripts_all_ship_over_a_few_snapshots(self):
+        lines = b"\n" + b"".join(b'{"i":%d}\n' % index for index in range(2000))
+        planted = self.transcripts(self.a, 90, 20 * 1024 * 1024, tail=lines)
+        ships = collections.Counter()
+        for turn in range(4):
+            snap, _, reasons = self.counted()
+            self.assertLessEqual(self.fill(snap), helper.HOME_FILL_BUDGET)
+            ships.update(item["path"] for item in snap["files"] if item["chunks"])
+            self.assertEqual(sorted(self.listed_under(snap, self.a) + list(reasons)), planted)
+        self.assertEqual(reasons, {})
+        # Each once: what shipped is unchanged from then on, and costs nothing.
+        self.assertEqual(ships, collections.Counter(planted))
+        self.assertEqual(self.fill(snap), 0)
+
+    def test_fill_is_bounded_in_all_and_who_missed_it_goes_first(self):
+        homes = [os.path.join(self.base, name) for name in ("c", "d", "e", "f")]
+        for home in homes:
+            self.transcripts(home, 40, 17 * 1024 * 1024)
+        with mock.patch.dict(os.environ, {"SWARMBAR_HELPER_HOMES": ":".join(homes)}):
+            first, _, _ = self.counted()
+            self.assertLessEqual(self.fill(first), helper.SNAPSHOT_FILL_BUDGET)
+            self.assertEqual(self.listed_under(first, homes[-1]), [])
+            second, _, reasons = self.counted()
+            self.assertTrue(self.listed_under(second, homes[-1])[0].startswith(homes[-1]))
+            self.assertLessEqual(self.fill(second), helper.SNAPSHOT_FILL_BUDGET)
+
+    def test_growth_costs_no_fill_unless_it_ships_fresh(self):
+        # "t000" has shipped, and everything after it takes all the fill
+        # there is. Appending to a mirror opens no gap, so it still ships.
+        grown, = self.transcripts(self.a, 1, 17 * 1024 * 1024)
+        helper.snapshot()
+        others = self.transcripts(self.a, 6, 17 * 1024 * 1024)[1:]
+        with open(grown, "ab") as handle:
+            handle.write(b'{"more":1}\n')
+        os.rename(grown, os.path.join(os.path.dirname(grown), "z.jsonl"))
+        helper.SHIPPED[os.path.join(os.path.dirname(grown), "z.jsonl")] = helper.SHIPPED.pop(grown)
+        grown = os.path.join(os.path.dirname(grown), "z.jsonl")
+        with mock.patch.object(helper, "HOME_FILL_BUDGET", 32 * 1024 * 1024):
+            snap, _, reasons = self.counted()
+            self.assertEqual(self.listed_under(snap, self.a), others[:2] + [grown])
+            self.assertEqual(sorted(reasons), others[2:])
+            item = [item for item in snap["files"] if item["path"] == grown][0]
+            self.assertFalse(item["reset"])
+            self.assertEqual(decode_chunks(item)[0][1], b'{"more":1}\n')
+            # A record too wide for what the mirror holds ships it all
+            # again, gap and all, and that does draw on the budget, which the
+            # next two of the others have used up by then.
+            with open(grown, "ab") as handle:
+                handle.write(b"y" * 1100000 + b"\n")
+            snap, _, reasons = self.counted()
+            self.assertLessEqual(self.fill(snap), 32 * 1024 * 1024)
+            self.assertIn("ships later", reasons[grown])
+
     def locks(self, home, count):
         presence = os.path.join(home, ".gemini", "antigravity-cli", "presence")
         os.makedirs(presence, exist_ok=True)
