@@ -171,9 +171,9 @@ def write_line(obj):
         _OUT.write(text)
         _OUT.flush()
 
-# Only files touched inside this window are worth shipping, but for a Codex
-# rollout that is still open (held_rollouts). Matches
-# ClaudeCodeMonitor.discoveryWindow on the Mac.
+# Only files touched inside this window are worth shipping. Matches
+# ClaudeCodeMonitor.discoveryWindow on the Mac. A Codex rollout that is still
+# open is listed however old it is (held_rollouts).
 DISCOVERY_WINDOW_SECONDS = 8 * 60 * 60
 
 TAIL_BYTES = 64 * 1024
