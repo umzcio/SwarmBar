@@ -732,7 +732,7 @@ struct HelperChannelTests {
     /// Any user on the host can put these in a hook, and an older helper
     /// passes them on. The line is lost, but it is that user's line, and a
     /// host is not broken for what one of its users wrote.
-    @Test("events Swift cannot read are left out, however many, and cost nobody the helper",
+    @Test("events Swift cannot read are left out, a thousand at a time, and cost nobody the helper",
           .enabled(if: pythonAvailable))
     func unreadableEventsAreNotStrayLines() async throws {
         let log = LogRecorder()
@@ -743,6 +743,50 @@ struct HelperChannelTests {
         #expect(await channel.reachability == .reachable)
         #expect(log.lines.count <= 1, "\(log.lines)")
         await channel.shutdown()
+    }
+
+    /// None of these was ever counted, so a host sending only them kept the
+    /// Mac reading for as long as it liked. More than any helper could pass
+    /// on is the host's own doing.
+    @Test("a helper sending events that come to nothing is cut off in the end",
+          .enabled(if: pythonAvailable), .timeLimit(.minutes(1)), arguments: [
+              #"{"event": "hook", "x": NaN}"#,
+              #"{"event": "hook_resolved", "rid": "never-asked", "home": "/home/a"}"#,
+              #"{"event": "hook", "home": "/home/a", "held": true}"#,
+          ])
+    func emptyEventsAreCutOff(text: String) async throws {
+        let log = LogRecorder()
+        let channel = SSHChannel(launch: try scriptedHelper(), log: log.log)
+        await #expect {
+            _ = try await channel.request(
+                "lines", ["text": .string(text), "count": .int(400_000)], timeout: .seconds(30))
+        } throws: { error in
+            guard case SSHChannelError.closed = error else { return false }
+            return true
+        }
+        #expect(await channel.currentBackoff == 2)
+        #expect(log.lines.count <= 2, "\(log.lines)")
+        await channel.shutdown()
+    }
+
+    @Test("an allowance runs out by the amount taken, and comes back with time and no further than full")
+    func anAllowanceFillsUpAgain() {
+        let start = SuspendingClock.now
+        var allowance = Allowance(most: 10, perSecond: 2)
+        func take(_ amount: Double, after seconds: Double) -> Bool {
+            allowance.take(amount, at: start.advanced(by: .seconds(seconds)))
+        }
+        #expect(take(6, after: 0))
+        #expect(take(4, after: 0))
+        #expect(!take(1, after: 0))
+        #expect(!take(1, after: 0.4))
+        #expect(take(1, after: 0.6))
+        // A long quiet time earns no more than it began with.
+        #expect(take(10, after: 3600))
+        #expect(!take(1, after: 3600))
+        // A clock that steps back takes nothing away.
+        #expect(!take(1, after: 3599))
+        #expect(take(1, after: 3600))
     }
 
     /// No home is past its share, so nobody can be asked to go without.

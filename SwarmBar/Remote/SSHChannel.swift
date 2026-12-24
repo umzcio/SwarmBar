@@ -211,8 +211,12 @@ final class EventQueue: Sendable {
         /// helper is now waiting on for nothing, which has to be answered
         /// {} or its agent waits out the hold.
         case dropped(letGo: String?)
-        /// Nothing the relay could act on.
+        /// Nothing the relay has to hear: its process is gone, or it ends a
+        /// request that was let go.
         case ignored
+        /// About nothing: the end of a request nobody asked, or one held for
+        /// an answer that could never name it. No helper sends either.
+        case empty
         /// Past what the queue holds, and no one home's doing.
         case overflowed
     }
@@ -256,10 +260,16 @@ final class EventQueue: Sendable {
         var reached = Duration.zero
         /// Whose event the relay is on, and since when.
         var serving: (home: String?, since: SuspendingClock.Instant)?
-        /// Held requests the relay was given and not yet the end of, by
-        /// home, oldest first.
-        var asking: [String: [String]] = [:]
+        /// Held requests not yet over, by home, oldest first.
+        var asking: [String: [Asked]] = [:]
         var finished = false
+
+        struct Asked {
+            let rid: String
+            /// Whether the relay was given it. One that was let go instead
+            /// is over soon after, and its end is news to nobody.
+            var given: Bool
+        }
 
         mutating func append(_ event: HelperEvent, home: String?) {
             if lines[home] == nil {
@@ -301,24 +311,35 @@ final class EventQueue: Sendable {
 
         /// Remembers a held request. False when there are too many in all
         /// for this to be a real host.
-        mutating func ask(_ rid: String, home: String) -> Bool {
+        mutating func ask(_ rid: String, home: String, given: Bool) -> Bool {
             var requests = asking[home] ?? []
-            guard !requests.contains(rid) else { return true }
-            requests = requests.suffix(EventQueue.maxAskingPerHome - 1) + [rid]
+            if let known = requests.firstIndex(where: { $0.rid == rid }) {
+                requests[known].given = given || requests[known].given
+            } else {
+                if requests.count >= EventQueue.maxAskingPerHome {
+                    // One that was let go before any a row may still show.
+                    requests.remove(at: requests.firstIndex { !$0.given } ?? 0)
+                } else if asking.values.reduce(0, { $0 + $1.count }) >= EventQueue.maxAsking {
+                    return false
+                }
+                requests.append(Asked(rid: rid, given: given))
+            }
             asking[home] = requests
-            return asking.values.reduce(0) { $0 + $1.count } <= EventQueue.maxAsking
+            return true
         }
 
-        /// Forgets a held request that is over, and says whose it was. The
-        /// home a helper names is only where to look first: an older helper
-        /// names none.
-        mutating func settle(_ rid: String, named: String?) -> String? {
-            let home = named.flatMap { asking[$0]?.contains(rid) == true ? $0 : nil }
-                ?? asking.first { $0.value.contains(rid) }?.key
-            guard let home else { return nil }
-            let rest = asking[home]?.filter { $0 != rid } ?? []
+        /// Forgets a held request that is over, and says whose it was and
+        /// whether the relay was given it. The home a helper names is only
+        /// where to look first: an older helper names none.
+        mutating func settle(_ rid: String, named: String?) -> (home: String, given: Bool)? {
+            func asked(_ home: String) -> Asked? { asking[home]?.first { $0.rid == rid } }
+            guard let home = named.flatMap({ asked($0) == nil ? nil : $0 })
+                    ?? asking.keys.first(where: { asked($0) != nil }),
+                  let request = asked(home)
+            else { return nil }
+            let rest = asking[home]?.filter { $0.rid != rid } ?? []
             asking[home] = rest.isEmpty ? nil : rest
-            return home
+            return (home, request.given)
         }
     }
     private let state = Mutex(State())
@@ -347,20 +368,23 @@ final class EventQueue: Sendable {
                 // request that is over. It costs a flood nothing it had not
                 // paid for, since there is one for each held request the
                 // relay was given. For any other there is nothing to end.
-                guard let rid = arrival.rid, let asker = state.settle(rid, named: arrival.home) else {
-                    return .ignored
+                guard let rid = arrival.rid, let asked = state.settle(rid, named: arrival.home) else {
+                    return .empty
                 }
+                guard asked.given else { return .ignored }
                 guard line.count <= Self.maxHoldEndBytes else { return .overflowed }
-                home = asker
+                home = asked.home
                 budget.charge(line.count, home: home)
             } else {
                 home = arrival.home
-                // Held for an answer that could never name it.
-                if arrival.held, arrival.rid == nil { return .ignored }
+                if arrival.held, arrival.rid == nil { return .empty }
                 guard budget.hasRoom(line.count, home: home) else {
-                    return home == nil ? .overflowed : .dropped(letGo: arrival.held ? arrival.rid : nil)
+                    guard let home else { return .overflowed }
+                    guard arrival.held, let rid = arrival.rid else { return .dropped(letGo: nil) }
+                    _ = state.ask(rid, home: home, given: false)
+                    return .dropped(letGo: rid)
                 }
-                if arrival.held, let rid = arrival.rid, let home, !state.ask(rid, home: home) {
+                if arrival.held, let rid = arrival.rid, let home, !state.ask(rid, home: home, given: true) {
                     return .overflowed
                 }
                 guard budget.admit(line.count, home: home) else { return .overflowed }
@@ -414,6 +438,34 @@ final class EventQueue: Sendable {
                 return Task.isCancelled ? nil : state.withLock { $0.next(at: time) }
             }
         }
+    }
+}
+
+/// How much more of something one helper process may send before it is taken
+/// for broken. What is spent comes back over time, so a process that runs for
+/// weeks is judged by how fast it sends a thing and not by how long it has
+/// been up.
+struct Allowance {
+    let most: Double
+    let perSecond: Double
+    private var left: Double
+    private var filled: SuspendingClock.Instant?
+
+    init(most: Double, perSecond: Double) {
+        self.most = most
+        self.perSecond = perSecond
+        left = most
+    }
+
+    /// False once `amount` is more than what is left.
+    mutating func take(_ amount: Double, at now: SuspendingClock.Instant) -> Bool {
+        if let filled {
+            left = min(most, left + perSecond * max(0, filled.duration(to: now) / .seconds(1)))
+        }
+        filled = now
+        guard left >= amount else { return false }
+        left -= amount
+        return true
     }
 }
 
@@ -715,6 +767,17 @@ actor SSHChannel {
     static let maxStrayLines = 100
     /// How many of them are written to the log, per process.
     static let loggedStrayLines = 4
+    /// Events one process may send that come to nothing: one Swift cannot
+    /// read, or one about nothing (EventQueue.Outcome.empty). A helper sends
+    /// none, and without a limit a host could keep a core busy reading them.
+    /// But they are not stray lines, and the limit is far higher and comes
+    /// back: an older helper passes on what any user of its host wrote, some
+    /// seven thousand a second at most, and must not be taken from everyone
+    /// else there for it. A long one counts as many, since reading it costs
+    /// as much.
+    static let maxEmptyEvents = 40_000.0
+    static let emptyEventsPerSecond = 10_000.0
+    static let emptyEventBytes = 4_096.0
     private nonisolated let log: @Sendable (String) -> Void
     /// Shared by every process this channel runs, since `events` outlives
     /// each one and an event being handled is still held when its helper
@@ -1090,6 +1153,8 @@ actor SSHChannel {
     private struct Heard {
         let generation: Int
         var strays = 0
+        var emptyEvents = Allowance(
+            most: SSHChannel.maxEmptyEvents, perSecond: SSHChannel.emptyEventsPerSecond)
         /// Each is logged once.
         var droppedEvents = false
         var lostEvents = false
@@ -1116,6 +1181,8 @@ actor SSHChannel {
                 // an answer no one here can be asked for.
                 if let request { await letGo(request, generation: generation) }
                 return true
+            case .empty:
+                return await toleratesEmptyEvent(of: line.count, &heard)
             case .overflowed:
                 await eventsOverflowed(generation: generation)
                 return false
@@ -1125,7 +1192,7 @@ actor SSHChannel {
                 heard.lostEvents = true
                 log("SwarmBar: \(label): an event could not be read and is left out")
             }
-            return true
+            return await toleratesEmptyEvent(of: line.count, &heard)
         case .tooDense:
             await overflowed(generation: generation)
             return false
@@ -1142,6 +1209,14 @@ actor SSHChannel {
         }
         guard heard.strays > Self.maxStrayLines else { return true }
         await sentStrayLines(generation: generation)
+        return false
+    }
+
+    /// One more event that comes to nothing. False when that is one too many
+    /// and the process has been torn down for it.
+    private nonisolated func toleratesEmptyEvent(of bytes: Int, _ heard: inout Heard) async -> Bool {
+        if heard.emptyEvents.take(1 + Double(bytes) / Self.emptyEventBytes, at: .now) { return true }
+        await sentStrayLines(generation: heard.generation)
         return false
     }
 
@@ -1170,8 +1245,9 @@ actor SSHChannel {
     }
 
     /// The helper keeps sending lines that are neither an answer to a
-    /// request nor an event. Reading them costs time however short they are,
-    /// so past a few it is broken like one that never ends a line.
+    /// request nor an event, or events that come to nothing. Reading them
+    /// costs time however short they are, so past a few of the one, and many
+    /// more of the other, it is broken like one that never ends a line.
     private func sentStrayLines(generation: Int) {
         guard generation == self.generation, process != nil else { return }
         noteFailure("\(label) sent output SwarmBar can't read")
@@ -1226,9 +1302,9 @@ actor SSHChannel {
 
     /// What an event carries is any user's to choose on the host, and an
     /// older helper forwards what python takes for JSON and Swift does not:
-    /// NaN, or nesting past 512. Such a line is lost, but it says nothing
+    /// NaN, or nesting past 512. Such a line is lost, but it says little
     /// against the helper, and counting it as noise would let one user have
-    /// the helper taken from everyone else.
+    /// the helper taken from everyone else (maxEmptyEvents).
     private nonisolated static func frame(of line: Data) -> Frame {
         let isEvent = line.starts(with: eventOpening)
         guard !holdsTooManyValues(line) else { return isEvent ? .unreadableEvent : .tooDense }

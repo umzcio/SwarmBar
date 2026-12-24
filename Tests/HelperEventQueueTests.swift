@@ -223,20 +223,43 @@ struct HelperEventQueueTests {
     func aStrayEndIsDropped() {
         let queue = stillQueue()
         for n in 0..<500 {
-            #expect(queue.offer(line("."), end("r\(n)"), generation: 1) == .ignored)
+            #expect(queue.offer(line("."), end("r\(n)"), generation: 1) == .empty)
         }
-        // A request that was itself dropped, and one never held.
-        for _ in 0..<10 { _ = queue.offer(line("."), hook("/home/a"), generation: 1) }
-        #expect(queue.offer(line("."), hook("/home/a", rid: "lost", held: true), generation: 1)
-            == .dropped(letGo: "lost"))
-        #expect(queue.offer(line("."), end("lost", home: "/home/a"), generation: 1) == .ignored)
+        // One never held has no end either.
         _ = queue.offer(line("."), hook("/home/b", rid: "status", held: false), generation: 1)
-        #expect(queue.offer(line("."), end("status", home: "/home/b"), generation: 1) == .ignored)
-        #expect(queue.budget.held.events == 11)
+        #expect(queue.offer(line("."), end("status", home: "/home/b"), generation: 1) == .empty)
+        #expect(queue.budget.held.events == 1)
         // And each ends once.
         _ = queue.offer(line("."), hook("/home/b", rid: "r", held: true), generation: 1)
         #expect(queue.offer(line("."), end("r"), generation: 1) == .queued)
-        #expect(queue.offer(line("."), end("r"), generation: 1) == .ignored)
+        #expect(queue.offer(line("."), end("r"), generation: 1) == .empty)
+    }
+
+    /// The helper hears {} for it and says that it is over, as it must. That
+    /// is one line for each, which any user can cause by the thousand, so it
+    /// must not pass for a helper talking about nothing.
+    @Test("the end of a request that was let go is expected, and the relay is not told")
+    func theEndOfADroppedRequestIsExpected() async {
+        let queue = stillQueue()
+        #expect(queue.offer(line("ask"), hook("/home/a", rid: "shown", held: true), generation: 1) == .queued)
+        for _ in 0..<9 { _ = queue.offer(line("."), hook("/home/a"), generation: 1) }
+        for n in 0..<(EventQueue.maxAskingPerHome * 3) {
+            #expect(queue.offer(line("."), hook("/home/a", rid: "r\(n)", held: true), generation: 1)
+                == .dropped(letGo: "r\(n)"))
+            #expect(queue.offer(line("."), end("r\(n)", home: "/home/a"), generation: 1) == .ignored)
+        }
+        // Not even when their ends are slow to come do they push out one the
+        // relay was given, whose row waits for its end.
+        for n in 0..<(EventQueue.maxAskingPerHome * 3) {
+            _ = queue.offer(line("."), hook("/home/a", rid: "s\(n)", held: true), generation: 1)
+        }
+        #expect(queue.budget.held.events == 10)
+        #expect(queue.offer(line("end"), end("shown", home: "/home/a"), generation: 1) == .queued)
+        #expect(await labels(queue, 11).last == "end")
+        // Sent again once there is room, it is one the relay was given.
+        let last = "s\(EventQueue.maxAskingPerHome * 3 - 1)"
+        #expect(queue.offer(line("."), hook("/home/a", rid: last, held: true), generation: 1) == .queued)
+        #expect(queue.offer(line("."), end(last), generation: 1) == .queued)
     }
 
     /// It has a place past every limit, so a host must not be able to fill
@@ -254,9 +277,9 @@ struct HelperEventQueueTests {
     @Test("a held request nobody could answer is not queued")
     func aHeldRequestNeedsAnID() {
         let queue = stillQueue()
-        #expect(queue.offer(line("."), hook("/home/a", rid: nil, held: true), generation: 1) == .ignored)
+        #expect(queue.offer(line("."), hook("/home/a", rid: nil, held: true), generation: 1) == .empty)
         let long = String(repeating: "r", count: EventQueue.maxRequestIDBytes + 1)
-        #expect(queue.offer(line("."), hook("/home/a", rid: long, held: true), generation: 1) == .ignored)
+        #expect(queue.offer(line("."), hook("/home/a", rid: long, held: true), generation: 1) == .empty)
     }
 
     /// A helper whose ends were lost, or that never sends them, must not
@@ -270,7 +293,7 @@ struct HelperEventQueueTests {
             #expect(queue.offer(line("."), hook("/home/a", rid: "r\(n)", held: true), generation: 1) == .queued)
             _ = await queue.next()
         }
-        #expect(queue.offer(line("."), end("r0"), generation: 1) == .ignored)
+        #expect(queue.offer(line("."), end("r0"), generation: 1) == .empty)
         #expect(queue.offer(line("."), end("r\(asked - 1)"), generation: 1) == .queued)
         // Across homes there is a bound as well, which no real host reaches.
         let many = stillQueue()
@@ -295,7 +318,7 @@ struct HelperEventQueueTests {
         #expect(queue.offer(line("late"), hook("/home/a", rid: "late", held: true), generation: 1) == .ignored)
         // The next helper's come after it, and its own requests start anew.
         #expect(queue.offer(line("new"), hook("/home/a", rid: "n", held: true), generation: 2) == .queued)
-        #expect(queue.offer(line("."), end("a0"), generation: 2) == .ignored)
+        #expect(queue.offer(line("."), end("a0"), generation: 2) == .empty)
         let exited = await queue.next()
         #expect(exited?.name == HelperEvent.helperExited)
         #expect(exited?.generation == 1)
