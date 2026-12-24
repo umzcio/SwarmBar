@@ -532,8 +532,8 @@ enum AntigravityConversation {
 /// The row is a poll behind the terminal. In the seconds between, the call
 /// it showed can settle and agy can gate the next one, and the press-time
 /// script confirms only an option label and the marked line, which read the
-/// same on every gate. So the press goes ahead only when the conversation's
-/// newest unsettled step, read again now, is the very call the row showed,
+/// same on every gate. So the press goes ahead only when what the
+/// conversation waits for, read again now, is the very call the row showed,
 /// and the screen ends in agy's own selector rather than a list the model
 /// wrote. A call the row could not read is never the call it showed: two
 /// such rows read alike whatever is behind them.
