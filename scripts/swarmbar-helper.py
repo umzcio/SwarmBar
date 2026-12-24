@@ -542,8 +542,17 @@ class NotShipped(OSError):
 class LeadsOutside(NotShipped):
     """A path in another user's home that a link takes out of it."""
 
-    def __init__(self):
-        NotShipped.__init__(self, errno.EPERM, "leads outside its home")
+    def __init__(self, code=errno.EPERM, reason="leads outside its home"):
+        NotShipped.__init__(self, code, reason)
+
+
+# What a walk keeps of a directory it could not place: what it takes to raise
+# the error again, never the error. One that was raised holds every frame it
+# passed through, the snapshot's own among them with all they have built, in
+# a circle only a full collection frees. Tens of megabytes stayed in memory
+# that way after each reply was sent, and a home of a hundred thousand files
+# where directories belong took half a gigabyte.
+Unplaced = collections.namedtuple("Unplaced", "kind code reason")
 
 
 DIRECTORY_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW
@@ -1095,7 +1104,7 @@ class HomeWalk(object):
         self.spelled = [part for part in self.home.split("/") if part]
         self.real = [part for part in self.real_home.split("/") if part]
         # directory -> where it leads, as (components below the home, links
-        # and names that took), or the OSError looking for it raised.
+        # and names that took), or Unplaced.
         self.places = {self.home: ((), 0, 0)}
         # The directories `directory` keeps open, each beneath the last.
         self.held = []
@@ -1215,7 +1224,7 @@ class HomeWalk(object):
             directory, name = os.path.split(directory)
             beneath.append(name)
         found = self.places[directory]
-        while beneath and not isinstance(found, OSError):
+        while beneath and not isinstance(found, Unplaced):
             name = beneath.pop()
             directory = os.path.join(directory, name)
             try:
@@ -1224,10 +1233,10 @@ class HomeWalk(object):
                     raise OSError(errno.ENOTDIR, os.strerror(errno.ENOTDIR))
                 found = at, links, names
             except OSError as error:
-                found = error
+                found = Unplaced(type(error), error.errno, error.strerror)
             self.places[directory] = found
-        if isinstance(found, OSError):
-            raise found.with_traceback(None)
+        if isinstance(found, Unplaced):
+            raise found.kind(found.code, found.reason)
         return found
 
     def find(self, path):

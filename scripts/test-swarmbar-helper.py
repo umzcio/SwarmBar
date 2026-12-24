@@ -16,6 +16,7 @@ import base64
 import collections
 import contextlib
 import errno
+import gc
 import hashlib
 import importlib.util
 import io
@@ -33,7 +34,9 @@ import sys
 import tempfile
 import threading
 import time
+import tracemalloc
 import unittest
+import weakref
 import zlib
 from unittest import mock
 
@@ -2384,6 +2387,86 @@ class CrossUserReadTests(unittest.TestCase):
         self.assertEqual((snap["files"], snap["omitted"]), ([], []))
         self.assertEqual(set(opened) & {".grok", ".claude", ".kimi-code", "presence", ".bearcode"},
                          set())
+
+    def unplaceable(self):
+        """What a home may hold where a directory is looked for, and how
+        looking in it fails: (name, the error's kind, its errno)."""
+        self.put(os.path.join(self.a, "file"), b"")
+        self.chain(os.path.join(self.a, "chain"))
+        os.symlink("loop", os.path.join(self.a, "loop"))
+        os.symlink(self.outside, os.path.join(self.a, "out"))
+        os.symlink("nothing", os.path.join(self.a, "dangling"))
+        return (("gone", FileNotFoundError, errno.ENOENT), ("dangling", FileNotFoundError, errno.ENOENT),
+                ("file", NotADirectoryError, errno.ENOTDIR), ("loop", OSError, errno.ELOOP),
+                ("chain", OSError, errno.ELOOP), ("out", helper.LeadsOutside, errno.EPERM))
+
+    def test_a_directory_that_cannot_be_looked_in_fails_alike_every_time(self):
+        with self.foreign():
+            walk = helper.HomeWalk(self.a)
+        self.addCleanup(walk.close)
+        for name, kind, code in self.unplaceable():
+            raised = []
+            for path in (os.path.join(self.a, name, "x"), os.path.join(self.a, name, "y"),
+                         os.path.join(self.a, name, "deeper", "z")):
+                with Touched() as touched, self.assertRaises(OSError) as failed:
+                    walk.stat(path)
+                raised.append((type(failed.exception), failed.exception.errno,
+                               failed.exception.strerror))
+                # Worked out for the first of them only.
+                self.assertEqual(sum(touched.calls.values()) > 0, len(raised) == 1, name)
+            self.assertEqual(len(set(raised)), 1, raised)
+            self.assertEqual(raised[0][:2], (kind, code), name)
+
+    def test_nothing_of_a_snapshot_outlives_it(self):
+        # What a walk remembered of a directory it could not look in was the
+        # error, and an error holds every frame it passed through, those of
+        # the snapshot with all they had built among them. Only a full
+        # collection freed a circle like that, so replies of tens of
+        # megabytes stayed in memory after they were sent, several at a time.
+        for name, _, _ in self.unplaceable():
+            if name != "gone":
+                os.rename(os.path.join(self.a, name), os.path.join(
+                    self.a, {"file": ".kimi-code", "loop": ".bearcode", "chain": ".gemini",
+                             "out": ".local", "dangling": ".claude"}[name]))
+        self.put(os.path.join(self.a, ".codex", "sessions", "2026", "12", "23", "rollout-x.jsonl"))
+        self.put(os.path.join(self.a, ".grok", "sessions", "w", "a-file"))
+        walks, real = weakref.WeakSet(), helper.HomeWalk.__init__
+
+        def tracked(walk, home):
+            real(walk, home)
+            walks.add(walk)
+        self.addCleanup(gc.enable)
+        gc.disable()
+        for foreign in (self.owner, None):
+            for limit in (helper.MAX_FAILED_LOOKS_PER_HOME, 1):
+                with mock.patch.object(helper, "cross_user", return_value=foreign), \
+                        mock.patch.object(helper, "MAX_FAILED_LOOKS_PER_HOME", limit), \
+                        mock.patch.object(helper.HomeWalk, "__init__", tracked):
+                    snap = helper.snapshot()
+                    self.assertTrue(snap["omitted"])
+                    self.assertEqual(helper.whole_chunk(os.path.join(self.a, ".local", "x"), 1,
+                                                        helper.shipped_opener(self.a)), None)
+                del snap
+                # A walk is held by the frames that made it, so while one
+                # of those is held it is still here.
+                self.assertEqual(len(walks), 0, (foreign, limit))
+
+    def test_files_where_directories_belong_cost_little_to_remember(self):
+        # Each took over three thousand bytes, nearly all of it frames, and
+        # one home may hold a hundred thousand.
+        count = 1000
+        sessions = os.path.join(self.a, ".grok", "sessions", "w")
+        os.makedirs(sessions)
+        for index in range(count):
+            open(os.path.join(sessions, "s%05d" % index), "w").close()
+        with self.foreign():
+            helper.snapshot()
+            tracemalloc.start()
+            self.addCleanup(tracemalloc.stop)
+            snap = helper.snapshot()
+            peak = tracemalloc.get_traced_memory()[1]
+        self.assertEqual(snap["omitted"], [])
+        self.assertLess(peak / count, 1500)
 
     def test_a_claude_root_that_cannot_be_resolved_is_not_read_as_gone(self):
         self.chain(os.path.join(self.a, ".claude-x", "projects"))
