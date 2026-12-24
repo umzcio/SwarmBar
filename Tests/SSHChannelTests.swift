@@ -158,6 +158,33 @@ struct SSHChannelTests {
         #expect(SSHChannel.maxLineValues > RemoteSnapshot.Limits.standard.records * 16)
     }
 
+    /// The helper forwards what both of the Mac's readers take, by limits of
+    /// its own (MAC_JSON_DEPTH and MAC_INT_LIMIT in swarmbar-helper.py), so
+    /// a hook it accepts is never held for a line nobody here can read.
+    @Test("the deepest and longest a helper forwards can be read here")
+    func theHelpersJSONLimitsAreReadable() throws {
+        let depth = 256, digits = 100
+        for body in [
+            String(repeating: "[", count: depth) + String(repeating: "]", count: depth),
+            String(repeating: #"{"x":"#, count: depth) + "1" + String(repeating: "}", count: depth),
+            String(repeating: "9", count: digits), "-" + String(repeating: "9", count: digits),
+            "1.7976931348623157e+308", "5e-324",
+        ] {
+            let line = Data(#"{"event": "hook", "body": {"x": \#(body)}, "held": true}"#.utf8)
+            #expect(throws: Never.self) { try JSONSerialization.jsonObject(with: line) }
+            #expect(throws: Never.self) { try JSONDecoder().decode([String: AnyReadable].self, from: line) }
+        }
+        let script = try #require(Bundle.main.url(forResource: "swarmbar-helper", withExtension: "py"))
+        let source = try String(contentsOf: script, encoding: .utf8)
+        #expect(source.contains("\nMAC_JSON_DEPTH = \(depth)\n"))
+        #expect(source.contains("\nMAC_INT_LIMIT = 10 ** \(digits)\n"))
+    }
+
+    /// Reads nothing of its value, as the channel reads an event's body.
+    private struct AnyReadable: Decodable {
+        init(from decoder: Decoder) throws {}
+    }
+
     @Test("backoff grows and is capped")
     func backoffIsCapped() {
         #expect(SSHChannel.backoffSeconds(afterFailures: 0) == 1)

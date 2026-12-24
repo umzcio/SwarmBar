@@ -4536,6 +4536,13 @@ MAX_BROKER_LINE = 8 * 1024 * 1024
 RELAYED_RID = re.compile(r"^[0-9A-Za-z_-]{1,64}$")
 HOOK_HEADER_MAX = 65536
 MAX_RELAYED_EVENT = 2 * 1024 * 1024
+# What the Mac's JSON readers take of a hook's body. python reads and writes
+# more: NaN and the infinities, integers of any length, nesting past 512. A
+# line holding one is refused whole over there, so the request in it would
+# be held with nobody told of it, and any user can send one. Both limits are
+# well inside the Mac's and far past any tool call.
+MAC_JSON_DEPTH = 256
+MAC_INT_LIMIT = 10 ** 100
 # Events for this helper's Mac wait for the one writer thread, at most this
 # many and this many bytes of them. A Mac that stops reading costs dropped
 # events, never a stalled request: a held request whose event is dropped is
@@ -5604,6 +5611,19 @@ def parse_line(line):
     return message if isinstance(message, dict) else None
 
 
+def mac_can_read(value, depth=0):
+    """Whether the Mac can read parsed JSON once this helper has written it
+    out again. See MAC_JSON_DEPTH."""
+    if isinstance(value, (dict, list)):
+        return depth < MAC_JSON_DEPTH and all(
+            mac_can_read(item, depth + 1)
+            for item in (value.values() if isinstance(value, dict) else value))
+    if isinstance(value, float):
+        # False for the infinities and for NaN, which equals nothing.
+        return value - value == 0
+    return not isinstance(value, int) or -MAC_INT_LIMIT < value < MAC_INT_LIMIT
+
+
 def encode_lines(messages):
     return b"".join((json.dumps(message) + "\n").encode("utf-8") for message in messages)
 
@@ -6004,16 +6024,14 @@ class HookHome(object):
             self.relay.emit(self.resolved(rid))
             return
         if event == "hook":
-            if not self.relay.admit(self.home, size):
-                # Over its home's rate, so this helper's Mac never hears of
-                # it, and the owner is told to let the agent go rather than
-                # have it wait out the hold for that Mac's answer.
-                if rid in self.relayed:
-                    self.forward_reply(rid, {})
-                return
-            rebuilt = self.followed_hook(message)
+            rebuilt = self.followed_hook(message) if self.relay.admit(self.home, size) else None
             if rebuilt is not None:
                 self.relay.emit(rebuilt)
+            elif rid in self.relayed:
+                # Over its home's rate, or nothing a Mac could take, so this
+                # helper's Mac never hears of it. The owner is told to let
+                # the agent go rather than have it wait out the hold.
+                self.forward_reply(rid, {})
 
     def followed_hook(self, message):
         """A hook event from the broker, rebuilt for this helper's Mac, or
@@ -6027,7 +6045,8 @@ class HookHome(object):
         does; the rest is checked for shape and taken as data."""
         rid, path, body = message.get("rid"), message.get("path"), message.get("body")
         if not isinstance(rid, str) or not RELAYED_RID.match(rid) or not isinstance(path, str) \
-                or not HOOK_PATH.match(path) or not isinstance(body, dict):
+                or not HOOK_PATH.match(path) or not isinstance(body, dict) \
+                or not mac_can_read(body):
             return None
         account = message.get("account")
         if isinstance(account, str) and len(account) > HOOK_HEADER_MAX:
@@ -6197,7 +6216,7 @@ class HookHome(object):
         payload = None
         if body is not None and self.relay.admit(self.home, len(body)):
             payload = parse_line(body)
-        if match is None or payload is None or self.closing:
+        if match is None or payload is None or not mac_can_read(payload) or self.closing:
             handler.answer({})
             return
         event = match.group(1)
@@ -6434,12 +6453,7 @@ class HookRelay(object):
         the Mac was never told of has nothing to end and is not sent, or a
         broker could send them without end."""
         home, rid = message.get("home"), message.get("rid")
-        try:
-            line = json_line(message)
-        except (ValueError, TypeError, RecursionError):
-            # Nested too deeply to write, though not to read. Found out by
-            # the writer, it was lost with a hold already waiting on it.
-            return False
+        line = json_line(message)
         size = len(line)
         with self.lock:
             share = self.share(home)

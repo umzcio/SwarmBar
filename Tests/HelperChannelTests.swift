@@ -31,7 +31,8 @@ private func localHelper() throws -> HelperLaunch {
 /// then floods without ever answering. `hooks` pushes `count` events from
 /// `home`, held or not, and `homes` one from each of `count` homes;
 /// `hooksanddie` exits after them. `replies` says what `hook_reply` brought.
-/// `dense` answers with `count` numbers.
+/// `dense` answers with `count` numbers. `oddhooks` pushes `count` events
+/// each for bodies that python writes as JSON and Swift does not read.
 private func scriptedHelper() throws -> HelperLaunch {
     let source = """
     import json, sys, time
@@ -57,6 +58,10 @@ private func scriptedHelper() throws -> HelperLaunch {
         if command == "hooksanddie":
             sys.stdout.flush()
             sys.exit(0)
+        if command == "oddhooks":
+            for body in ("NaN", "-Infinity", "[" * 600 + "]" * 600, '"' + chr(92) + 'ud83d"'):
+                line = hook("/home/a", 0, True).replace('"held"', '"body": {"x": %s}, "held"' % body)
+                sys.stdout.write(line * request["count"])
         if command == "homes":
             sys.stdout.write("".join(hook("/home/%d" % n, 0, False) for n in range(request["count"])))
         if command == "hook_reply":
@@ -703,6 +708,22 @@ struct HelperChannelTests {
         try await channel.sendHookReply(rid: "\(b)-0", body: answer)
         #expect(try await replies(channel).last == .init(rid: "\(b)-0", body: answer))
         #expect(await channel.generation == 1)
+        await channel.shutdown()
+    }
+
+    /// Any user on the host can put these in a hook, and an older helper
+    /// passes them on. The line is lost, but it is that user's line, and a
+    /// host is not broken for what one of its users wrote.
+    @Test("events Swift cannot read are left out, however many, and cost nobody the helper",
+          .enabled(if: pythonAvailable))
+    func unreadableEventsAreNotStrayLines() async throws {
+        let log = LogRecorder()
+        let channel = SSHChannel(launch: try scriptedHelper(), log: log.log)
+        _ = try await channel.request("oddhooks", ["count": .int(SSHChannel.maxStrayLines * 3)])
+        _ = try await channel.request("quick")
+        #expect(await channel.generation == 1)
+        #expect(await channel.reachability == .reachable)
+        #expect(log.lines.count <= 1, "\(log.lines)")
         await channel.shutdown()
     }
 

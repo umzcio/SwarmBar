@@ -1047,18 +1047,15 @@ actor SSHChannel {
     private struct Heard {
         let generation: Int
         var strays = 0
+        /// Each is logged once.
         var droppedEvents = false
+        var lostEvents = false
     }
 
     /// Sends one line where it belongs, off the actor. False when the
     /// process that sent it is finished with and its reader should stop.
     private nonisolated func route(_ line: Data, _ heard: inout Heard) async -> Bool {
         let generation = heard.generation
-        // Before anything decodes it, here or further on.
-        guard !Self.holdsTooManyValues(line) else {
-            await overflowed(generation: generation)
-            return false
-        }
         switch Self.frame(of: line) {
         case .response(let id, let ok):
             if await deliver(Reply(line: line, ok: ok, generation: generation), id: id) { return true }
@@ -1080,6 +1077,15 @@ actor SSHChannel {
                 await eventsOverflowed(generation: generation)
                 return false
             }
+        case .unreadableEvent:
+            if !heard.lostEvents {
+                heard.lostEvents = true
+                log("SwarmBar: \(label): an event could not be read and is left out")
+            }
+            return true
+        case .tooDense:
+            await overflowed(generation: generation)
+            return false
         case .unrouted:
             break
         }
@@ -1140,8 +1146,16 @@ actor SSHChannel {
     private enum Frame {
         case response(Int, ok: Bool)
         case event(EventQueue.Arrival)
+        /// An event holding something Swift does not read.
+        case unreadableEvent
+        /// Costs more to decode than anything a helper sends.
+        case tooDense
         case unrouted
     }
+
+    /// How a helper writes the start of every event it pushes, and of
+    /// nothing else.
+    private static let eventOpening = Data(#"{"event": ""#.utf8)
 
     private struct Envelope: Decodable {
         let id: Int?
@@ -1167,9 +1181,16 @@ actor SSHChannel {
         }
     }
 
+    /// What an event carries is any user's to choose on the host, and an
+    /// older helper forwards what python takes for JSON and Swift does not:
+    /// NaN, or nesting past 512. Such a line is lost, but it says nothing
+    /// against the helper, and counting it as noise would let one user have
+    /// the helper taken from everyone else.
     private nonisolated static func frame(of line: Data) -> Frame {
+        let isEvent = line.starts(with: eventOpening)
+        guard !holdsTooManyValues(line) else { return isEvent ? .unreadableEvent : .tooDense }
         guard !line.isEmpty, let envelope = try? JSONDecoder().decode(Envelope.self, from: line) else {
-            return .unrouted
+            return isEvent ? .unreadableEvent : .unrouted
         }
         if let id = envelope.id { return .response(id, ok: envelope.ok == true) }
         if let event = envelope.event {

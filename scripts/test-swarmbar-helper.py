@@ -3767,6 +3767,19 @@ def is_resolved(rid):
     return lambda e: e.get("event") == "hook_resolved" and e.get("rid") == rid
 
 
+def nested(opening, closing, depth):
+    return opening * depth + b"1" + closing * depth
+
+
+# JSON to python and not to the Mac: numbers no double holds, an integer
+# past what its parser takes, and nesting past its limit, the last of them
+# read by python and too deep for it to write.
+UNREADABLE_ON_MAC = (b"NaN", b"-Infinity", b"1e999", b"9" * 200, nested(b"[", b"]", 300),
+                     nested(b'{"x":', b"}", 300), nested(b'{"x":', b"}", 700))
+READABLE_ON_MAC = (b"1.7976931348623157e+308", b"-" + b"9" * 90, b"true", b"null",
+                   nested(b"[", b"]", 200), nested(b'{"x":', b"}", 200))
+
+
 def everything_written(relay, sink):
     """Waits until every request `relay` has taken is served and every event
     that came of it is written, by sending one more behind them all, and
@@ -4950,15 +4963,25 @@ class HookBudgetTests(unittest.TestCase):
         self.assertFalse(self.relay.emit({"event": "hook_resolved", "home": self.a, "rid": "y"}))
         self.assertEqual(everything_written(self.relay, self.sink), [])
 
-    def test_an_event_too_deep_to_write_holds_nobody(self):
-        # json reads deeper than the helper can write. Queued, it was lost
-        # in the writer while its agent waited for an answer to it.
-        raw = b'{"session_id": "s1", "x": ' + b'{"x":' * 700 + b"1" + b"}" * 700 + b"}"
-        self.assertIsNotNone(helper.parse_line(raw))
-        client = post_hook(self.a, "PermissionRequest", raw=raw)
-        self.clients.append(client)
-        self.assertEqual(read_response(client, timeout=2)[2], {})
+    def test_an_event_the_mac_cannot_read_holds_nobody(self):
+        # python reads and writes all of these, and the Mac refuses the
+        # whole line, so the request was held with nobody told of it. Any
+        # user can send them, and a hundred such lines are what the Mac takes
+        # a broken helper to send.
+        for value in UNREADABLE_ON_MAC:
+            raw = b'{"session_id": "s1", "x": %s}' % value
+            with mock.patch.object(helper.HookHome, "decide") as decide:
+                client = post_hook(self.a, "PermissionRequest", raw=raw)
+                self.clients.append(client)
+                self.assertEqual(read_response(client, timeout=2)[2], {}, raw[:60])
+                decide.assert_not_called()
         self.assertEqual(everything_written(self.relay, self.sink), [])
+        for value in READABLE_ON_MAC:
+            raw = b'{"session_id": "s1", "x": %s}' % value
+            client = post_hook(self.a, "Stop", raw=raw)
+            self.clients.append(client)
+            read_response(client)
+        self.assertEqual(len(everything_written(self.relay, self.sink)), len(READABLE_ON_MAC))
 
     def test_homes_take_turns_on_a_slow_line(self):
         # On a link slower than what one home may send, its backlog must not
@@ -5151,6 +5174,18 @@ class FollowerRelayTests(unittest.TestCase):
         self.hub.relay_message(self.hook(rid="h1", held=True), 100)
         self.assertEqual(json.loads(broker.recv(65536)), {"type": "reply", "rid": "h1", "body": {}})
         self.assertEqual(len(everything_written(relay, sink)), 20)
+
+    def test_a_brokers_event_the_mac_cannot_read_is_let_go(self):
+        relay, sink, broker = self.followed()
+        for n, value in enumerate(UNREADABLE_ON_MAC):
+            rid = "r%d" % n
+            self.hub.relay_message({"type": "held", "rid": rid}, 30)
+            message = helper.parse_line(b'{"event": "hook", "rid": "%s", "path": "/hook/PermissionRequest", '
+                                        b'"held": true, "body": {"x": %s}}' % (rid.encode(), value))
+            self.assertIsNotNone(message, value[:40])
+            self.hub.relay_message(message, 100)
+            self.assertEqual(json.loads(broker.recv(65536)), {"type": "reply", "rid": rid, "body": {}})
+        self.assertEqual(everything_written(relay, sink), [])
 
     def test_a_brokers_lines_are_charged_by_their_length(self):
         relay, sink, _ = self.followed(HOME_BYTE_BURST=1000, HOME_BYTES_PER_SECOND=0)
