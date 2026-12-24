@@ -230,15 +230,18 @@ private struct IntegrationRow: View {
                 Spacer(minLength: 12)
                 control(state)
             }
-            if tool == .openCode, manager.openCodeRulesMoved {
+            if tool == .openCode, let notice = manager.openCodeOrderNotice {
                 HStack(alignment: .firstTextBaseline, spacing: 12) {
-                    Text(IntegrationManager.openCodeOrderNotice)
+                    Text(verbatim: notice)
                         .font(.system(size: 11.5))
                         .foregroundStyle(.orange)
+                        .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 0)
-                    Button("Restore order") { manager.restoreOpenCodeOrder() }
-                        .controlSize(.small)
+                    if manager.canRestoreOpenCodeOrder {
+                        Button("Restore order") { manager.restoreOpenCodeOrder() }
+                            .controlSize(.small)
+                    }
                 }
                 // Under the tool's name: the chip's width and its spacing.
                 .padding(.leading, 39)

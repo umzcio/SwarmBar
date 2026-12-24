@@ -93,34 +93,16 @@ struct JSONText {
         return String(decoding: Self.decoded(bytes[node.range]), as: UTF8.self)
     }
 
-    /// `node`'s text with each object's members in the order `other`'s
-    /// counterpart has them. Only what the two share moves, and only among
-    /// the places it holds already, so a member `other` never had stays
-    /// where it is and every value stays what it is. An object that
-    /// repeats a key on either side has no one order, and is left alone.
-    func text(of node: Node, inOrderOf other: Node) -> [UInt8] {
-        guard case .object(let mine) = node.kind, case .object(let theirs) = other.kind
-        else { return Array(bytes[node.range]) }
-        let places = Dictionary(zip(mine.map(\.key), mine.indices), uniquingKeysWith: { first, _ in first })
-        let counterparts = Dictionary(theirs.map { ($0.key, $0.value) }, uniquingKeysWith: { first, _ in first })
-        guard places.count == mine.count, counterparts.count == theirs.count
-        else { return Array(bytes[node.range]) }
-        var shared = theirs.compactMap { places[$0.key] }.makeIterator()
-        var text: [UInt8] = []
-        var next = node.range.lowerBound
-        for member in mine {
-            text += bytes[next..<member.range.lowerBound]
-            next = member.range.upperBound
-            if counterparts[member.key] != nil, let place = shared.next(),
-               let counterpart = counterparts[mine[place].key] {
-                let moved = mine[place]
-                text += bytes[moved.range.lowerBound..<moved.value.range.lowerBound]
-                text += self.text(of: moved.value, inOrderOf: counterpart)
-            } else {
-                text += bytes[member.range]
-            }
+    /// Whether `node` is the same string, number, true, false or null as
+    /// `other` in `file`, however a string is escaped. Never for an object
+    /// or a list.
+    func isSame(_ node: Node, as other: Node, in file: JSONText) -> Bool {
+        let (mine, theirs) = (bytes[node.range], file.bytes[other.range])
+        return switch (node.kind, other.kind) {
+        case (.string, .string): Self.decoded(mine) == Self.decoded(theirs)
+        case (.other, .other): mine.elementsEqual(theirs)
+        default: false
         }
-        return text + bytes[next..<node.range.upperBound]
     }
 
     /// `value` as a JSON string literal.

@@ -220,9 +220,10 @@ final class RemoteWizardModel {
     /// The command and the prompt for each host's current plan, built once
     /// per plan rather than on every read.
     @ObservationIgnored private var artifacts: [String: Artifacts] = [:]
-    /// Hosts whose OpenCode permission rules the person asked to have back
-    /// in their old order. Each stays until a fresh look finds it right.
-    @ObservationIgnored private var restoringOrder: Set<String> = []
+    /// By host, the OpenCode configs whose permission rules the person asked
+    /// to have back in their old order. Each stays until a fresh look finds
+    /// it right.
+    @ObservationIgnored private var restoringOrder: [String: Set<String>] = [:]
     /// Set while the model writes `watchAs` itself, which is not a pick.
     @ObservationIgnored private var seeding = false
     @ObservationIgnored private var probeTask: Task<Void, Never>?
@@ -634,8 +635,8 @@ final class RemoteWizardModel {
     /// "Restore order": the plan puts those rules back too, listed with its
     /// other changes and made with them.
     func restoreOrder(for alias: String) {
-        guard !isBusy else { return }
-        restoringOrder.insert(alias)
+        guard !isBusy, let plan = plans[alias] else { return }
+        restoringOrder[alias, default: []].formUnion(plan.orderRestores.map(\.path))
         prepare(alias)
     }
 
@@ -774,7 +775,7 @@ final class RemoteWizardModel {
         registered = []
         skippedGitHosts = []
         configProblems = []
-        restoringOrder = []
+        restoringOrder = [:]
         mode = .setUp
         openedAtSetup = false
     }
@@ -924,9 +925,11 @@ final class RemoteWizardModel {
                 try services.undoPlan(probe: probe, watchAs: chosen, loginEUID: user.euid, loginUser: user.user)
             }
             // Asked for once, the order stays part of the plan until there
-            // is nothing left to put back.
-            if plan.orderRestores.isEmpty { restoringOrder.remove(alias) }
-            setPlan(restoringOrder.contains(alias) ? plan.restoringOrder() : plan, for: alias)
+            // is nothing left to put back, by SwarmBar or by hand.
+            let unsettled = plan.ordersByHand.union(plan.orderRestores.map(\.path))
+            let asked = restoringOrder[alias]?.intersection(unsettled) ?? []
+            restoringOrder[alias] = asked.isEmpty ? nil : asked
+            setPlan(asked.isEmpty ? plan : plan.restoringOrder(), for: alias)
         } catch SetupPlanner.PlanError.noHome(let who) {
             setRow(alias) { $0.problem = Self.noHomeMessage(user: who) }
             return
@@ -984,7 +987,7 @@ final class RemoteWizardModel {
     private func isFinished(_ alias: String) -> Bool {
         switch mode {
         case .setUp:
-            return rows.first { $0.id == alias }?.assessment?.status == .ready && !restoringOrder.contains(alias)
+            return rows.first { $0.id == alias }?.assessment?.status == .ready && restoringOrder[alias] == nil
         case .undo:
             guard let plan = plans[alias] else { return false }
             return !plan.changes.contains(where: \.isSent)

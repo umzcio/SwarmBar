@@ -351,23 +351,6 @@ enum OpenCodeConfigTransform {
         return config.replacing([.init((config.root.range.lowerBound + 1)..<kept)])
     }
 
-    /// `text` with its permission rules in the order `original` has them,
-    /// or nil when they are already. For a config an earlier version wrote
-    /// back with sorted keys, whose backup still has the order its owner
-    /// wrote. Rules move and never change: one added since keeps its place,
-    /// one that says something else now still says it, and one taken out
-    /// stays out.
-    static func restoringRuleOrder(_ text: String, from original: String) -> String? {
-        guard let config = JSONText(text), let before = JSONText(original) else { return nil }
-        let originals = ruleSections(before)
-        let edits = ruleSections(config).compactMap { path, rules -> JSONText.Edit? in
-            guard let wanted = originals[path] else { return nil }
-            let ordered = config.text(of: rules, inOrderOf: wanted)
-            return config.bytes[rules.range].elementsEqual(ordered) ? nil : .init(rules.range, ordered)
-        }
-        return edits.isEmpty ? nil : config.replacing(edits)
-    }
-
     /// Whether `text` is, to the byte, what an earlier version's install
     /// made of `original`: read into a dictionary, the entry added, and
     /// written back with sorted keys. If so nobody has touched the file
@@ -392,34 +375,11 @@ enum OpenCodeConfigTransform {
             withJSONObject: root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
         else { return false }
         let written = String(decoding: data, as: UTF8.self) + "\n"
-        return written.utf8.elementsEqual(text.utf8)
-            || restoringRuleOrder(written, from: original)?.utf8.elementsEqual(text.utf8) == true
+        if written.utf8.elementsEqual(text.utf8) { return true }
+        guard case .sorted(let restored?) = OpenCodeRuleOrder.of(written, backup: original) else { return false }
+        return restored.utf8.elementsEqual(text.utf8)
     }
 
-    /// Where OpenCode reads permission rules from, by the keys that lead
-    /// there: "permission", and "tools", the older form it turns into the
-    /// same rules in the same order, for the whole config and in each agent
-    /// or mode. Of a key written twice the last counts, as it does there.
-    private static func ruleSections(_ config: JSONText) -> [[[UInt8]]: JSONText.Node] {
-        var sections: [[[UInt8]]: JSONText.Node] = [:]
-        func add(_ members: [JSONText.Member], within path: [[UInt8]]) {
-            for member in members where ruleKeys.contains(member.key) {
-                sections[path + [member.key]] = member.value
-            }
-        }
-        add(config.members, within: [])
-        for holder in config.members where ruleHolders.contains(holder.key) {
-            guard case .object(let agents) = holder.value.kind else { continue }
-            for agent in agents {
-                guard case .object(let members) = agent.value.kind else { continue }
-                add(members, within: [holder.key, agent.key])
-            }
-        }
-        return sections
-    }
-
-    private static let ruleKeys = ["permission", "tools"].map { Array($0.utf8) }
-    private static let ruleHolders = ["agent", "mode"].map { Array($0.utf8) }
     private static let pluginKey = Array("plugin".utf8)
     private static let newline = UInt8(ascii: "\n")
 
@@ -514,10 +474,15 @@ enum OpenCodeConfigTransform {
     private static let notPlainNames = IntegrationTransformError.unparseable(
         "opencode config's \"plugin\" list holds something other than plain names; edit it by hand")
 
-    /// An empty file is an empty config, as OpenCode reads it.
-    private static func parse(_ text: String) throws -> JSONText {
+    /// A config that is one JSON object, or nil. An empty file is an empty
+    /// config, as OpenCode reads it.
+    static func read(_ text: String) -> JSONText? {
         let isBlank = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        guard let config = JSONText(isBlank ? "{}\n" : text) else {
+        return JSONText(isBlank ? "{}\n" : text)
+    }
+
+    private static func parse(_ text: String) throws -> JSONText {
+        guard let config = read(text) else {
             throw IntegrationTransformError.unparseable(
                 "opencode config could not be parsed (comments in .jsonc are not supported); edit it by hand")
         }

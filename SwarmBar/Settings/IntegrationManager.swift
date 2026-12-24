@@ -31,15 +31,11 @@ final class IntegrationManager {
 
     private(set) var states: [AgentTool: InstallState] = [:]
 
-    /// An OpenCode config here has its permission rules in another order
-    /// than its backup. OpenCode follows the last rule that matches, and
-    /// earlier versions of SwarmBar wrote the file back sorted.
-    private(set) var openCodeRulesMoved = false
-
-    /// What Settings says about it, beside "Restore order". It doesn't say
-    /// whose doing it was: the person may have moved them since.
-    static let openCodeOrderNotice = "Your OpenCode permission rules are in a different order than before "
-        + "SwarmBar, and OpenCode follows the last one that matches."
+    /// What Settings says when the permission rules in an OpenCode config
+    /// here are not in the order their owner gave them, or nil.
+    private(set) var openCodeOrderNotice: String?
+    /// Whether "Restore order" can put any of them back.
+    private(set) var canRestoreOpenCodeOrder = false
 
     /// Marks a bridge script that posts to SwarmBar's owner-only Unix
     /// socket. An installed copy in Application Support without this
@@ -77,7 +73,17 @@ final class IntegrationManager {
         states[.kimiCode] = detectTomlTool(configDir: ".kimi-code")
         states[.bearCode] = detectTomlTool(configDir: ".bearcode")
         states[.openCode] = detectOpenCode()
-        openCodeRulesMoved = openCodeConfigs.contains { (try? orderRestored($0)) != nil }
+        refreshOpenCodeOrder()
+    }
+
+    private func refreshOpenCodeOrder() {
+        let orders = openCodeConfigs.map { config in
+            (path: (config.resolvingSymlinksInPath().path as NSString).abbreviatingWithTildeInPath,
+             order: (try? ruleOrder(config)) ?? .owners)
+        }
+        let notices = orders.compactMap { $0.order.notice($0.path) }
+        openCodeOrderNotice = notices.isEmpty ? nil : notices.joined(separator: "\n")
+        canRestoreOpenCodeOrder = orders.contains { if case .sorted(restored: _?) = $0.order { true } else { false } }
     }
 
     private func detectClaude() -> InstallState {
@@ -205,7 +211,7 @@ final class IntegrationManager {
     func restoreOpenCodeOrder() {
         do {
             for config in openCodeConfigs {
-                if let restored = try orderRestored(config) { try writeBackedUp(restored, to: config) }
+                if case .sorted(let restored?) = try ruleOrder(config) { try writeBackedUp(restored, to: config) }
             }
             refresh()
         } catch {
@@ -213,13 +219,11 @@ final class IntegrationManager {
         }
     }
 
-    /// The config with its rules in its backup's order, or nil when they
-    /// are already, or there is no backup to go by.
-    private func orderRestored(_ config: URL) throws -> String? {
+    /// A config with no backup is one SwarmBar never changed.
+    private func ruleOrder(_ config: URL) throws -> OpenCodeRuleOrder {
         let backup = backupURL(for: config)
-        guard fm.fileExists(atPath: backup.path) else { return nil }
-        return OpenCodeConfigTransform.restoringRuleOrder(
-            try readOrEmpty(config, fallback: ""), from: try readOrEmpty(backup, fallback: ""))
+        guard fm.fileExists(atPath: backup.path) else { return .owners }
+        return .of(try readOrEmpty(config, fallback: ""), backup: try readOrEmpty(backup, fallback: ""))
     }
 
     // MARK: - File plumbing

@@ -519,23 +519,68 @@ struct OpenCodeToggleTests {
         try Data(sorted.utf8).write(to: config)
         let manager = IntegrationManager(home: home)
         manager.refresh()
-        #expect(!manager.openCodeRulesMoved, "there is no backup to go by")
+        #expect(manager.openCodeOrderNotice == nil, "there is no backup to go by")
 
         try Data(ReorderedOpenCodeConfig.original.utf8).write(to: backup)
         manager.refresh()
-        #expect(manager.openCodeRulesMoved)
+        #expect(manager.openCodeOrderNotice == "An earlier version of SwarmBar may have sorted the permission rules in "
+            + "\(shown(config)), and OpenCode follows the last one that matches.")
+        #expect(manager.canRestoreOpenCodeOrder)
         #expect(try data(config) == Data(sorted.utf8))
 
         manager.restoreOpenCodeOrder()
-        #expect(!manager.openCodeRulesMoved)
+        #expect(manager.openCodeOrderNotice == nil)
+        #expect(!manager.canRestoreOpenCodeOrder)
         #expect(manager.states[.openCode] == .installed)
-        let restored = OpenCodeConfigTransform.restoringRuleOrder(sorted, from: ReorderedOpenCodeConfig.original)
-        #expect(try data(config) == Data(try #require(restored).utf8))
+        #expect(try data(config) == Data(try #require(ReorderedOpenCodeConfig.restored(sorted)).utf8))
         #expect(try data(backup) == Data(ReorderedOpenCodeConfig.original.utf8))
     }
 
+    private func shown(_ url: URL) -> String { url.resolvingSymlinksInPath().path }
+
+    /// A deny the person added since, right under the allow it narrows.
+    /// "Restore order" once moved the allow behind it. Now nothing is
+    /// written, and they hear where to find the order they had.
+    @Test func aRuleAddedSinceIsLeftToThePerson() throws {
+        let original = #"{"permission": {"bash": {"git *": "allow", "* --force*": "deny", "docker *": "allow"}}}"#
+        let edited = try ReorderedOpenCodeConfig.rewritten(original).replacingOccurrences(
+            of: "\"docker *\" : \"allow\",", with: "\"docker *\" : \"allow\",\n      \"docker run*\" : \"deny\",")
+        #expect(try ReorderedOpenCodeConfig.keys(edited, "permission", "bash")
+            == ["* --force*", "docker *", "docker run*", "git *"])
+        try Data(edited.utf8).write(to: config)
+        try Data(original.utf8).write(to: backup)
+        let manager = IntegrationManager(home: home)
+        manager.refresh()
+        #expect(manager.openCodeOrderNotice == "An earlier version of SwarmBar may have sorted the permission rules in "
+            + "\(shown(config)), and OpenCode follows the last one that matches. Put them back by hand, keeping "
+            + "what has changed since: \(shown(backup)) has the order from before.")
+        #expect(!manager.canRestoreOpenCodeOrder)
+        manager.restoreOpenCodeOrder()
+        #expect(try data(config) == Data(edited.utf8))
+        #expect(manager.openCodeOrderNotice != nil)
+    }
+
+    /// Switched on with this version, which leaves the order alone, so the
+    /// move after that is the person's own: nothing to say or to undo.
+    @Test func thePersonsOwnMoveIsNotToldAsSwarmBars() throws {
+        let deny = #""* --force*": "deny""#, allow = #""git *": "allow""#
+        try Data("{\"permission\": {\"bash\": {\(deny), \(allow)}}}\n".utf8).write(to: config)
+        let manager = IntegrationManager(home: home)
+        manager.setEnabled(.openCode, true)
+        #expect(manager.states[.openCode] == .installed)
+        let mine = String(decoding: try data(config), as: UTF8.self)
+            .replacingOccurrences(of: "\(deny), \(allow)", with: "\(allow), \(deny)")
+        try Data(mine.utf8).write(to: config)
+        manager.refresh()
+        #expect(manager.openCodeOrderNotice == nil)
+        manager.restoreOpenCodeOrder()
+        #expect(try data(config) == Data(mine.utf8))
+        #expect(try ReorderedOpenCodeConfig.keys(mine, "permission", "bash") == ["git *", "* --force*"])
+    }
+
     /// The backup sits beside the file a link leads to, which is the one
-    /// written. A second config OpenCode also reads is looked at too.
+    /// written. A second config OpenCode also reads is looked at too, and
+    /// one that takes a person does not hold up the other.
     @Test func theOrderIsPutBackThroughALinkAndInEitherConfig() throws {
         let shared = home.appendingPathComponent("dotfiles.json")
         let sorted = try ReorderedOpenCodeConfig.rewritten()
@@ -543,14 +588,22 @@ struct OpenCodeToggleTests {
         try Data(ReorderedOpenCodeConfig.original.utf8)
             .write(to: shared.appendingPathExtension("backup-swarmbar"))
         try FileManager.default.createSymbolicLink(at: config, withDestinationURL: shared)
-        try Data("{}\n".utf8).write(to: config.deletingPathExtension().appendingPathExtension("jsonc"))
+        let other = config.deletingPathExtension().appendingPathExtension("jsonc")
+        let changed = sorted.replacingOccurrences(of: "\"git *\" : \"allow\"", with: "\"git *\" : \"ask\"")
+        try Data(changed.utf8).write(to: other)
+        try Data(ReorderedOpenCodeConfig.original.utf8).write(to: other.appendingPathExtension("backup-swarmbar"))
 
         let manager = IntegrationManager(home: home)
         manager.refresh()
-        #expect(manager.openCodeRulesMoved)
+        let both = try #require(manager.openCodeOrderNotice)
+        #expect(both.contains("\(shown(shared)), and") && both.contains("\(shown(other)).backup-swarmbar has"))
+        #expect(manager.canRestoreOpenCodeOrder)
         manager.restoreOpenCodeOrder()
-        #expect(!manager.openCodeRulesMoved)
-        #expect(try data(shared) != Data(sorted.utf8))
+        #expect(manager.openCodeOrderNotice?.contains(shown(shared)) == false)
+        #expect(manager.openCodeOrderNotice?.contains(shown(other)) == true)
+        #expect(!manager.canRestoreOpenCodeOrder)
+        #expect(try data(shared) == Data(try #require(ReorderedOpenCodeConfig.restored(sorted)).utf8))
+        #expect(try data(other) == Data(changed.utf8))
         let type = try FileManager.default.attributesOfItem(atPath: config.path)[.type] as? FileAttributeType
         #expect(type == .typeSymbolicLink)
     }
@@ -590,6 +643,13 @@ enum ReorderedOpenCodeConfig {
         return String(decoding: data, as: UTF8.self) + "\n"
     }
 
+    /// The config with its rules in the backup's order, or nil when they
+    /// are not to be put back.
+    static func restored(_ text: String, _ backup: String = original) -> String? {
+        guard case .sorted(let restored) = OpenCodeRuleOrder.of(text, backup: backup) else { return nil }
+        return restored
+    }
+
     /// The keys of the object a path of keys leads to, in order.
     static func keys(_ text: String, _ path: String...) throws -> [String] {
         var node = try #require(JSONText(text)).root
@@ -614,7 +674,7 @@ struct OpenCodeRuleOrderTests {
     @Test func theOriginalOrderIsPutBack() throws {
         let sorted = try Config.rewritten()
         #expect(try Config.keys(sorted, "permission", "bash") == ["* --force*", "git *"])
-        let restored = try #require(OpenCodeConfigTransform.restoringRuleOrder(sorted, from: Config.original))
+        let restored = try #require(Config.restored(sorted))
         for path in [["permission"], ["permission", "bash"], ["tools"], ["agent", "review", "permission"],
                      ["agent", "review", "tools"], ["mode", "plan", "permission"]] {
             func keys(_ text: String) throws -> [String] {
@@ -637,21 +697,73 @@ struct OpenCodeRuleOrderTests {
         #expect(lines(restored) == lines(sorted))
         #expect(restored.utf8.count == sorted.utf8.count)
         #expect(OpenCodeConfigTransform.isInstalled(restored))
-        #expect(OpenCodeConfigTransform.restoringRuleOrder(restored, from: Config.original) == nil)
+        #expect(OpenCodeRuleOrder.of(restored, backup: Config.original) == .owners)
     }
 
-    /// Rules edited since stay edited. One that is new keeps its place
-    /// among the rest, one that changed keeps what it says, and one that
-    /// was taken out does not come back.
-    @Test func laterEditsAreKept() throws {
-        let original = #"{"permission": {"bash": {"git *": "allow", "* --force*": "deny", "npm *": "ask", "* rm*": "deny"}}}"#
-        let now = #"{"permission": {"edit": "ask", "bash": {"* --force*": "ask", "* rm*": "deny", "ls": "allow", "git *": "allow"}}}"#
-        #expect(OpenCodeConfigTransform.restoringRuleOrder(now, from: original)
-            == #"{"permission": {"edit": "ask", "bash": {"git *": "allow", "* --force*": "ask", "ls": "allow", "* rm*": "deny"}}}"#)
+    /// A `bash` section, and a whole config of just that.
+    private func bash(_ rules: String) -> String { "{\"permission\": {\"bash\": {\(rules)}}}" }
+
+    /// A rule written since the sort was put after the ones it overrides
+    /// and before the ones that override it. Putting the others back once
+    /// moved an allow behind a newer deny, and OpenCode ran what that deny
+    /// was there to stop. Where a rule would change sides with another, all
+    /// of it is left to the person.
+    @Test func aRuleWrittenSinceNeverChangesSides() throws {
+        let before = bash(#""*": "ask", "git *": "allow", "npm *": "allow", "* --force*": "deny", "docker *": "allow""#)
+        let force = #""*": "ask", "* --force*": "deny""#
+        for now in [
+            // New, right under the allow it narrows.
+            bash(#"\#(force), "docker *": "allow", "docker run*": "deny", "git *": "allow", "npm *": "allow""#),
+            // One of the shared rules says something else now.
+            bash(#"\#(force), "docker *": "deny", "git *": "allow", "npm *": "allow""#),
+            // Two of one rule, of which OpenCode takes the place of the
+            // first and the word of the last.
+            bash(#"\#(force), "docker *": "allow", "git *": "allow", "npm *": "allow", "git *": "ask""#),
+        ] {
+            #expect(OpenCodeRuleOrder.of(now, backup: before) == .sorted(restored: nil), "\(now)")
+        }
+        // New inside a tool's own rules, and it is the tools that move: the
+        // catch-all, first since the sort, would end up overriding it.
+        let tools = #"{"permission": {"bash": {"git *": "allow"}, "*": "ask"}}"#
+        #expect(OpenCodeRuleOrder.of(
+            #"{"permission": {"*": "ask", "bash": {"git *": "allow", "git push*": "deny"}}}"#, backup: tools)
+            == .sorted(restored: nil))
+        // A tool in both places has the one's order and the other's rules
+        // in OpenCode 1, so what was written there would move with it.
+        func both(_ rules: String, _ tools: String) -> String {
+            "{\"permission\": {\"mcp_*\": {\(rules)}}, \"tools\": {\(tools)}}"
+        }
+        let read = #""read": "ask""#, owners = #""mcp_*": false, "*": true"#, sorted = #""*": true, "mcp_*": false"#
+        #expect(OpenCodeRuleOrder.of(both(#"\#(read), "delete": "deny""#, sorted), backup: both(read, owners))
+            == .sorted(restored: nil))
+        #expect(OpenCodeRuleOrder.of(both(read, sorted), backup: both(read, owners))
+            == .sorted(restored: both(read, owners)))
     }
 
-    /// Nothing to say when the order is the same, when no rule is shared,
-    /// or when only something that is not a rule was moved.
+    /// Written before or after all that moves, a rule is no obstacle, and
+    /// neither is one taken out: it stays out.
+    @Test func otherLaterEditsAreKept() throws {
+        let before = bash(#""git *": "allow", "* --force*": "deny", "npm *": "ask", "* rm*": "deny""#)
+        for (now, restored) in [
+            (bash(#""* --force*": "deny", "* rm*": "deny", "git *": "allow", "npm *": "ask", "git push*": "ask""#),
+             bash(#""git *": "allow", "* --force*": "deny", "npm *": "ask", "* rm*": "deny", "git push*": "ask""#)),
+            (bash(#""ls": "allow", "* --force*": "deny", "* rm*": "deny", "git *": "allow", "npm *": "ask""#),
+             bash(#""ls": "allow", "git *": "allow", "* --force*": "deny", "npm *": "ask", "* rm*": "deny""#)),
+            (bash(#""* --force*": "deny", "* rm*": "deny", "git *": "allow""#),
+             bash(#""git *": "allow", "* --force*": "deny", "* rm*": "deny""#)),
+            // Changed, but in the place among the others it always had.
+            (bash(#""* --force*": "deny", "git *": "allow", "npm *": "allow""#),
+             bash(#""git *": "allow", "* --force*": "deny", "npm *": "allow""#)),
+            // New in a tool that keeps its place while others move.
+            (#"{"permission": {"bash": {"* --force*": "deny", "git *": "allow"}, "edit": {"*.env": "deny"}}}"#,
+             #"{"permission": {"bash": {"git *": "allow", "* --force*": "deny"}, "edit": {"*.env": "deny"}}}"#),
+        ] {
+            #expect(OpenCodeRuleOrder.of(now, backup: before) == .sorted(restored: restored), "\(now)")
+        }
+    }
+
+    /// Nothing to say when the order is the backup's, when no rule is
+    /// shared, or when only something that is not a rule was moved.
     @Test func anOrderThatAgreesIsLeftAlone() throws {
         let rules = #"{"permission": {"bash": {"b": "allow", "a": "deny"}}, "model": "m"}"#
         for (now, before) in [
@@ -660,28 +772,169 @@ struct OpenCodeRuleOrderTests {
             (rules, #"{"permission": "allow"}"#), (#"{"permission": "allow"}"#, rules),
             (rules, #"{"permission": {"bash": {"c": "allow", "d": "deny"}}}"#), (rules, "{}"), ("{}", rules), ("", rules),
             (#"{"provider": {"a": 1, "b": 2}}"#, #"{"provider": {"b": 2, "a": 1}}"#),
-            // Neither of these says one order.
-            (rules, "// mine\n" + #"{"permission": {"bash": {"a": "deny", "b": "allow"}}}"#), (rules, "not json"),
-            (rules, #"{"permission": {"bash": {"a": "deny", "b": "allow", "a": "ask"}}}"#),
         ] {
-            #expect(OpenCodeConfigTransform.restoringRuleOrder(now, from: before) == nil, "\(now) after \(before)")
+            #expect(OpenCodeRuleOrder.of(now, backup: before) == .owners, "\(now) after \(before)")
         }
     }
 
-    /// Any shuffle of any rules comes back, whatever is nested or spaced
-    /// how, and only the rules move.
-    @Test func anyShuffleComesBack() throws {
-        var random = SeededRandom(state: 7)
-        for _ in 0..<200 {
-            let patterns = (0..<Int.random(in: 2...6, using: &random)).map { "\"p\($0) \u{E9}*\\\"\"" }
-            func rules(_ order: [String], _ gap: String) -> String {
-                "{\"x\": [1, {}],\(gap)\"permission\": {" + order.map { "\(gap)\($0):\(gap)\"\($0.count)\"" }
-                    .joined(separator: ",") + "\(gap)}}\n"
+    /// An order no sort gives is one a person did, whether or not the file
+    /// was ever sorted. Told that SwarmBar had done it, somebody who had
+    /// moved a deny behind an allow to make it count was one click away
+    /// from taking that back.
+    @Test func anOrderAPersonGaveIsTheirs() throws {
+        for (now, before) in [
+            (bash(#""git *": "allow", "* --force*": "deny""#), bash(#""* --force*": "deny", "git *": "allow""#)),
+            (bash(#""b": "ask", "a": "ask", "c": "deny""#), bash(#""c": "deny", "a": "ask", "b": "ask""#)),
+        ] {
+            #expect(OpenCodeRuleOrder.of(now, backup: before) == .owners, "\(now) after \(before)")
+        }
+        // Theirs stays as it is where another section is still sorted.
+        let before = #"{"permission": {"bash": {"c": "deny", "a": "ask", "b": "ask"}, "edit": {"b": "ask", "a": "deny"}}}"#
+        #expect(OpenCodeRuleOrder.of(
+            #"{"permission": {"bash": {"b": "ask", "a": "ask", "c": "deny"}, "edit": {"a": "deny", "b": "ask"}}}"#,
+            backup: before)
+            == .sorted(restored: #"{"permission": {"bash": {"b": "ask", "a": "ask", "c": "deny"}, "edit": {"b": "ask", "a": "deny"}}}"#))
+    }
+
+    /// The catch-all put first, where OpenCode wants it, is where a sort
+    /// puts it as well. What tells the two apart is the rest of the file:
+    /// earlier versions sorted all of it, so while anything outside the
+    /// rules has an order of its owner's own, no such version wrote it.
+    @Test func aSortedOrderInAFileNeverSortedIsTheirs() throws {
+        let rules = #""permission": {"git *": "allow", "*": "ask"}"#
+        let moved = #""permission": {"*": "ask", "git *": "allow"}"#
+        for rest in [#""theme": "dark", "#, #""provider": {"z": {}, "a": {}}, "#,
+                     #""agent": {"b": {"model": "m", "color": "c"}}, "#] {
+            #expect(OpenCodeRuleOrder.of("{\(rest)\(moved)}", backup: "{\(rest)\(rules)}") == .owners, "\(rest)")
+            let sorted = try Config.rewritten("{\(rest)\(rules)}")
+            #expect(Config.restored(sorted, "{\(rest)\(rules)}") != nil, "\(rest)")
+        }
+        // Nothing here tells them apart, so the person is asked.
+        #expect(OpenCodeRuleOrder.of("{\(moved)}", backup: "{\(rules)}") == .sorted(restored: "{\(rules)}"))
+    }
+
+    /// Made-up rules, sorted and then edited, from a fixed seed. Whatever is
+    /// put back has the backup's order and every rule written since with
+    /// the same ones before it as when it was written, worked out here the
+    /// slow way. What is left to a person is only what cannot have both.
+    @Test func whatIsPutBackKeepsEveryRuleWrittenSinceInItsPlace() throws {
+        var random = SeededRandom(state: 41)
+        var seen = (restored: 0, byHand: 0, owners: 0)
+        for _ in 0..<1500 {
+            let before = MadeUpRules.random(using: &random)
+            var now = try MadeUpRules(Config.rewritten(before.text))
+            for _ in 0..<Int.random(in: 0...2, using: &random) { now.edit(using: &random) }
+            let target = now.inOrder(of: before)
+            let shown = "\(now.text) after \(before.text)"
+            switch OpenCodeRuleOrder.of(now.text, backup: before.text) {
+            case .owners:
+                #expect(target == now, "\(shown)")
+                seen.owners += 1
+            case .sorted(let restored?):
+                #expect(try MadeUpRules(restored) == target && target != now, "\(shown) became \(restored)")
+                #expect(target.keepsNewRules(of: now, since: before), "\(shown) became \(restored)")
+                seen.restored += 1
+            case .sorted(nil):
+                #expect(target != now && !target.keepsNewRules(of: now, since: before), "\(shown)")
+                seen.byHand += 1
             }
-            let before = rules(patterns, " ")
-            let shuffled = patterns.shuffled(using: &random)
-            let restored = OpenCodeConfigTransform.restoringRuleOrder(rules(shuffled, "\n\t"), from: before)
-            #expect(restored == (shuffled == patterns ? nil : rules(patterns, "\n\t")))
+        }
+        #expect(min(seen.restored, seen.byHand, seen.owners) > 100, "\(seen)")
+    }
+}
+
+/// The `permission` section of a config as its rules in order, made up.
+struct MadeUpRules: Equatable {
+    struct Tool: Equatable {
+        var name: String
+        var rules: [Rule]
+    }
+
+    struct Rule: Equatable, Hashable {
+        var pattern: String
+        var action: String
+    }
+
+    private static let actions = ["allow", "ask", "deny"]
+    var tools: [Tool] = []
+
+    init(tools: [Tool]) { self.tools = tools }
+
+    init(_ text: String) throws {
+        let config = try #require(JSONText(text))
+        let permission = try #require(config.members.first { $0.key == Array("permission".utf8) })
+        guard case .object(let members) = permission.value.kind else { return }
+        tools = try members.map { tool in
+            guard case .object(let rules) = tool.value.kind else { throw CocoaError(.coderInvalidValue) }
+            return Tool(name: String(decoding: tool.key, as: UTF8.self), rules: try rules.map {
+                Rule(pattern: String(decoding: $0.key, as: UTF8.self), action: try #require(config.string($0.value)))
+            })
+        }
+    }
+
+    static func random(using random: inout SeededRandom) -> MadeUpRules {
+        let names = ["*", "bash", "edit", "mcp_*"].shuffled(using: &random)
+        return MadeUpRules(tools: names.prefix(Int.random(in: 1...3, using: &random)).map { name in
+            let patterns = ["*", "git *", "* --force*", "npm *", "a10", "a9"].shuffled(using: &random)
+            return Tool(name: name, rules: patterns.prefix(Int.random(in: 1...4, using: &random)).map {
+                Rule(pattern: $0, action: actions.randomElement(using: &random)!)
+            })
+        })
+    }
+
+    var text: String {
+        "{\"permission\": {" + tools.map { tool in
+            "\"\(tool.name)\": {" + tool.rules.map { "\"\($0.pattern)\": \"\($0.action)\"" }.joined(separator: ", ") + "}"
+        }.joined(separator: ", ") + "}}"
+    }
+
+    /// One thing a person does to the file: a rule or a tool added
+    /// somewhere, a rule's action changed, or a rule taken out.
+    mutating func edit(using random: inout SeededRandom) {
+        let tool = tools.indices.randomElement(using: &random)!
+        let action = Self.actions.randomElement(using: &random)!
+        switch Int.random(in: 0..<5, using: &random) {
+        case 0, 1:
+            let rule = Rule(pattern: "new \(Int.random(in: 0..<1_000_000, using: &random))", action: action)
+            tools[tool].rules.insert(rule, at: Int.random(in: 0...tools[tool].rules.count, using: &random))
+        case 2:
+            let new = Tool(name: "tool \(Int.random(in: 0..<1_000_000, using: &random))",
+                           rules: [Rule(pattern: "*", action: action)])
+            tools.insert(new, at: Int.random(in: 0...tools.count, using: &random))
+        case 3:
+            tools[tool].rules[tools[tool].rules.indices.randomElement(using: &random)!].action = action
+        default:
+            guard tools[tool].rules.count > 1 else { return }
+            tools[tool].rules.remove(at: tools[tool].rules.indices.randomElement(using: &random)!)
+        }
+    }
+
+    /// These rules with what `other` has as well in its order, in the places
+    /// they hold between them.
+    func inOrder(of other: MadeUpRules) -> MadeUpRules {
+        func dealt<T>(_ mine: [T], _ theirs: [T], _ name: KeyPath<T, String>) -> [T] {
+            let shared = theirs.compactMap { their in mine.first { $0[keyPath: name] == their[keyPath: name] } }
+            var next = shared.makeIterator()
+            return mine.map { item in
+                theirs.contains { $0[keyPath: name] == item[keyPath: name] } ? next.next()! : item
+            }
+        }
+        return MadeUpRules(tools: dealt(tools, other.tools, \.name).map { tool in
+            let theirs = other.tools.first { $0.name == tool.name }?.rules ?? []
+            return Tool(name: tool.name, rules: dealt(tool.rules, theirs, \.pattern))
+        })
+    }
+
+    /// The list OpenCode makes of them, of which it follows the last match.
+    private var list: [[String]] {
+        tools.flatMap { tool in tool.rules.map { [tool.name, $0.pattern, $0.action] } }
+    }
+
+    /// Whether every rule `before` does not have still comes after the same
+    /// ones as in `now`.
+    func keepsNewRules(of now: MadeUpRules, since before: MadeUpRules) -> Bool {
+        now.list.filter { !before.list.contains($0) }.allSatisfy { rule in
+            Set(list.prefix { $0 != rule }) == Set(now.list.prefix { $0 != rule })
         }
     }
 }

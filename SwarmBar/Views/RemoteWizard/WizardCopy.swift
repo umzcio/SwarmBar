@@ -40,13 +40,10 @@ enum WizardCopy {
             : "\(count) sessions run as \(users) and aren't shown"
     }
 
-    /// Said beside "Restore order". An earlier version of SwarmBar may have
-    /// sorted these, or the person moved them, and the plan can't tell.
+    /// Said beside "Restore order".
     static func orderNotice(_ paths: [String]) -> String? {
         guard let path = paths.first else { return nil }
-        let place = paths.count == 1 ? path : "\(paths.count) OpenCode configs here"
-        return "The permission rules in \(place) are in a different order than before SwarmBar, "
-            + "and OpenCode follows the last one that matches."
+        return OpenCodeRuleOrder.sortedNotice(paths.count == 1 ? path : "\(paths.count) OpenCode configs here")
     }
 
     /// The done step's title for an undo.
