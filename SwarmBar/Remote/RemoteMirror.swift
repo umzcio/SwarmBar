@@ -4,7 +4,6 @@ import Synchronization
 enum RemoteMirrorError: Error, CustomStringConvertible {
     case cannotCreate(String)
     case outsideMirror(String)
-    case overBudget(String)
     case nameRefused(String)
     case conflict(String)
     case deleted(String)
@@ -13,7 +12,6 @@ enum RemoteMirrorError: Error, CustomStringConvertible {
         switch self {
         case .cannotCreate(let path): "cannot create mirror file \(path)"
         case .outsideMirror(let path): "refused a path outside the mirror: \(path)"
-        case .overBudget(let detail): "refused a snapshot: \(detail)"
         case .nameRefused(let path): "this Mac's file system refuses the name \(path)"
         case .conflict(let path): "another entry stands where \(path) belongs"
         case .deleted(let path): "the mirror at \(path) was deleted while in use"
@@ -472,9 +470,10 @@ struct RemoteMirror: Sendable {
                 behind.insert(record.path)
             }
         }
-        // How many of each home's files wait to be shipped whole, which can
+        // How many of each home's records are left out until the host ships
+        // them whole, and how many because it is over its share. Either can
         // be all of them, so they are counted rather than named.
-        var waiting: [Int: Int] = [:]
+        var waiting: [Int: Int] = [:], over: [Int: Int] = [:]
         let colliding = collidingFiles(in: snapshot)
         var files: [(record: RemoteFileRecord, url: URL, home: Int)] = []
         for record in snapshot.files {
@@ -511,11 +510,11 @@ struct RemoteMirror: Sendable {
             }
             files.append((record, url, home))
         }
-        let dirs = snapshot.dirs.compactMap { record -> (RemoteDirRecord, URL)? in
+        var dirs = snapshot.dirs.compactMap { record -> (record: RemoteDirRecord, url: URL, home: Int)? in
             guard let url = mapped(record.path), let home = home(of: url.path), !homes[home].isShared,
                   held(record.path, url)
             else { return nil }
-            return (record, url)
+            return (record, url, home)
         }
         // An omission this Mac could never hold keeps nothing, since
         // nothing can be at its path; it is refused like a record.
@@ -530,7 +529,7 @@ struct RemoteMirror: Sendable {
         let omitted = Set(omissions.map(\.path) + oversized + homes.filter(\.isShared).map(\.url.path))
         let filePaths = Set(files.map(\.url.path))
 
-        let keep = Kept(files.map(\.url.path) + dirs.map(\.1.path) + omitted + homes.map(\.url.path))
+        let keep = Kept(files.map(\.url.path) + dirs.map(\.url.path) + omitted + homes.map(\.url.path))
 
         // Sweep first, from the root, so whatever this snapshot does not
         // account for goes wherever it sits, a home no longer listed
@@ -572,44 +571,55 @@ struct RemoteMirror: Sendable {
             waiting[home, default: 0] += 1
             return true
         }
-        for (home, count) in waiting.sorted(by: { $0.key < $1.key }) {
-            warnings.append("left \(count) \(count == 1 ? "file" : "files") in "
-                + "\(DisplayText.line(homes[home].path)) as they were until the host ships them whole")
-        }
 
-        // The budget is checked against what is left after the sweep, and
-        // before anything is written, so an accepted snapshot never takes
-        // the mirror past it.
-        let before = usage()
-        let cost = Self.estimatedCost(files: files.map(\.record), dirs: dirs.count)
-        if let reason = budget.refusal(bytes: before.bytes + cost.bytes, entries: before.entries + cost.entries) {
-            throw RemoteMirrorError.overBudget(reason)
+        // What each home may have is settled on what is left after the
+        // sweep, and before anything is written, so the mirror never passes
+        // its budget and no home pays for another's records: a home over its
+        // share, or among the largest when all of them would pass the total,
+        // has its own left out, and everything else is written. First with
+        // each held to its share alone, which is all an honest host needs.
+        let places = homeOf.compactMapValues { $0 }
+        var holding = holdings(homes: places)
+        func planned() -> [Write] {
+            dirs.map { Write(home: $0.home, directory: $0.url.path, cost: Amount()) }
+                + files.map { Write(home: $0.home, directory: Self.parent($0.url.path), cost: cost(of: $0.record, at: $0.url)) }
         }
-        // And what writing it costs on the way. A gap the file system
-        // zero-fills is punched once its file is written, so it never shows
-        // in the mirror's size, but it is still allocated and freed, and
-        // the host chooses every gap. An honest snapshot fills a few hundred
-        // megabytes at most, since the helper's byte budgets bound the
-        // files it ships fresh.
-        let fill = files.reduce(0) { total, item in
-            let (record, url, _) = item
-            var info = stat()
-            let end = !record.reset && lstat(url.path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG
-                ? Int(info.st_size) : 0
-            return total + Self.estimatedFill(record, from: end)
+        var writes = planned()
+        var plan = admit(writes, holding: holding, limit: budget.home)
+        let limit = budget.level(plan.using)
+        // What a home has already can be over what is left for it, when
+        // others need the room. Its oldest files go, and it is behind on
+        // them as on any the mirror left out.
+        var evicted = Set<String>()
+        for home in homes.indices where !(holding[home] ?? Amount()).fits(limit) {
+            let gone = evict(home, homes: places, holding: &holding[home, default: Amount()], to: limit)
+            evicted.formUnion(gone)
+            if !gone.isEmpty { over[home, default: 0] += gone.count }
         }
-        if fill > budget.allocatedBytes {
-            throw RemoteMirrorError.overBudget(
-                "writing it would zero-fill \(fill) bytes of gaps, over the mirror's "
-                + "\(budget.allocatedBytes) byte budget")
+        if !evicted.isEmpty {
+            files.removeAll { record, url, _ in
+                guard !record.reset, evicted.contains(url.path) else { return false }
+                behind.insert(record.path)
+                return true
+            }
+            writes = planned()
         }
+        if limit != budget.home || !evicted.isEmpty {
+            plan = admit(writes, holding: holding, limit: limit)
+        }
+        for index in plan.refused {
+            over[writes[index].home, default: 0] += 1
+            if index >= dirs.count { leaveOut(files[index - dirs.count].record) }
+        }
+        files = files.indices.filter { !plan.refused.contains(dirs.count + $0) }.map { files[$0] }
+        dirs = dirs.indices.filter { !plan.refused.contains($0) }.map { dirs[$0] }
 
         // A name the file system still refuses, past what holds() can
         // foresee, is skipped the same way, and so is an entry of the wrong
         // kind past what collidingFiles foresees. Anything else, a full
         // disk or an unwritable root, means the mirror itself is unusable.
         var refused = Set<String>()
-        for (record, url) in dirs {
+        for (record, url, _) in dirs {
             do {
                 try createDirectory(url)
             } catch where Self.isNameRefusal(error) {
@@ -621,18 +631,23 @@ struct RemoteMirror: Sendable {
             }
         }
         // What the writes have really added, file by file. The estimate
-        // assumes every gap is punched, and on a volume that refuses
-        // F_PUNCHHOLE each gap stays, so writing stops as soon as the real
-        // figure passes the budget rather than once the disk is full.
-        var grown = 0
+        // takes every gap for punched, until a volume first refuses to punch
+        // one, and then that gap stays allocated. So a home is written no
+        // further once its real figure passes what it may have, rather than
+        // once the disk is full, and the file that took it there goes again.
+        var full = Set<Int>()
         func allocated(_ url: URL) -> Int {
             var info = stat()
             return lstat(url.path, &info) == 0 ? Int(info.st_blocks) * 512 : 0
         }
-        for (record, url, _) in files {
+        for (record, url, home) in files {
+            if full.contains(home), !record.chunks.isEmpty {
+                over[home, default: 0] += 1
+                leaveOut(record)
+                continue
+            }
+            let before = allocated(url)
             do {
-                let start = allocated(url)
-                defer { grown += allocated(url) - start }
                 let skipped = try write(record, to: url)
                 if !skipped.isEmpty { leaveOut(record) }
                 warnings += skipped
@@ -643,14 +658,19 @@ struct RemoteMirror: Sendable {
                 warnings.append("skipped \(record.path): \(Self.collisionReason)")
                 leaveOut(record)
             }
-            if let reason = budget.refusal(bytes: before.bytes + grown, entries: 0) {
-                throw RemoteMirrorError.overBudget(reason)
+            let after = allocated(url), used = (holding[home] ?? Amount()).bytes + after - before
+            holding[home, default: Amount()].bytes = used
+            if after > before, used > limit.bytes, unlink(url.path) == 0 {
+                holding[home, default: Amount()].bytes -= after
+                full.insert(home)
+                over[home, default: 0] += 1
+                leaveOut(record)
             }
         }
         // Last, because creating and removing entries above moves a
         // directory's mtime. Only on what is still a directory, since a
         // file whose name folds onto one may have taken its place.
-        for (record, url) in dirs where !refused.contains(url.path) {
+        for (record, url, _) in dirs where !refused.contains(url.path) {
             var info = stat()
             guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { continue }
             let attributes = Self.times(
@@ -660,63 +680,179 @@ struct RemoteMirror: Sendable {
                 try fm.setAttributes(attributes, ofItemAtPath: url.path)
             }
         }
-        // Checked again on what landed. The estimate assumes holes are
-        // punched, and on a volume that refuses F_PUNCHHOLE a gap stays
-        // allocated, so only the real figure can say the mirror is inside
-        // the budget.
-        let after = usage()
-        if let reason = budget.refusal(bytes: after.bytes, entries: after.entries) {
-            throw RemoteMirrorError.overBudget(reason)
+        for (home, count) in waiting.sorted(by: { $0.key < $1.key }) {
+            warnings.append("left \(count) \(count == 1 ? "file" : "files") in "
+                + "\(DisplayText.line(homes[home].path)) as they were until the host ships them whole")
+        }
+        for (home, count) in over.sorted(by: { $0.key < $1.key }) {
+            warnings.append("left out \(count) \(count == 1 ? "record" : "records") of "
+                + "\(DisplayText.line(homes[home].path)), over its share of this Mac's mirror")
         }
         notes.current = StreamNotes.Notes(
             begun: true, behind: behind, sharedHomes: shared, writtenFor: writtenFor)
         return warnings
     }
 
-    /// Ceilings on one host's whole mirror, across every snapshot on a
-    /// stream. Each snapshot is already bounded on its own, but the mirror
-    /// keeps what it was sent until a later snapshot stops listing it, and
-    /// an omitted path keeps its whole subtree, so without a total a host
-    /// could add a little every poll and fill this Mac's disk. A snapshot
-    /// that would pass either ceiling is refused, which resets the stream.
-    struct Budget: Sendable {
+    /// An amount of what the mirror is held to.
+    struct Amount: Sendable, Equatable {
         /// Allocated bytes, not logical size: a sparse mirror file of any
         /// length costs only the blocks written.
-        let allocatedBytes: Int
+        var bytes = 0
         /// Files and directories.
-        let entries: Int
+        var entries = 0
+        /// Bytes the file system zero-fills on the way to writing one
+        /// snapshot. A gap is punched once its file is written, so it never
+        /// shows in the mirror's size, but it is allocated and freed all
+        /// the same, and the file's owner chooses every gap.
+        var fill = 0
 
-        /// An honest host's mirror is its live sessions' tails (each
-        /// trimmed past 8 MB) plus whole databases and indexes of at most
-        /// 16 MB, a few hundred megabytes at the very most.
-        static let standard = Budget(allocatedBytes: 2 * 1024 * 1024 * 1024, entries: 100_000)
+        static func + (one: Amount, other: Amount) -> Amount {
+            Amount(bytes: one.bytes + other.bytes, entries: one.entries + other.entries, fill: one.fill + other.fill)
+        }
 
-        func refusal(bytes: Int, entries: Int) -> String? {
-            if bytes > allocatedBytes {
-                return "\(bytes) bytes is over the mirror's \(allocatedBytes) byte budget"
-            }
-            if entries > self.entries {
-                return "\(entries) entries is over the mirror's \(self.entries) entry budget"
-            }
-            return nil
+        func fits(_ limit: Amount) -> Bool {
+            bytes <= limit.bytes && entries <= limit.entries && fill <= limit.fill
         }
     }
 
-    /// The most a snapshot's writes can add, assuming every gap is punched:
-    /// each chunk can straddle one more block than its length fills, and
-    /// each file and directory is an entry with a block of its own. An
-    /// over-estimate, since a chunk often lands on blocks the file already
-    /// has, which only matters near the budget.
-    static func estimatedCost(files: [RemoteFileRecord], dirs: Int) -> (bytes: Int, entries: Int) {
-        let block = 4096
-        var bytes = dirs * block
-        for record in files {
-            bytes += block
-            for chunk in record.chunks {
-                bytes += (chunk.data.count / block + 2) * block
-            }
+    /// Ceilings on one host's whole mirror, across every snapshot on a
+    /// stream, and on what any one home has of it. Each snapshot is already
+    /// bounded on its own, but the mirror keeps what it was sent until a
+    /// later snapshot stops listing it, and an omitted path keeps its whole
+    /// subtree, so without a total a host could add a little every poll and
+    /// fill this Mac's disk. A ceiling never refuses a snapshot. What passes
+    /// it is left out, and only of the homes that passed it, because one
+    /// account decides what its own home costs and every account on the
+    /// host reads through the same stream. A snapshot's gaps are held to
+    /// the same number of bytes as the mirror and the home they are in.
+    struct Budget: Sendable {
+        let allocatedBytes: Int
+        let entries: Int
+        /// The most one home may have, however little the others use.
+        let homeBytes: Int
+        let homeEntries: Int
+
+        init(allocatedBytes: Int, entries: Int, homeBytes: Int? = nil, homeEntries: Int? = nil) {
+            self.allocatedBytes = allocatedBytes
+            self.entries = entries
+            self.homeBytes = homeBytes ?? allocatedBytes
+            self.homeEntries = homeEntries ?? entries
         }
-        return (bytes, files.count + dirs)
+
+        /// An honest home's mirror is its live sessions' tails (each
+        /// trimmed past 8 MB) plus whole databases and indexes of at most
+        /// 16 MB, a few hundred megabytes at the very most.
+        ///
+        /// Every figure is above the most the bundled helper can put in one
+        /// snapshot, per home and in all (20 and 48 MB of chunks, 512 and
+        /// 1,536 MB of gaps, 16,384 and 131,072 records, each a few blocks
+        /// at most). Above rather than at it, because a file the helper
+        /// holds back ships on a later snapshot, while one left out here is
+        /// not shipped again until it changes shape or the stream ends. A
+        /// home has entries for two such snapshots, since an omission can
+        /// keep the last one's beside this one's, and the total is as many
+        /// as any snapshot may list (RemoteSnapshot.Limits).
+        static let standard = Budget(
+            allocatedBytes: 2 * 1024 * 1024 * 1024, entries: 200_000,
+            homeBytes: 1024 * 1024 * 1024, homeEntries: 2 * 16_384)
+
+        var home: Amount { Amount(bytes: homeBytes, entries: homeEntries, fill: homeBytes) }
+
+        /// What each home may have when together they would use `wants`: its
+        /// own share, and where that would take the mirror past a total,
+        /// the level that keeps it there by cutting the largest. What lies
+        /// outside every home, under the key nil, comes off the top.
+        func level(_ wants: [Int?: Amount]) -> Amount {
+            let rest = wants[nil] ?? Amount()
+            let each = wants.filter { $0.key != nil }.values
+            return Amount(
+                bytes: min(homeBytes, RemoteMirror.level(
+                    each.map { min($0.bytes, homeBytes) }, within: allocatedBytes - rest.bytes)),
+                entries: min(homeEntries, RemoteMirror.level(
+                    each.map { min($0.entries, homeEntries) }, within: entries - rest.entries)),
+                fill: min(homeBytes, RemoteMirror.level(each.map(\.fill), within: allocatedBytes)))
+        }
+    }
+
+    /// The most each of `wants` can be allowed for all of them to stay
+    /// within `total`. Whoever wants less has it all, so only the largest
+    /// are cut, and to the same level. Int.max when nobody has to be.
+    static func level(_ wants: [Int], within total: Int) -> Int {
+        var left = max(total, 0)
+        for (index, want) in wants.sorted().enumerated() {
+            let even = left / (wants.count - index)
+            if want > even { return even }
+            left -= want
+        }
+        return .max
+    }
+
+    /// One record of a snapshot as the budget sees it: whose it is, the
+    /// directory it needs (its own, or its file's), and what its file takes
+    /// beyond what stands there already.
+    private struct Write {
+        let home: Int
+        let directory: String
+        let cost: Amount
+    }
+
+    private static let block = 4096
+
+    /// The most writing `record` over the file at `url` can add, if there
+    /// is one there. What the mirror has already is not counted again: a
+    /// file unchanged, or one that only has to stay, costs nothing. Each
+    /// chunk can straddle one more block than its length fills, and no file
+    /// takes more than its whole size, which is what it does take where
+    /// holes cannot be punched.
+    private func cost(of record: RemoteFileRecord, at url: URL) -> Amount {
+        var info = stat()
+        let stands = lstat(url.path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG
+        if stands, !record.reset, record.chunks.isEmpty, Int(info.st_size) == record.size { return Amount() }
+        let has = stands ? Int(info.st_blocks) * 512 : 0
+        let whole = (record.size / Self.block + 1) * Self.block
+        let chunks = record.chunks.reduce(record.reset ? 0 : has) {
+            $0 + ($1.data.count / Self.block + 2) * Self.block
+        }
+        let after = punchFailureLogged.isClaimed ? whole : min(whole, chunks)
+        return Amount(
+            bytes: after - has + (stands ? 0 : Self.block), entries: stands ? 0 : 1,
+            fill: Self.estimatedFill(record, from: stands && !record.reset ? Int(info.st_size) : 0))
+    }
+
+    /// Which of `writes`, by index, would take their home past `limit`,
+    /// and what every home has with the rest written. In order, so what a
+    /// home listed first is what it keeps. A directory on the way that no
+    /// record listed is an entry too, and the first write to need it pays.
+    private func admit(
+        _ writes: [Write], holding: [Int?: Amount], limit: Amount
+    ) -> (refused: Set<Int>, using: [Int?: Amount]) {
+        var refused = Set<Int>(), using = holding, present = Set<String>()
+        for (index, write) in writes.enumerated() {
+            var missing: [String] = [], directory = write.directory
+            while directory.utf8.count > root.path.utf8.count, !present.contains(directory) {
+                var info = stat()
+                if lstat(directory, &info) == 0 {
+                    present.insert(directory)
+                    break
+                }
+                missing.append(directory)
+                directory = Self.parent(directory)
+            }
+            let cost = write.cost + Amount(bytes: missing.count * Self.block, entries: missing.count)
+            let after = (using[write.home] ?? Amount()) + cost
+            if cost != Amount(), !after.fits(limit) {
+                refused.insert(index)
+                continue
+            }
+            present.formUnion(missing)
+            using[write.home] = after
+        }
+        return (refused, using)
+    }
+
+    /// The directory a mirror path is in.
+    private static func parent(_ path: String) -> String {
+        path.utf8.lastIndex(of: slash).map { String(path[..<$0]) } ?? ""
     }
 
     /// How far past the last allocated block a write may land and still
@@ -739,23 +875,68 @@ struct RemoteMirror: Sendable {
         return fill
     }
 
-    /// What the mirror holds now: allocated bytes and entries, read with
-    /// lstat so nothing outside it is ever counted.
-    func usage() -> (bytes: Int, entries: Int) {
-        var bytes = 0, entries = 0
-        func walk(_ directory: String) {
+    /// What the mirror holds now, whoever's it is.
+    func usage() -> Amount {
+        holdings(homes: [:])[nil] ?? Amount()
+    }
+
+    /// What the mirror holds now for each home, and under nil for what is
+    /// in none. `homes` gives each home's index by its directory's path.
+    private func holdings(homes: [String: Int]) -> [Int?: Amount] {
+        var held: [Int?: Amount] = [:]
+        walk(homes: homes) { _, info, home in
+            held[home, default: Amount()].entries += 1
+            held[home, default: Amount()].bytes += Int(info.st_blocks) * 512
+        }
+        return held
+    }
+
+    /// Every entry of the mirror and the home it is in, a home's own
+    /// directory included, read with lstat so nothing outside the mirror is
+    /// ever looked at.
+    private func walk(homes: [String: Int], _ visit: (String, stat, Int?) -> Void) {
+        func descend(_ directory: String, _ home: Int?) {
             guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory) else { return }
             for name in names {
                 let path = directory + "/" + name
                 var info = stat()
                 guard lstat(path, &info) == 0 else { continue }
-                entries += 1
-                bytes += Int(info.st_blocks) * 512
-                if info.st_mode & S_IFMT == S_IFDIR { walk(path) }
+                let isDirectory = info.st_mode & S_IFMT == S_IFDIR
+                let inside = isDirectory ? homes[path] ?? home : home
+                visit(path, info, inside)
+                if isDirectory { descend(path, inside) }
             }
         }
-        walk(root.path)
-        return (bytes, entries)
+        descend(root.path, nil)
+    }
+
+    /// Takes a home's oldest files out of the mirror, and then directories
+    /// left empty, until what it holds is within `limit`. Returns the files
+    /// removed. The ones it used last stay, and only its own go.
+    private func evict(
+        _ home: Int, homes: [String: Int], holding: inout Amount, to limit: Amount
+    ) -> Set<String> {
+        var files: [(path: String, bytes: Int, modified: Int)] = [], directories: [String] = []
+        walk(homes: homes) { path, info, inside in
+            guard inside == home else { return }
+            if info.st_mode & S_IFMT == S_IFDIR {
+                directories.append(path)
+            } else {
+                files.append((path, Int(info.st_blocks) * 512, info.st_mtimespec.tv_sec))
+            }
+        }
+        var removed = Set<String>()
+        for file in files.sorted(by: { $0.modified < $1.modified }) where !holding.fits(limit) {
+            guard unlink(file.path) == 0 else { continue }
+            removed.insert(file.path)
+            holding.bytes -= file.bytes
+            holding.entries -= 1
+        }
+        // Deepest first. rmdir leaves alone any that still holds something.
+        for directory in directories.sorted(by: { $0.utf8.count > $1.utf8.count }) where !holding.fits(limit) {
+            if rmdir(directory) == 0 { holding.entries -= 1 }
+        }
+        return removed
     }
 
     /// The paths a snapshot accounts for, and every directory on the way
@@ -1085,7 +1266,10 @@ struct RemoteMirror: Sendable {
     /// allocated zeros. Best effort: a volume that refuses it still holds
     /// the right bytes, only more of them, and the trim then fires sooner.
     private func punchHole(_ handle: FileHandle, from: UInt64, to: UInt64) {
-        guard punchesHoles else { return }
+        guard punchesHoles else {
+            _ = punchFailureLogged.claim()
+            return
+        }
         var info = stat()
         guard fstat(handle.fileDescriptor, &info) == 0 else { return }
         let block = UInt64(max(info.st_blksize, 512))
@@ -1153,6 +1337,8 @@ private final class StreamNotes: Sendable {
 /// mirror and however many threads ask.
 private final class PunchFailureFlag: Sendable {
     private let claimed = Mutex(false)
+
+    var isClaimed: Bool { claimed.withLock { $0 } }
 
     func claim() -> Bool {
         claimed.withLock { claimed in
