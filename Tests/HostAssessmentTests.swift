@@ -10,7 +10,7 @@ import Testing
     private static func process(_ comm: String, user: String = "u", pid: Int = 100) -> RemoteProcessRecord {
         RemoteProcessRecord(
             pid: pid, ppid: 1, user: user, comm: comm, args: comm, cwd: "/home/u/work", tty: "pts/1",
-            pane: nil, open: [], openFailed: false, screen: nil)
+            pane: nil, open: [], openFailed: false)
     }
 
     private static func probe(
@@ -382,7 +382,6 @@ import Testing
         #expect(result.python == "3.12.3")
         #expect(result.homes == [RemoteHome(path: "/home/u", user: "u")])
         #expect(result.processes.map(\.comm) == ["claude"])
-        #expect(result.processes.first?.screen == nil)
         #expect(result.tools["/home/u"] == ["claude"])
         #expect(result.configs["/home/u"]?.first?.text == nil)
         #expect(result.configs["/home/u"]?.last == ProbeResult.ConfigFile(

@@ -69,7 +69,7 @@ struct AskingHost {
     ) -> RemoteProcessRecord {
         RemoteProcessRecord(
             pid: pid, ppid: 610, user: "u", comm: comm, args: comm, cwd: "/home/u/proj",
-            tty: isServer ? "" : "pts/2", pane: isServer ? nil : pane, open: open, openFailed: false, screen: nil,
+            tty: isServer ? "" : "pts/2", pane: isServer ? nil : pane, open: open, openFailed: false,
             startedAt: 1, isServer: isServer, agentAbove: above)
     }
 

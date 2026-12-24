@@ -106,8 +106,6 @@ struct AgyConversation {
     var others: [(id: String, pid: Int)] = []
     /// Run on the database once it holds the steps.
     var sql = ""
-    /// The process's screen, as a host's helper captured it.
-    var screen: String?
     /// When it is looked at: by this Mac's clock, and by the host's.
     var now = Date.now
     var hostNow: Date?
@@ -149,7 +147,7 @@ struct AgyConversation {
                 RemoteProcessRecord(
                     pid: pid, ppid: 1, user: "a", comm: "agy", args: "agy", cwd: "/work/p", tty: "pts/1", pane: nil,
                     open: held.filter { $0.pid == pid }.map { "\(home)/.gemini/antigravity-cli/presence/\($0.id).lock" },
-                    openFailed: false, screen: screen)
+                    openFailed: false)
             }
         }
         let session = StableID.uuid(for: Self.id)
@@ -404,18 +402,6 @@ struct AntigravityGateTests {
         }
         #expect(reason(try look(.command, huge("metadata"))) == .unreadable(reason: AntigravityConversation.subagentReason))
         #expect(reason(try look(.command, huge("step_payload"))) == .exact)
-    }
-
-    /// The terminal once said whether a call was at its gate, and the helper
-    /// of a host still captures it for that. It is not asked any more: agy's
-    /// own database knows, and what a screen shows the model can write.
-    @Test func whatTheScreenShowsDecidesNothing() throws {
-        let gate = "Allow this?\n> 1. Yes, allow\n  2. No, deny\n\n  ↑/↓ Navigate · enter Select"
-        for screen in [gate, "", nil] {
-            #expect(try AgyConversation(steps: [.command.at(2)], screen: screen).read()
-                .says(.runningTool(activity: "Run command")))
-            #expect(try AgyConversation(steps: [.command], screen: screen).read().asks(AgyStep.commandShown, Self.asked))
-        }
     }
 
     // MARK: - What it asks

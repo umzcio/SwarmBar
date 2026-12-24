@@ -394,7 +394,7 @@ struct RemoteCodexRolloutTests {
     ) -> RemoteProcessRecord {
         RemoteProcessRecord(
             pid: pid, ppid: 1, user: user, comm: comm, args: comm, cwd: "/tmp/demo", tty: "pts/1",
-            pane: nil, open: open, openFailed: openFailed, screen: nil)
+            pane: nil, open: open, openFailed: openFailed)
     }
 
     private func snapshot(

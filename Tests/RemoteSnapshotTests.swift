@@ -71,7 +71,7 @@ struct RemoteSnapshotTests {
         #expect(dir.created == nil)
     }
 
-    @Test("processes carry their pane, held files, screen and resolved name")
+    @Test("processes carry their pane, held files and resolved name")
     func processesDecode() throws {
         let processes = try fixture().processes
         #expect(processes.map(\.comm) == ["claude", "codex", "bearcode", "agy"])
@@ -83,7 +83,6 @@ struct RemoteSnapshotTests {
         #expect(claude.pane == RemotePane(socket: "/tmp/tmux-1000/default", id: "%3"))
         #expect(claude.open.count == 1)
         #expect(!claude.openFailed)
-        #expect(claude.screen == nil)
 
         let codex = processes[1]
         #expect(codex.tty == "")
@@ -92,8 +91,6 @@ struct RemoteSnapshotTests {
         // Held files that could not be read are unknown, not empty.
         #expect(processes[2].openFailed)
         #expect(processes[2].open.isEmpty)
-
-        #expect(processes[3].screen?.contains("> 1. Approve") == true)
     }
 
     @Test("a failed ps decodes as failed, never as no agents")
@@ -197,6 +194,17 @@ struct RemoteSnapshotTests {
         #expect(records.map(\.agentAbove) == [610, nil, nil, nil, nil, nil])
     }
 
+    /// agy's terminal once said whether a call was at its gate, and a helper
+    /// still sends what it shows for that. agy's own database knows, and what
+    /// a screen shows the model can write, so nothing here depends on it.
+    @Test("what a helper captured of a terminal makes no difference to its process")
+    func aCapturedScreenIsNotRead() throws {
+        let plain = try processes("")
+        for screen in [#""Allow this?\n> 1. Yes, allow\n  2. No, deny\n\n  ↑/↓ Navigate · enter Select""#, #""""#, "null", "7"] {
+            #expect(try processes(#","screen":\#(screen)"#) == plain, "\(screen)")
+        }
+    }
+
     private static let pane = RemotePane(socket: "/tmp/tmux-1000/default", id: "%3")
 
     private func process(
@@ -204,7 +212,7 @@ struct RemoteSnapshotTests {
     ) -> RemoteProcessRecord {
         RemoteProcessRecord(
             pid: pid, ppid: 610, user: "u", comm: comm, args: comm, cwd: "/home/u/p", tty: "pts/1", pane: pane,
-            open: [], openFailed: false, screen: nil, agentAbove: above)
+            open: [], openFailed: false, agentAbove: above)
     }
 
     /// One agent suspended behind another, and one started by another, take

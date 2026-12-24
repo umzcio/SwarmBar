@@ -232,7 +232,7 @@ struct ProbeReplyTests {
         #expect(odd.processes[0].user == "u")
         Self.expectShowable(await Self.linesShown(for: (odd, nil, nil)))
         // Nothing here reads a process's arguments, folder or files.
-        let bare = odd.processes.allSatisfy { $0.args.isEmpty && $0.cwd.isEmpty && $0.open.isEmpty && $0.screen == nil }
+        let bare = odd.processes.allSatisfy { $0.args.isEmpty && $0.cwd.isEmpty && $0.open.isEmpty }
         #expect(bare)
 
         let one = try Self.answered { $0["processes"] = [process(2, Self.huge)] }

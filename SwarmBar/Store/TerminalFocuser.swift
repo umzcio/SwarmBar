@@ -382,15 +382,6 @@ enum TerminalFocuser {
         let lookedAt: Int
     }
 
-    /// The visible screen text of a process's terminal (iTerm2 only), for a
-    /// caller that already knows the pid, which is the monitors:
-    /// Antigravity's presence lock hands one over, and the terminal is the
-    /// only place that says whether its unsettled step is waiting on the
-    /// user or merely running.
-    nonisolated static func screenText(pid: Int) -> String? {
-        ttyName(pid: pid).flatMap { screen(tty: $0)?.text }
-    }
-
     /// What the terminal on `tty` shows, and how wide it is, read in one
     /// script. Nil without iTerm2, or for a screen with nothing on it.
     nonisolated static func screen(tty: String, in iTerm: ITerm = .live) -> Screen? {

@@ -255,7 +255,7 @@ struct GrokTree {
     private static func process(of user: String = "a", began: Date? = GrokLines.began) -> RemoteProcessRecord {
         RemoteProcessRecord(
             pid: pid, ppid: 1, user: user, comm: "grok", args: "grok", cwd: "/work/p", tty: "pts/1",
-            pane: RemotePane(socket: "/tmp/tmux-1000/default", id: "%3"), open: [], openFailed: false, screen: nil,
+            pane: RemotePane(socket: "/tmp/tmux-1000/default", id: "%3"), open: [], openFailed: false,
             startedAt: began?.timeIntervalSince1970)
     }
 

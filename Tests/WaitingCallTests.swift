@@ -341,7 +341,7 @@ struct WaitingCallTests {
         func agy(of user: String) -> RemoteProcessRecord {
             RemoteProcessRecord(
                 pid: 7, ppid: 1, user: user, comm: "agy", args: "agy", cwd: "/work/app", tty: "", pane: nil,
-                open: ["\(state)/presence/\(id).lock"], openFailed: false, screen: nil)
+                open: ["\(state)/presence/\(id).lock"], openFailed: false)
         }
         /// The step, the row's request (nil when it cannot be read), and
         /// whether it can be answered.

@@ -330,7 +330,7 @@ struct GrokHost {
         let grok = RemoteProcessRecord(
             pid: Self.pid, ppid: 1, user: snapshot.homes.first?.user ?? "u", comm: "grok", args: "grok",
             cwd: "/home/u/proj", tty: "pts/1", pane: RemotePane(socket: "/tmp/tmux-1000/default", id: "%3"),
-            open: [], openFailed: false, screen: nil, startedAt: started.timeIntervalSince1970 - 60)
+            open: [], openFailed: false, startedAt: started.timeIntervalSince1970 - 60)
         return RemoteSnapshot(
             ok: snapshot.ok, protocolVersion: snapshot.protocolVersion, stream: snapshot.stream,
             hostname: snapshot.hostname, system: snapshot.system, now: snapshot.now, homes: snapshot.homes,

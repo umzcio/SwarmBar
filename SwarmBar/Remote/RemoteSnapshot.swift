@@ -166,7 +166,6 @@ struct RemoteProcessRecord: Sendable, Equatable {
     /// True when the helper could not read this process's open files, so
     /// an empty `open` means unknown rather than none.
     let openFailed: Bool
-    let screen: String?
     /// When the process started, as the helper's process_start token. Sent
     /// only for the Kimi family, whose sessions are bound to a process by
     /// pid and start time (RemoteProcessBinding). Nil from an older helper.
@@ -197,7 +196,7 @@ struct RemoteProcessRecord: Sendable, Equatable {
 
 extension RemoteProcessRecord: Decodable {
     enum CodingKeys: String, CodingKey {
-        case pid, ppid, user, comm, args, cwd, tty, pane, open, screen, started
+        case pid, ppid, user, comm, args, cwd, tty, pane, open, started
         case openFailed = "open_failed"
         case startedAt = "started_at"
         case isServer = "server"
@@ -233,7 +232,6 @@ extension RemoteProcessRecord: Decodable {
             open: try container.decode([String].self, forKey: .open),
             // The helper only sends the key when the read failed.
             openFailed: try container.decodeIfPresent(Bool.self, forKey: .openFailed) ?? false,
-            screen: try container.decodeIfPresent(String.self, forKey: .screen),
             // Anything but a string is no start time, never a failed
             // snapshot: it only decides whether keys may be aimed.
             started: (try? container.decodeIfPresent(String.self, forKey: .started)) ?? nil,

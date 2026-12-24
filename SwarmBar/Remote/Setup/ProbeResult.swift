@@ -334,6 +334,6 @@ private extension RemoteProcessRecord {
     var forSetup: RemoteProcessRecord {
         RemoteProcessRecord(
             pid: pid, ppid: ppid, user: DisplayText.line(user), comm: comm, args: "", cwd: "", tty: "", pane: pane,
-            open: [], openFailed: openFailed, screen: nil, isServer: isServer)
+            open: [], openFailed: openFailed, isServer: isServer)
     }
 }
