@@ -1856,11 +1856,11 @@ class SnapshotTimeTests(unittest.TestCase):
 
     def slowed(self, name, homes, seconds, owner=helper):
         """`owner`'s function `name`, taking `seconds` of the clock for a
-        call about anything in `homes`."""
+        call about any of `homes` or anything in one."""
         real = getattr(owner, name)
 
         def slow(*args, **kwargs):
-            if any(str(arg).startswith(home + "/") for arg in args for home in homes):
+            if any((str(arg) + "/").startswith(home + "/") for arg in args for home in homes):
                 self.now[0] += seconds
             return real(*args, **kwargs)
         return mock.patch.object(owner, name, slow)
@@ -1992,6 +1992,20 @@ class SnapshotTimeTests(unittest.TestCase):
             for home in homes:
                 self.assertGreaterEqual(len(listed[home]), 2, (name, listed))
 
+    def test_homes_that_are_slow_to_list_take_turns_within_the_total(self):
+        # Every home's top level is listed to find its Claude roots, and
+        # once the time for that was over each home left was listed all the
+        # same. With homes enough that used up the files' time as well, so
+        # none of them was looked at any further, on any snapshot.
+        homes = self.homes(*["h%02d" % index for index in range(60)])
+        with self.slowed("top_level", homes, 0.25):
+            _, took = self.snapshot()
+        self.assertLessEqual(took, helper.ROOT_BUDGET_SECONDS + 0.25)
+        forget_snapshots()
+        listed = self.turns(homes, homes, 7, "top_level", 0.25)
+        for home in homes:
+            self.assertTrue(listed[home], listed)
+
     def test_a_byte_total_used_up_moves_whoever_missed_it_forward(self):
         homes = self.homes("a", "b", "c", "z")
         sessions = ".grok/sessions/w/s%d/summary.json"
@@ -2027,6 +2041,13 @@ class SnapshotTimeTests(unittest.TestCase):
         self.assertLess(took, self.MAC_SECONDS - 5)
         self.assertIn("time", self.reason(snap, home))
         self.assertTrue(snap["files"])
+        # With none left over, not even a home's names are looked at.
+        with mock.patch.object(helper, "SNAPSHOT_SECONDS", 18), \
+                mock.patch.object(helper, "agent_processes", side_effect=table), \
+                self.slowed("top_level", [home], 1):
+            snap, took = self.snapshot()
+        self.assertEqual(took, 18)
+        self.assertIn("time", self.reason(snap, home))
 
     def test_a_home_alone_may_use_the_whole_time(self):
         # A share protects the other homes. With none to protect, a home

@@ -422,6 +422,10 @@ def home_claude_roots(home, walk, warnings):
     A partial look may leave out a live root, and a root left out would read
     as its sessions having ended, so it stops the home's walk: past
     MAX_ROOT_LISTING names at the top level, or past the home's share."""
+    # Before the listing too: once the time for every home is up, listing
+    # each one left would spend the files' time as well, on every snapshot.
+    if not walk.going():
+        return []
     try:
         entries, whole = top_level(home)
     except OSError:
