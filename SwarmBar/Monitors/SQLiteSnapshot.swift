@@ -80,6 +80,9 @@ enum SQLiteSnapshot {
         fileprivate var isGivenUp = false
         /// A step on the open connection failed.
         fileprivate var hasFailed = false
+        /// What the pass left out of its answer for what it would cost, in
+        /// words for a log.
+        private(set) var leftOut: [String] = []
 
         /// `clock` counts nanoseconds, and is injectable so a test decides
         /// how time passes.
@@ -106,6 +109,12 @@ enum SQLiteSnapshot {
         /// that was cut short and whose answer is no use in part.
         nonisolated func giveUp() {
             isGivenUp = true
+        }
+
+        /// Notes something left out, once however often it is found: a
+        /// database is read a second time where the first try fails.
+        nonisolated func leaveOut(_ what: String) {
+            if !leftOut.contains(what) { leftOut.append(what) }
         }
 
         /// Runs `work` on the clock. Work inside work is counted once.

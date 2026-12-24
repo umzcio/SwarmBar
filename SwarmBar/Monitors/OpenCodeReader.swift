@@ -110,6 +110,9 @@ enum OpenCodeReader {
               let second = openCode2Sessions(db: db, now: now, budget: budget)
         else { return nil }
         let all = first + second
+        if all.count > maxSessions {
+            budget.leaveOut("kept the newest \(maxSessions) of \(all.count) \(AgentTool.openCode.rawValue) sessions")
+        }
 
         var newestByDirectory: [String: Date] = [:]
         var results: [AgentSession] = []

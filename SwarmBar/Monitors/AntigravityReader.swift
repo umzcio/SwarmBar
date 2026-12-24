@@ -172,15 +172,23 @@ enum AntigravityReader {
     /// been, and dating a row costs more than reading it.
     ///
     /// None when the table could not be read to its end or `budget` has run
-    /// out, which leaves out only history: a live conversation is found by
-    /// its lock.
+    /// out, which is noted there and leaves out only history: a live
+    /// conversation is found by its lock.
     nonisolated static func rows(
         dbPath: String = defaultDatabasePath(), since: Date? = nil,
         budget: SQLiteSnapshot.Budget = SQLiteSnapshot.Budget()
     ) -> [Row] {
-        SQLiteSnapshot.read(dbPath: dbPath, tables: ["conversation_summaries"], budget: budget) {
+        guard FileManager.default.fileExists(atPath: dbPath) else { return [] }
+        let outcome = SQLiteSnapshot.outcome(dbPath: dbPath, tables: ["conversation_summaries"], budget: budget) {
             query(db: $0, since: since, budget: budget)
-        } ?? []
+        }
+        switch outcome {
+        case .value(let rows): return rows
+        case .refused: return []
+        case .unreadable, .broken, .overBudget:
+            budget.leaveOut("left the ended \(AgentTool.antigravity.rawValue) sessions unread")
+            return []
+        }
     }
 
     /// The longest title, preview or list of workspaces read of an ended

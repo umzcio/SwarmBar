@@ -260,11 +260,13 @@ struct KimiPassBudgetTests {
         try addSession("new", workDir: "/tmp/new", ago: 50)
         try FileManager.default.removeItem(at: root.appendingPathComponent("new/agents"))
         try writeIndex(["small", "big", "new"].map { line($0, "/\($0)", workDir: "/tmp/\($0)") }.joined())
-        let none = try #require(read(bytes: BoundedRead.Budget(bytes: 0), liveCounts: ["/tmp/big": 1]))
+        let time = SQLiteSnapshot.Budget(seconds: 600)
+        let none = try #require(read(bytes: BoundedRead.Budget(bytes: 0), time: time, liveCounts: ["/tmp/big": 1]))
         #expect(Set(none.map(\.projectName)) == ["small", "big", "new"])
         let live = try #require(none.first { $0.projectName == "big" })
         #expect(live.processAlive && live.status == .working(activity: DiscoveryContext.notLookedAt))
         #expect(none.filter { $0.status == .idle }.count == 2)
+        #expect(time.leftOut == ["left 3 kimiCode sessions unread"])
     }
 
     /// A pass has a clock as well, since what a byte costs is the owner's to
@@ -285,12 +287,12 @@ struct KimiPassBudgetTests {
         // A hundredth of a second each time the clock is looked at, which is
         // each line, each directory, each file and each record of it.
         let live = Dictionary(uniqueKeysWithValues: (0..<count).map { ("/tmp/s\($0)", 1) })
-        var found = 0, drawn = 0, took = 0.0
+        var found = 0, drawn = 0, took = 0.0, leftOut: [String] = []
         func pass(_ seconds: TimeInterval) -> [AgentSession]? {
             let clock = TestClock(step: 0.01), time = clock.budget(seconds)
             let bytes = BoundedRead.Budget(bytes: KimiMonitor.passBytes)
             found = 0
-            defer { (drawn, took) = (KimiMonitor.passBytes - bytes.remaining, clock.elapsed) }
+            defer { (drawn, took, leftOut) = (KimiMonitor.passBytes - bytes.remaining, clock.elapsed, time.leftOut) }
             return KimiMonitor.read(
                 root: root, liveCounts: live, now: now, tool: .kimiCode,
                 locate: { path in
@@ -299,7 +301,7 @@ struct KimiPassBudgetTests {
                 }, budget: time, bytes: bytes)
         }
         #expect(pass(600)?.filter { $0.status == .waitingInput(prompt: "") }.count == count)
-        #expect(found == count)
+        #expect(found == count && leftOut.isEmpty)
         let whole = took
 
         // Among the lines, and then among the directories they name, none of
@@ -317,6 +319,7 @@ struct KimiPassBudgetTests {
             #expect(rows.filter { $0.status == .waitingInput(prompt: "") }.count == count - unread.count)
             #expect(Set(unread.map(\.projectName)) == Set(((count - unread.count)..<count).map { "s\($0)" }))
             #expect(drawn <= each * (count - unread.count + 1))
+            #expect(leftOut == ["left \(unread.count) kimiCode sessions unread"])
         }
     }
 
@@ -982,19 +985,21 @@ struct AntigravityBudgetTests {
             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 600)
               INSERT INTO conversation_summaries SELECT 'e' || i, '', '', '[]', '', 0, 1, '', '\(stamp)' FROM n;
             """)
-        func discover(_ seconds: TimeInterval) -> [AgentSession] {
+        func discover(_ seconds: TimeInterval) -> (rows: [AgentSession], leftOut: [String]) {
             var context = DiscoveryContext(
                 home: userHome, processes: table("agy", home: userHome, conversations: ["live"]),
                 locate: { URL(fileURLWithPath: $0) }, screen: { _ in Self.gate })
             context.budget = TestClock(step: 0.01).budget(seconds)
-            return AntigravityMonitor.discover(now: now, context: context)
+            return (AntigravityMonitor.discover(now: now, context: context), context.budget.leftOut)
         }
         let short = discover(2)
-        #expect(approvable(short).count == 1 && short.count == 1)
+        #expect(approvable(short.rows).count == 1 && short.rows.count == 1)
+        #expect(short.leftOut == ["left the ended antigravity sessions unread"])
         // With time for both, the live one is never among those cut.
         let long = discover(600)
-        #expect(approvable(long).count == 1)
-        #expect(long.count == AntigravityMonitor.maxSessions)
+        #expect(approvable(long.rows).count == 1)
+        #expect(long.rows.count == AntigravityMonitor.maxSessions)
+        #expect(long.leftOut == ["kept the newest \(AntigravityMonitor.maxSessions) of 601 antigravity sessions"])
     }
 
     /// A history of every conversation there has been is not dated row by
@@ -1314,6 +1319,47 @@ struct HomeBudgetTests {
             #expect(!rows.contains { $0.status == .working(activity: DiscoveryContext.notLookedAt) })
         }
         #expect(ranOut > 0)
+    }
+
+    /// Each reader stops at as many rows as a home may contribute, so what
+    /// was left out is for it to say: no one after it can tell. So is what
+    /// it did not get to look into.
+    @Test func whatAHomeHasPastTheCapIsLogged() throws {
+        defer { try? FileManager.default.removeItem(at: mirror.root) }
+        let cap = RemoteDiscovery.maxSessionsPerToolAndHome, count = cap + 100
+        let millis = Int(now.timeIntervalSince1970 * 1000) - 60_000
+        try makeDatabase(at: try local("/home/a/.local/share/opencode/opencode.db"), """
+            CREATE TABLE session(id TEXT, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER, parent_id TEXT);
+            WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < \(count))
+              INSERT INTO session SELECT 's' || i, '/home/a/p' || i, 't', 1, \(millis), NULL FROM n;
+            """)
+        let iso = ISO8601DateFormatter().string(from: now)
+        for root in ["/home/a/.kimi-code", "/home/a/.bearcode"] {
+            var index = ""
+            for number in 0..<count {
+                let directory = "\(root)/sessions/w/session_\(number)"
+                try Data("{\"workDir\":\"/home/a/p\(number)\",\"updatedAt\":\"\(iso)\"}".utf8)
+                    .write(to: try local("\(directory)/state.json"))
+                index += "{\"sessionId\":\"session_\(number)\",\"sessionDir\":\"\(directory)\"}\n"
+            }
+            try Data(index.utf8).write(to: try local("\(root)/session_index.jsonl"))
+        }
+        let snapshot = RemoteSnapshot(
+            ok: true, protocolVersion: 3, stream: "s", hostname: "example-host", system: "Linux", now: 0,
+            homes: [RemoteHome(path: "/home/a", user: "a")], files: [], dirs: [], omitted: [], warnings: [],
+            processes: processes(user: "a", home: "/home/a", conversations: (0..<count).map { "c\($0)" }, pid: 100),
+            processesFailed: false)
+        let result = RemoteDiscovery.discover(
+            snapshot: snapshot, mirror: mirror, hostID: hostID, hostName: "example-host", now: now,
+            budgetPerHome: { SQLiteSnapshot.Budget(seconds: 600) })
+        let tools = ["openCode", "kimiCode", "bearCode", "antigravity"]
+        for tool in tools {
+            #expect(result.sessions[try #require(AgentTool(rawValue: tool))]?.count == cap, "\(tool)")
+        }
+        let unread = cap - AntigravityMonitor.maxConversations
+        #expect(Set(result.warnings) == Set(
+            tools.map { "kept the newest \(cap) of \(count) \($0) sessions in /home/a" }
+                + ["left \(unread) live antigravity sessions unread in /home/a"]))
     }
 
     /// What one home costs is its own loss. The rows it was not read for

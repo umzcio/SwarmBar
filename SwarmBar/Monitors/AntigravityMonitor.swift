@@ -131,6 +131,7 @@ struct AntigravityMonitor: SessionMonitor {
             (touched[$0.key] ?? .distantPast, $0.key) > (touched[$1.key] ?? .distantPast, $1.key)
         }
         var sessions: [AgentSession] = []
+        var unread = 0
         for (position, (id, pid)) in ordered.prefix(maxSessions).enumerated() {
             let entry = history[id]
             var steps: [AntigravityTranscript.Step] = []
@@ -147,6 +148,7 @@ struct AntigravityMonitor: SessionMonitor {
                     }
                 }
             }
+            if looked == nil { unread += 1 }
             // A session whose process is alive belongs in Active even
             // between turns, so there is no discovery window here: the lock
             // is the evidence, and it outranks any timestamp.
@@ -167,6 +169,9 @@ struct AntigravityMonitor: SessionMonitor {
                 alive: true
             ))
         }
+        if unread > 0 {
+            budget.leaveOut("left \(unread) live \(AgentTool.antigravity.rawValue) sessions unread")
+        }
         return sessions
     }
 
@@ -186,6 +191,10 @@ struct AntigravityMonitor: SessionMonitor {
                 // parentage, never infer it.
                 return live[row.conversationID] == nil && row.parentID.isEmpty
                     && age >= 0 && age < discoveryWindow
+            }
+            if live.count + ended.count > maxSessions {
+                budget.leaveOut("kept the newest \(maxSessions) of \(live.count + ended.count) "
+                    + "\(AgentTool.antigravity.rawValue) sessions")
             }
             let sessions = ended.sorted { $0.lastModified > $1.lastModified }
                 .prefix(maxSessions - running.count)

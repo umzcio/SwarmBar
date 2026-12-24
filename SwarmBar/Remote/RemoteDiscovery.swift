@@ -241,6 +241,9 @@ enum RemoteDiscovery {
                     + "last reading: they could not be read in full within what one home may spend")
                 frozenTools[home.path, default: []].insert(tool)
             }
+            // What a reader left out it says itself, since what it hands
+            // over is within every cap already.
+            warnings += context.budget.leftOut.map { "\($0) in \(DisplayText.line(home.path))" }
             // On the home's clock as well. A row is held against every file
             // of the snapshot, and the home's owner makes both by the
             // hundred: with the files named in combining marks this took

@@ -225,7 +225,7 @@ struct KimiMonitor: SessionMonitor {
         // parsed. A stamp in state.json is no later than the write that put
         // it there, so a session neither of whose files was written inside
         // the window is not in it.
-        guard let indexed = indexed(index, locate: locate, budget: budget) else { return nil }
+        guard let indexed = indexed(index, tool: tool, locate: locate, budget: budget) else { return nil }
         var recent: [(found: Indexed, live: Bool, touched: Date)] = []
         for found in indexed {
             guard !budget.isSpent else { return nil }
@@ -234,6 +234,9 @@ struct KimiMonitor: SessionMonitor {
             else { continue }
             recent.append((found, isLive(found.entry.workDir), touched))
         }
+        if recent.count > maxSessions {
+            budget.leaveOut("kept the newest \(maxSessions) of \(recent.count) \(tool.rawValue) sessions")
+        }
         recent.sort { $0.live != $1.live ? $0.live : $0.touched > $1.touched }
 
         // Kept by the file itself, so two directories that link one file
@@ -241,6 +244,7 @@ struct KimiMonitor: SessionMonitor {
         var states: [BoundedRead.Facts.Identity: State] = [:]
         var wires: [BoundedRead.Facts.Identity: Wire] = [:]
         var sessions: [AgentSession] = []
+        var unread = 0
         for (found, isLiveByIndex, _) in recent.prefix(maxSessions) {
             let state = found.state.map { facts in
                 states[facts.identity] ?? autoreleasepool {
@@ -269,6 +273,7 @@ struct KimiMonitor: SessionMonitor {
             var status: SessionStatus = live && age < activeAfter
                 ? .working(activity: "Working…")
                 : .idle
+            var isUnread = state?.isUnread ?? false
             if live, age < staleAfter, let facts = found.wire {
                 let wire = wires[facts.identity] ?? autoreleasepool {
                     readWire(of: found.wireFile, budget: budget, bytes: bytes)
@@ -279,8 +284,10 @@ struct KimiMonitor: SessionMonitor {
                     status = parsed ?? status
                 case .unread:
                     status = .working(activity: DiscoveryContext.notLookedAt)
+                    isUnread = true
                 }
             }
+            if isUnread { unread += 1 }
 
             sessions.append(AgentSession(
                 id: StableID.uuid(for: found.entry.sessionId),
@@ -293,6 +300,7 @@ struct KimiMonitor: SessionMonitor {
                 processAlive: live
             ))
         }
+        if unread > 0 { budget.leaveOut("left \(unread) \(tool.rawValue) sessions unread") }
         if let liveCounts { sessions = capLive(sessions, counts: liveCounts) }
         return sessions.sorted { $0.startedAt > $1.startedAt }
     }
@@ -301,6 +309,8 @@ struct KimiMonitor: SessionMonitor {
     private struct State {
         var workDir: String?
         var updatedAt: Date?
+        /// Neither budget had room for it.
+        var isUnread = false
     }
 
     /// One that says nothing, for whatever reason, is dated by when it was
@@ -310,11 +320,16 @@ struct KimiMonitor: SessionMonitor {
         budget: SQLiteSnapshot.Budget, bytes: BoundedRead.Budget
     ) -> State {
         let written = PlausibleDate.check(facts.modified, now: now)
-        guard !budget.isSpent,
-              case .data(let data) = BoundedRead.read(file, limit: maxStateBytes, budget: bytes),
-              let json = BoundedRead.json(data) as? [String: Any]
-        else { return State(updatedAt: written) }
-        return State(workDir: stateWorkDir(json), updatedAt: stateUpdatedAt(json, now: now))
+        guard !budget.isSpent else { return State(updatedAt: written, isUnread: true) }
+        switch BoundedRead.read(file, limit: maxStateBytes, budget: bytes) {
+        case .data(let data):
+            guard let json = BoundedRead.json(data) as? [String: Any] else { return State(updatedAt: written) }
+            return State(workDir: stateWorkDir(json), updatedAt: stateUpdatedAt(json, now: now))
+        case .unreadable:
+            return State(updatedAt: written)
+        case .overBudget:
+            return State(updatedAt: written, isUnread: true)
+        }
     }
 
     /// What came of reading the end of a wire log.
@@ -382,7 +397,7 @@ struct KimiMonitor: SessionMonitor {
     /// A line whose id or directory is longer than any can be names no
     /// session (BoundedRead.name).
     private nonisolated static func indexed(
-        _ index: Data, locate: (String) -> URL, budget: SQLiteSnapshot.Budget
+        _ index: Data, tool: AgentTool, locate: (String) -> URL, budget: SQLiteSnapshot.Budget
     ) -> [Indexed]? {
         // From the newest line back, so the newest directories are the ones
         // looked for. Told apart by their bytes: as text, tens of thousands
@@ -407,6 +422,8 @@ struct KimiMonitor: SessionMonitor {
             } else if named.count < maxDirectories {
                 known[path] = named.count
                 named.append((sessionDir, entry))
+            } else {
+                budget.leaveOut("looked for only the newest \(maxDirectories) \(tool.rawValue) session directories")
             }
         }
 
