@@ -96,7 +96,7 @@ struct WaitingCallTests {
         let (here, onHost) = try waiting(Self.rollout(Self.plainCall("make test", workdir: "sub/../lib")))
         for call in [here, onHost] {
             #expect(call?.prompt == ApprovalPrompt("make test\nworkdir: sub/../lib"))
-            let request = try #require(request(call))
+            let request = try #require(self.request(call))
             #expect(request.command == "make test")
             #expect(request.directory == "/work/app/lib")
             #expect(request.callID == "call_1")
