@@ -331,12 +331,16 @@ enum CodexCellLedger {
         if let nul = index(of: 0, in: line, from: 0) { return .hole(at: nul) }
         if contains(turnContextMarker, in: line), let reviewer = reviewer(in: line) { entry.reviewer = reviewer }
         guard mayCarryCell(line) else { return .weighed }
-        guard let record = CodexRecord.parse(line) else { return .unreadable }
-        if record["type"] as? String == "response_item",
-           let payload = record["payload"] as? [String: Any] {
-            entry.cells.apply(payload)
+        // What a record is parsed into goes with it, not at the end of the
+        // pass: it takes seven times the room of one that lists small values.
+        return autoreleasepool {
+            guard let record = CodexRecord.parse(line) else { return .unreadable }
+            if record["type"] as? String == "response_item",
+               let payload = record["payload"] as? [String: Any] {
+                entry.cells.apply(payload)
+            }
+            return .weighed
         }
-        return .weighed
     }
 
     private nonisolated static let markers: [[UInt8]] = [Array("Script ".utf8), Array("cell_id".utf8)]
@@ -349,8 +353,10 @@ enum CodexCellLedger {
     /// Cut short, past any real name, since it is kept for as long as the
     /// rollout is.
     nonisolated static func reviewer(in line: some Collection<UInt8>) -> String? {
-        CodexSessionParser.reviewer(inTurnContext: Substring(String(decoding: line, as: UTF8.self)))
-            .map { String(decoding: $0.utf8.prefix(64), as: UTF8.self) }
+        autoreleasepool {
+            CodexSessionParser.reviewer(inTurnContext: Substring(String(decoding: line, as: UTF8.self)))
+                .map { String(decoding: $0.utf8.prefix(64), as: UTF8.self) }
+        }
     }
 
     private nonisolated static func mayCarryCell(_ line: UnsafeRawBufferPointer) -> Bool {
