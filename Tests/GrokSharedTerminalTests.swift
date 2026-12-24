@@ -255,7 +255,7 @@ struct GrokTree {
     private static func process(of user: String = "a", began: Date? = GrokLines.began) -> RemoteProcessRecord {
         RemoteProcessRecord(
             pid: pid, ppid: 1, user: user, comm: "grok", args: "grok", cwd: "/work/p", tty: "pts/1",
-            pane: RemotePane(socket: "/tmp/tmux-1000/default", id: "%3"), open: [], openFailed: false, screen: nil,
+            pane: RemotePane(socket: "/tmp/tmux-1000/default", id: "%3"), open: [], openFailed: false,
             startedAt: began?.timeIntervalSince1970)
     }
 
@@ -315,8 +315,8 @@ struct GrokGatedCallTests {
         #expect(seen.all(hooked), "\(seen)")
         // By the call's own id as well, and in a Grok that writes no times.
         for (call, callID) in [(call, "c1"), (Lines.call("c1", "make test", at: nil), nil)] {
-            #expect(GrokUpdatesParser.pendingToolPrompt(
-                tail: [call, ran].joined(separator: "\n"), tool: GrokUpdatesParser.shellTool, callID: callID, fromStart: true)
+            #expect(GrokUpdatesParser.pendingToolCall(
+                tail: [call, ran].joined(separator: "\n"), tool: GrokUpdatesParser.shellTool, callID: callID, fromStart: true).prompt
                 == hooked)
         }
         // The call before it in the message had its own.
@@ -349,8 +349,8 @@ struct GrokGatedCallTests {
             #expect(seen.row?.offersApprove == false, "\(update.prefix(120))")
             #expect(seen.row.map(seen.all) == true, "\(update.prefix(120)) \(seen)")
             // By the call's own id as well, were an event to give it.
-            #expect(!GrokUpdatesParser.pendingToolPrompt(
-                tail: [call, update].joined(separator: "\n"), tool: GrokUpdatesParser.shellTool, callID: "c1", fromStart: true)
+            #expect(!GrokUpdatesParser.pendingToolCall(
+                tail: [call, update].joined(separator: "\n"), tool: GrokUpdatesParser.shellTool, callID: "c1", fromStart: true).prompt
                 .offersApprove, "\(update.prefix(120))")
         }
         // One that says what became of another call is no rewrite of this.

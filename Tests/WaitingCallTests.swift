@@ -4,7 +4,7 @@ import Testing
 @testable import SwarmBar
 
 /// One agy process, holding the presence lock of conversation `id`.
-private struct AgyHolds: ProcessFacts {
+struct AgyHolds: ProcessFacts {
     let id: String
 
     func isAlive(_ pid: Int) -> Bool { false }
@@ -256,9 +256,9 @@ struct WaitingCallTests {
             #expect(DisplayText.line(reason) == reason && reason.hasSuffix(".") && !reason.contains("\u{2014}"))
         }
         // Read from a tool's own record, for the row as for the answer.
-        let write = GrokUpdatesParser.pendingToolPrompt(
+        let write = GrokUpdatesParser.pendingToolCall(
             tail: #"{"params":{"update":{"sessionUpdate":"tool_call","toolCallId":"c1","title":"write","rawInput":{"file_path":"/work/a","content":"x"}}}}"#,
-            tool: "write", callID: "c1", fromStart: true)
+            tool: "write", callID: "c1", fromStart: true).prompt
         #expect(write.isExact && !write.takesAnswerHere)
         let edit = try #require(AntigravityConversation.pending(inMetadata: step(
             "edit_file", #"{"Path":"/work/a","Target":"a","Replacement":"b"}"#)))
@@ -341,7 +341,7 @@ struct WaitingCallTests {
         func agy(of user: String) -> RemoteProcessRecord {
             RemoteProcessRecord(
                 pid: 7, ppid: 1, user: user, comm: "agy", args: "agy", cwd: "/work/app", tty: "", pane: nil,
-                open: ["\(state)/presence/\(id).lock"], openFailed: false, screen: nil)
+                open: ["\(state)/presence/\(id).lock"], openFailed: false)
         }
         /// The step, the row's request (nil when it cannot be read), and
         /// whether it can be answered.

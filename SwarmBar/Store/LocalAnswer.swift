@@ -45,8 +45,7 @@ enum LocalAnswer {
         guard case .waitingApproval(let shown) = session.status else { return .notSent }
         do throws(Stop) {
             switch route {
-            // Both say only that keys may go. Which ones is the prompt's to say.
-            case .keys, .navigateSelector:
+            case .serverOrPrompt:
                 return try answer(shown, of: session, allow: allow, through: channels)
             case .numberedSelector:
                 return try number(shown, of: session, allow: allow, through: channels)

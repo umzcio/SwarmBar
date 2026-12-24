@@ -370,22 +370,17 @@ struct GrokBuildMonitor: SessionMonitor {
     }
 }
 
-/// Whether a Grok Approve or Deny may be pressed, judged on Grok's own
-/// state read at click time.
+/// What a Grok session asks, read from Grok's own state as somebody
+/// answers.
 ///
 /// The row is a poll behind the terminal: 5 s here, about 10 s through a
 /// host's mirror, and a hook pin can be older still. In between, the call
-/// it showed can be answered at the terminal and Grok can gate another,
-/// and the press-time checks confirm only an option label and the marked
-/// line, which read the same on every Grok gate. So the press goes ahead
-/// only when the prompt Grok records as pending, read again now, is the
-/// very request the row showed.
+/// it showed can be answered at the terminal and Grok can gate another. Nor
+/// does the gate on the screen say all there is about its request: not the
+/// folder, nor which session asks (GrokPromptScreen). So an answer goes
+/// ahead only when the prompt Grok records as pending, read again now, is
+/// the very request the row showed (WaitingCall.isWhat).
 enum GrokAnswerCheck {
-    nonisolated static func mayAnswer(shown: ApprovalPrompt, pending: ApprovalPrompt?) -> Bool {
-        guard shown.offersApprove, let pending else { return false }
-        return pending == shown
-    }
-
     /// The pending request of the session behind a row on this Mac, read
     /// from its state now. Nil when it is not at a prompt or its
     /// directory cannot be found.
@@ -396,13 +391,6 @@ enum GrokAnswerCheck {
         let sessions = GrokSessions(root: root, isLive: isLive)
         guard let (dir, id) = GrokBuildMonitor.session(id: sessionID, among: sessions) else { return nil }
         return sessions.waiting(in: dir, id: id)
-    }
-
-    /// `waiting`, as a row shows it.
-    nonisolated static func livePending(
-        sessionID: UUID, root: URL = GrokBuildMonitor.defaultRoot()
-    ) -> ApprovalPrompt? {
-        waiting(sessionID: sessionID, root: root)?.prompt
     }
 
     /// What a remote Grok answer is bound to: the pending request read from
@@ -452,13 +440,5 @@ enum GrokAnswerCheck {
             return (sessions.waiting(in: dir, id: id),
                     RemoteEventsAnchor(path: directory + "/events.jsonl", size: size))
         }
-    }
-
-    /// `remoteWaiting`, as a row shows it.
-    nonisolated static func remoteBinding(
-        sessionID: UUID, hostID: UUID, homes: [String], mirror: RemoteMirror
-    ) -> (prompt: ApprovalPrompt?, events: RemoteEventsAnchor)? {
-        remoteWaiting(sessionID: sessionID, hostID: hostID, homes: homes, mirror: mirror)
-            .map { ($0.call?.prompt, $0.events) }
     }
 }

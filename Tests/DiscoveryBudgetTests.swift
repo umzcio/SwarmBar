@@ -826,7 +826,7 @@ private func table(_ comm: String, home: URL, conversations: [String] = []) -> R
         processes: [RemoteProcessRecord(
             pid: 7, ppid: 1, user: "a", comm: comm, args: comm, cwd: "/tmp/p", tty: "", pane: nil,
             open: conversations.map { "/.gemini/antigravity-cli/presence/\($0).lock" },
-            openFailed: false, screen: nil)],
+            openFailed: false)],
         failed: false, mirror: RemoteMirror(root: home))
 }
 
@@ -850,7 +850,6 @@ struct AntigravityBudgetTests {
         .appendingPathComponent("agy-budget-\(UUID().uuidString)")
 
     private var home: URL { AntigravityReader.defaultHome(userHome: userHome) }
-    private nonisolated static let gate = "Allow this?\n> 1. Yes, allow\n  2. No, deny\n\n  ↑/↓ Navigate · enter Select"
 
     private func path(_ id: String) -> URL {
         AntigravityConversation.conversationPath(home: home, conversationID: id)
@@ -1089,14 +1088,14 @@ struct AntigravityBudgetTests {
     @Test func aPressReadsWithItsOwnBudget() throws {
         defer { try? FileManager.default.removeItem(at: userHome) }
         try addConversation("c1", command: "make test")
-        let shown = ApprovalPrompt("run_command make test")
-        let pending = AntigravityConversation.pending(dbPath: path("c1").path)
-        #expect(AntigravityAnswerCheck.mayAnswer(shown: shown, screen: Self.gate, pending: pending))
+        let press = AntigravityAnswerCheck.waiting(
+            sessionID: StableID.uuid(for: "c1"), home: home, processes: table("agy", home: userHome, conversations: ["c1"]))
+        #expect(press?.isWhat("run_command make test") == true)
         #expect(SQLiteSnapshot.pressTimeBudget < SQLiteSnapshot.timeBudget)
         // Not read in time is no evidence, and answers nothing.
         let late = AntigravityConversation.look(dbPath: path("c1").path, budget: SQLiteSnapshot.Budget(seconds: 0))
         #expect(isOverBudget(late))
-        #expect(!AntigravityAnswerCheck.mayAnswer(shown: shown, screen: Self.gate, pending: asked(late)))
+        #expect(asked(late) == nil)
     }
 }
 
@@ -1161,16 +1160,15 @@ struct HomeBudgetTests {
     }
 
     private func processes(user: String, home: String, conversations: [String], pid: Int) -> [RemoteProcessRecord] {
-        func record(_ pid: Int, _ comm: String, open: [String] = [], screen: String? = nil) -> RemoteProcessRecord {
+        func record(_ pid: Int, _ comm: String, open: [String] = []) -> RemoteProcessRecord {
             RemoteProcessRecord(
                 pid: pid, ppid: 1, user: user, comm: comm, args: comm, cwd: "\(home)/p", tty: "",
-                pane: nil, open: open, openFailed: false, screen: screen)
+                pane: nil, open: open, openFailed: false)
         }
         return [
             record(pid, "opencode"),
             record(pid + 1, "kimi-code"),
-            record(pid + 2, "agy", open: conversations.map { "\(home)/.gemini/antigravity-cli/presence/\($0).lock" },
-                   screen: "Allow this?\n> 1. Yes, allow\n  2. No, deny\n\n  ↑/↓ Navigate · enter Select"),
+            record(pid + 2, "agy", open: conversations.map { "\(home)/.gemini/antigravity-cli/presence/\($0).lock" }),
         ]
     }
 
@@ -1222,7 +1220,7 @@ struct HomeBudgetTests {
         let records = (0..<count).map { number in
             RemoteProcessRecord(
                 pid: 100 + number, ppid: 1, user: "a", comm: tool == .openCode ? "opencode" : "kimi-code", args: "",
-                cwd: "/home/a/p\(number)", tty: "", pane: nil, open: [], openFailed: false, screen: nil)
+                cwd: "/home/a/p\(number)", tty: "", pane: nil, open: [], openFailed: false)
         }
         func pass(_ seconds: TimeInterval) throws -> (rows: [AgentSession], took: TimeInterval) {
             let clock = TestClock(step: 0.01)

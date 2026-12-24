@@ -349,11 +349,12 @@ final class SessionStore {
         pruneAlertRecords()
     }
 
-    /// Prompts answered by keystrokes, by row, with the request id they
-    /// answered. Codex records nothing until the approved command has run,
-    /// so its rollout keeps describing the same prompt for as long as the
-    /// command takes, and the row would offer Approve again under the same
-    /// text: a second "y" lands on whatever is on screen by then.
+    /// Prompts answered by keys or by Codex's server, by row, with the
+    /// request id they answered. Codex records nothing until the approved
+    /// command has run, so its rollout keeps describing the same prompt for
+    /// as long as the command takes, and the row would offer Approve again
+    /// under the same text: a second "y" lands on whatever is on screen by
+    /// then.
     ///
     /// The same holds for every tool answered by keys. A selector press
     /// left the row offering Approve under the same text until the next
@@ -490,9 +491,9 @@ final class SessionStore {
         approvalHasSettled(session) ? nil : approvalShownAt[session.id]?.at
     }
 
-    /// Local sessions whose keystroke answer is on its way. A second click
-    /// meanwhile would read the same screen and could press into whatever
-    /// the first answer left behind, so it sends nothing.
+    /// Local sessions whose answer is on its way, by keys or to Codex's
+    /// server. A second click meanwhile would read the same screen and could
+    /// press into whatever the first answer left behind, so it sends nothing.
     @ObservationIgnored private(set) var answersInFlight: Set<UUID> = []
 
     /// Keys answering a prompt reached its terminal. Until the session's
@@ -996,9 +997,10 @@ final class SessionStore {
 
     // Called by row buttons. Mock sessions (no projectPath) transition state
     // directly. Real sessions are answered through their tool's own control
-    // channel: a held hook decision where one is pending, otherwise tty
-    // keystrokes for the TUI tools, falling back to focusing the terminal
-    // when nothing can be answered remotely. Session state is never written.
+    // channel: a held hook decision where one is pending, otherwise Codex's
+    // own server or keys in the terminal (LocalAnswer), falling back to
+    // focusing the terminal when nothing can be answered from here. Session
+    // state is never written.
     func approve(_ session: AgentSession) {
         guard case .waitingApproval(let command) = session.status else { return }
         // The row as drawn may be a poll behind the request it answers.
@@ -1026,9 +1028,9 @@ final class SessionStore {
             noteAnswered(session.id, command: command, allow: true)
             return
         }
-        // Every route below reaches into a terminal on THIS Mac, which a
-        // remote session is not in. Its keys go to its own tmux pane on its
-        // host instead, or nowhere.
+        // Every route below reaches a terminal or Codex's server on THIS
+        // Mac, and a remote session has neither here. It is answered on its
+        // own host instead, or nowhere.
         guard session.host == nil else {
             remoteActions?.answer(session, allow: true)
             return
@@ -1077,15 +1079,15 @@ final class SessionStore {
             return
         }
         switch route {
-        case .keys, .numberedSelector, .navigateSelector:
+        case .serverOrPrompt, .numberedSelector:
             answerByKeys(session, route: route, allow: allow)
         case .focusTerminal:        openInTerminal(session)
         case .mockTransition:       update(id: session.id) { $0.status = mockStatus }
         }
     }
 
-    /// Gives an answer to a session on this Mac, where the route lets keys
-    /// go, and says what became of it.
+    /// Gives an answer to a session on this Mac by the route it has, and says
+    /// what became of it.
     typealias KeystrokeAnswerer = @Sendable (AgentSession, ApprovalRoute, _ allow: Bool) async -> AnswerOutcome
 
     /// Test seam: replaces the terminal and Codex's server with a stub, so
@@ -1112,8 +1114,8 @@ final class SessionStore {
         await Task.detached { LocalAnswer.give(session, route: route, allow: allow) }.value
     }
 
-    /// The row after an answer was delivered, by a held reply or by keys
-    /// a helper confirmed it pressed.
+    /// The row once a held decision is on its way to the agent that waits
+    /// for it.
     private func noteAnswered(_ id: UUID, command: ApprovalPrompt, allow: Bool) {
         update(id: id) { $0.status = statusAfterAnswer(command, allow: allow) }
     }

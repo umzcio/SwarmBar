@@ -508,7 +508,7 @@ struct LocalAnswerTests {
             let rig = Rig(nil, screen: screen)
             var channels = rig.channels
             channels.waiting = { CodexAnswerCheck.waiting(sessionID: $0.id, home: home, processes: CodexHolders([])) }
-            return (LocalAnswer.give(session, route: .keys(allow ? ["y"] : ["ESC"]), allow: allow, through: channels), rig.typed)
+            return (LocalAnswer.give(session, route: .serverOrPrompt, allow: allow, through: channels), rig.typed)
         }
         #expect(give(Drawn.codex("make test"), allow: true) == (.sent, ["y"]))
         #expect(give(Drawn.codex("make test"), allow: false) == (.sent, ["ESC"]))
@@ -536,7 +536,7 @@ struct LocalAnswerTests {
                 var channels = rig.channels
                 channels.waiting = { GrokAnswerCheck.waiting(sessionID: $0.id, root: root) }
                 #expect(LocalAnswer.give(
-                    Self.row(.grokBuild, shown, id: id), route: .navigateSelector, allow: allow, through: channels) == expected)
+                    Self.row(.grokBuild, shown, id: id), route: .serverOrPrompt, allow: allow, through: channels) == expected)
                 #expect(rig.typed.isEmpty == (expected == .notSent) && rig.focused == (expected == .notSent ? 1 : 0))
             }
         }
@@ -678,7 +678,7 @@ struct LocalAnswerTests {
         }
         var idle = Self.row(.codex)
         idle.status = .idle
-        #expect(LocalAnswer.give(idle, route: .keys(["y"]), allow: true, through: rig.channels) == .notSent)
+        #expect(LocalAnswer.give(idle, route: .serverOrPrompt, allow: true, through: rig.channels) == .notSent)
         #expect(rig.steps.isEmpty && rig.focused == 0)
     }
 }

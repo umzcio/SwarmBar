@@ -19,7 +19,7 @@ struct RemoteHostHintTests {
     private static func process(_ comm: String, user: String) -> RemoteProcessRecord {
         RemoteProcessRecord(
             pid: 100, ppid: 1, user: user, comm: comm, args: comm, cwd: "/home/dev/work", tty: "pts/1",
-            pane: nil, open: [], openFailed: false, screen: nil)
+            pane: nil, open: [], openFailed: false)
     }
 
     private static func probe(

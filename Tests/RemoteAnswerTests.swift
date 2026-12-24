@@ -575,7 +575,7 @@ struct RemoteAnswerTests {
         ) -> RemoteProcessRecord {
             RemoteProcessRecord(
                 pid: pid, ppid: 1, user: user, comm: comm, args: comm, cwd: "/home/u/proj", tty: "pts/1",
-                pane: nil, open: [], openFailed: false, screen: nil, started: started)
+                pane: nil, open: [], openFailed: false, started: started)
         }
         let homes = [RemoteHome(path: "/home/u", user: "u"), RemoteHome(path: "/home/v", user: "v")]
         func found(_ id: UUID, _ hostID: UUID, _ processes: [RemoteProcessRecord],

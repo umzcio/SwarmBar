@@ -382,15 +382,6 @@ enum TerminalFocuser {
         let lookedAt: Int
     }
 
-    /// The visible screen text of a process's terminal (iTerm2 only), for a
-    /// caller that already knows the pid, which is the monitors:
-    /// Antigravity's presence lock hands one over, and the terminal is the
-    /// only place that says whether its unsettled step is waiting on the
-    /// user or merely running.
-    nonisolated static func screenText(pid: Int) -> String? {
-        ttyName(pid: pid).flatMap { screen(tty: $0)?.text }
-    }
-
     /// What the terminal on `tty` shows, and how wide it is, read in one
     /// script. Nil without iTerm2, or for a screen with nothing on it.
     nonisolated static func screen(tty: String, in iTerm: ITerm = .live) -> Screen? {
@@ -905,10 +896,10 @@ enum TerminalFocuser {
     /// than a composer: a highlighted option line ("❯ 1. Yes", "> 1.
     /// Approve", Grok's "2 (●) Yes, proceed"), or a key hint for arrows as
     /// the last line (Kimi's "↑/↓ select", agy's "↑/↓ Navigate"). Prose
-    /// with a numbered list has neither. Deliberately broader than
-    /// `TuiPromptLayout.selector`, which needs exactly one marked line to
-    /// trust a cursor: here a second marked line drawn by the agent must
-    /// not make a real selector read as a composer.
+    /// with a numbered list has neither. Deliberately broad, broader than the
+    /// readers a prompt is answered by, which want exactly one marked line:
+    /// here a second one drawn by the agent must not make a real selector
+    /// read as a composer.
     ///
     /// `typed` is the reply just pasted. A composer draws it after its own
     /// prompt marker, so a reply that opens "1. rebase first" reads as a
@@ -1023,15 +1014,16 @@ enum TerminalFocuser {
     }
 
     /// AppleScript handlers that read an option's label off the screen the
-    /// way `TuiPromptLayout.selector` reads it: each line trimmed of cursor
+    /// way `TuiPromptLayout.options` reads it: each line trimmed of cursor
     /// markers, box edges and spaces, and the label being what follows
     /// "N." on the LAST such line, which is the selector's, since it is
     /// drawn at the bottom. `missing value` when no line opens with "N.".
     /// `blockStillAtBottom` is the panel check the digit script makes (see
     /// `answerNumbered`): the lines, right-trimmed as KimiAnswerCheck trims
     /// them, contain the panel whole, and nothing after its last copy
-    /// opens with "N.". Shared by the scripts and by the tests that run these handlers on
-    /// fixture screens, so what is tested is the source that ships.
+    /// opens with "N.". Shared by the script and by the tests that run these
+    /// handlers on fixture screens, so what is tested is the source that
+    /// ships.
     nonisolated static let optionLineHandlers = """
         on optionLabelAt(screenText, wantedPrefix)
           set edges to "▶►>❯›➜│┃▏ " & tab

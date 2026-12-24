@@ -68,18 +68,25 @@ Monitors are strictly read-only. Nothing is ever written to an agent's session o
 | Agent | Detection | Approve / Deny | Notes |
 |-------|-----------|----------------|-------|
 | Claude Code | transcripts + hooks | held hook response | The only tool whose hook carries a decision |
-| Codex | rollout files | tty hotkeys | ESC is the only deny Codex offers |
+| Codex | rollout files | its own background server, or tty hotkeys | Deny also ends the turn, as ESC does |
 | Kimi Code | session index + wire log | on-screen selector | The selector is read, never assumed |
 | BearCode | same as Kimi | on-screen selector | Rides the Kimi family layout |
 | OpenCode | in-process plugin | plugin respond endpoint | Prompts only where config has ask rules |
 | Grok Build | update stream | tty keystrokes | Its hook runner ignores deny responses |
-| Antigravity | presence lock + transcript | on-screen selector | Walked to with arrows, never a digit |
+| Antigravity | presence lock + transcript + conversation database | tty keystrokes | Arrows and Enter, never a digit |
 
-Keystroke-answered tools require **iTerm2**, and that is a design choice rather than a gap.
-iTerm2 can deliver a keystroke to one specific session, addressed by its tty, without touching
-what you are looking at. Other terminals only offer "type into whatever is frontmost", which
-would mean stealing your focus and racing you for it. Everywhere else, Approve and Deny focus
-the terminal instead of answering for you.
+Since 0.157 Codex runs its sessions in its own background server by default. SwarmBar answers
+through that server, so any terminal will do. Only a Codex without one is answered by hotkeys.
+
+Keys are pressed only while the terminal shows the very request in the row. One it cannot show
+whole, such as most file edits, is yours to answer in the terminal.
+
+On this Mac, keys require **iTerm2**, and that is a design choice rather than a gap. iTerm2 can
+deliver a keystroke to one specific session, addressed by its tty, without touching what you are
+looking at. Other terminals only offer "type into whatever is frontmost", which would mean stealing
+your focus and racing you for it. Everywhere else, Approve and Deny focus the terminal instead of
+answering for you. With iTerm2's Broadcast Input on, the answers and replies SwarmBar types go to
+every session in the broadcast.
 
 ---
 

@@ -210,7 +210,7 @@ enum KimiAnswerCheck {
               let drawn = request.drawn
         else { return nil }
         let lines = normalizedLines(screen)
-        let options = TuiPromptLayout.selector(in: screen).options
+        let options = TuiPromptLayout.options(in: screen)
         guard options.count >= 2, let first = firstOptionLine(options, in: lines) else { return nil }
 
         // The key hint follows the options, and says the body is not

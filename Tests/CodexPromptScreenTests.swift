@@ -52,7 +52,7 @@ struct CodexPromptScreenTests {
 
     @Test func theRowsOwnPromptIsAnswered() throws {
         let drawn = prompt(["  $ make test"])
-        for (allow, keys) in [(true, TuiAnswer.codexApprove), (false, TuiAnswer.codexDeny)] {
+        for (allow, keys) in [(true, ["y"]), (false, ["ESC"])] {
             let answer = try #require(read("make test", screen(drawn), allow: allow))
             #expect(answer.keys == keys)
             #expect(answer.rows == drawn)

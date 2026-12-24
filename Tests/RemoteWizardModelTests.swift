@@ -163,7 +163,7 @@ struct RemoteWizardModelTests {
     static func process(_ comm: String, user: String = "u") -> RemoteProcessRecord {
         RemoteProcessRecord(
             pid: 100, ppid: 1, user: user, comm: comm, args: comm, cwd: "/home/u/work", tty: "pts/1",
-            pane: nil, open: [], openFailed: false, screen: nil)
+            pane: nil, open: [], openFailed: false)
     }
 
     static func probe(
@@ -1640,7 +1640,7 @@ struct RemoteWizardModelTests {
         let pane = RemotePane(socket: "/tmp/tmux-1000/default", id: "%1")
         func process(_ comm: String, pane: RemotePane?) -> RemoteProcessRecord {
             RemoteProcessRecord(pid: 100, ppid: 1, user: "u", comm: comm, args: comm, cwd: "/home/u/work",
-                                tty: "pts/1", pane: pane, open: [], openFailed: false, screen: nil)
+                                tty: "pts/1", pane: pane, open: [], openFailed: false)
         }
         services.aliases = ["alpha"]
         services.outcomes = ["alpha": [(Self.probe("alpha", processes: [

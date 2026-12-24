@@ -677,6 +677,53 @@ struct AgyPromptScreenTests {
         expectRefused(touch, fake + "\n" + AgyScreen.command("touch /work/app/one"))
     }
 
+    /// Models write numbered lists all the time. One of these at the end of
+    /// the screen, marked or not, with agy's hint copied under it or not, was
+    /// proof enough of a gate once, and the answer went into whatever gate agy
+    /// drew next.
+    @Test func aListTheModelWroteIsNoGate() {
+        let options = ["Approve", "Deny"], hint = "  ↑/↓ Navigate · enter Select · esc Skip"
+        let lists = [
+            ["1. Approve the plan", "2. Deny the rest"], ["1. Approve", "2. Deny"], ["> 1. Approve", "  2. Deny"],
+            ["> 1. Yes, run command", "  2. No, cancel"], ["> 1. Approve", "> 2. Deny"], ["1. Approve", "> 2. Deny"],
+            ["> 1. Approve", "  2. Deny", "that is all"], ["> 1. Approve", "  2. Deny", "  3. Write-in..."],
+        ]
+        for list in lists {
+            for end in [[], ["and then I will continue"], ["", "> Type a message"], [hint], ["", hint], ["", hint, "", "> Type a message"],
+                        ["", hint, AgyScreen.status(120)], AgyScreen.promptBox(), ["", hint] + AgyScreen.promptBox()] {
+                for above in [["Here are the steps:"], ["Here are the steps:", ""], AgyScreen.transcript] {
+                    let screen = (above + list + end).joined(separator: "\n")
+                    #expect(!AgyPromptScreen.showsGate(screen), "\(list) \(end)")
+                    expectRefused(.question(text: "Go on?", options: options), screen, "\(list) \(end)")
+                    expectRefused(touch, screen, "\(list) \(end)")
+                }
+            }
+        }
+    }
+
+    /// A marked option the agent wrote is not the cursor. The keys are
+    /// counted from the gate's own, and in a question that spells one there
+    /// are none.
+    @Test func aMarkedLineTheAgentWroteIsNotTheCursor() {
+        for marked in ["> 2. No, cancel", "> 5. No, cancel", "  > 1. Yes, run command"] {
+            let above = AgyScreen.transcript + ["For reference the menu looks like:", marked, ""]
+            for cursor in 1...5 {
+                expectKeys(touch, AgyScreen.command("touch /work/app/one", cursor: cursor, above: above),
+                           approve: walk("UP", cursor - 1), deny: walk("DOWN", 5 - cursor), "\(marked), cursor on \(cursor)")
+            }
+        }
+        let options = ["Approve", "Deny"]
+        for marked in ["> 2. Deny", "> 1. Approve", "  2. Deny"] {
+            for gap in [[], [""]] {
+                let text = ["Pick one. For reference the menu looks like:"] + gap + [marked]
+                let screen = AgyScreen.question(text, options + ["Write-in..."])
+                for asked in [text[0], text.joined(separator: "\n")] {
+                    expectRefused(.question(text: asked, options: options), screen, "\(text)")
+                }
+            }
+        }
+    }
+
     @Test func aSubagentsCardIsNotTheConversationsGate() {
         let card = (AgyScreen.transcript + AgyScreen.cards[0] + AgyScreen.promptBox()).joined(separator: "\n")
         let panel = ([

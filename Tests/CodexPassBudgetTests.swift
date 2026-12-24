@@ -581,8 +581,8 @@ struct CodexPassBudgetTests {
             }
         }) { home in
             func press(_ budget: Budget) -> ApprovalPrompt? {
-                CodexAnswerCheck.livePending(
-                    sessionID: Self.sessionID, home: home, processes: CodexHolders([]), now: Self.now, budget: budget)
+                CodexAnswerCheck.waiting(
+                    sessionID: Self.sessionID, home: home, processes: CodexHolders([]), now: Self.now, budget: budget)?.prompt
             }
             // Enough for any one of them, and not for all.
             #expect(press(bytes(300_000)) == .unreadable(CodexMonitor.otherThreadReason))

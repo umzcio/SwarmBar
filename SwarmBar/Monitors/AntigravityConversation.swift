@@ -567,34 +567,24 @@ enum AntigravityConversation {
     }
 }
 
-/// Whether an Antigravity Approve or Deny may be pressed into the screen
-/// read at click time.
+/// What an Antigravity conversation asks, read from its database as
+/// somebody answers.
 ///
 /// The row is a poll behind the terminal. In the seconds between, the call
-/// it showed can settle and agy can gate the next one, and the press-time
-/// script confirms only an option label and the marked line, which read the
-/// same on every gate. So the press goes ahead only when what the
-/// conversation waits for, read again now, is the very call the row showed,
-/// and the screen ends in agy's own selector rather than a list the model
-/// wrote. A call the row could not read is never the call it showed: two
-/// such rows read alike whatever is behind them.
+/// it showed can settle and agy can gate the next one, whose gate can look
+/// just the same: agy leaves out what it cannot draw and marks none of it
+/// (AgyPromptScreen). So an answer goes ahead only when what the
+/// conversation waits for, read again now, is the very call the row showed
+/// (WaitingCall.isWhat). A call the row could not read is never the call it
+/// showed: two such rows read alike whatever is behind them.
 enum AntigravityAnswerCheck {
-    nonisolated static func mayAnswer(
-        shown: ApprovalPrompt, screen: String, pending: AntigravityConversation.Pending?
-    ) -> Bool {
-        guard shown.offersApprove, TuiPromptLayout.endsInAgyGate(screen),
-              let pending, pending.prompt == shown
-        else { return false }
-        return pending.question == nil || pending.isApproval
-    }
-
     /// The request of the live conversation behind a row on this Mac, read
     /// from its database now.
     nonisolated static func waiting(
         sessionID: UUID, home: URL = AntigravityReader.defaultHome(),
         processes: any ProcessFacts = LocalProcessFacts()
     ) -> WaitingCall? {
-        livePending(sessionID: sessionID, home: home, processes: processes).map(waiting)
+        pending(in: home, processes: processes) { $0 == sessionID }?.pending.map(waiting)
     }
 
     /// The same for a row of a host, from its mirror: files and processes of
@@ -621,15 +611,6 @@ enum AntigravityAnswerCheck {
         WaitingCall(
             prompt: pending.prompt,
             asked: pending.takesAnswer ? pending.asked.map(WaitingCall.Asked.antigravity) : nil)
-    }
-
-    /// What the live conversation behind a row on this Mac waits for, read
-    /// from its database now.
-    nonisolated static func livePending(
-        sessionID: UUID, home: URL = AntigravityReader.defaultHome(),
-        processes: any ProcessFacts = LocalProcessFacts()
-    ) -> AntigravityConversation.Pending? {
-        pending(in: home, processes: processes) { $0 == sessionID }?.pending
     }
 
     /// The one live conversation under `home` whose row's local id is

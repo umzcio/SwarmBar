@@ -86,17 +86,16 @@ private struct Rig {
             record(grokPid + pidOffset, "grok", cwd: "/home/u/grok-proj"),
             record(
                 agyPid + pidOffset, "agy", cwd: "/home/u/agy-proj",
-                open: [agy + "/presence/\(conversation).lock"], screen: "synthetic screen"),
+                open: [agy + "/presence/\(conversation).lock"]),
         ]
     }
 
     static func record(
-        _ pid: Int, _ comm: String, cwd: String, open: [String] = [],
-        openFailed: Bool = false, screen: String? = nil
+        _ pid: Int, _ comm: String, cwd: String, open: [String] = [], openFailed: Bool = false
     ) -> RemoteProcessRecord {
         RemoteProcessRecord(
             pid: pid, ppid: 1, user: "u", comm: comm, args: comm, cwd: cwd, tty: "pts/1",
-            pane: nil, open: open, openFailed: openFailed, screen: screen)
+            pane: nil, open: open, openFailed: openFailed)
     }
 
     private static func write(_ text: String, to url: URL) throws {
@@ -396,7 +395,7 @@ struct RemoteDiscoveryMirrorTests {
         let rootKimi = Rig.record(900, "kimi-code", cwd: "/home/u/proj")
         let rootOwned = RemoteProcessRecord(
             pid: rootKimi.pid, ppid: 1, user: "root", comm: rootKimi.comm, args: rootKimi.args,
-            cwd: rootKimi.cwd, tty: "", pane: nil, open: [], openFailed: false, screen: nil)
+            cwd: rootKimi.cwd, tty: "", pane: nil, open: [], openFailed: false)
 
         let onlyRoot = discover(snapshot(homes: homes, processes: [rootOwned]))
         let unseen = try #require(onlyRoot.sessions[.kimiCode]?.first)
@@ -420,7 +419,7 @@ struct RemoteDiscoveryMirrorTests {
             let kimi = Rig.record(300, "kimi-code", cwd: "/home/u/proj")
             let process = RemoteProcessRecord(
                 pid: kimi.pid, ppid: 1, user: running, comm: kimi.comm, args: kimi.args, cwd: kimi.cwd,
-                tty: "pts/1", pane: nil, open: [], openFailed: false, screen: nil)
+                tty: "pts/1", pane: nil, open: [], openFailed: false)
             return discover(snapshot(homes: [RemoteHome(path: "/home/u", user: owner)], processes: [process]))
                 .sessions[.kimiCode]?.first?.pid
         }
@@ -719,7 +718,7 @@ struct RemoteDiscoveryMirrorTests {
     @Test func unreadableProcessOfAnUnscannedUserIsIgnored() {
         let foreign = RemoteProcessRecord(
             pid: 13, ppid: 1, user: "root", comm: "codex", args: "codex", cwd: "/root",
-            tty: "", pane: nil, open: [], openFailed: true, screen: nil)
+            tty: "", pane: nil, open: [], openFailed: true)
         let result = discover(snapshot(homes: [RemoteHome(path: "/home/u", user: "u")], processes: [foreign]))
         #expect(result.unverifiedTools.isEmpty)
         #expect(result.warnings.isEmpty)
@@ -762,7 +761,7 @@ struct RemoteDiscoveryMirrorTests {
         }
         var claude = RemoteProcessRecord(
             pid: 4101, ppid: 1, user: "ann", comm: "claude", args: "claude", cwd: "/home/ann/demo",
-            tty: "pts/1", pane: nil, open: [], openFailed: false, screen: nil)
+            tty: "pts/1", pane: nil, open: [], openFailed: false)
         claude.startedAt = Date.now.timeIntervalSince1970 - 600
         let v = RemoteHome(path: "/home/v", user: "v")
         let store = SessionStore(defaults: TestPreferences())
@@ -844,7 +843,7 @@ struct RemoteDiscoveryMirrorTests {
         let kimi = Rig.record(300, "kimi-code", cwd: "/home/u/proj")
         let process = RemoteProcessRecord(
             pid: kimi.pid, ppid: 1, user: user, comm: kimi.comm, args: kimi.args, cwd: kimi.cwd,
-            tty: "pts/1", pane: nil, open: [], openFailed: false, screen: nil)
+            tty: "pts/1", pane: nil, open: [], openFailed: false)
 
         let result = discover(snapshot(homes: homes, processes: [process]))
         let row = try #require(result.sessions[.kimiCode]?.first)
@@ -1011,7 +1010,7 @@ struct RemoteProcessFactsTests {
         let node = RemoteProcessRecord(
             pid: 20, ppid: 1, user: "u", comm: "node",
             args: "node /opt/bearcode-cli/apps/kimi-code/dist/main.mjs", cwd: "/home/u/c",
-            tty: "", pane: nil, open: [], openFailed: false, screen: nil)
+            tty: "", pane: nil, open: [], openFailed: false)
         let table = facts([Rig.record(21, "bearcode", cwd: "/home/u/d"), node])
         #expect(table.directoryCounts(
             processName: "bearcode", orCommandPattern: "bearcode-cli/apps/kimi-code/dist/main.mjs")
