@@ -140,6 +140,7 @@ enum LocalAnswer {
         switch script() {
         case .sent: return .sent
         case .promptChanged: throw Stop("the prompt changed before the keys")
+        case .tooLate: throw Stop("its screen had been read too long before the keys")
         case .noTerminal: throw Stop("no iTerm2 session has its terminal")
         case .unsure:
             channels.focus(session)

@@ -101,7 +101,7 @@ struct TuiAnswerTests {
 @MainActor
 struct KeyScriptTests {
     @Test func emitsOneWritePerKeyInOrder() {
-        let script = TerminalFocuser.keyScript(tty: "ttys004", keys: ["DOWN", "UP", "\n"])
+        let script = TerminalFocuser.keyScript(tty: "ttys004", keys: ["DOWN", "UP", "\n"], lookedAt: 7)
         #expect(script.components(separatedBy: "write text").count - 1 == 3)
         let down = script.range(of: "[B")
         let up = script.range(of: "[A")
@@ -110,24 +110,24 @@ struct KeyScriptTests {
     }
 
     @Test func targetsTheGivenTty() {
-        let script = TerminalFocuser.keyScript(tty: "ttys009", keys: ["y"])
+        let script = TerminalFocuser.keyScript(tty: "ttys009", keys: ["y"], lookedAt: 7)
         #expect(script.contains("if tty of s is \"/dev/ttys009\""))
     }
 
     @Test func escSendsTheEscapeCharacterAlone() {
-        let script = TerminalFocuser.keyScript(tty: "ttys004", keys: ["ESC"])
+        let script = TerminalFocuser.keyScript(tty: "ttys004", keys: ["ESC"], lookedAt: 7)
         #expect(script.contains("write text (character id 27) newline NO"))
         #expect(!script.contains("[A"))
         #expect(!script.contains("[B"))
     }
 
     @Test func plainTextIsWrittenWithoutANewline() {
-        let script = TerminalFocuser.keyScript(tty: "ttys004", keys: ["3"])
+        let script = TerminalFocuser.keyScript(tty: "ttys004", keys: ["3"], lookedAt: 7)
         #expect(script.contains("write text \"3\" newline NO"))
     }
 
     @Test func aBareNewlineSubmits() {
-        let script = TerminalFocuser.keyScript(tty: "ttys004", keys: ["\n"])
+        let script = TerminalFocuser.keyScript(tty: "ttys004", keys: ["\n"], lookedAt: 7)
         #expect(script.contains("tell s to write text \"\""))
     }
 }
@@ -146,12 +146,12 @@ struct AnswerScriptTests {
         #expect(script.contains("write text \"3\" newline NO"))
         // No literal is compared against the screen: the only quoted
         // strings are the digit, the app name, the fixed replies, the
-        // characters a line is trimmed of, and the digits an option line
-        // opens with.
+        // characters a line is trimmed of, the mark of one that was cut, and
+        // the digits an option line opens with.
         let literals = script.components(separatedBy: "\"").enumerated()
             .filter { $0.offset % 2 == 1 }.map(\.element)
         #expect(Set(literals) == [
-            "iTerm2", "3.", "3", "SENT", "CHANGED", "MISS", "▶►>❯›➜│┃▏ ", " ", "", "123456789", ".",
+            "iTerm2", "3.", "3", "SENT", "CHANGED", "LATE", "MISS", "▶►>❯›➜│┃▏ ", " ", "", "\u{2026}", "123456789", ".",
         ])
     }
 

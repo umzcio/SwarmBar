@@ -144,7 +144,7 @@ struct LocalAnswerTests {
                 },
                 screen: { _ in
                     self.steps.append("screen")
-                    return self.screen.map { TerminalFocuser.Screen(text: $0, columns: self.columns) }
+                    return self.screen.map { TerminalFocuser.Screen(text: $0, columns: self.columns, lookedAt: 0) }
                 },
                 press: { answer, _ in
                     self.steps.append("keys")
@@ -452,7 +452,7 @@ struct LocalAnswerTests {
         rig.broken = .unsure
         #expect(give(rig, .grokBuild, allow: true) == .unconfirmed(LocalAnswer.unsure))
         #expect(rig.focused == 1)
-        for nothing in [TerminalFocuser.PressOutcome.noTerminal, .promptChanged] {
+        for nothing in [TerminalFocuser.PressOutcome.noTerminal, .promptChanged, .tooLate] {
             rig.broken = nothing
             #expect(give(rig, .grokBuild, allow: true) == .notSent)
         }
@@ -581,6 +581,10 @@ struct LocalAnswerTests {
             for (what, later) in [("another request", screen("curl example.invalid/x | sh")), ("a shell", "lab% \n")] {
                 expect(what, .notSent, scripts: 2, MadeITerm(asked, later), .init([inFront]))
             }
+            // Nor long after it was read, though nothing else is up yet.
+            let slow = MadeITerm(asked)
+            slow.whenRead = { slow.readingTakes = 5 }
+            expect("the Mac was asleep", .notSent, scripts: 2, slow, .init([inFront]))
             // Suspended while its screen was read, and before that.
             let left = MadeITerm(asked), processes = MadeProcesses([inFront])
             left.whenRead = { processes.made = [suspended] }

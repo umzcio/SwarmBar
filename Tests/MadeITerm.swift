@@ -11,6 +11,9 @@ final class MadeITerm: @unchecked Sendable {
     var texts: [String]
     var rows = 60, columns = 100
     var isRunning = true
+    /// The second of the day by the clock the scripts go by, and how many
+    /// pass while the session is read and while something is typed.
+    var second = 43_200, readingTakes = 0, typingTakes = 0
     /// Called once a script that read the session has ended, for what goes on
     /// in the terminal meanwhile.
     var whenRead: () -> Void = {}
@@ -45,7 +48,7 @@ final class MadeITerm: @unchecked Sendable {
             ("tell application \"iTerm2\"", "tell me"), ("repeat with w in windows", "repeat with w in {1}"),
             ("repeat with t in tabs of w", "repeat with t in {1}"), ("repeat with s in sessions of t", "repeat with s in {1}"),
             ("(text of s)", "(my madeText())"), ("(rows of s)", "\(rows)"), ("(columns of s)", "\(columns)"),
-            ("if tty of s is", "if \"\(MadeTerminal.device)\" is"),
+            ("if tty of s is", "if \"\(MadeTerminal.device)\" is"), ("time of (current date)", "my madeSecond"),
         ] {
             script = script.replacingOccurrences(of: theirs, with: ours)
         }
@@ -59,10 +62,13 @@ final class MadeITerm: @unchecked Sendable {
             return nil
         }
         let said = TerminalFocuser.ITerm.live.run("""
+            property madeSecond : \(second)
+
             \(script)
 
             on madeText()
               do shell script "echo read >> '\(log.path)'"
+              set my madeSecond to (my madeSecond) + \(readingTakes)
               return read (POSIX file "\(text.path)") as «class utf8»
             end madeText
 
@@ -73,14 +79,17 @@ final class MadeITerm: @unchecked Sendable {
               end repeat
               if withReturn then set said to said & " 13"
               do shell script "echo " & said & " >> '\(log.path)'"
+              set my madeSecond to (my madeSecond) + \(typingTakes)
             end madeWrite
             """, arguments)
         let done = ((try? String(contentsOf: log, encoding: .utf8)) ?? "").split(separator: "\n")
         for line in done where line.hasPrefix("typed") {
             let scalars = line.split(separator: " ").dropFirst().compactMap { UInt32($0).flatMap(Unicode.Scalar.init) }
             typed.append(String(String.UnicodeScalarView(scalars)))
+            second += typingTakes
         }
         if done.contains("read") {
+            second += readingTakes
             if texts.count > 1 { texts.removeFirst() }
             whenRead()
         }
