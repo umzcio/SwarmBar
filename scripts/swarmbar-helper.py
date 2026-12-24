@@ -1102,11 +1102,10 @@ class HomeWalk(object):
         # When this turn at looking ends and whether that is a full share of
         # the time, and the most of a share that any turn has used.
         self.until, self.full, self.used = None, True, 0.0
-        # Why nothing more of it is looked at, once that is so, and whether
-        # a share of its own had run out rather than a total.
-        self.stopped, self.own_share = None, False
-        # Whether a total ran out where the home's own share had not.
-        self.cut_off = False
+        self.stopped = None
+        # Which limit of its own, if any, left some of the home out, and
+        # whether a total ran out where the home's own share had not.
+        self.short, self.cut_off = None, False
         # The home as spelled and as it really is, by components: a link
         # may name it either way (/home/u when /home is itself a link).
         self.spelled = [part for part in self.home.split("/") if part]
@@ -1147,8 +1146,11 @@ class HomeWalk(object):
 
     def stop(self, reason, cut_off=False):
         if self.stopped is None:
-            self.stopped, self.own_share = reason, not cut_off
-            self.cut_off = self.cut_off or cut_off
+            self.stopped = reason
+            if cut_off:
+                self.cut_off = True
+            else:
+                self.short = self.short or reason
 
     def directory(self, at):
         """A descriptor on one of this user's own directories, by its
@@ -1328,7 +1330,7 @@ class HomeWalk(object):
         if not self.going():
             return []
         if self.left <= 0:
-            self.unreadable[directory] = "over its home's walk budget, not looked at"
+            self.over_budget(directory, "not looked at")
             return []
         weight = 1 + len(directory) // WALK_ENTRY_PATH
         try:
@@ -1339,9 +1341,13 @@ class HomeWalk(object):
             self.missed(directory, "list", error)
             return []
         self.left -= (read + 1) * weight
-        if not whole:
-            self.unreadable[directory] = "over its home's walk budget, only partly looked at"
+        if not whole and self.stopped is None:
+            self.over_budget(directory, "only partly looked at")
         return sorted(names)
+
+    def over_budget(self, directory, how):
+        self.short = self.short or "over its home's walk budget"
+        self.unreadable[directory] = "over its home's walk budget, " + how
 
     def read_names(self, directory, directories, limit):
         """(names, read, whole): names from a directory, a path or a
@@ -1892,6 +1898,7 @@ def manifest(now, warnings, shipped_before, barren=None, turns=None, held=None, 
                 dirs[path] = stat_entry(path, info)
             else:
                 if listed[home] >= MAX_FILES_PER_HOME:
+                    walk.short = walk.short or "over its home's file budget"
                     omit(home, path, "over its home's file budget")
                     continue
                 # Counted however it ends, or files that all end in an
@@ -1969,16 +1976,16 @@ def manifest(now, warnings, shipped_before, barren=None, turns=None, held=None, 
     # there.
     omitted.extend({"path": home, "reason": walk.stopped}
                    for home, walk in walks.items() if walk.stopped)
-    # The Mac keeps what it has of such a home and says nothing of it, so
-    # these are the one word a person can find about rows that are old or
-    # missing. A home that ran out of a share of its own is named. Which
-    # homes a total leaves out changes every time, and the Mac logs all of
-    # the warnings again whenever one does, so those are not.
+    # The Mac keeps what it has of whatever is omitted and says nothing of
+    # it, so these are the one word a person can find about rows that are
+    # old or missing. A home with more than a limit of its own allows is
+    # named. Which homes a total leaves out changes every time, and the Mac
+    # logs all of the warnings again whenever one does, so those are not.
     for home, walk in walks.items():
-        if walk.stopped and walk.own_share:
+        if walk.short:
             warnings.append("home %s only partly looked at, so its rows may be out of date: %s"
-                            % (home, walk.stopped))
-    if any(walk.stopped and not walk.own_share for walk in walks.values()):
+                            % (home, walk.short))
+    if any(walk.stopped and not walk.short for walk in walks.values()):
         warnings.append("not every home fits in one snapshot, so they take turns and their rows "
                         "may be out of date")
     if turns is not None:

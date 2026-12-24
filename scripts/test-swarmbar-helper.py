@@ -2016,6 +2016,16 @@ class SnapshotTimeTests(unittest.TestCase):
         self.assertLessEqual(took, helper.FILE_BUDGET_SECONDS + 2)
         self.assertIn("time", self.reason(snap, slow))
         self.assertIn("/.grok/active_sessions.json", self.listed(snap, other))
+        self.assertEqual(len(snap["warnings"]), 1)
+        self.assertIn("out of time", snap["warnings"][0])
+        # Cut by the time for all of the homes, it is no doing of its own.
+        forget_snapshots()
+        with mock.patch.object(helper.os, "scandir", scandir), \
+                mock.patch.object(helper, "FILE_BUDGET_SECONDS", 1):
+            snap, _ = self.snapshot()
+        self.assertIn("time", self.reason(snap, slow))
+        self.assertEqual(len(snap["warnings"]), 1)
+        self.assertIn("take turns", snap["warnings"][0])
 
     def turns(self, homes, slow, snapshots, name, seconds):
         """For each home, which of so many snapshots listed any of it, with
@@ -2168,6 +2178,24 @@ class SnapshotTimeTests(unittest.TestCase):
                 self.assertEqual(len(snap["warnings"]), 1, snap["warnings"])
                 self.assertIn(slow + " ", snap["warnings"][0])
                 self.assertIn(reason, snap["warnings"][0])
+        # What is past these is omitted by its own path, every time.
+        for limit, count, words in (("MAX_WALK_ENTRIES", 40, "walk budget"),
+                                    ("MAX_FILES_PER_HOME", 8, "file budget")):
+            forget_snapshots()
+            with mock.patch.object(helper, limit, count):
+                said = [self.snapshot()[0] for _ in range(3)]
+            for snap in said:
+                self.assertIsNone(self.reason(snap, slow))
+                self.assertTrue([item for item in snap["omitted"] if words in item["reason"]])
+                self.assertEqual(len(snap["warnings"]), 1, snap["warnings"])
+                self.assertIn(slow + " ", snap["warnings"][0])
+                self.assertIn(words, snap["warnings"][0])
+        # What only ships later is no news.
+        forget_snapshots()
+        with mock.patch.object(helper, "HOME_BYTES_BUDGET", 50):
+            snap, _ = self.snapshot()
+        self.assertTrue([item for item in snap["omitted"] if "ships later" in item["reason"]])
+        self.assertEqual(snap["warnings"], [])
 
     def test_homes_a_total_leaves_out_are_said_once_to_take_turns(self):
         # Others miss out every time, so naming them would be news to log
