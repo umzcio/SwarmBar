@@ -98,6 +98,19 @@ enum AntigravityConversation {
         /// option does not answer.
         var asked: AgyPromptScreen.Request? = nil
 
+        /// `prompt` with buttons only where an answer could reach what is
+        /// `asked`, as for any other record's (`WaitingCall`).
+        init(
+            question: String?, options: [String], summary: String, prompt: ApprovalPrompt,
+            asked: AgyPromptScreen.Request? = nil
+        ) {
+            self.question = question
+            self.options = options
+            self.summary = summary
+            self.prompt = WaitingCall(prompt: prompt, asked: asked.map(WaitingCall.Asked.antigravity)).prompt
+            self.asked = asked
+        }
+
         /// Approve and deny get the orange approval row with its own
         /// buttons; anything else is a question the user answers in words,
         /// which is the blue waiting row. A tool that asks "which of these

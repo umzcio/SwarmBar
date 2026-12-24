@@ -3295,6 +3295,9 @@ TMUX_LIST_SECONDS = 2
 TMUX_SOCKETS_PER_USER = 8
 TMUX_PANES_BUDGET_SECONDS = 8
 TMUX_OUTPUT_MAX = 1024 * 1024
+# Whether a pane is in copy mode, or another of tmux's: 1, or 0 for none.
+# Somebody who scrolls up in one puts it there.
+PANE_IN_MODE = "#{?pane_in_mode,1,0}"
 # The most digits a pid a server claims may have. int() is quadratic on a
 # python without the digit limit (bounded_int), and the field is the
 # server's to choose, so anything longer is skipped unconverted.
@@ -3317,9 +3320,9 @@ def tmux_panes(uids=None, only=None, skipped=None, seconds=TMUX_PANES_BUDGET_SEC
 
     `uids`, when given, limits it to servers of those users, the only ones
     pane_for could match, and `only` to the one server at that socket, whose
-    panes then carry the "tty" they are as well, and as "typed" how many
-    panes what is typed there goes to: every one of the window while its
-    synchronize-panes is on.
+    panes then carry the "tty" they are as well, as "typed" how many panes
+    what is typed there goes to (every one of the window while its
+    synchronize-panes is on), and as "mode" whether tmux takes it itself.
     Servers are taken a round at a time, each user's first (its "default"
     first) before anyone's second, within the budgets above and `seconds`
     in all, so one user's silent sockets cannot use up the time before
@@ -3341,7 +3344,7 @@ def tmux_panes(uids=None, only=None, skipped=None, seconds=TMUX_PANES_BUDGET_SEC
         paths.sort(key=lambda path: (os.path.basename(path) != "default", path))
     asked = ["#{pane_id}", "#{pane_pid}"]
     if only is not None:
-        asked += ["#{pane_tty}", "#{?pane_synchronized,#{window_panes},1}"]
+        asked += ["#{pane_tty}", "#{?pane_synchronized,#{window_panes},1}", PANE_IN_MODE]
     panes = {}
     deadline = time.monotonic() + seconds
     rounds = max([len(paths) for paths in by_uid.values()] or [0])
@@ -3370,7 +3373,7 @@ def tmux_panes(uids=None, only=None, skipped=None, seconds=TMUX_PANES_BUDGET_SEC
                     continue
                 pane = {"socket": socket_path, "id": fields[0]}
                 if only is not None:
-                    pane.update(tty=fields[2], typed=fields[3])
+                    pane.update(tty=fields[2], typed=fields[3], mode=fields[4])
                 # The first server to claim a pid keeps it.
                 panes.setdefault(key, pane)
     return panes
@@ -3396,6 +3399,20 @@ def pane_leader(pid, parents, panes, uid):
 def pane_for(pid, parents, panes, uid):
     """The pane an agent lives in, found by walking up its parents."""
     return panes.get((pane_leader(pid, parents, panes, uid), uid))
+
+
+def agent_above(pid, agents, parents):
+    """The pid of the nearest agent that started this one, directly or
+    through other processes, or None. `agents` is {pid: row} of every agent
+    listed. The Mac offers no keys to two agents that share a pane, and tells
+    by this that a launcher and its agent, or an agent and its worker, are
+    one (is_no_rival): what stands between them is no agent, and has no
+    record."""
+    for _ in range(ANCESTRY_LIMIT):
+        pid = parents.get(pid)
+        if pid is None or pid in agents:
+            return pid
+    return None
 
 
 def keys_could_reach(row, agents, parents, terminal):
@@ -3752,6 +3769,9 @@ def agent_processes(warnings, screens=True, over=None, owners=None, first=()):
             "pane": pane if not screens or keys_could_reach(row, listed_agents, parents, terminal) else None,
             "open": paths,
         })
+        above = agent_above(pid, listed_agents, parents)
+        if above is not None:
+            entry["agent_above"] = above
         if is_codex_server(row) and uid in (first if owners is None else owners):
             # The sessions whose files it holds are answered through it
             # (codex_answer). No pane has them, so this is what says that
@@ -4660,20 +4680,24 @@ def valid_expect(entries):
     (option_label_at), or {"no_selector": {"typed": str}}, which the screen
     must not satisfy (shows_selector), or {"kimi_block": {"lines": [str]}},
     a Kimi-family prompt panel that must be the last on screen
-    (kimi_block_at_bottom; valid_kimi_block bounds it).
+    (kimi_block_at_bottom; valid_kimi_block bounds it), or {"prompt":
+    {"rows": [str], "not_above": [str], "once": [str]}}, a whole prompt that
+    the screen must still end in (prompt_still_shown; valid_prompt), or
+    {"codex_rollout": {"path": str, "size": int}}, a Codex session's rollout
+    as the Mac read it (codex_rollout_as_read).
 
     Helpers older than the "once" form require every item to be a string
     and answer "bad keys" to anything else, so a Mac that sends "once" to
     one gets nothing pressed rather than a weaker check. The same holds for
-    "grok_events", "option", "no_selector" and "kimi_block" on a helper
-    from before them."""
+    "grok_events", "option", "no_selector", "kimi_block", "prompt" and
+    "codex_rollout" on a helper from before them."""
     if not isinstance(entries, list):
         return False
     for entry in entries:
         if isinstance(entry, str):
             continue
-        if isinstance(entry, dict) and set(entry) == {"grok_events"}:
-            if not valid_grok_events(entry["grok_events"]):
+        if isinstance(entry, dict) and set(entry) in ({"grok_events"}, {"codex_rollout"}):
+            if not all(valid_anchor(anchor) for anchor in entry.values()):
                 return False
             continue
         if isinstance(entry, dict) and set(entry) == {"option"}:
@@ -4682,6 +4706,10 @@ def valid_expect(entries):
             continue
         if isinstance(entry, dict) and set(entry) == {"kimi_block"}:
             if not valid_kimi_block(entry["kimi_block"]):
+                return False
+            continue
+        if isinstance(entry, dict) and set(entry) == {"prompt"}:
+            if not valid_prompt(entry["prompt"]):
                 return False
             continue
         if isinstance(entry, dict) and set(entry) == {"no_selector"}:
@@ -4697,8 +4725,9 @@ def valid_expect(entries):
     return True
 
 
-def valid_grok_events(anchor):
-    """Whether `anchor` is {"path": non-empty str, "size": int of at least 0}."""
+def valid_anchor(anchor):
+    """Whether `anchor` is {"path": non-empty str, "size": int of at least
+    0}: a file, and how much of it the Mac has read."""
     if not isinstance(anchor, dict) or set(anchor) != {"path", "size"}:
         return False
     path, size = anchor["path"], anchor["size"]
@@ -4767,6 +4796,61 @@ def kimi_block_at_bottom(screen, lines):
         if len(text) > 1 and text[0] in "123456789" and text[1] == ".":
             return False
     return True
+
+
+# A prompt can be as tall as the pane it is drawn in, and as wide, since the
+# gate for a new file draws all of it. No pane comes near these.
+PROMPT_MAX_ROWS = 1024
+PROMPT_MAX_ROW = 4096
+PROMPT_MAX_OPENINGS = 16
+
+
+def valid_prompt(spec):
+    """Whether `spec` is {"rows": [str], "not_above": [str], "once": [str]},
+    all three there, in the bounds above and with no line break in any: `rows`
+    as prompt_still_shown compares them, so at least one, none ending in a
+    space or tab and the last not empty, and no opening empty."""
+    if not isinstance(spec, dict) or set(spec) != {"rows", "not_above", "once"}:
+        return False
+    for name, most in (("rows", PROMPT_MAX_ROWS), ("not_above", PROMPT_MAX_OPENINGS), ("once", PROMPT_MAX_OPENINGS)):
+        lines = spec[name]
+        if not isinstance(lines, list) or len(lines) > most:
+            return False
+        for line in lines:
+            if not isinstance(line, str) or len(line) > PROMPT_MAX_ROW or "\n" in line or "\r" in line:
+                return False
+    rows = spec["rows"]
+    return bool(rows) and bool(rows[-1]) and all(row == row.rstrip(" \t") for row in rows) \
+        and all(spec["not_above"]) and all(spec["once"])
+
+
+def prompt_still_shown(screen, prompt):
+    """Whether `screen` still ends in the prompt the Mac read off it: its
+    rows are the last ones that are not blank, the row right above them opens
+    with nothing in `not_above`, and exactly one row of the whole screen opens
+    with something in `once`, when that names anything. Rows are compared
+    right-trimmed of spaces and tabs, character for character, and an opening
+    leaves leading spaces aside.
+
+    Codex, Grok and Antigravity draw the same options in the same places
+    whatever they ask about, so an option's label said nothing of which
+    request the keys would answer. The Mac's readers (CodexPromptScreen,
+    GrokPromptScreen, AgyPromptScreen) have told from these rows that they
+    draw the very request its row shows, and what to press for it. This is
+    PromptScreen.stillShows there, which defines it, and is held to the same
+    cases."""
+    rows = [row.rstrip(" \t") for row in re.split("\r\n|\r|\n", screen)]
+    while rows and not rows[-1]:
+        rows.pop()
+    start = len(rows) - len(prompt["rows"])
+    if start < 0 or rows[start:] != prompt["rows"]:
+        return False
+
+    def opens(row, openings):
+        return row.lstrip(" ").startswith(tuple(openings))
+    if start > 0 and opens(rows[start - 1], prompt["not_above"]):
+        return False
+    return not prompt["once"] or sum(opens(row, prompt["once"]) for row in rows) == 1
 
 
 # What a line of a selector may carry around its "N. Label": cursor markers,
@@ -4875,8 +4959,8 @@ def shows_selector(screen, typed=""):
 
 def expectations_hold(screen, expect, expect_more):
     """Whether the press-time screen still shows what the Mac read.
-    "grok_events" items are not about the screen; grok_events_quiet checks
-    them."""
+    "grok_events" and "codex_rollout" items are not about the screen;
+    grok_events_quiet and codex_rollout_as_read check them."""
     for entry in expect:
         if isinstance(entry, str):
             if entry not in screen:
@@ -4891,8 +4975,25 @@ def expectations_hold(screen, expect, expect_more):
         elif "kimi_block" in entry and not kimi_block_at_bottom(
                 screen, entry["kimi_block"]["lines"]):
             return False
+        elif "prompt" in entry and not prompt_still_shown(screen, entry["prompt"]):
+            return False
     # str.count is non-overlapping, as the Mac counts.
     return not any(screen.count(m["text"]) <= m["before"] for m in expect_more)
+
+
+def shipped_file(path, uid):
+    """(home, parts) of a file this process has shipped from a home of
+    `uid`'s: that home, and the names that lead to the file from there. None
+    for any other path. The Mac names the file and the keys go to a pid in a
+    pane, so without the owner a row carried with a stale pid could aim at
+    another user's agent while its own file stayed as it was."""
+    if path not in SHIPPED:
+        return None
+    home = next((h for h in home_dirs() if inside(path, h)), None)
+    if home is None or home_owner(home)[1] != uid:
+        return None
+    parts = path[len(home.rstrip("/")) + 1:].split("/")
+    return None if any(part in ("", ".", "..") for part in parts) else (home, parts)
 
 
 def grok_events_quiet(anchor, uid):
@@ -4908,23 +5009,15 @@ def grok_events_quiet(anchor, uid):
 
     Only a path this process shipped as a Grok session's events.jsonl is
     read, through the same opener as the snapshot reads, and only in a home
-    owned by `uid`, the user whose server the keys go to (the press-time
-    target check holds the pid to that same user). The keys name a pid and
-    pane and the anchor a file, so without it a row carried with a stale
-    pid could aim at another user's agent while its own file stayed quiet.
-    Anything that cannot be vouched for reads as changed: a file that
-    shrank, more growth than one tail, a record still being written, a
-    line that does not parse or has no type.
+    owned by `uid`, the user whose server the keys go to (shipped_file; the
+    press-time target check holds the pid to that same user). Anything that
+    cannot be vouched for reads as changed: a file that shrank, more growth
+    than one tail, a record still being written, a line that does not parse
+    or has no type.
     """
     path, size = anchor["path"], anchor["size"]
-    if path not in SHIPPED:
-        return False
-    home = next((h for h in home_dirs() if inside(path, h)), None)
-    if home is None or home_owner(home)[1] != uid:
-        return False
-    parts = path[len(home.rstrip("/")) + 1:].split("/")
-    if len(parts) != 5 or parts[:2] != [".grok", "sessions"] or parts[4] != "events.jsonl" \
-            or any(part in ("", ".", "..") for part in parts):
+    home, parts = shipped_file(path, uid) or (None, [])
+    if len(parts) != 5 or parts[:2] != [".grok", "sessions"] or parts[4] != "events.jsonl":
         return False
     try:
         with open(path, "rb", opener=shipped_opener(home)) as handle:
@@ -4948,6 +5041,30 @@ def grok_events_quiet(anchor, uid):
         if not isinstance(kind, str) or kind == "phase_changed" or "permission" in kind:
             return False
     return True
+
+
+def codex_rollout_as_read(anchor, uid):
+    """Whether a Codex session's rollout is as long as it was when the Mac
+    read from it the request that waits.
+
+    Codex draws neither the folder a command runs in nor a tab in it, so the
+    prompt that follows one answered at the terminal can look just like it.
+    What the first came to is written down before Codex asks about the next,
+    and so is the next call. A rollout is only ever added to, and while its
+    prompt waits nothing of the turn is, but for what a call beside it came
+    to, and then the person is asked to look again.
+
+    Read by the same rules as grok_events_quiet, of which files and whose.
+    """
+    home, parts = shipped_file(anchor["path"], uid) or (None, [])
+    if len(parts) < 3 or parts[:2] != [".codex", "sessions"] \
+            or not (parts[-1].startswith("rollout-") and parts[-1].endswith(".jsonl")):
+        return False
+    try:
+        with open(anchor["path"], "rb", opener=shipped_opener(home)) as handle:
+            return os.fstat(handle.fileno()).st_size == anchor["size"]
+    except OSError:
+        return False
 
 
 def tmux_key_args(key):
@@ -5019,13 +5136,32 @@ def tmux_run(pane, args, input=None, timeout=5):
 
 
 def pane_text(pane, timeout=5):
-    """The VISIBLE screen of a pane, or None when it cannot be read. This is
-    the only pane read in the helper: no -S, so scrollback never counts. A
-    label that lingers in history must not confirm a prompt that has moved."""
+    """The VISIBLE screen of a pane, or None when it cannot be read. No pane
+    read in the helper has a -S, so scrollback never counts. A label that
+    lingers in history must not confirm a prompt that has moved."""
     done = tmux_run(pane, ["capture-pane", "-p", "-t", pane["id"]], timeout=timeout)
     if done is None or done.returncode != 0:
         return None
     return done.stdout.decode("utf-8", "replace")
+
+
+def pane_view(pane):
+    """{"text", "columns", "in_mode"}: a pane's visible screen, how wide the
+    pane is, and whether it is in a mode of tmux's (PANE_IN_MODE). None when
+    it cannot be read.
+
+    The Mac works out from the width how a prompt must have wrapped its
+    command, so it is asked for in the call that reads the screen: tmux does
+    nothing else between the two."""
+    done = tmux_run(pane, ["display-message", "-p", "-t", pane["id"], "#{pane_width} " + PANE_IN_MODE, ";",
+                           "capture-pane", "-p", "-t", pane["id"]])
+    if done is None or done.returncode != 0:
+        return None
+    said, _, text = done.stdout.decode("utf-8", "replace").partition("\n")
+    drawn_in = re.fullmatch("([0-9]{1,5}) ([01])", said)
+    if drawn_in is None:
+        return None
+    return {"text": text, "columns": int(drawn_in.group(1)), "in_mode": drawn_in.group(2) == "1"}
 
 
 # A terminal as tmux names a pane's (#{pane_tty}): Linux's, then Darwin's.
@@ -5403,17 +5539,21 @@ def target_still_there(pid, comm, pane):
     the target must be running, in the foreground group of the pane's own
     terminal, reading that terminal, and alone among agents there but for
     the ones proved to take no keys (is_no_rival). And what is typed into
-    the pane must go to no other pane as well. Any doubt, a failed ps
-    included, reads as changed.
+    the pane must go to it and to no other pane as well. One in a mode of
+    tmux's keeps the keys for itself, and tmux calls them sent all the same,
+    while a paste goes past the mode to the agent without the markers that
+    were to stand round it. Any doubt, a failed ps included, reads as
+    changed.
     """
     uid, deadline = pane.get("uid"), time.monotonic() + TERMINAL_SECONDS
     # Only the pane's own server can confirm it, so only it is contacted.
     panes = tmux_panes(uids={uid}, only=pane.get("socket", ""))
-    ways = set((entry["tty"], entry["typed"]) for entry in panes.values() if entry["id"] == pane.get("id"))
+    ways = set((entry["tty"], entry["typed"], entry["mode"])
+               for entry in panes.values() if entry["id"] == pane.get("id"))
     if len(ways) != 1:
         return False
-    terminal, typed = ways.pop()
-    if typed != "1":
+    terminal, typed, mode = ways.pop()
+    if typed != "1" or mode != "0":
         return False
     rows = on_terminal(terminal, uid, deadline - time.monotonic())
     if not rows:
@@ -5466,7 +5606,8 @@ def handle_tmux(request):
     read could otherwise take a keystroke meant for another prompt.
 
     Response shapes the Mac decodes (the request id is added by main):
-      capture: {"text": str}, or {"ok": false, "error": "capture failed"}
+      capture: {"text": str, "columns": int, "in_mode": bool} (pane_view),
+        or {"ok": false, "error": "capture failed"}
       keys and paste: {"sent": true}, or {"sent": false, "reason": r} with r
         "changed" (an expect string was absent, or an expect_more count did
         not rise), "capture failed" (the confirming read failed), "load
@@ -5493,7 +5634,10 @@ def handle_tmux(request):
     int}}: a Grok answer presses only while nothing written to that
     session's events.jsonl past `size` opens or closes a prompt, and only
     when that session's home belongs to the pane's server owner
-    (grok_events_quiet), and answers "changed" otherwise.
+    (grok_events_quiet), and answers "changed" otherwise. Or it may be
+    {"codex_rollout": {"path": str, "size": int}}: a Codex answer presses only
+    while that session's rollout, in such a home, is no longer than `size`
+    (codex_rollout_as_read), and answers "changed" otherwise.
 
     An `expect` item may also be {"option": {"number": int, "label": str}}: a digit
     answer presses only while the bottom-most line drawn as that option
@@ -5505,6 +5649,13 @@ def handle_tmux(request):
     is the last copy on the screen and nothing below it reads as an option
     (kimi_block_at_bottom), and answers "changed" otherwise. A block outside
     valid_kimi_block's bounds answers "bad keys".
+
+    An `expect` item may also be {"prompt": {"rows": [str], "not_above":
+    [str], "once": [str]}}: an answer to Codex, Grok or Antigravity is
+    pressed only while the screen still ends in that very prompt, drawn whole
+    for the request the row showed (prompt_still_shown), and answers
+    "changed" otherwise. One outside valid_prompt's bounds answers "bad
+    keys".
 
     An `expect` item may also be {"no_selector": {"typed": str}}: a reply's
     Enter is pressed only while the screen shows no selector or permission
@@ -5523,10 +5674,7 @@ def handle_tmux(request):
         return {"ok": False, "error": "bad pane"}
     command = request.get("cmd")
     if command == "capture":
-        text = pane_text(pane)
-        if text is None:
-            return {"ok": False, "error": "capture failed"}
-        return {"text": text}
+        return pane_view(pane) or {"ok": False, "error": "capture failed"}
     if command == "paste":
         text = request.get("text")
         if not isinstance(text, str):
@@ -5593,9 +5741,10 @@ def handle_tmux(request):
         if not expectations_hold(screen, expect, expect_more):
             return {"sent": False, "reason": "changed"}
         # Read after the screen, so the last thing checked before the keys
-        # is Grok's own record of which prompt is open.
-        if not all(grok_events_quiet(entry["grok_events"], pane["uid"]) for entry in expect
-                   if isinstance(entry, dict) and "grok_events" in entry):
+        # is the tool's own record of which prompt is open.
+        records = {"grok_events": grok_events_quiet, "codex_rollout": codex_rollout_as_read}
+        if not all(records[name](entry[name], pane["uid"]) for entry in expect if isinstance(entry, dict)
+                   for name in records if name in entry):
             return {"sent": False, "reason": "changed"}
     for index, key in enumerate(keys):
         if index:

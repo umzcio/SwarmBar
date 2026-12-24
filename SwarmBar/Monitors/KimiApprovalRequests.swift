@@ -148,6 +148,12 @@ struct KimiDrawnRequest: Equatable, Sendable {
     /// the hook did not say what the panel was given.
     let showsCwd: Bool?
 
+    /// Whether a panel may have room for all of it. A line too long for the
+    /// terminal takes more than the one row it is counted as here.
+    var fitsPanel: Bool {
+        commandLines.count + (showsCwd == true ? 1 : 0) < KimiAnswerCheck.maxBodyRows
+    }
+
     init?(hookBody body: [String: Any]) {
         guard body["tool_name"] as? String == "Bash",
               let input = body["tool_input"] as? [String: Any],

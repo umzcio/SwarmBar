@@ -4822,13 +4822,15 @@ class ProcessTableTests(unittest.TestCase):
 def with_terminals(text, table, argv):
     """`list-panes` output, with what else is asked for of each pane: how
     many panes what is typed into it goes to, 1 unless a third word says
-    otherwise, and its terminal, the one the process it started is on."""
+    otherwise, whether it is in a mode, not unless a fourth does, and its
+    terminal, the one the process it started is on."""
     lines = []
     for line in text.splitlines():
         words = line.split()
         row = table.find(words[1])
         fields = {"#{pane_id}": words[0], "#{pane_pid}": words[1],
                   "#{?pane_synchronized,#{window_panes},1}": words[2] if len(words) > 2 else "1",
+                  "#{?pane_in_mode,1,0}": words[3] if len(words) > 3 else "0",
                   "#{pane_tty}": "/dev/" + row["tty"] if row else ""}
         lines.append(" ".join(fields[each] for each in argv[-1].split()) + "\n")
     return "".join(lines)
@@ -4838,8 +4840,10 @@ class TmuxRecorder(object):
     """Stands in for helper.run_command and records argv lists and inputs."""
 
     def __init__(self, screen="", fail_on_send=None, capture_code=0, ps=None, panes=None,
-                 fail_when=None, facts=None):
+                 fail_when=None, facts=None, drawn_in="80 0"):
         self.capture_code = capture_code
+        # What tmux says of the pane ahead of its screen, when asked.
+        self.drawn_in = drawn_in
         # A predicate on argv: a matching tmux call exits 1.
         self.fail_when = fail_when
         self.table, self.panes = FakeTable(ps or "", facts), panes or {}
@@ -4866,6 +4870,8 @@ class TmuxRecorder(object):
             if self.fail_on_send == self.sends:
                 code = 1
         out = self.screen.encode("utf-8") if "capture-pane" in argv else b""
+        if "display-message" in argv:
+            out = self.drawn_in.encode("utf-8") + b"\n" + out
         if "capture-pane" in argv:
             code = self.capture_code
         if self.fail_when is not None and self.fail_when(argv):
@@ -4912,8 +4918,30 @@ class TmuxCommandTests(unittest.TestCase):
         rec = TmuxRecorder(screen="hello")
         out = self.call({"cmd": "capture", "pane": self.pane, "lines": 500}, rec)
         self.assertEqual(out["text"], "hello")
-        self.assertEqual(rec.calls[0], ["tmux", "-S", self.sock, "capture-pane",
-                                        "-p", "-t", "%3"])
+        self.assertEqual(rec.calls, [["tmux", "-S", self.sock,
+                                      "display-message", "-p", "-t", "%3", "#{pane_width} #{?pane_in_mode,1,0}", ";",
+                                      "capture-pane", "-p", "-t", "%3"]])
+
+    def test_capture_says_what_the_screen_is_drawn_in(self):
+        # How wide the pane is decides where a prompt's command wraps, and no
+        # screen tells it. Asked for in the call that reads the screen, so
+        # that both are of one moment.
+        screen = "12 1\n\n  hello \n"
+        for drawn_in, columns, in_mode in (("80 0", 80, False), ("212 1", 212, True), ("1 0", 1, False)):
+            rec = TmuxRecorder(screen=screen, drawn_in=drawn_in)
+            out = self.call({"cmd": "capture", "pane": self.pane}, rec)
+            self.assertEqual(out, {"text": screen, "columns": columns, "in_mode": in_mode})
+            self.assertEqual(len(rec.calls), 1)
+        # A tmux that says anything else has not been understood, and its
+        # screen may be cut in the wrong place.
+        for drawn_in in ("", "80", "80 ", "80 2", "x 0", "-1 0", "80 0 0", " 80 0", "80 0\r", "8" * 5000 + " 0",
+                         "\u0668\u0660 0"):
+            rec = TmuxRecorder(screen=screen, drawn_in=drawn_in)
+            out = self.call({"cmd": "capture", "pane": self.pane}, rec)
+            self.assertEqual(out, {"ok": False, "error": "capture failed"}, drawn_in[:20])
+        rec = TmuxRecorder(screen=screen, capture_code=1)
+        self.assertEqual(self.call({"cmd": "capture", "pane": self.pane}, rec),
+                         {"ok": False, "error": "capture failed"})
 
     def test_keys_not_sent_when_expect_missing(self):
         rec = TmuxRecorder(screen="1. Approve once\n2. Deny")
@@ -5183,6 +5211,117 @@ class TmuxCommandTests(unittest.TestCase):
         lines = [good[0]] + ["x" * 4096] * 30 + [self.KIMI_HINT]
         self.assertTrue(helper.valid_expect([{"kimi_block": {"lines": lines}}]))
 
+    # Every gate of a tool draws the same options in the same places, so the
+    # Mac sends the whole prompt that it read off the capture, and what to
+    # press goes only while that prompt is still what the screen ends in.
+    # The rule is PromptScreen.stillShows on the Mac, and these are the
+    # cases its own test (PromptScreenTests) holds that one to.
+    PROMPT = ["  Run it?", "", "  $ make", "", "> 1. Yes", "  2. No", "", "  enter to confirm"]
+
+    def screen_of(self, above=("some output", ""), prompt=None, below=("",)):
+        return "\n".join(list(above) + (prompt or self.PROMPT) + list(below))
+
+    def still_shown(self, screen, rows=None, not_above=(), once=()):
+        """Whether `screen` is taken to end in the prompt yet: what a press
+        then does, both keys of it or neither."""
+        prompt = {"rows": self.PROMPT if rows is None else rows, "not_above": list(not_above), "once": list(once)}
+        rec = TmuxRecorder(screen=screen)
+        out = self.call({"cmd": "keys", "pane": self.pane, "keys": ["DOWN", "\n"], "expect": [{"prompt": prompt}]}, rec)
+        self.assertEqual(out, {"sent": True} if rec.sent() else {"sent": False, "reason": "changed"}, screen)
+        self.assertEqual(len(rec.sent()), 2 if out["sent"] else 0, screen)
+        return out["sent"]
+
+    def test_a_prompt_must_be_the_last_thing_on_screen(self):
+        self.assertTrue(self.still_shown(self.screen_of()))
+        self.assertTrue(self.still_shown(self.screen_of(above=[], below=["   ", "", "\t"])))
+        self.assertFalse(self.still_shown(self.screen_of(below=["", "$ "])))
+        self.assertFalse(self.still_shown(self.screen_of(below=["> 1. Yes"])))
+        self.assertFalse(self.still_shown("\n".join(self.PROMPT[1:])))
+        self.assertFalse(self.still_shown(""))
+
+    def test_any_row_of_a_prompt_changing_sends_nothing(self):
+        for index in range(len(self.PROMPT)):
+            changed = list(self.PROMPT)
+            changed[index] += "x"
+            self.assertFalse(self.still_shown("\n".join(changed)), index)
+        self.assertFalse(self.still_shown(self.screen_of().replace("$ make", "$ MAKE")))
+
+    def test_a_prompts_rows_are_split_and_trimmed_as_on_the_mac(self):
+        for end in ("\n", "\r\n", "\r"):
+            self.assertTrue(self.still_shown(self.screen_of().replace("\n", end)), repr(end))
+            self.assertTrue(self.still_shown(self.screen_of().replace("\n", " \t " + end)), repr(end))
+        # Nothing else ends a row, or is one of the blanks at its end.
+        for odd in ("\x0b", "\x0c", "\x85", "\u2028", "\xa0"):
+            self.assertFalse(self.still_shown(self.screen_of().replace("$ make", "$ make" + odd)), repr(odd))
+        self.assertTrue(self.still_shown(self.screen_of(above=["a\u2028  Run it?", ""]), once=["Run it?"]))
+        # A space under a combining mark draws something.
+        self.assertFalse(self.still_shown(self.screen_of().replace("$ make", "$ make \u0301")))
+
+    def test_a_prompts_rows_are_compared_scalar_for_scalar(self):
+        self.assertTrue(self.still_shown("$ caf\u00e9", rows=["$ caf\u00e9"]))
+        self.assertFalse(self.still_shown("$ cafe\u0301", rows=["$ caf\u00e9"]))
+
+    def test_a_forbidden_row_directly_above_a_prompt_sends_nothing(self):
+        boxed = ["|", "Subagent"]
+        self.assertTrue(self.still_shown(self.screen_of(), not_above=boxed))
+        self.assertTrue(self.still_shown(self.screen_of(above=["  | far up", "plain"]), not_above=boxed))
+        self.assertFalse(self.still_shown(self.screen_of(above=["", "  | Subagent asks"]), not_above=boxed))
+        self.assertFalse(self.still_shown(self.screen_of(above=["", "Subagent asks"]), not_above=boxed))
+        self.assertTrue(self.still_shown(self.screen_of(above=[]), not_above=boxed))
+
+    def test_a_second_title_anywhere_sends_nothing(self):
+        titles = ["Run it?", "Send it?"]
+        self.assertTrue(self.still_shown(self.screen_of(), once=titles))
+        self.assertFalse(self.still_shown(self.screen_of(above=["Run it?", ""]), once=titles))
+        self.assertFalse(self.still_shown(self.screen_of(above=["    Send it? now", ""]), once=titles))
+        self.assertTrue(self.still_shown(self.screen_of(above=["never Run it?", ""]), once=titles))
+        # Leading spaces are left aside, and nothing else is.
+        self.assertTrue(self.still_shown(self.screen_of(above=["\tRun it?", ""]), once=titles))
+        # A title the prompt itself does not carry proves nothing.
+        self.assertFalse(self.still_shown(self.screen_of(), once=["Send it?"]))
+
+    def test_a_prompt_as_tall_as_its_pane_fits(self):
+        # A new file's gate draws its content in full, and with three
+        # openings of which one row may have one.
+        rows = ["Create file", "\u2500" * 292] + ["  %d  +  line" % n for n in range(400)] + ["  \u2191/\u2193 Navigate"]
+        self.assertTrue(self.still_shown(self.screen_of(prompt=rows), rows=rows, not_above=["(", "\u2517"],
+                                         once=["Create file", "\u2503", "main \u203a "]))
+        most = ["x" * helper.PROMPT_MAX_ROW] * helper.PROMPT_MAX_ROWS
+        openings = ["x"] * helper.PROMPT_MAX_OPENINGS
+        self.assertTrue(helper.valid_expect([{"prompt": {"rows": most, "not_above": openings, "once": openings}}]))
+
+    def test_a_malformed_prompt_is_bad_keys(self):
+        good = {"rows": self.PROMPT, "not_above": [], "once": []}
+        for changes in ({"rows": []}, {"rows": "\n".join(self.PROMPT)}, {"rows": None}, {"rows": [3]},
+                        # Rows that no screen can end in as they are.
+                        {"rows": self.PROMPT + [""]}, {"rows": ["a", "b "]}, {"rows": ["a\t"]}, {"rows": ["a\nb"]},
+                        {"rows": ["a\rb"]}, {"rows": ["x" * (helper.PROMPT_MAX_ROW + 1)]},
+                        {"rows": ["x"] * (helper.PROMPT_MAX_ROWS + 1)},
+                        {"not_above": [""]}, {"not_above": "|"}, {"not_above": [None]}, {"not_above": ["a\nb"]},
+                        {"once": [""]}, {"once": "Run it?"}, {"once": [3]}, {"once": None},
+                        {"once": ["x"] * (helper.PROMPT_MAX_OPENINGS + 1)},
+                        {"not_above": ["x" * (helper.PROMPT_MAX_ROW + 1)]},
+                        {"keys": ["y"]}):
+            rec = TmuxRecorder(screen=self.screen_of())
+            out = self.call({"cmd": "keys", "pane": self.pane, "keys": ["\n"],
+                             "expect": [{"prompt": dict(good, **changes)}]}, rec)
+            self.assertEqual(out, {"ok": False, "error": "bad keys"}, str(changes)[:80])
+            self.assertEqual(rec.sent(), [])
+        # One that leaves out a part of the check says so.
+        for bad in ({"prompt": {"rows": self.PROMPT}}, {"prompt": {"rows": self.PROMPT, "once": []}},
+                    {"prompt": self.PROMPT}, {"prompt": good, "once": "x"}):
+            rec = TmuxRecorder(screen=self.screen_of())
+            out = self.call({"cmd": "keys", "pane": self.pane, "keys": ["\n"], "expect": [bad]}, rec)
+            self.assertEqual(out, {"ok": False, "error": "bad keys"}, str(bad)[:80])
+            self.assertEqual(rec.sent(), [])
+
+    def test_a_prompt_that_cannot_be_read_again_sends_nothing(self):
+        rec = TmuxRecorder(screen=self.screen_of(), capture_code=1)
+        out = self.call({"cmd": "keys", "pane": self.pane, "keys": ["y"], "expect": [
+            {"prompt": {"rows": self.PROMPT, "not_above": [], "once": []}}]}, rec)
+        self.assertEqual(out, {"sent": False, "reason": "capture failed"})
+        self.assertEqual(rec.sent(), [])
+
     # find_013mZoTuEEMuZ97c2Q2bJSmf: a reply's Enter goes only while the
     # screen shows no selector or permission dialog, apart from the reply's
     # own lines, by TerminalFocuser.showsSelector's rule.
@@ -5237,10 +5376,13 @@ class TmuxCommandTests(unittest.TestCase):
                    '{"ts":"t","type":"permission_requested","tool_name":"run_terminal_command"}\n')
 
     def grok_events(self, text=GROK_PROMPT, shipped=True):
+        return self.state_file((".grok", "sessions", "cwd", "sess", "events.jsonl"), text, shipped)
+
+    def state_file(self, parts, text, shipped=True):
+        """A file in a home, as this process has shipped it or not, and its size."""
         home = os.path.join(self.root, "home")
-        session = os.path.join(home, ".grok", "sessions", "cwd", "sess")
-        os.makedirs(session)
-        path = os.path.join(session, "events.jsonl")
+        path = os.path.join(home, *parts)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w") as handle:
             handle.write(text)
         homes = mock.patch.dict(os.environ, {"SWARMBAR_HELPER_HOMES": home})
@@ -5356,6 +5498,74 @@ class TmuxCommandTests(unittest.TestCase):
                              "expect": [bad]}, rec)
             self.assertEqual(out, {"ok": False, "error": "bad keys"}, bad)
             self.assertEqual(rec.sent(), [])
+
+    # Codex draws neither the folder a command runs in nor a tab in it, so
+    # its next prompt can look just like the one the Mac read. It writes down
+    # what the call before came to, and the next call, before it asks about
+    # that, and nothing while it only waits.
+    CODEX_SCREEN = "  $ make\n\n\u203a 1. Yes, proceed (y)\n\n  Press enter to confirm or esc to cancel"
+    CODEX_ROLLOUT = (".codex", "sessions", "2026", "08", "01", "rollout-2026-08-01T10-00-00-x.jsonl")
+    CODEX_CALL = '{"type":"response_item","payload":{"type":"function_call","call_id":"call_1"}}\n'
+
+    def codex_keys(self, path, size, screen=CODEX_SCREEN):
+        """Whether `y` goes, and that nothing does otherwise."""
+        rec = TmuxRecorder(screen=screen)
+        out = self.call({"cmd": "keys", "pane": self.pane, "keys": ["y"], "expect": [
+            {"prompt": {"rows": self.CODEX_SCREEN.split("\n"), "not_above": [], "once": []}},
+            {"codex_rollout": {"path": path, "size": size}}]}, rec)
+        self.assertEqual(out, {"sent": True} if rec.sent() else {"sent": False, "reason": "changed"})
+        self.assertEqual(len(rec.sent()), 1 if out["sent"] else 0)
+        return out["sent"]
+
+    def test_a_codex_rollout_as_it_was_read_presses(self):
+        path, size = self.state_file(self.CODEX_ROLLOUT, self.CODEX_CALL)
+        self.assertTrue(self.codex_keys(path, size))
+        # It says nothing of the screen, which is held to the prompt as ever.
+        self.assertFalse(self.codex_keys(path, size, screen="u@devbox:~/proj$ "))
+
+    def test_a_codex_rollout_written_to_since_sends_nothing(self):
+        for written in ('{"type":"response_item","payload":{"type":"function_call_output","call_id":"call_1"}}\n',
+                        # Whatever it is, and however much of it is there.
+                        '{"type":"event_msg","payload":{"type":"token_count"}}\n', '{"type":"resp', "\n"):
+            path, size = self.state_file(self.CODEX_ROLLOUT, self.CODEX_CALL + written)
+            self.assertFalse(self.codex_keys(path, len(self.CODEX_CALL)), written)
+            self.assertTrue(self.codex_keys(path, size), written)
+            # Shorter, so not the file the Mac read.
+            self.assertFalse(self.codex_keys(path, size + 1), written)
+        os.remove(path)
+        self.assertFalse(self.codex_keys(path, size))
+
+    def test_a_codex_rollout_of_another_users_home_sends_nothing(self):
+        path, size = self.state_file(self.CODEX_ROLLOUT, self.CODEX_CALL)
+        me = os.geteuid()
+        with mock.patch.object(helper, "cross_user", return_value=None):
+            for uid, sent in ((me + 1, False), (None, False), (me, True)):
+                with mock.patch.object(helper, "home_owner", return_value=("someone", uid, uid)):
+                    self.assertEqual(self.codex_keys(path, size), sent)
+
+    def test_only_a_shipped_codex_rollout_is_one(self):
+        path, size = self.state_file(self.CODEX_ROLLOUT, self.CODEX_CALL, shipped=False)
+        self.assertFalse(self.codex_keys(path, size))
+        for parts in ((".codex", "sessions", "notes.jsonl"), (".codex", "sessions", "rollout-x.json"),
+                      (".codex", "rollout-x.jsonl"), ("sessions", "rollout-x.jsonl"),
+                      (".grok", "sessions", "cwd", "sess", "events.jsonl")):
+            path, size = self.state_file(parts, self.CODEX_CALL)
+            self.assertFalse(self.codex_keys(path, size), parts)
+        # Nor is one in another user's home that a link there leads out of.
+        path, size = self.state_file(self.CODEX_ROLLOUT, self.CODEX_CALL)
+        with mock.patch.object(helper, "cross_user", return_value=os.geteuid()):
+            self.assertTrue(self.codex_keys(path, size))
+            os.rename(path, os.path.join(self.root, "elsewhere"))
+            os.symlink(os.path.join(self.root, "elsewhere"), path)
+            self.assertFalse(self.codex_keys(path, size))
+
+    def test_a_malformed_codex_rollout_is_bad_keys(self):
+        good = {"path": "/x/rollout-x.jsonl", "size": 0}
+        self.assertTrue(helper.valid_expect([{"codex_rollout": good}]))
+        for bad in ({"path": 3, "size": 0}, {"path": "", "size": 0}, dict(good, size=-1), dict(good, size=True),
+                    dict(good, size=1.0), dict(good, more=1), {"path": "/x"}, "/x", None):
+            self.assertFalse(helper.valid_expect([{"codex_rollout": bad}]), bad)
+        self.assertFalse(helper.valid_expect([{"codex_rollout": good, "once": "x"}]))
 
     def test_expect_more_needs_the_count_to_rise(self):
         # "ok" was on screen twice before the paste. Twice is not enough.
@@ -5663,6 +5873,13 @@ class PaneInputTests(unittest.TestCase):
         # its own prompt. It says nothing in a window with only one.
         for panes, expected in ((1, True), (2, False), (4, False)):
             self.assertIs(self.press(self.agent(700, "codex"), pane="%%3 610 %d\n%%4 999\n" % panes), expected)
+
+    def test_a_pane_somebody_is_scrolling_takes_no_keys(self):
+        # In copy mode, or any other of tmux's, the pane takes the keys
+        # itself and tmux still calls them sent. A paste goes past it, to
+        # the agent, without the markers around it that a key sends.
+        for mode, expected in (("0", True), ("1", False), ("2", False)):
+            self.assertIs(self.press(self.agent(700, "codex"), pane="%3 610 1 " + mode + "\n"), expected)
 
     def test_an_agent_suspended_behind_another_neither_takes_keys(self):
         table = self.agent(700, "codex") + self.agent(710, "claude")
@@ -6104,6 +6321,25 @@ class PaneInputTests(unittest.TestCase):
         self.assertEqual(self.shipped(self.agent(700, "claude") + service), {700: True, 720: False})
         self.assertEqual(self.shipped(self.agent(700, "opencode", "opencode serve")), {700: False})
 
+    def test_a_row_names_the_agent_it_was_started_by(self):
+        # Two agents in one pane take each other's keys, and the Mac offers
+        # none for either. A launcher and its agent, or an agent and its
+        # worker, are one, and only the whole table tells: what is between
+        # them is no agent and has no row.
+        table = (self.agent(700, "codex") + self.node(705, "node /usr/bin/codex", 700) + self.agent(710, "codex", ppid=705)
+                 + self.agent(720, "claude") + self.agent(730, "opencode", ppid=720)
+                 + self.agent(731, "opencode", "opencode /y/worker.js", ppid=730))
+        self.shipped(table)
+        self.assertEqual(dict((each["pid"], each.get("agent_above", "none")) for each in self.found),
+                         {700: "none", 710: 700, 720: "none", 730: 720, 731: 730})
+
+    def test_a_circle_of_parents_ends(self):
+        # A table is read over a moment in which pids can be used again.
+        parents = {1: 0, 700: 701, 701: 700, 710: 711, 711: 710}
+        self.assertEqual(helper.agent_above(700, {701: {}}, parents), 701)
+        self.assertIsNone(helper.agent_above(710, {700: {}}, parents))
+        self.assertIsNone(helper.agent_above(1, {700: {}}, parents))
+
     def test_agys_screen_is_read_whether_or_not_keys_could_reach_it(self):
         # It shows a prompt the Mac tells the person of, wherever they then
         # have to answer it.
@@ -6184,16 +6420,16 @@ class PaneInputTests(unittest.TestCase):
                         lambda argv, answer: completed(argv, 1, "x") if argv[0] == "ps" else answer,
                         # The pane has no terminal, or names something else.
                         lambda argv, answer: completed(argv, 0, "%3 610\n") if argv[0] == "tmux" else answer,
-                        lambda argv, answer: completed(argv, 0, "%3 610 /etc/passwd 1\n")
+                        lambda argv, answer: completed(argv, 0, "%3 610 /etc/passwd 1 0\n")
                         if argv[0] == "tmux" else answer,
-                        lambda argv, answer: completed(argv, 0, "%3 610 /dev/pts/2 1\n%3 611 /dev/pts/3 1\n")
+                        lambda argv, answer: completed(argv, 0, "%3 610 /dev/pts/2 1 0\n%3 611 /dev/pts/3 1 0\n")
                         if argv[0] == "tmux" else answer,
-                        lambda argv, answer: completed(argv, 0, "%3 610 /dev/pts/2\n")
+                        lambda argv, answer: completed(argv, 0, "%3 610 /dev/pts/2 1\n")
                         if argv[0] == "tmux" else answer):
                     self.assertFalse(pressed(system, patched, spoil))
                 # The words those leave out or spoil are all it takes.
                 self.assertTrue(pressed(system, patched, lambda argv, answer: completed(
-                    argv, 0, "%3 610 /dev/pts/2 1\n") if argv[0] == "tmux" else answer))
+                    argv, 0, "%3 610 /dev/pts/2 1 0\n") if argv[0] == "tmux" else answer))
         with on_darwin():
             self.assertFalse(pressed("Darwin", Together(), lambda argv, answer: fails(argv, answer)
                                      if argv[0] == "lsof" else answer))
@@ -6291,7 +6527,7 @@ class RealPaneTests(unittest.TestCase):
 
     def takes_keys(self, name):
         pane = {"socket": "/tmp/tmux-x/default", "id": "%3", "uid": os.geteuid()}
-        entry = {"socket": pane["socket"], "id": "%3", "tty": self.terminal, "typed": "1"}
+        entry = {"socket": pane["socket"], "id": "%3", "tty": self.terminal, "typed": "1", "mode": "0"}
         with mock.patch.object(helper, "tmux_panes",
                                return_value={(self.pids["shell"], os.geteuid()): entry}):
             return helper.target_still_there(self.pids[name], name, pane)
@@ -6648,7 +6884,7 @@ class TmuxOwnerTests(unittest.TestCase):
             if "list-panes" in argv:
                 return completed(argv, 0, (panes or {}).get(argv[2], ""))
             if "capture-pane" in argv:
-                return completed(argv, 0, "screen")
+                return completed(argv, 0, ("80 0\n" if "display-message" in argv else "") + "screen")
             return completed(argv, 0, "")
         return run, calls
 
@@ -6700,7 +6936,7 @@ class TmuxOwnerTests(unittest.TestCase):
                 mock.patch.object(helper, "run_command", run), \
                 mock.patch.object(helper.time, "sleep"):
             self.assertEqual(helper.handle_tmux({"cmd": "capture", "pane": pane}),
-                             {"text": "screen"})
+                             {"text": "screen", "columns": 80, "in_mode": False})
             self.assertEqual(helper.handle_tmux({"cmd": "keys", "pane": pane, "keys": ["1"],
                                                  "expect": []}), {"sent": True})
             self.assertEqual(helper.handle_tmux({"cmd": "paste", "pane": pane, "text": "x"}),

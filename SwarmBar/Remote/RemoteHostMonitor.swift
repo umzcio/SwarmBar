@@ -105,7 +105,9 @@ struct RemoteHostMonitor: SessionMonitor {
         var state = PollState()
         while !Task.isCancelled {
             var delay = pollInterval
-            if !store.isPaused && connection.host.isEnabled {
+            // Paused, nothing is read but what somebody's answer has to know.
+            let isWanted = connection.takePollWanted()
+            if (isWanted || !store.isPaused) && connection.host.isEnabled {
                 delay = await poll(into: store, state: &state)
             }
             if Task.isCancelled { break }
@@ -132,7 +134,7 @@ struct RemoteHostMonitor: SessionMonitor {
         }
         let clock = ContinuousClock()
         let deadline = clock.now + delay
-        while !Task.isCancelled, clock.now < deadline, !connection.takePollWanted() {
+        while !Task.isCancelled, clock.now < deadline, !connection.isPollWanted {
             try? await Task.sleep(for: min(.milliseconds(250), deadline - clock.now))
         }
     }

@@ -213,6 +213,8 @@ struct GrokHost {
     private(set) var events = Data(), updates = Data()
     /// Something else of the home's, to bring it near its share.
     var other = Data()
+    /// Sessions opened before this one and still open in the same process.
+    var earlier: [GrokHost] = []
     private var calls = 0
     private var shipped: [String: Int] = [:]
     private let started = Date.now
@@ -236,8 +238,9 @@ struct GrokHost {
     }
 
     /// Grok asks about `command`, its last call approved and done, having
-    /// printed `output`.
-    mutating func ask(_ command: String, output: String = "ok") {
+    /// printed `output`. A real call says what it is for, which its gate has
+    /// for a title.
+    mutating func ask(_ command: String, description: String? = nil, output: String = "ok") {
         if calls > 0 {
             events += Self.line(["ts": "t", "type": "permission_resolved", "tool_name": GrokUpdatesParser.shellTool, "decision": "allow"])
             events += Self.line(["ts": "t", "type": "phase_changed", "phase": "tool_execution"])
@@ -245,26 +248,51 @@ struct GrokHost {
                 "sessionUpdate": "tool_call_update", "toolCallId": "call_\(calls)", "status": "completed", "content": output,
             ]]])
         }
-        calls += 1
         events += Self.line(["ts": "t", "type": "phase_changed", "phase": "permission_prompt"])
         events += Self.line(["ts": "t", "type": "permission_requested", "tool_name": GrokUpdatesParser.shellTool])
+        call(command, description: description)
+    }
+
+    /// A call that Grok has written down, and says nothing more of.
+    mutating func call(_ command: String, description: String? = nil) {
+        calls += 1
         updates += Self.line(["params": ["update": [
             "sessionUpdate": "tool_call", "toolCallId": "call_\(calls)", "title": GrokUpdatesParser.shellTool,
-            "rawInput": ["command": command],
+            "rawInput": ["command": command].merging(description.map { ["description": $0] } ?? [:]) { $1 },
+        ]]])
+    }
+
+    /// The last call was approved, and Grok's turn went on and ended.
+    mutating func settle() {
+        events += Self.line(["ts": "t", "type": "permission_resolved", "tool_name": GrokUpdatesParser.shellTool, "decision": "allow"])
+        events += Self.line(["ts": "t", "type": "phase_changed", "phase": "tool_execution"])
+        events += Self.line(["ts": "t", "type": "turn_ended", "outcome": "completed"])
+        updates += Self.line(["params": ["update": [
+            "sessionUpdate": "tool_call_update", "toolCallId": "call_\(calls)", "status": "completed", "content": "ok",
         ]]])
     }
 
     /// Every file, in the order the helper lists them.
     private var files: [(path: String, data: Data)] {
-        let stamp = ISO8601DateFormatter().string(from: started)
-        let active = Self.line(["session_id": session, "pid": Self.pid, "opened_at": stamp])
+        let open = [self] + earlier
+        let active = open.enumerated().map { place, host in
+            String(decoding: Self.line([
+                "session_id": host.session, "pid": Self.pid, "opened_at": host.stamp(before: 10 * place),
+            ]), as: UTF8.self)
+        }
+        return (other.isEmpty ? [] : [("\(home)/.claude/projects/p/other.jsonl", other)])
+            + [(path(.active), Data("[\(active.joined(separator: ","))]".utf8))] + open.flatMap(\.sessionFiles)
+    }
+
+    private func stamp(before seconds: Int = 0) -> String {
+        ISO8601DateFormatter().string(from: started.addingTimeInterval(TimeInterval(-seconds)))
+    }
+
+    private var sessionFiles: [(path: String, data: Data)] {
         let summary = Self.line([
-            "info": ["id": session, "cwd": "/home/u/proj"], "created_at": stamp, "updated_at": stamp,
+            "info": ["id": session, "cwd": "/home/u/proj"], "created_at": stamp(), "updated_at": stamp(),
         ])
-        return (other.isEmpty ? [] : [("\(home)/.claude/projects/p/other.jsonl", other)]) + [
-            (path(.active), Data("[".utf8) + active + Data("]".utf8)), (path(.summary), summary),
-            (path(.events), events), (path(.updates), updates),
-        ]
+        return [(path(.summary), summary), (path(.events), events), (path(.updates), updates)]
     }
 
     /// The files as they stand, for the bundled helper to read.

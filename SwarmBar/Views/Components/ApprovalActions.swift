@@ -11,7 +11,7 @@ struct ApprovalActions: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            if prompt?.offersApprove ?? false {
+            if prompt?.takesAnswerHere ?? false {
                 Button("Approve") { store.approve(session) }
                     .buttonStyle(ActionPill.approve)
                     .accessibilityLabel("Approve")
@@ -25,8 +25,8 @@ struct ApprovalActions: View {
                     .swarmFont(.meta)
                     .foregroundStyle(.secondary)
             } else if session.projectPath != nil {
-                // Nothing here can show what Approve would allow, so the
-                // row offers the place that can.
+                // Nothing here can show what Approve would allow, or
+                // answer it, so the row offers the place that can.
                 Button("Open terminal") { store.openInTerminal(session) }
                     .buttonStyle(ActionPill.deny)
                     .accessibilityLabel("Open terminal")

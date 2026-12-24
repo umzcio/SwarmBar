@@ -1656,6 +1656,25 @@ struct RemoteWizardModelTests {
         ])
     }
 
+    /// Codex runs its sessions in a server of its own, off every terminal,
+    /// and those are answered through it. Counted, a host with nothing but
+    /// that said its sessions had to be answered in their terminals. One that
+    /// the helper cannot answer through does not say what it is.
+    @Test func codexsOwnServerIsNotASessionOutsideTmux() async throws {
+        services.aliases = ["alpha"]
+        services.outcomes = ["alpha": [(try ProbeReplyTests.answered { reply in
+            reply["processes"] = [["server": true], [:], ["server": false]].enumerated().map { index, more in
+                ["pid": 700 + index, "ppid": 1, "user": "u", "comm": "codex", "args": "codex", "cwd": "/home/u/work",
+                 "tty": "", "open": [String]()].merging(more) { $1 } as [String: Any]
+            }
+        }, nil, nil)]]
+        let (model, _) = model()
+        await model.lookForHosts()
+        #expect(model.notInTmuxLines(for: "alpha") == [
+            "2 Codex sessions aren't in tmux: answer them in their terminals",
+        ])
+    }
+
     @Test func tmuxIsUnknownWhenProcessesCouldNotBeListed() async throws {
         var failed = Self.probe("alpha", tools: ["claude"])
         failed.processesFailed = true

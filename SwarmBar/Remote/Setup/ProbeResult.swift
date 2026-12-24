@@ -323,8 +323,9 @@ struct ProbeResult: Decodable, Sendable, Equatable {
 
 private extension RemoteProcessRecord {
     /// What setup asks of a process: whose it is, which agent, and whether
-    /// it is in a tmux pane. The rest (its arguments, folder and open files)
-    /// is its owner's own text, at any length, and nothing here reads it.
+    /// it is in a tmux pane or is a server that takes answers without one.
+    /// The rest (its arguments, folder and open files) is its owner's own
+    /// text, at any length, and nothing here reads it.
     ///
     /// Its owner's name is shown, and compared only with the login user's.
     /// That one is plain, so a name that isn't can't have been equal to it,
@@ -333,6 +334,6 @@ private extension RemoteProcessRecord {
     var forSetup: RemoteProcessRecord {
         RemoteProcessRecord(
             pid: pid, ppid: ppid, user: DisplayText.line(user), comm: comm, args: "", cwd: "", tty: "", pane: pane,
-            open: [], openFailed: openFailed, screen: nil)
+            open: [], openFailed: openFailed, screen: nil, isServer: isServer)
     }
 }

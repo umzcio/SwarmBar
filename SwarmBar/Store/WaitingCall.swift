@@ -15,11 +15,44 @@ struct WaitingCall: Equatable, Sendable {
     /// and then nothing is answered.
     var asked: Asked?
 
+    /// `prompt` as the row shows it, with buttons only for a request that an
+    /// answer could reach.
+    init(prompt: ApprovalPrompt, asked: Asked? = nil) {
+        self.prompt = (asked?.terminalReason).map { prompt.answeredInTerminal(because: $0) } ?? prompt
+        self.asked = asked
+    }
+
     enum Asked: Equatable, Sendable {
         case codex(CodexServer.Request)
         /// `arguments` is the call's own JSON object, as text.
         case grok(tool: String, arguments: String)
         case antigravity(AgyPromptScreen.Request)
+
+        /// Longer than any request on a screen, so not worth parsing at every
+        /// pass.
+        private static let maxDrawnBytes = 1 << 16
+
+        /// Why no screen could ever prove this request, in the row's words, or
+        /// nil where one may, however unlikely in the terminal it is in.
+        /// Codex's own server takes an answer without one.
+        var terminalReason: String? {
+            let agent: String, drawsWhole: Bool
+            switch self {
+            case .codex:
+                return nil
+            case .grok(let tool, let arguments):
+                agent = "Grok"
+                drawsWhole = arguments.utf8.count <= Self.maxDrawnBytes
+                    && StrictJSONObject.arguments(StrictJSONObject.parsed(arguments[...])).map {
+                        GrokPromptScreen.drawsWhole(tool: tool, arguments: $0)
+                    } == true
+            case .antigravity(let request):
+                agent = "Antigravity"
+                drawsWhole = AgyPromptScreen.drawsWhole(request)
+            }
+            return drawsWhole ? nil
+                : "\(agent)'s prompt does not show enough for SwarmBar to know it is this request. Answer it in the terminal."
+        }
     }
 
     /// A request nothing can be answered for, and why, in the row's words.

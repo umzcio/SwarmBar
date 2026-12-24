@@ -370,6 +370,12 @@ final class SessionStore {
         /// When the request and its buttons come back, for an answer that
         /// never went out. Nil for one that did.
         var until: Date?
+
+        /// Whether it was given to this request: the one with its event id,
+        /// or, where requests have none, the one with its text.
+        func isTo(_ asked: ApprovalPrompt, eventID current: String?) -> Bool {
+            eventID.map { $0 == current } ?? (current == nil && asked == prompt)
+        }
     }
 
     /// How long a row says why an answer was not sent. Until the next poll
@@ -561,8 +567,7 @@ final class SessionStore {
         for (id, answered) in answeredPrompts {
             guard let session = sessions.first(where: { $0.id == id }),
                   case .waitingApproval(let prompt) = session.status,
-                  answered.eventID.map({ $0 == session.attentionEventID })
-                    ?? (session.attentionEventID == nil && prompt == answered.prompt),
+                  answered.isTo(prompt, eventID: session.attentionEventID),
                   answered.until.map({ clock() < $0 }) ?? true
             else {
                 // The prompt settled, a different one is asking, or the
@@ -580,12 +585,14 @@ final class SessionStore {
     /// request it showed may have been answered, or replaced by another
     /// whose options read the same, and an answer for the old one must
     /// not land on the new one.
+    ///
+    /// Nor does an answer to the old one stand in the way of the new, which
+    /// a hook can bring before the poll that forgets what was answered.
     func isStillAsking(_ session: AgentSession) -> Bool {
         guard case .waitingApproval(let shown) = session.status else { return false }
-        if let current = sessions.first(where: { $0.id == session.id }) {
-            guard case .waitingApproval(let prompt) = current.status, prompt == shown else { return false }
-        }
-        return answeredPrompts[session.id] == nil
+        let current = sessions.first { $0.id == session.id } ?? session
+        guard case .waitingApproval(let prompt) = current.status, prompt == shown else { return false }
+        return answeredPrompts[session.id]?.isTo(prompt, eventID: current.attentionEventID) != true
     }
 
     /// Forgets bookkeeping for sessions the store no longer holds, so a
@@ -997,9 +1004,10 @@ final class SessionStore {
         // The row as drawn may be a poll behind the request it answers.
         guard isStillAsking(session) else { return }
         // A request the row could not show whole is never approved from
-        // it, whatever the caller: the row offers the terminal instead,
-        // and this is the backstop for any path that forgets.
-        guard command.offersApprove else {
+        // it, whatever the caller, nor one that only its terminal can answer:
+        // the row offers the terminal instead, and this is the backstop for
+        // any path that forgets.
+        guard command.takesAnswerHere else {
             if session.host == nil, session.projectPath != nil { openInTerminal(session) }
             return
         }
@@ -1152,22 +1160,6 @@ final class SessionStore {
 
     private func statusAfterAnswer(_ command: ApprovalPrompt, allow: Bool) -> SessionStatus {
         allow ? .runningTool(activity: running(command)) : .working(activity: "Rethinking after deny…")
-    }
-
-    /// A remote answer's keys landed. The answer took a round trip, so the
-    /// row is moved on only if it is still asking the SAME question: a poll
-    /// that has already seen the prompt settle knows better than this does,
-    /// and a row now asking about another command was not answered.
-    func noteRemoteAnswerSent(_ session: AgentSession, allow: Bool) {
-        guard case .waitingApproval(let answered) = session.status,
-              let current = sessions.first(where: { $0.id == session.id }),
-              case .waitingApproval(let command) = current.status,
-              command == answered
-        else { return }
-        // Held until the host's own state moves past the prompt, as on
-        // this Mac: the next snapshot can still describe it, and a second
-        // click would answer whatever the agent drew next.
-        noteKeysAnswered(session.id, allow: allow, answered: command)
     }
 
     private func running(_ command: ApprovalPrompt) -> String {

@@ -94,6 +94,31 @@ enum AgyPromptScreen {
         }
     }
 
+    /// Whether some gate may draw the whole of `request`, as far as the
+    /// request itself says. How wide and how tall the terminal is decides the
+    /// rest.
+    nonisolated static func drawsWhole(_ request: Request) -> Bool {
+        do throws(Refusal) {
+            switch request {
+            case .command(let text), .fileRead(path: let text), .url(let text):
+                _ = try whole(text)
+            case .create(let path, let content):
+                _ = (try whole(path), try lines(of: content, upTo: maxRows))
+            case .question(let text, let options):
+                _ = try whole(text)
+                return ["approve", "deny"].allSatisfy { word in options.count { $0.lowercased() == word } == 1 }
+            case .other:
+                return false
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// More than any terminal has, and as many as a press on a host is held to.
+    private nonisolated static let maxRows = 1024
+
     /// Whether the screen ends in agy's own gate or question at all, whatever it asks.
     /// Not while somebody writes an amendment into it, which Enter would send, and
     /// not one taller than the terminal, so a false does not say nothing is asked.
@@ -225,14 +250,7 @@ enum AgyPromptScreen {
     private nonisolated static func creation(
         _ path: String, _ content: String, rows: Int
     ) throws(Refusal) -> [[String]] {
-        // As agy counts them: a newline at the end adds no line. Past as
-        // many as are drawn, the rest stays one, which no row can show.
-        var lines = content.unicodeScalars
-            .split(separator: "\n", maxSplits: rows, omittingEmptySubsequences: false).map { String($0) }
-        if lines.last?.isEmpty == true { lines.removeLast() }
-        guard !lines.isEmpty, lines.allSatisfy(isWhole) else {
-            throw Refusal("a screen cannot show this file's content as it is")
-        }
+        let lines = try lines(of: content, upTo: rows)
         let head = "\(try whole(path))  +\(lines.count)"
         let digits = String(lines.count).count
         return [(before: 3, after: 1), (before: 2, after: 2)].flatMap { gap in
@@ -244,6 +262,18 @@ enum AgyPromptScreen {
             }
             return [rows, rows + [outsideWorkspace]]
         }
+    }
+
+    /// The lines of a new file as agy counts them: a newline at the end adds
+    /// none. Past as many as `rows` the rest stays one, which no row can show.
+    private nonisolated static func lines(of content: String, upTo rows: Int) throws(Refusal) -> [String] {
+        var lines = content.unicodeScalars
+            .split(separator: "\n", maxSplits: rows, omittingEmptySubsequences: false).map { String($0) }
+        if lines.last?.isEmpty == true { lines.removeLast() }
+        guard !lines.isEmpty, lines.allSatisfy(isWhole) else {
+            throw Refusal("a screen cannot show this file's content as it is")
+        }
+        return lines
     }
 
     /// agy's own reason for asking about a file, which it draws below it. A

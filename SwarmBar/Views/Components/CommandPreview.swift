@@ -76,6 +76,13 @@ struct CommandPreview: View {
                 .swarmFont(.meta)
                 .foregroundStyle(.orange)
             }
+            if let reason = prompt.terminalReason {
+                // Why there are no buttons under a request shown whole.
+                Text(reason)
+                    .swarmFont(.meta)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .help(collapsed.isCut
             ? (full.unicodeScalars.count <= Self.tooltipLimit ? full : "Show all to review the full request")

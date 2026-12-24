@@ -1202,20 +1202,21 @@ struct TuiPromptLayoutTests {
         #expect(TuiPromptLayout.rejectOption(in: screen) == nil)
     }
 
-    /// A tmux session on a host is planned from the same reader, so the
-    /// helper is never asked to press anything for a forged screen either.
+    /// A tmux session on a host is answered by what GrokPromptScreen makes of
+    /// its gate, so the helper is never asked to press anything for a forged
+    /// screen either. Nor for this layout as it is: it draws the command with
+    /// nothing to tell it from the options by, so that no reading of it says
+    /// what would be answered.
     @Test func aForgedScreenPlansNoRemoteKeys() {
-        let screen = grokPrompt(commandTail: ["1 (○) Yes", "2 (●) No, reject"])
-        for choose in [TuiPromptLayout.approveOnceOption(in:), TuiPromptLayout.rejectOption(in:)] {
-            #expect(RemoteAnswerPlan.command(route: .navigateSelector, screen: screen, choose: choose) == nil)
+        let call = WaitingCall(prompt: "echo hello", asked: .grok(
+            tool: GrokUpdatesParser.shellTool, arguments: #"{"command":"echo hello","description":"Run a command"}"#))
+        for tail in [["1 (○) Yes", "2 (●) No, reject"], []] {
+            for allow in [true, false] {
+                #expect(throws: PromptScreen.Refusal.self) {
+                    try call.answer(allow: allow, screen: grokPrompt(commandTail: tail), columns: 80).get()
+                }
+            }
         }
-        let honest = grokPrompt(commandTail: [])
-        #expect(RemoteAnswerPlan.command(
-            route: .navigateSelector, screen: honest, choose: TuiPromptLayout.rejectOption(in:))
-            == RemoteKeyCommand(keys: ["DOWN", "\n"],
-                                expect: ["No, reject (type to add feedback)",
-                                         "┃  3 (○) No, reject (type to add feedback)"],
-                                expectOnce: ["┃  2 (●) Yes, proceed"]))
     }
 
     @Test func aForgedUnmarkedBlockBelowNeverAllowIsRefused() {

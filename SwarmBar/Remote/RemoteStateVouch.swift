@@ -8,11 +8,11 @@ import Foundation
 /// mirror already held, because "could not look" is not "nothing there". An
 /// omitted directory keeps its whole subtree. Discovery then re-parses that
 /// old copy and draws the same row, request included, while the session may
-/// have moved on to another one. Codex's `y` and agy's walk name no request,
-/// so an answer aimed by such a row approves whatever is on screen. Only a
-/// row whose state files this snapshot shipped or listed as unchanged may
-/// therefore be answered by keystroke, and the fresh-state wait counts only
-/// such a snapshot (RemoteMonitorSupervisor.performAnswer).
+/// have moved on to another one. What a file says is asked is what the screen
+/// and Codex's server are then held to, and neither shows all there is about
+/// a request. Only a row whose state files this snapshot shipped or listed as
+/// unchanged may therefore be answered, and when an answer reads them again
+/// it goes by such a snapshot only (RemoteMonitorSupervisor.performAnswer).
 ///
 /// The state files are the ones the request is read from: a Codex session's
 /// rollout, an Antigravity conversation's database and its WAL, and all of
@@ -126,6 +126,11 @@ enum RemoteStateVouch {
         name.hasPrefix("rollout-") && name.hasSuffix(".jsonl")
     }
 
+    /// The thread a rollout is of, which its name ends in.
+    private nonisolated static func thread(ofRollout name: String) -> UUID? {
+        isRollout(name) ? UUID(uuidString: String(name.dropLast(6).suffix(36))) : nil
+    }
+
     private nonisolated static func name(of path: String) -> String {
         path.lastIndex(of: "/").map { String(path[path.index(after: $0)...]) } ?? path
     }
@@ -175,7 +180,7 @@ enum RemoteStateVouch {
         case .codex:
             let files = stateFiles(index, under: directory(home, ".codex/sessions"), isOut: isOut) { name in
                 guard isRollout(name) else { return nil }
-                return UUID(uuidString: String(name.dropLast(6).suffix(36))).map { .state(of: $0, primary: true) } ?? .other
+                return thread(ofRollout: name).map { .state(of: $0, primary: true) } ?? .other
             }
             guard let files else { return { _ in false } }
             var sessionsLeftOut = Set<UUID>()
@@ -199,6 +204,45 @@ enum RemoteStateVouch {
             return { read.contains($0) }
         case .claudeCode, .kimiCode, .bearCode, .openCode:
             return { _ in true }
+        }
+    }
+
+    /// The one file that says what the row `id` asks, by its path on the
+    /// host, and how much of it the mirror has: a Codex session's rollout, or
+    /// an Antigravity conversation's database. Nil unless the newest snapshot
+    /// read everything behind the row (`vouching`). Never call it on the main
+    /// actor (RemoteMirror.betweenSnapshots).
+    nonisolated static func stateFile(
+        ofRow id: UUID, tool: AgentTool, hostID: UUID, homes: [String], mirror: RemoteMirror
+    ) -> (path: String, size: Int)? {
+        let folder: String, localID: (String) -> UUID?
+        switch tool {
+        case .codex:
+            folder = ".codex/sessions"
+            localID = thread(ofRollout:)
+        case .antigravity:
+            folder = ".gemini/antigravity-cli/conversations"
+            localID = { $0.hasSuffix(".db") ? StableID.uuid(for: String($0.dropLast(3))) : nil }
+        default:
+            return nil
+        }
+        return mirror.betweenSnapshots { read in
+            for home in homes where mirror.home(home) != nil && mirror.processes(ofHome: home) != nil {
+                let root = directory(home, folder)
+                for path in read.listed where path.hasPrefix(root) {
+                    guard let local = localID(name(of: path)),
+                          RemoteIdentity.sessionID(hostID: hostID, home: home, localID: local) == id
+                    else { continue }
+                    guard vouches(
+                              read, home: home, tool: tool, localID: local,
+                              sessionOfRollout: { mirror.local($0).flatMap(CodexMonitor.knownSession(ofRollout:)) }),
+                          let copy = mirror.local(path),
+                          let size = (try? FileManager.default.attributesOfItem(atPath: copy.path))?[.size] as? Int
+                    else { return nil }
+                    return (path, size)
+                }
+            }
+            return nil
         }
     }
 

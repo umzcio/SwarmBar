@@ -58,6 +58,18 @@ struct ApprovalPreviewTextTests {
         #expect(ApprovalPrompt(String(repeating: "x", count: 100)).offersApprove)
     }
 
+    /// A request that nothing but its agent's own terminal can answer is
+    /// shown like any other, and is the same request: only the buttons go.
+    @Test func aRequestForTheTerminalIsShownWithoutButtons() {
+        let request = ApprovalPrompt("write /work/a.txt\ncontent: hi")
+        let there = request.answeredInTerminal(because: "Answer it there.")
+        #expect(there == request && there.isExact && there.terminalReason == "Answer it there.")
+        #expect(request.takesAnswerHere && !there.takesAnswerHere)
+        #expect(there.answeredInTerminal(because: nil).takesAnswerHere)
+        #expect(ApprovalPreviewText.bannerBody(there) == ApprovalPreviewText.bannerBody(request))
+        #expect(!ApprovalPrompt.unreadable("Cannot read it.").takesAnswerHere)
+    }
+
     /// One grapheme can hold megabytes of combining marks. The cap counts
     /// scalars, so it cannot be dodged by fusing the request into a few
     /// Characters.
@@ -396,6 +408,21 @@ struct ApproveGateTests {
         #expect(routed.isEmpty)
         store.deny(session)
         #expect(routed.count == 1)
+    }
+
+    /// Nor is one that only its terminal can answer, whatever called for it.
+    @Test func aRequestForTheTerminalIsNeverApproved() {
+        let store = SessionStore(defaults: TestPreferences())
+        store.approveSettleInterval = 0
+        var routed: [ApprovalRoute] = []
+        store.localAnswerObserver = { _, route in routed.append(route) }
+        for reason in ["Answer it there.", nil] {
+            let session = AgentSession(tool: .grokBuild, projectName: "proj", status: .waitingApproval(
+                command: ApprovalPrompt("write /work/a.txt").answeredInTerminal(because: reason)))
+            store.upsert(session)
+            store.approve(session)
+            #expect(routed.count == (reason == nil ? 1 : 0))
+        }
     }
 }
 

@@ -170,6 +170,93 @@ struct RemoteSnapshotTests {
         #expect(snapshot.processes.first?.pid == 2_147_483_647)
     }
 
+    private func processes(_ fields: String...) throws -> [RemoteProcessRecord] {
+        let records = fields.enumerated().map { index, more in
+            """
+            {"pid":\(700 + index),"ppid":610,"user":"u","comm":"codex","args":"codex","cwd":"/home/u/p","tty":"",
+             "pane":null,"open":[]\(more)}
+            """
+        }
+        let json = """
+        {"ok":true,"protocol":3,"stream":"s","hostname":"h","system":"Linux","now":0,
+         "homes":[],"files":[],"dirs":[],"omitted":[],"warnings":[],"processes_failed":false,
+         "processes":[\(records.joined(separator: ","))]}
+        """
+        return try RemoteSnapshot.decode(Data(json.utf8)).processes
+    }
+
+    /// Only a helper that can answer through the server says that one is
+    /// there, and only `true` says it. Anything else costs the row its
+    /// buttons and never the snapshot.
+    @Test("a process is a Codex server, and names the agent above it, only where the helper says so")
+    func serverAndAgentAboveDecode() throws {
+        let records = try processes(
+            #","server":true,"agent_above":610"#, "", #","server":false,"agent_above":null"#,
+            #","server":"true","agent_above":"610""#, #","server":1,"agent_above":true"#, #","server":null"#)
+        #expect(records.map(\.isServer) == [true, false, false, false, false, false])
+        #expect(records.map(\.agentAbove) == [610, nil, nil, nil, nil, nil])
+    }
+
+    private static let pane = RemotePane(socket: "/tmp/tmux-1000/default", id: "%3")
+
+    private func process(
+        _ pid: Int, _ comm: String, above: Int? = nil, pane: RemotePane? = pane
+    ) -> RemoteProcessRecord {
+        RemoteProcessRecord(
+            pid: pid, ppid: 610, user: "u", comm: comm, args: comm, cwd: "/home/u/p", tty: "pts/1", pane: pane,
+            open: [], openFailed: false, screen: nil, agentAbove: above)
+    }
+
+    /// One agent suspended behind another, and one started by another, take
+    /// each other's keys. A launcher, or a worker of the agent's own, goes
+    /// by its tool's name too, and those are one agent.
+    @Test("agents that share a pane are told apart from an agent and its own processes")
+    func agentsSharingAPane() {
+        let other = RemotePane(socket: "/tmp/tmux-1000/default", id: "%4")
+        let elsewhere = RemotePane(socket: "/tmp/tmux-1000/work", id: "%3")
+        let cases: [([RemoteProcessRecord], Set<Int>)] = [
+            ([process(700, "codex")], []),
+            // Behind one another, of one tool or two.
+            ([process(700, "codex"), process(710, "claude")], [700, 710]),
+            ([process(700, "codex"), process(710, "codex")], [700, 710]),
+            // Started by one another.
+            ([process(700, "claude"), process(710, "codex", above: 700)], [700, 710]),
+            // An agent of the same name with another between them.
+            ([process(700, "claude"), process(710, "codex", above: 700), process(720, "claude", above: 710)],
+             [700, 710, 720]),
+            // A launcher, and workers beside each other and under each other.
+            ([process(700, "codex"), process(710, "codex", above: 700)], []),
+            ([process(700, "opencode"), process(710, "opencode", above: 700), process(711, "opencode", above: 700),
+              process(712, "opencode", above: 711)], []),
+            // A server has no pane here, and other panes are other panes.
+            ([process(700, "codex"), process(710, "codex", above: 700, pane: nil), process(720, "claude", pane: nil)], []),
+            ([process(700, "codex"), process(710, "claude", pane: other), process(720, "grok", pane: elsewhere)], []),
+            ([process(700, "codex"), process(710, "claude", pane: other), process(720, "grok", pane: other)], [710, 720]),
+            // One above it that is in another pane, or in no record.
+            ([process(700, "codex", pane: other), process(710, "codex", above: 700), process(720, "codex", above: 700)],
+             [710, 720]),
+            ([process(710, "codex", above: 700), process(720, "codex", above: 700)], [710, 720]),
+        ]
+        for (index, (processes, shared)) in cases.enumerated() {
+            #expect(RemoteSnapshot.agentsSharingAPane(processes) == shared, "case \(index)")
+            #expect(RemoteSnapshot.agentsSharingAPane(processes.reversed()) == shared, "case \(index), other way round")
+        }
+    }
+
+    /// Any account may start as many agents as the helper lists and have
+    /// them name each other, in a circle even.
+    @Test("a host full of agents in one pane costs a poll next to nothing")
+    func manyAgentsInOnePane() {
+        let chain = (1...2048).map { process($0, "codex", above: $0 - 1) }
+        let circle = (1...2048).map { process($0, "codex", above: $0 % 2048 + 1) }
+        var shared: Set<Int> = []
+        let seconds = processorSeconds {
+            for processes in [chain, circle] { shared.formUnion(RemoteSnapshot.agentsSharingAPane(processes)) }
+        }
+        #expect(seconds < 0.5)
+        #expect(shared.count == 2048)
+    }
+
     @Test("a chunk with a negative offset fails the decode")
     func negativeOffsetThrows() {
         let json = """
