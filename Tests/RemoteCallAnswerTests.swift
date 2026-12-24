@@ -121,7 +121,9 @@ struct AskingHost {
         let arguments = #"{"questions":[{"question":\#(try json(command)),"options":\#(try json(options))}]}"#
         let metadata = text(1, "call_1") + text(2, "ask_question") + text(3, arguments)
         let status = settled ? 3 : 9
-        let payload = Data([0x08, 0x84, 0x01, 0x20, UInt8(status)]) + field(5, metadata) + field(56, field(22, Data()))
+        let asked = options.reduce(text(1, command)) { $0 + field(2, text(2, $1)) }
+        let payload = Data([0x08, 0x84, 0x01, 0x20, UInt8(status)]) + field(5, metadata)
+            + field(56, field(22, field(1, asked)))
 
         let path = FileManager.default.temporaryDirectory.appendingPathComponent("asking-\(UUID().uuidString).db")
         defer { try? FileManager.default.removeItem(at: path) }
