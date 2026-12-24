@@ -7,9 +7,9 @@ import SQLite3
 private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
 /// Pure, testable reader over OpenCode's SQLite state at
-/// ~/.local/share/opencode/opencode.db. Opens read-only and never writes;
-/// callers should treat a missing or unreadable database as "no sessions"
-/// rather than an error.
+/// ~/.local/share/opencode/opencode.db. Opens read-only and never writes.
+/// A missing database is one with no sessions; one that is there and could
+/// not be read is not (`read`).
 ///
 /// OpenCode 2 moved to session_v2 and session_message; see
 /// openCode2Sessions. OpenCode 1's schema (only the columns read):
@@ -45,8 +45,8 @@ enum OpenCodeReader {
           AND ifnull(octet_length(directory), 0) <= \(BoundedRead.maxPathBytes)
         """
 
-    /// The sessions of one database, read on a budget of its own. A missing
-    /// or unreadable database has none.
+    /// The sessions of one database, read on a budget of its own, or none
+    /// where it could not be read.
     ///
     /// liveDirectories: cwds of running opencode processes; sessions in any
     /// other directory read idle. Pass nil to skip the liveness filter
@@ -61,10 +61,12 @@ enum OpenCodeReader {
     }
 
     /// The same on the budget of a pass, saying what came of it: a database
-    /// given up for what it costs is not one with no sessions.
+    /// given up for what it costs, or that broke partway, is not one with no
+    /// sessions.
     nonisolated static func read(
         dbPath: String, liveDirectories: Set<String>?, now: Date, budget: SQLiteSnapshot.Budget
     ) -> SQLiteSnapshot.Outcome<[AgentSession]> {
+        guard FileManager.default.fileExists(atPath: dbPath) else { return .value([]) }
         // OpenCode runs its database in WAL mode too, so this needs the same
         // copy-and-read fallback Antigravity did. It has never actually
         // fired here: opencode leaves a readable -shm beside the database,
@@ -72,7 +74,7 @@ enum OpenCodeReader {
         // working. That is a property of how the tool happens to run, not a
         // guarantee, and when it stops holding the whole tool goes silently
         // empty. See SQLiteSnapshot for why the failure is so quiet.
-        SQLiteSnapshot.outcome(dbPath: dbPath, tables: tables, budget: budget) { db in
+        return SQLiteSnapshot.outcome(dbPath: dbPath, tables: tables, budget: budget) { db in
             sessions(db: db, liveDirectories: liveDirectories, now: now, budget: budget)
         }
     }
@@ -104,8 +106,10 @@ enum OpenCodeReader {
         now: Date,
         budget: SQLiteSnapshot.Budget
     ) -> [AgentSession]? {
-        guard let first = openCode1Sessions(db: db, now: now, budget: budget) else { return nil }
-        let all = first + openCode2Sessions(db: db, now: now, budget: budget)
+        guard let first = openCode1Sessions(db: db, now: now, budget: budget),
+              let second = openCode2Sessions(db: db, now: now, budget: budget)
+        else { return nil }
+        let all = first + second
 
         var newestByDirectory: [String: Date] = [:]
         var results: [AgentSession] = []
@@ -148,6 +152,13 @@ enum OpenCodeReader {
         sqlite3_bind_int64(statement, 1, Int64(oldest))
     }
 
+    /// Whether the last statement could not be prepared for want of what it
+    /// names. OpenCode 1's database has none of OpenCode 2's tables, and
+    /// then there is nothing to read, which is not a failure to read.
+    private nonisolated static func isAbsent(_ db: OpaquePointer) -> Bool {
+        sqlite3_errcode(db) == SQLITE_ERROR
+    }
+
     /// OpenCode 1 sessions, or nil when their table cannot be read.
     private nonisolated static func openCode1Sessions(
         db: OpaquePointer, now: Date, budget: SQLiteSnapshot.Budget
@@ -162,7 +173,7 @@ enum OpenCodeReader {
             WHERE parent_id IS NULL AND time_updated > ? AND \(ordinaryNames)
             """
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return isAbsent(db) ? [] : nil }
         defer { sqlite3_finalize(stmt) }
         bindWindow(stmt, now: now)
 
@@ -193,10 +204,9 @@ enum OpenCodeReader {
         return results
     }
 
-    /// OpenCode 2 sessions. 2.x writes session_v2 and session_message and
-    /// leaves the 1.x tables as they were, so read alone those made every
-    /// 2.x session invisible. A database without session_v2 (OpenCode 1)
-    /// has none, which is not a read failure.
+    /// OpenCode 2 sessions, or nil when their table cannot be read. 2.x
+    /// writes session_v2 and session_message and leaves the 1.x tables as
+    /// they were, so read alone those made every 2.x session invisible.
     ///
     /// The session row records its own state: time_busy when a turn
     /// starts, time_idle and idle_outcome (succeeded, failed, interrupted)
@@ -206,7 +216,7 @@ enum OpenCodeReader {
     /// Subagents (parent_id) and archived sessions are never rows.
     private nonisolated static func openCode2Sessions(
         db: OpaquePointer, now: Date, budget: SQLiteSnapshot.Budget
-    ) -> [Listed] {
+    ) -> [Listed]? {
         let sql = """
             SELECT id, directory, time_created, time_updated, time_busy, time_idle,
                    idle_outcome = 'succeeded', time_suspended
@@ -214,7 +224,7 @@ enum OpenCodeReader {
             WHERE parent_id IS NULL AND time_archived IS NULL AND time_updated > ? AND \(ordinaryNames)
             """
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return isAbsent(db) ? [] : nil }
         defer { sqlite3_finalize(stmt) }
         bindWindow(stmt, now: now)
         func optionalInt(_ column: Int32) -> Int64? {

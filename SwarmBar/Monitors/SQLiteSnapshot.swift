@@ -78,6 +78,8 @@ enum SQLiteSnapshot {
         fileprivate var connectionBytes = 0
         /// The open connection's reader has given it up.
         fileprivate var isGivenUp = false
+        /// A step on the open connection failed.
+        fileprivate var hasFailed = false
 
         /// `clock` counts nanoseconds, and is injectable so a test decides
         /// how time passes.
@@ -141,6 +143,11 @@ enum SQLiteSnapshot {
         /// Given up, or never begun, because its pass had spent what it
         /// may. Not looked at, which is never the same as nothing there.
         case overBudget
+        /// A step failed partway, here and on a copy: a damaged file, or
+        /// one mirrored while its database and log said different things.
+        /// What was read is part of the answer at most, so this was not
+        /// looked at either.
+        case broken
 
         /// The value, for a caller to whom every way of having none is the
         /// same.
@@ -162,7 +169,8 @@ enum SQLiteSnapshot {
     /// an ordinary table (not a view or virtual table) with no generated
     /// columns, or the database is refused. Neither a refusal nor a spent
     /// budget is retried against a copy: the copy holds the same schema and
-    /// the same rows.
+    /// the same rows. A step that failed is, since a copy also replays the
+    /// log.
     nonisolated static func outcome<T>(
         dbPath: String, tables: [String], budget: Budget, _ body: (OpaquePointer) -> T?
     ) -> Outcome<T> {
@@ -170,12 +178,15 @@ enum SQLiteSnapshot {
             // Straight read-only first. It succeeds whenever SQLite can
             // reach the shared-memory file, which is the common case.
             let direct = open(uri: directURI(dbPath), flags: directFlags, tables: tables, budget: budget, body)
-            guard case .unreadable = direct else { return direct }
+            switch direct {
+            case .value, .refused, .overBudget: return direct
+            case .unreadable, .broken: break
+            }
 
             // The copy is opened read-write so SQLite may replay the log
             // into it. The database is tens of KB, the copy is temporary,
             // and the original is still untouched.
-            guard let snapshot = snapshot(of: dbPath) else { return .unreadable }
+            guard let snapshot = snapshot(of: dbPath) else { return direct }
             defer { try? FileManager.default.removeItem(at: snapshot.deletingLastPathComponent()) }
             return open(uri: snapshot.path, flags: SQLITE_OPEN_READWRITE, tables: tables, budget: budget, body)
         }
@@ -244,6 +255,7 @@ enum SQLiteSnapshot {
             return false
         default:
             cursor.hasFailed = true
+            cursor.budget.hasFailed = true
             return false
         }
         cursor.rows += 1
@@ -271,6 +283,7 @@ enum SQLiteSnapshot {
     ) -> Outcome<T> {
         budget.connectionBytes = 0
         budget.isGivenUp = false
+        budget.hasFailed = false
         guard !budget.isOver else { return .overBudget }
         var db: OpaquePointer?
         guard sqlite3_open_v2(uri, &db, flags, nil) == SQLITE_OK, let db else {
@@ -296,12 +309,14 @@ enum SQLiteSnapshot {
         switch plainTables(tables, db: db) {
         case .value: result = body(db).map { .value($0) } ?? .unreadable
         case .refused: result = .refused
-        case .unreadable, .overBudget: result = .unreadable
+        case .unreadable, .overBudget, .broken: result = .unreadable
         }
-        // An interrupted statement, or a loop the budget ended, reads as if
-        // the table ran out, so what came back is partial and must not be
-        // taken as the answer.
-        return budget.isOver ? .overBudget : result
+        // An interrupted statement, a loop the budget ended and a step that
+        // failed all read as if the table ran out, so what came back is
+        // partial and must not be taken as the answer. Settled here for
+        // every statement on the connection, whichever reader ran it.
+        if budget.isOver { return .overBudget }
+        return budget.hasFailed ? .broken : result
     }
 
     /// Limits for a file whose author is unknown. The value ceiling is what

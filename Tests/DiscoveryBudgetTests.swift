@@ -572,6 +572,28 @@ struct SQLiteBudgetTests {
         #expect(broken.rows == 1 && broken.hasFailed && !broken.isCut)
     }
 
+    /// A step that fails partway leaves part of an answer, whatever the
+    /// reader made of it and whichever of its statements it was. A copy may
+    /// still read, and is tried. When that breaks as well, the database was
+    /// not looked at, which is not that it could not be opened, nor that
+    /// there was no time.
+    @Test func aStepThatFailedVoidsTheRead() throws {
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = try makeTable()
+        let broken = "SELECT json(x || '{') FROM t", whole = "SELECT x FROM t"
+        for (queries, rows) in [([[whole]], 3), ([[whole, broken], [whole]], 3), ([[broken, whole], [whole, broken]], nil)]
+            as [([[String]], Int?)] {
+            var tried = 0
+            let budget = SQLiteSnapshot.Budget()
+            let outcome = SQLiteSnapshot.outcome(dbPath: path, tables: ["t"], budget: budget) { db -> Int? in
+                defer { tried += 1 }
+                return queries[tried].compactMap { self.rows(db, $0, budget) }.max()
+            }
+            #expect(tried == queries.count)
+            #expect(outcome.value == rows)
+            if case .broken = outcome { #expect(rows == nil) } else { #expect(rows != nil) }
+        }
+    }
 }
 
 /// OpenCode's one database, which holds every session its owner has had.
@@ -680,6 +702,55 @@ struct OpenCodeBudgetTests {
         #expect(stopped < took - Double(count) * step / 4)
     }
 
+    /// A table that breaks partway, as one mirrored between two writes can,
+    /// has lost sessions nobody can name. They have not ended: neither the
+    /// reader nor the monitor hands over the ones it still has as all there
+    /// are, and the rows stay as they were last read.
+    @Test func aTableThatBreaksPartwayWasNotLookedAt() throws {
+        defer { try? FileManager.default.removeItem(at: home) }
+        try makeDatabase(sessions: 200, directory: "'/tmp/project-number-' || i", ago: "i", parts: "")
+        func discover() -> [AgentSession]? {
+            OpenCodeMonitor.discover(now: now, context: DiscoveryContext(
+                home: home, processes: table("opencode", home: home),
+                locate: { URL(fileURLWithPath: $0) }, screen: { _ in nil }))
+        }
+        let before = try #require(discover())
+        #expect(before.count == 200)
+        var last = LastReading(tool: .openCode)
+        #expect(last.updated(by: before) == before)
+
+        var file = try Data(contentsOf: database)
+        let page = try #require(file.range(of: Data("/tmp/project-number-100".utf8))).lowerBound / 4096
+        #expect(page > 1)
+        file.replaceSubrange((page * 4096)..<((page + 1) * 4096), with: Data(count: 4096))
+        try file.write(to: database)
+        guard case .broken = read(SQLiteSnapshot.Budget()) else { Issue.record("taken for an answer"); return }
+        #expect(discover() == nil)
+        #expect(last.updated(by: discover()) == before)
+
+        // One that cannot be opened at all is no better, and one that is not
+        // there has no sessions, which is an answer.
+        try Data(repeating: 0x20, count: 8192).write(to: database)
+        #expect(last.updated(by: discover()) == before)
+        try FileManager.default.removeItem(at: database)
+        #expect(last.updated(by: discover()) == [])
+    }
+
+    /// OpenCode 1's database has none of OpenCode 2's tables, and one day a
+    /// database may have none of OpenCode 1's. That is no failure to read it.
+    @Test func aDatabaseWithoutTheTablesHasNoSessions() throws {
+        defer { try? FileManager.default.removeItem(at: home) }
+        try SwarmBarTests.makeDatabase(at: database, "CREATE TABLE other(x);")
+        #expect(read(SQLiteSnapshot.Budget()).value == [])
+        try SwarmBarTests.makeDatabase(at: database, """
+            CREATE TABLE session_v2(id TEXT, directory TEXT, parent_id TEXT, time_created INTEGER, time_updated INTEGER,
+              time_archived INTEGER, time_busy INTEGER, time_idle INTEGER, idle_outcome TEXT, time_suspended INTEGER);
+            INSERT INTO session_v2(id, directory, time_created, time_updated, time_busy)
+              VALUES ('ses_1', '/tmp/two', 1, \(millis(1)), \(millis(1)));
+            """)
+        #expect(read(SQLiteSnapshot.Budget()).value?.map(\.projectName) == ["two"])
+    }
+
     /// The same database costs one look when only one of those sessions can
     /// have a status: the newest in its directory, where opencode runs.
     @Test func onlySessionsWhoseStatusMattersAreLookedInto() throws {
@@ -740,6 +811,7 @@ struct OpenCodeBudgetTests {
             return OpenCodeMonitor.discover(now: now, context: context)
         }
         #expect(discover(SQLiteSnapshot.Budget()) == [])
+        #expect(discover(SQLiteSnapshot.Budget(seconds: 0)) == [])
         try makeDatabase(sessions: 1, directory: "'/tmp/p'", parts: "")
         #expect(discover(SQLiteSnapshot.Budget())?.count == 1)
         #expect(discover(SQLiteSnapshot.Budget(seconds: 0)) == nil)
@@ -983,6 +1055,12 @@ struct AntigravityBudgetTests {
         file.replaceSubrange((page * 4096)..<((page + 1) * 4096), with: Data(count: 4096))
         try file.write(to: path("broken"))
         #expect(prompt("broken") == nil)
+        // Its row says so. What the transcript has would pass for all of it.
+        // A database only just made, with nothing in it yet, is read.
+        try makeDatabase(at: path("new"), "CREATE TABLE other(x);")
+        let rows = discover(live: ["broken": 1, "new": 2], budget: SQLiteSnapshot.Budget(seconds: 600))
+        #expect(rows.first { $0.pid == 1 }?.status == .working(activity: DiscoveryContext.notLookedAt))
+        #expect(rows.first { $0.pid == 2 }?.status == .working(activity: "Working…"))
     }
 
     /// The record of prompts comes from its newest line back, for as long as
@@ -1120,7 +1198,7 @@ struct HomeBudgetTests {
         for tool in [AgentTool.kimiCode, .bearCode, .openCode] {
             #expect(try discover(tool, "/home/a", 600)?.count == 1, "\(tool)")
             #expect(try discover(tool, "/home/a", 0) == nil, "\(tool)")
-            if tool != .openCode { #expect(try discover(tool, "/home/b", 0) == [], "\(tool)") }
+            #expect(try discover(tool, "/home/b", 0) == [], "\(tool)")
         }
     }
 

@@ -26,9 +26,10 @@ struct OpenCodeMonitor: SessionMonitor {
     /// only for a session the reader left live; see
     /// `DiscoveryContext.resolvesPids` for why the Mac does not.
     ///
-    /// Nil when the database was given up for what it costs to read, or not
-    /// begun because the pass had nothing left: not looked at, which must
-    /// not clear the rows as no sessions would.
+    /// Nil when the database is there and could not be read, broke partway,
+    /// was given up for what it costs, or was not begun because the pass had
+    /// nothing left: not looked at, which must not clear the rows as no
+    /// sessions would.
     nonisolated static func discover(now: Date, context: DiscoveryContext) -> [AgentSession]? {
         let budget = context.budget
         let sessions: [AgentSession]
@@ -38,8 +39,8 @@ struct OpenCodeMonitor: SessionMonitor {
             now: now, budget: budget
         ) {
         case .value(let found): sessions = found
-        case .unreadable, .refused: sessions = []
-        case .overBudget: return nil
+        case .refused: sessions = []
+        case .unreadable, .broken, .overBudget: return nil
         }
         guard context.resolvesPids else { return sessions }
         return budget.timed {

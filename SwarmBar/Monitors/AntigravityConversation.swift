@@ -107,9 +107,11 @@ enum AntigravityConversation {
             let sql = "SELECT idx, metadata FROM steps WHERE status <> \(doneStatus)"
             var statement: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
-                // Distinct from "no pending step": the outer optional stays
-                // nil so SQLiteSnapshot retries against a copy.
-                return nil
+                // No such table, in a database only just made, is no
+                // pending step. Anything else is distinct from that: the
+                // outer optional stays nil so SQLiteSnapshot retries
+                // against a copy.
+                return sqlite3_errcode(db) == SQLITE_ERROR ? .some(nil) : nil
             }
             defer { sqlite3_finalize(statement) }
             var steps: [(index: Int64, metadata: Data)] = []

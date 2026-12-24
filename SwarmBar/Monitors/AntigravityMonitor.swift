@@ -213,8 +213,8 @@ struct AntigravityMonitor: SessionMonitor {
     /// quietly under Active.
     ///
     /// Nil when the budget ran out before the transcript and the database
-    /// had been read: the transcript alone would then pass for the whole
-    /// answer, and half of one for all of it.
+    /// had been read, or the database could not be: the transcript alone
+    /// would then pass for the whole answer, and half of one for all of it.
     private nonisolated static func status(
         home: URL,
         id: String,
@@ -226,7 +226,10 @@ struct AntigravityMonitor: SessionMonitor {
     ) -> SessionStatus? {
         let dbPath = AntigravityConversation.conversationPath(home: home, conversationID: id).path
         let look = AntigravityConversation.look(dbPath: dbPath, budget: budget)
-        if case .overBudget = look { return nil }
+        switch look {
+        case .value, .refused: break
+        case .unreadable, .broken, .overBudget: return nil
+        }
         if let pending = look.value ?? nil {
             if let question = pending.question {
                 return pending.isApproval

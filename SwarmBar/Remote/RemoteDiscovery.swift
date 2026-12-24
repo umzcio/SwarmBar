@@ -45,11 +45,11 @@ enum RemoteDiscovery {
         /// Per home, the tools this pass did not look at there: Codex or
         /// Antigravity when a process of the home's user named after it
         /// holds open files the helper could not list, and OpenCode or one
-        /// of the Kimi family when its state costs more to read than one
-        /// home may spend. Those tools keep that home's previous rows,
-        /// through carryingFrozenHomes, and every other home and tool
-        /// syncs, so one account's unreadable process freezes only its own
-        /// rows.
+        /// of the Kimi family when its state could not be read in full or
+        /// costs more to read than one home may spend. Those tools keep
+        /// that home's previous rows, through carryingFrozenHomes, and
+        /// every other home and tool syncs, so one account's unreadable
+        /// process freezes only its own rows.
         var frozenTools: [String: Set<AgentTool>] = [:]
         /// The owner of the home each row this pass read came from, by the
         /// row's remote id: the user the snapshot's `homes` names for it.
