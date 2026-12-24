@@ -532,6 +532,19 @@ struct PromptScriptTests {
         }
     }
 
+    /// A key that iTerm2 gave no answer to may have gone in all the same, so
+    /// it is not said to have been kept back: the row would offer the answer
+    /// a second time.
+    @Test func aKeyThatBrokeOffMayHaveGoneIn() {
+        let prompt = MadeITerm(Self.screen()), panel = MadeITerm(Self.kimi.joined(separator: "\n"))
+        (prompt.typingBreaks, panel.typingBreaks) = (true, true)
+        #expect(TerminalFocuser.press(PromptAnswer(rows: Self.prompt, keys: ["DOWN", "\n"]), tty: "ttys002", in: prompt.iTerm) == .unsure)
+        #expect(prompt.typed == ["\u{1B}[B"])
+        #expect(TerminalFocuser.answerNumbered(
+            tty: "ttys002", number: 1, expectedLabel: "Approve once", expectedBlock: Self.kimi.joined(separator: "\n"), in: panel.iTerm) == .unsure)
+        #expect(panel.typed == ["1"])
+    }
+
     /// A screen that takes long to look at is given up on, and not only once
     /// all of it was: nobody is told anything meanwhile.
     @Test func aLookThatTakesTooLongIsGivenUp() throws {

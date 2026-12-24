@@ -155,6 +155,7 @@ struct LocalAnswerTests {
                 },
                 pressNumber: { option, _, _ in
                     self.steps.append("keys")
+                    if let broken = self.broken { return broken }
                     self.typed.append("\(option.number)")
                     return .sent
                 },
@@ -452,6 +453,10 @@ struct LocalAnswerTests {
         rig.broken = .unsure
         #expect(give(rig, .grokBuild, allow: true) == .unconfirmed(LocalAnswer.unsure))
         #expect(rig.focused == 1)
+        let panel = kimiRig(Self.kimi)
+        panel.broken = .unsure
+        #expect(give(panel, .kimiCode, allow: true) == .unconfirmed(LocalAnswer.unsure))
+        #expect(panel.focused == 1)
         for nothing in [TerminalFocuser.PressOutcome.noTerminal, .promptChanged, .tooLate] {
             rig.broken = nothing
             #expect(give(rig, .grokBuild, allow: true) == .notSent)

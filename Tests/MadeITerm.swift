@@ -14,6 +14,8 @@ final class MadeITerm: @unchecked Sendable {
     /// The second of the day by the clock the scripts go by, and how many
     /// pass while the session is read and while something is typed.
     var second = 43_200, readingTakes = 0, typingTakes = 0
+    /// Whether it stops answering once something was typed.
+    var typingBreaks = false
     /// Called once a script that read the session has ended, for what goes on
     /// in the terminal meanwhile.
     var whenRead: () -> Void = {}
@@ -80,6 +82,7 @@ final class MadeITerm: @unchecked Sendable {
               if withReturn then set said to said & " 13"
               do shell script "echo " & said & " >> '\(log.path)'"
               set my madeSecond to (my madeSecond) + \(typingTakes)
+              if \(typingBreaks) then error "Connection is invalid." number -609
             end madeWrite
             """, arguments)
         let done = ((try? String(contentsOf: log, encoding: .utf8)) ?? "").split(separator: "\n")

@@ -997,7 +997,11 @@ enum TerminalFocuser {
                     end considering
                     if stillThere then
                       if my isLate(lookedAt) then return "LATE"
-                      tell s to write text "\(number)" newline NO
+                      try
+                        tell s to write text "\(number)" newline NO
+                      on error
+                        return "UNSURE"
+                      end try
                       return "SENT"
                     else
                       return "CHANGED"

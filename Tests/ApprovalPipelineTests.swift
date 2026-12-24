@@ -151,7 +151,7 @@ struct AnswerScriptTests {
         let literals = script.components(separatedBy: "\"").enumerated()
             .filter { $0.offset % 2 == 1 }.map(\.element)
         #expect(Set(literals) == [
-            "iTerm2", "3.", "3", "SENT", "CHANGED", "LATE", "MISS", "▶►>❯›➜│┃▏ ", " ", "", "\u{2026}", "123456789", ".",
+            "iTerm2", "3.", "3", "SENT", "CHANGED", "LATE", "UNSURE", "MISS", "▶►>❯›➜│┃▏ ", " ", "", "\u{2026}", "123456789", ".",
         ])
     }
 
