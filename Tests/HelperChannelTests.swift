@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import SwarmBar
 
@@ -24,12 +25,33 @@ private func localHelper() throws -> HelperLaunch {
 /// first when asked to `emit`. It never answers `hang`, exits on `die`, and
 /// answers `snapshot` with `ok: false`. `flood` answers and then writes
 /// forever with no newline; `bigline` answers with one line padded to `size`.
+/// `lines` writes `text` as a line `count` times before it answers, and
+/// `strays` answers to `count` requests nobody made. `defer` is answered
+/// only by the next `flush`. `junkflood` writes one line that is nothing,
+/// then floods without ever answering.
 private func scriptedHelper() throws -> HelperLaunch {
     let source = """
     import json, sys, time
+    deferred = []
     for line in sys.stdin:
         request = json.loads(line)
         command = request.get("cmd")
+        if command == "defer":
+            deferred.append(request["id"])
+            continue
+        if command == "flush":
+            for late in deferred:
+                print(json.dumps({"ok": True, "id": late}), flush=True)
+        if command == "lines":
+            sys.stdout.write((request["text"] + "\\n") * request["count"])
+        if command == "strays":
+            for n in range(request["count"]):
+                print(json.dumps({"ok": True, "id": 900000 + n}))
+        if command == "junkflood":
+            sys.stdout.write("junk\\n")
+            while True:
+                sys.stdout.write("x" * 65536)
+                sys.stdout.flush()
         if command == "hang":
             continue
         if command == "die":
@@ -60,6 +82,21 @@ private func scriptedHelper() throws -> HelperLaunch {
     let path = try freshHome() + "/scripted-helper.py"
     try source.write(toFile: path, atomically: true, encoding: .utf8)
     return .local(python: "/usr/bin/python3", script: path, homes: [])
+}
+
+/// What a channel logged, kept from the system log.
+private final class LogRecorder: Sendable {
+    private let recorded = Mutex<[String]>([])
+    var lines: [String] { recorded.withLock { $0 } }
+    func log(_ line: String) { recorded.withLock { $0.append(line) } }
+}
+
+/// Polls for a condition instead of sleeping a fixed time.
+private func settle(timeout: Duration = .seconds(10), until condition: () async -> Bool) async {
+    let deadline = ContinuousClock.now + timeout
+    while await !condition(), ContinuousClock.now < deadline {
+        try? await Task.sleep(for: .milliseconds(10))
+    }
 }
 
 private struct PingReply: Decodable {
@@ -401,6 +438,151 @@ struct HelperChannelTests {
         await channel.shutdown()
     }
 
+    /// Lines that answer nothing and announce nothing were read, and logged,
+    /// without end, so a host sending only those was never cut off.
+    @Test("a helper sending blank and one-byte lines is cut off after a few, and so is its log",
+          .enabled(if: pythonAvailable), arguments: ["", "x"])
+    func unroutableLinesAreCutOff(text: String) async throws {
+        let log = LogRecorder()
+        let channel = SSHChannel(launch: try scriptedHelper(), log: log.log)
+        await #expect {
+            _ = try await channel.request(
+                "lines", ["text": .string(text), "count": .int(200_000)], timeout: .seconds(20))
+        } throws: { error in
+            guard case SSHChannelError.closed = error else { return false }
+            return true
+        }
+        guard case .unreachable = await channel.reachability else {
+            Issue.record("a helper sending nothing readable must leave the host unreachable")
+            return
+        }
+        #expect(await channel.currentBackoff == 2)
+        #expect(log.lines.count <= SSHChannel.loggedStrayLines + 2, "\(log.lines.count) lines logged")
+        await channel.shutdown()
+    }
+
+    /// A shell that greets every login prints its greeting before the
+    /// helper starts, and that host has always worked.
+    @Test("a login banner ahead of the helper's first line is let by", .enabled(if: pythonAvailable))
+    func aLoginBannerIsLetBy() async throws {
+        let log = LogRecorder()
+        let channel = SSHChannel(launch: try scriptedHelper(), log: log.log)
+        _ = try await channel.request(
+            "lines", ["text": .string("Welcome to example-host"), "count": .int(SSHChannel.maxStrayLines)])
+        _ = try await channel.request("quick")
+        #expect(await channel.generation == 1)
+        #expect(await channel.reachability == .reachable)
+        #expect(log.lines.count <= SSHChannel.loggedStrayLines + 1, "\(log.lines.count) lines logged")
+        await channel.shutdown()
+    }
+
+    /// An answer goes to one request, once. A stream of answers to nothing
+    /// routes nowhere just as a stream of blank lines does.
+    @Test("a helper answering requests nobody made is cut off", .enabled(if: pythonAvailable))
+    func strayAnswersAreCutOff() async throws {
+        let channel = SSHChannel(launch: try scriptedHelper(), log: { _ in })
+        await #expect {
+            _ = try await channel.request("strays", ["count": .int(5_000)], timeout: .seconds(20))
+        } throws: { error in
+            guard case SSHChannelError.closed = error else { return false }
+            return true
+        }
+        #expect(await channel.currentBackoff == 2)
+        await channel.shutdown()
+    }
+
+    @Test("late answers to requests that were cancelled are expected, however many",
+          .enabled(if: pythonAvailable))
+    func lateAnswersAreNotStrays() async throws {
+        let channel = SSHChannel(launch: try scriptedHelper(), log: { _ in })
+        _ = try await channel.request("quick")
+        let given = SSHChannel.maxStrayLines + 20
+        let asked = (0..<given).map { _ in Task { try await channel.request("defer") } }
+        // Written before they are cancelled, or the helper never hears them.
+        await settle { await channel.waitingRequests == given }
+        for task in asked { task.cancel() }
+        for task in asked {
+            await #expect(throws: CancellationError.self) { _ = try await task.value }
+        }
+        _ = try await channel.request("flush")
+        #expect(await channel.generation == 1)
+        #expect(await channel.reachability == .reachable)
+        await channel.shutdown()
+    }
+
+    /// The reader stands still on its first line here, as it did for minutes
+    /// under a backlog of short ones. Every restart must fit in the one
+    /// allowance, each process must be reported without waiting for it, and
+    /// each reader must end as soon as it can look up.
+    @Test("a flood across restarts stays within one allowance and leaves nothing behind",
+          .enabled(if: pythonAvailable))
+    func floodsAcrossRestartsShareOneAllowance() async throws {
+        let gate = DispatchSemaphore(value: 0)
+        let stuck = Mutex(0)
+        let limit = 1024 * 1024
+        let channel = SSHChannel(launch: try scriptedHelper(), stdoutLimit: limit, log: { line in
+            guard line.contains("unrouted") else { return }
+            stuck.withLock { $0 += 1 }
+            gate.wait()
+        })
+        let rounds = 3
+        defer { for _ in 0..<rounds { gate.signal() } }
+        for round in 1...rounds {
+            let request = Task { try await channel.request("junkflood", timeout: .seconds(20)) }
+            await settle { stuck.withLock { $0 } == round || round > 1 }
+            await #expect {
+                _ = try await request.value
+            } throws: { error in
+                guard case SSHChannelError.closed = error else { return false }
+                return true
+            }
+            guard case .unreachable = await channel.reachability else {
+                Issue.record("round \(round): a helper past the ceiling must leave the host unreachable")
+                return
+            }
+            #expect(channel.stdoutAllowance.held > 0)
+            #expect(channel.stdoutAllowance.held <= limit)
+        }
+        #expect(channel.stdoutAllowance.readers >= 1)
+        for _ in 0..<rounds { gate.signal() }
+        await settle { channel.stdoutAllowance.readers == 0 }
+        #expect(channel.stdoutAllowance.readers == 0)
+        #expect(channel.stdoutAllowance.held == 0)
+        // With the backlog gone, the host gets its whole allowance again.
+        _ = try await channel.request("bigline", ["size": .int(limit / 2)])
+        #expect(await channel.reachability == .reachable)
+        await channel.shutdown()
+        await settle { channel.stdoutAllowance.readers == 0 }
+        #expect(channel.stdoutAllowance.held == 0)
+    }
+
+    /// The timer, not the ceiling, ends this one, with its reader in the
+    /// middle of a backlog.
+    @Test("a request timing out under a flood ends the reader with its process",
+          .enabled(if: pythonAvailable))
+    func timeoutUnderAFloodEndsTheReader() async throws {
+        let gate = DispatchSemaphore(value: 0)
+        let logged = Mutex(0)
+        let channel = SSHChannel(launch: try scriptedHelper(), log: { line in
+            guard line.contains("unrouted") else { return }
+            if logged.withLock({ $0 += 1; return $0 }) == 1 { gate.wait() }
+        })
+        defer { gate.signal() }
+        await #expect(throws: SSHChannelError.timedOut) {
+            _ = try await channel.request(
+                "lines", ["text": .string("x"), "count": .int(50_000)], timeout: .seconds(1))
+        }
+        #expect(logged.withLock { $0 } == 1)
+        #expect(channel.stdoutAllowance.readers == 1)
+        gate.signal()
+        await settle { channel.stdoutAllowance.readers == 0 }
+        #expect(channel.stdoutAllowance.readers == 0)
+        #expect(channel.stdoutAllowance.held == 0)
+        // It ended there, with 49,999 lines still to go.
+        #expect(logged.withLock { $0 } == 1)
+        await channel.shutdown()
+    }
+
     @Test("a reply line over the ceiling fails its request rather than being decoded",
           .enabled(if: pythonAvailable))
     func oversizedReplyFailsTheRequest() async throws {
@@ -482,7 +664,7 @@ struct HelperChannelTests {
 
     @Test("the stdout budget admits up to its limit, frees what lines release, and latches once over")
     func stdoutBudgetLatches() {
-        let budget = StdoutBudget(limit: 10)
+        let budget = StdoutBudget(StdoutAllowance(limit: 10))
         #expect(budget.admit(6))
         #expect(budget.admit(4))
         budget.release(5)

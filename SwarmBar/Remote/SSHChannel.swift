@@ -43,9 +43,9 @@ struct HelperEvent: Sendable {
 }
 
 /// Ceilings on the events one channel may be holding for its reader. An
-/// event line leaves the StdoutBudget the moment it is split off, so
-/// without these the helper would decide how much memory the Mac spends
-/// queueing what it pushes faster than the relay takes it.
+/// event line leaves the StdoutBudget once it is queued here, so without
+/// these the helper would decide how much memory the Mac spends queueing
+/// what it pushes faster than the relay takes it.
 struct EventLimits: Sendable {
     /// One event line. The helper answers a hook body over 256 KB with {}
     /// and never forwards it, and JSON escaping at most sextuples a byte,
@@ -120,6 +120,76 @@ final class EventTicket: Sendable {
     }
 }
 
+/// Splits a helper's output into lines as it arrives. Every byte is looked
+/// at and copied a fixed number of times, however short the lines are: the
+/// search for a newline goes on from where the last one stopped, and lines
+/// already taken are dropped once a chunk is used up. Dropping them one by
+/// one copied the rest of the chunk for each, so 64 KB of blank lines cost
+/// two gigabytes of copying, and the host chooses the lines.
+struct LineSplitter {
+    private static let newline = Int32(UInt8(ascii: "\n"))
+
+    private var bytes = Data()
+    /// Where the next line starts.
+    private var start = 0
+    /// How far its newline has been looked for.
+    private var searched = 0
+    /// Bytes searched and copied so far, for tests that pin the cost as
+    /// linear.
+    private(set) var touchedBytes = 0
+
+    /// The last line's bytes so far, while its newline has not come.
+    var unfinished: Data { Data(bytes[start...]) }
+
+    mutating func append(_ chunk: Data) {
+        bytes.append(chunk)
+        touchedBytes += chunk.count
+    }
+
+    /// The next complete line, without its newline. Nil when no complete
+    /// line has arrived yet, so a partial read is held rather than parsed
+    /// as truncated JSON.
+    mutating func next() -> Data? {
+        let from = searched
+        let found = bytes.withUnsafeBytes { raw -> Int? in
+            guard from < raw.count, let base = raw.baseAddress,
+                  let hit = memchr(base + from, Self.newline, raw.count - from)
+            else { return nil }
+            return base.distance(to: hit)
+        }
+        guard let end = found else {
+            touchedBytes += bytes.count - from
+            keepOnly(bytes.count - start)
+            return nil
+        }
+        // A copy, not a slice: a slice would keep the whole chunk in memory
+        // for as long as the shortest event cut from it is queued.
+        let line = Data(bytes[start..<end])
+        touchedBytes += end + 1 - from + line.count
+        start = end + 1
+        searched = start
+        return line
+    }
+
+    /// Cuts an unfinished line down to its last `limit` bytes, for a stream
+    /// that may never send a newline.
+    mutating func keepLast(_ limit: Int) {
+        if bytes.count - start > limit { keepOnly(limit) }
+    }
+
+    /// Keeps the last `count` bytes, all of them searched already. In
+    /// storage of their own size, so that what a large reply took is given
+    /// back at once and not when the helper next speaks.
+    private mutating func keepOnly(_ count: Int) {
+        if count < bytes.count {
+            bytes = Data(bytes.suffix(count))
+            touchedBytes += count
+        }
+        start = 0
+        searched = bytes.count
+    }
+}
+
 /// The tail end of a helper's stderr, drained as it arrives. Draining keeps
 /// a long-lived ssh from stalling once the pipe's buffer fills, and the
 /// last line is the one worth showing: ssh's final word before it gives up
@@ -127,7 +197,7 @@ final class EventTicket: Sendable {
 /// a host that is simply down.
 final class StderrTail: Sendable {
     private struct State {
-        var partial = Data()
+        var lines = LineSplitter()
         var last = ""
         var finished = false
     }
@@ -136,15 +206,13 @@ final class StderrTail: Sendable {
 
     func append(_ chunk: Data) {
         state.withLock { state in
-            state.partial.append(chunk)
-            while let line = SSHChannel.takeLine(from: &state.partial) {
+            state.lines.append(chunk)
+            while let line = state.lines.next() {
                 let text = SSHChannel.firstLine(of: line)
                 if !text.isEmpty { state.last = text }
             }
             // A stream that never sends a newline must not grow forever.
-            if state.partial.count > 4096 {
-                state.partial = Data(state.partial.suffix(4096))
-            }
+            state.lines.keepLast(4096)
         }
     }
 
@@ -156,10 +224,13 @@ final class StderrTail: Sendable {
     /// line counts, since it is the newest thing said.
     var hint: String {
         state.withLock { state in
-            let pending = SSHChannel.firstLine(of: state.partial)
+            let pending = SSHChannel.firstLine(of: state.lines.unfinished)
             return pending.isEmpty ? state.last : pending
         }
     }
+
+    /// How much of a line with no newline yet is held.
+    var unfinishedBytes: Int { state.withLock { $0.lines.unfinished.count } }
 
     /// stdout and stderr close together when a process exits, but nothing
     /// orders their handlers, so the stdout side waits briefly for stderr
@@ -172,18 +243,15 @@ final class StderrTail: Sendable {
     }
 }
 
-/// The helper's stdout bytes that have arrived but not yet been split off
-/// as complete lines: chunks queued between the pipe's handler and the
-/// reader, plus the reader's unfinished line. The handler admits each chunk
-/// against the limit and the reader releases each line it takes, so a
-/// helper that streams without a newline, or faster than the reader keeps
-/// up, cannot make the Mac hold more than the limit however long it runs,
-/// with or without a request waiting. Once over, it stays over: the stream
-/// is cut and the process goes.
-final class StdoutBudget: Sendable {
+/// The most stdout one host's helpers may have waiting on this Mac, shared
+/// by every process its channel runs. Each process used to have a limit of
+/// its own, and what a torn-down one had queued stayed until its reader had
+/// worked through it, so a host that flooded, was cut off and was started
+/// again added another 256 MB and another busy reader every time.
+final class StdoutAllowance: Sendable {
     private struct State {
         var held = 0
-        var exceeded = false
+        var readers = 0
     }
 
     let limit: Int
@@ -193,11 +261,66 @@ final class StdoutBudget: Sendable {
         self.limit = limit
     }
 
-    /// True when `count` more bytes fit. False, and latched, otherwise.
+    /// Bytes waiting now, from every process together.
+    var held: Int { state.withLock { $0.held } }
+    /// Processes whose reader has not finished, the running one included.
+    var readers: Int { state.withLock { $0.readers } }
+
+    fileprivate func open() {
+        state.withLock { $0.readers += 1 }
+    }
+
+    fileprivate func close() {
+        state.withLock { $0.readers -= 1 }
+    }
+
+    fileprivate func take(_ count: Int) -> Bool {
+        state.withLock { state in
+            guard state.held + count <= limit else { return false }
+            state.held += count
+            return true
+        }
+    }
+
+    fileprivate func giveBack(_ count: Int) {
+        state.withLock { $0.held -= count }
+    }
+}
+
+/// One helper process's part of its host's allowance: the stdout bytes that
+/// have arrived and that its reader has not finished with, which is the
+/// chunks queued between the pipe's handler and the reader, the reader's
+/// unfinished line and the line it is on. The handler admits each chunk and
+/// the reader releases each line, so a helper that streams without a
+/// newline, or faster than the reader keeps up, cannot make the Mac hold
+/// more than the limit however long it runs, with or without a request
+/// waiting. Once over, it stays over: the stream is cut and the process
+/// goes.
+///
+/// The reader ends it when it stops, whatever stopped it, and only then is
+/// the rest given back: until the reader lets go, those bytes are in memory
+/// and the next process must not be handed them a second time.
+final class StdoutBudget: Sendable {
+    private struct State {
+        var held = 0
+        var exceeded = false
+        var ended = false
+    }
+
+    private let allowance: StdoutAllowance
+    private let state = Mutex(State())
+
+    init(_ allowance: StdoutAllowance) {
+        self.allowance = allowance
+        allowance.open()
+    }
+
+    /// True when `count` more bytes fit. False, and latched, otherwise, and
+    /// false once the reader is gone.
     func admit(_ count: Int) -> Bool {
         state.withLock { state in
-            guard !state.exceeded else { return false }
-            guard state.held + count <= limit else {
+            guard !state.exceeded, !state.ended else { return false }
+            guard allowance.take(count) else {
                 state.exceeded = true
                 return false
             }
@@ -207,7 +330,22 @@ final class StdoutBudget: Sendable {
     }
 
     func release(_ count: Int) {
-        state.withLock { $0.held = max(0, $0.held - count) }
+        state.withLock { state in
+            let given = min(count, state.held)
+            state.held -= given
+            allowance.giveBack(given)
+        }
+    }
+
+    /// The reader has stopped, and whatever it had not read went with it.
+    func end() {
+        state.withLock { state in
+            guard !state.ended else { return }
+            state.ended = true
+            allowance.giveBack(state.held)
+            state.held = 0
+            allowance.close()
+        }
     }
 
     var exceeded: Bool {
@@ -243,9 +381,13 @@ actor SSHChannel {
     /// otherwise block the actor, and every other request with it, until
     /// the pipe drained.
     private nonisolated let writer = DispatchQueue(label: "app.swarmbar.SSHChannel.writer")
-    /// Feeds the current process's reader. Finishing it is what stops that
-    /// reader, so a torn-down process cannot keep routing lines.
+    /// Feeds the current process's reader.
     private var chunkSink: AsyncStream<Data>.Continuation?
+    /// The current process's reader. Finishing its stream does not stop it:
+    /// a finished stream still hands over everything it had queued, which
+    /// kept a torn-down process's reader busy for as long as its backlog
+    /// lasted. Cancelling it does, at the next line.
+    private var reader: Task<Void, Never>?
     private var failures = 0
     private var nextID = 1
     /// Every request still waiting on its answer. Each entry is removed
@@ -254,6 +396,10 @@ actor SSHChannel {
     /// arrives first takes the continuation and the rest find nothing.
     private var pending: [Int: CheckedContinuation<Reply, Error>] = [:]
     private var timers: [Int: Task<Void, Never>] = [:]
+    /// Requests whose caller was cancelled before the answer came. The
+    /// helper answers them all the same, so these answers are expected and
+    /// any other that finds nobody waiting is a stray line.
+    private var abandoned: Set<Int> = []
 
     /// Counts helper processes started. Anything a caller learned from the
     /// helper belongs to the process that said it, so a caller that sees
@@ -270,24 +416,38 @@ actor SSHChannel {
     /// The reply line is the largest thing an honest helper sends, so this
     /// is the snapshot's own line ceiling.
     static let defaultStdoutLimit = RemoteSnapshot.Limits.standard.lineBytes
-    private nonisolated let stdoutLimit: Int
+    /// Shared by every process this channel runs, so that starting another
+    /// helper never adds to what the last one still holds.
+    nonisolated let stdoutAllowance: StdoutAllowance
+    /// Lines one process may send that answer no request and announce no
+    /// event before it is taken for broken. Not zero, because a login shell
+    /// may print a greeting ahead of the helper's first line, and far past
+    /// any greeting: each such line costs a parse, and a helper sends none.
+    static let maxStrayLines = 100
+    /// How many of them are written to the log, per process.
+    static let loggedStrayLines = 4
+    private nonisolated let log: @Sendable (String) -> Void
     /// Shared by every process this channel runs, since `events` outlives
     /// each one and what an exited helper queued is still held.
     nonisolated let eventBudget: EventBudget
 
+    /// `log` is for tests, which count what a helper can make it write.
     init(
         launch: HelperLaunch, stdoutLimit: Int = SSHChannel.defaultStdoutLimit,
-        eventLimits: EventLimits = .standard
+        eventLimits: EventLimits = .standard,
+        log: @escaping @Sendable (String) -> Void = SwarmLog.log
     ) {
         self.launch = launch
-        self.stdoutLimit = stdoutLimit
+        self.stdoutAllowance = StdoutAllowance(limit: stdoutLimit)
         self.eventBudget = EventBudget(limits: eventLimits)
+        self.log = log
         (events, eventSink) = AsyncStream.makeStream(of: HelperEvent.self)
     }
 
     deinit {
         eventSink.finish()
         chunkSink?.finish()
+        reader?.cancel()
         process?.terminate()
     }
 
@@ -295,14 +455,21 @@ actor SSHChannel {
         min(60, 1 << min(max(failures, 0), 6))
     }
 
-    /// Splits one newline-terminated frame off the buffer. Returns nil when
-    /// no complete line has arrived yet, so a partial read is held rather
-    /// than parsed as truncated JSON.
-    nonisolated static func takeLine(from buffer: inout Data) -> Data? {
-        guard let index = buffer.firstIndex(of: UInt8(ascii: "\n")) else { return nil }
-        let line = buffer[buffer.startIndex..<index]
-        buffer = Data(buffer[buffer.index(after: index)...])
-        return Data(line)
+    /// What the pipe's handler does with the bytes of one read. Past the
+    /// ceiling it says so itself, there and then: the reader may have the
+    /// whole backlog to go through before it could. False once nothing more
+    /// is to be read.
+    nonisolated static func receive(
+        _ chunk: Data, into sink: AsyncStream<Data>.Continuation, budget: StdoutBudget,
+        overCeiling: () -> Void
+    ) -> Bool {
+        if budget.admit(chunk.count) {
+            sink.yield(chunk)
+            return true
+        }
+        sink.finish()
+        overCeiling()
+        return false
     }
 
     /// Sends one command and waits for the line that answers it. The line
@@ -386,9 +553,18 @@ actor SSHChannel {
         } onCancel: {
             // A cancelled caller stops waiting, but the helper is fine and
             // the line it eventually sends is simply dropped as unclaimed.
-            Task { await self.settle(id, .failure(CancellationError())) }
+            Task { await self.abandon(id) }
         }
     }
+
+    private func abandon(_ id: Int) {
+        guard pending[id] != nil else { return }
+        abandoned.insert(id)
+        settle(id, .failure(CancellationError()))
+    }
+
+    /// Requests written and not yet answered.
+    var waitingRequests: Int { pending.count }
 
     /// The helper answered properly, so the host is healthy. Ignored for a
     /// process that has since been torn down or replaced, whose answer says
@@ -482,6 +658,9 @@ actor SSHChannel {
             throw SSHChannelError.closed(error.localizedDescription)
         }
 
+        generation += 1
+        let generation = self.generation
+
         // The handler runs on a dispatch queue Foundation owns, so the
         // blocking read never occupies the actor or a cooperative-pool
         // thread, and with a fleet of hosts each holding a quiet connection
@@ -499,25 +678,22 @@ actor SSHChannel {
         }
 
         let (chunks, sink) = AsyncStream.makeStream(of: Data.self)
-        let budget = StdoutBudget(limit: stdoutLimit)
-        stdout.fileHandleForReading.readabilityHandler = { handle in
+        let budget = StdoutBudget(stdoutAllowance)
+        stdout.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let chunk = handle.availableData
             if chunk.isEmpty {
                 // EOF. Left installed, the handler is called again and
                 // again with nothing.
                 handle.readabilityHandler = nil
                 sink.finish()
-            } else if budget.admit(chunk.count) {
-                sink.yield(chunk)
-            } else {
-                // Over the ceiling: stop reading, so nothing more is held,
-                // and let the reader end and report it.
-                handle.readabilityHandler = nil
-                sink.finish()
+                return
             }
+            let more = Self.receive(chunk, into: sink, budget: budget) {
+                Task { await self?.overflowed(generation: generation) }
+            }
+            if !more { handle.readabilityHandler = nil }
         }
 
-        generation += 1
         process = task
         input = stdin.fileHandleForWriting
         output = stdout.fileHandleForReading
@@ -525,53 +701,70 @@ actor SSHChannel {
         stderrTail = tail
         chunkSink = sink
 
-        let generation = self.generation
-        let events = eventSink
-        let eventBudget = eventBudget
         // Detached and holding the channel weakly, so the line parsing,
         // which for a snapshot is a megabyte of JSON, happens off the actor
         // and an abandoned channel is not kept alive by its own reader.
-        Task.detached { [weak self] in
-            var buffer = Data()
+        reader = Task.detached { [weak self] in
+            defer { budget.end() }
+            var lines = LineSplitter()
+            var strays = 0
             for await chunk in chunks {
-                buffer.append(chunk)
-                // Only a chunk holding a newline can complete a line, so a
-                // large reply arriving in pieces is not rescanned from the
-                // start on every piece.
-                guard chunk.contains(UInt8(ascii: "\n")) else { continue }
-                while let line = Self.takeLine(from: &buffer) {
+                lines.append(chunk)
+                // Asked before every line and not only between chunks: one
+                // chunk can hold tens of thousands of lines, and the stream
+                // hands over the rest of a torn-down process's chunks
+                // whether anyone wants them or not.
+                while !Task.isCancelled, let line = lines.next() {
+                    guard let self, await self.route(line, generation: generation, strays: &strays)
+                    else { return }
                     budget.release(line.count + 1)
-                    switch Self.frame(of: line) {
-                    case .response(let id, let ok):
-                        guard let self else { return }
-                        await self.deliver(Reply(line: line, ok: ok, generation: generation), id: id)
-                    case .event(let name):
-                        // An event line past its own ceiling, or one more
-                        // than the queue may hold, is a helper pushing
-                        // faster or bigger than anything honest does. Like
-                        // an endless line, it ends this process rather than
-                        // being dropped quietly: a dropped hook would leave
-                        // its agent waiting out the whole hold.
-                        guard eventBudget.admit(line.count) else {
-                            await self?.eventsOverflowed(generation: generation)
-                            return
-                        }
-                        let ticket = EventTicket(budget: eventBudget, bytes: line.count)
-                        events.yield(HelperEvent(
-                            name: name, payload: line, generation: generation, ticket: ticket))
-                    case .unrouted:
-                        // The helper answers a request it could not parse
-                        // with no id, so nothing is waiting on it.
-                        SwarmLog.log("SwarmBar: unrouted helper line: \(String(decoding: line.prefix(200), as: UTF8.self))")
-                    }
                 }
+                if Task.isCancelled { return }
             }
+            if Task.isCancelled { return }
             if budget.exceeded {
                 await self?.overflowed(generation: generation)
+                return
             }
             await tail.waitForEnd(limit: .milliseconds(250))
             await self?.readerEnded(generation: generation)
         }
+    }
+
+    /// Sends one line where it belongs, off the actor. False when the
+    /// process that sent it is finished with and its reader should stop.
+    private nonisolated func route(_ line: Data, generation: Int, strays: inout Int) async -> Bool {
+        switch Self.frame(of: line) {
+        case .response(let id, let ok):
+            if await deliver(Reply(line: line, ok: ok, generation: generation), id: id) { return true }
+        case .event(let name):
+            // An event line past its own ceiling, or one more than the queue
+            // may hold, is a helper pushing faster or bigger than anything
+            // honest does. Like an endless line, it ends this process rather
+            // than being dropped quietly: a dropped hook would leave its
+            // agent waiting out the whole hold.
+            guard eventBudget.admit(line.count) else {
+                await eventsOverflowed(generation: generation)
+                return false
+            }
+            let ticket = EventTicket(budget: eventBudget, bytes: line.count)
+            eventSink.yield(HelperEvent(
+                name: name, payload: line, generation: generation, ticket: ticket))
+            return true
+        case .unrouted:
+            break
+        }
+        // Nobody is waiting on it: an answer to nothing, a greeting the
+        // login shell printed, a request the helper could not parse.
+        strays += 1
+        if strays <= Self.loggedStrayLines {
+            log("SwarmBar: unrouted helper line: \(String(decoding: line.prefix(200), as: UTF8.self))")
+        } else if strays == Self.loggedStrayLines + 1 {
+            log("SwarmBar: more unrouted helper lines, not logged")
+        }
+        guard strays > Self.maxStrayLines else { return true }
+        await sentStrayLines(generation: generation)
+        return false
     }
 
     /// The helper sent more than the ceiling without ending a line. Counted
@@ -580,6 +773,14 @@ actor SSHChannel {
     private func overflowed(generation: Int) {
         guard generation == self.generation, process != nil else { return }
         noteFailure("\(label) sent more output than SwarmBar accepts")
+    }
+
+    /// The helper keeps sending lines that are neither an answer to a
+    /// request nor an event. Reading them costs time however short they are,
+    /// so past a few it is broken like one that never ends a line.
+    private func sentStrayLines(generation: Int) {
+        guard generation == self.generation, process != nil else { return }
+        noteFailure("\(label) sent output SwarmBar can't read")
     }
 
     /// The helper pushed an event line past `EventLimits.lineBytes`, or
@@ -603,7 +804,7 @@ actor SSHChannel {
     }
 
     private nonisolated static func frame(of line: Data) -> Frame {
-        guard let envelope = try? JSONDecoder().decode(Envelope.self, from: line) else {
+        guard !line.isEmpty, let envelope = try? JSONDecoder().decode(Envelope.self, from: line) else {
             return .unrouted
         }
         if let id = envelope.id { return .response(id, ok: envelope.ok == true) }
@@ -613,10 +814,16 @@ actor SSHChannel {
 
     /// Hands an answer to whoever is waiting on it. Health is not judged
     /// here: carrying an id only proves the helper is alive, and the caller
-    /// decides whether the answer was any good.
-    private func deliver(_ reply: Reply, id: Int) {
-        guard reply.generation == generation, process != nil else { return }
-        settle(id, .success(reply))
+    /// decides whether the answer was any good. False when nobody asked, or
+    /// the request was answered already.
+    private func deliver(_ reply: Reply, id: Int) -> Bool {
+        // The process has gone since. Its reader is about to hear so.
+        guard reply.generation == generation, process != nil else { return true }
+        if pending[id] != nil {
+            settle(id, .success(reply))
+            return true
+        }
+        return abandoned.remove(id) != nil
     }
 
     /// stdout reached EOF, which means the process is gone or going.
@@ -652,6 +859,7 @@ actor SSHChannel {
         output?.readabilityHandler = nil
         errorOutput?.readabilityHandler = nil
         chunkSink?.finish()
+        reader?.cancel()
         try? input?.close()
         process?.terminate()
         process = nil
@@ -660,6 +868,8 @@ actor SSHChannel {
         errorOutput = nil
         stderrTail = nil
         chunkSink = nil
+        reader = nil
+        abandoned = []
         for id in Array(pending.keys) {
             settle(id, .failure(error))
         }
@@ -697,10 +907,10 @@ actor SSHChannel {
     private func failureMessage(_ reason: String) -> String {
         let hint = stderrTail?.hint ?? ""
         guard !hint.isEmpty else {
-            SwarmLog.log("SwarmBar: \(label) failed with no stderr: \(reason)")
+            log("SwarmBar: \(label) failed with no stderr: \(reason)")
             return reason
         }
-        SwarmLog.log("SwarmBar: \(label) ssh said: \(hint)")
+        log("SwarmBar: \(label) ssh said: \(hint)")
         return "\(reason): \(hint)"
     }
 }

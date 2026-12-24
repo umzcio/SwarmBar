@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import SwarmBar
 
@@ -6,20 +7,118 @@ import Testing
 struct SSHChannelTests {
     @Test("a response line is split off the buffer, leaving the remainder")
     func framesOneLine() {
-        var buffer = Data("{\"a\":1}\n{\"b\":2}\n".utf8)
-        let first = SSHChannel.takeLine(from: &buffer)
-        #expect(first == Data("{\"a\":1}".utf8))
-        let second = SSHChannel.takeLine(from: &buffer)
-        #expect(second == Data("{\"b\":2}".utf8))
-        #expect(SSHChannel.takeLine(from: &buffer) == nil)
+        var lines = LineSplitter()
+        lines.append(Data("{\"a\":1}\n{\"b\":2}\n".utf8))
+        #expect(lines.next() == Data("{\"a\":1}".utf8))
+        #expect(lines.next() == Data("{\"b\":2}".utf8))
+        #expect(lines.next() == nil)
     }
 
     @Test("a partial line is held until its newline arrives")
     func holdsPartialLine() {
-        var buffer = Data("{\"a\":".utf8)
-        #expect(SSHChannel.takeLine(from: &buffer) == nil)
-        buffer.append(Data("1}\n".utf8))
-        #expect(SSHChannel.takeLine(from: &buffer) == Data("{\"a\":1}".utf8))
+        var lines = LineSplitter()
+        lines.append(Data("{\"a\":".utf8))
+        #expect(lines.next() == nil)
+        #expect(lines.unfinished == Data("{\"a\":".utf8))
+        lines.append(Data("1}\n{\"b\"".utf8))
+        #expect(lines.next() == Data("{\"a\":1}".utf8))
+        #expect(lines.next() == nil)
+        #expect(lines.unfinished == Data("{\"b\"".utf8))
+    }
+
+    /// Copying the rest of the chunk for each line made a chunk of blank
+    /// lines cost the square of its size, and the host chooses the lines.
+    @Test("splitting costs work in proportion to the bytes, however short the lines")
+    func splittingIsLinear() {
+        for text in ["\n", "x\n", "\n\nabc\n"] {
+            var lines = LineSplitter()
+            var expected = 0, taken = 0, fed = 0
+            for _ in 0..<4 {
+                let chunk = Data(String(repeating: text, count: 32 * 1024 / text.utf8.count).utf8)
+                fed += chunk.count
+                expected += chunk.count { $0 == UInt8(ascii: "\n") }
+                lines.append(chunk)
+                while lines.next() != nil { taken += 1 }
+            }
+            #expect(taken == expected)
+            #expect(lines.touchedBytes <= 3 * fed, "\(lines.touchedBytes) bytes touched for \(fed)")
+        }
+        // One long line arriving in pieces is not searched from its start
+        // again on every piece.
+        var lines = LineSplitter()
+        let piece = Data(repeating: UInt8(ascii: "x"), count: 1024)
+        for _ in 0..<256 {
+            lines.append(piece)
+            #expect(lines.next() == nil)
+        }
+        lines.append(Data("\n".utf8))
+        #expect(lines.next()?.count == 256 * 1024)
+        #expect(lines.touchedBytes <= 3 * (256 * 1024 + 1))
+    }
+
+    /// stderr goes through the same splitter, and only its last line counts.
+    @Test("the stderr tail keeps the last line said, and stays small with no newline")
+    func stderrTailKeepsItsLastLine() {
+        let tail = StderrTail()
+        tail.append(Data((String(repeating: "\n", count: 32 * 1024) + "first\nsecond\n\n").utf8))
+        #expect(tail.hint == "second")
+        tail.append(Data("still going".utf8))
+        #expect(tail.hint == "still going")
+        for _ in 0..<8 { tail.append(Data(repeating: UInt8(ascii: "x"), count: 4096)) }
+        #expect(tail.hint == String(repeating: "x", count: 200))
+        #expect(tail.unfinishedBytes <= 4096)
+        tail.append(Data("\nlast\n".utf8))
+        #expect(tail.hint == "last")
+    }
+
+    /// The report must not wait for the reader. A flood of short lines took
+    /// it minutes to work through, and nothing was torn down until then.
+    @Test("going over the stdout ceiling is reported with the backlog still unread")
+    func overflowIsReportedAtOnce() {
+        let allowance = StdoutAllowance(limit: 10)
+        let budget = StdoutBudget(allowance)
+        let (chunks, sink) = AsyncStream.makeStream(of: Data.self)
+        let reports = Mutex(0)
+        func receive(_ count: Int) -> Bool {
+            SSHChannel.receive(Data(count: count), into: sink, budget: budget) { reports.withLock { $0 += 1 } }
+        }
+        #expect(receive(6))
+        #expect(reports.withLock { $0 } == 0)
+        // Nothing has read `chunks`, so the first six bytes are still held.
+        #expect(!receive(6))
+        #expect(reports.withLock { $0 } == 1)
+        #expect(allowance.held == 6)
+        withExtendedLifetime(chunks) {}
+    }
+
+    /// One allowance for the host, whatever the number of processes: each
+    /// had its own, so every restart under a flood could add another.
+    @Test("processes of one host share its stdout allowance, and give it back as they end")
+    func processesShareOneAllowance() {
+        let allowance = StdoutAllowance(limit: 10)
+        let first = StdoutBudget(allowance)
+        #expect(first.admit(8))
+        let second = StdoutBudget(allowance)
+        #expect(allowance.readers == 2)
+        #expect(second.admit(2))
+        #expect(allowance.held == 10)
+        #expect(!second.admit(1))
+        #expect(second.exceeded)
+        #expect(!first.exceeded)
+        second.end()
+        #expect(allowance.held == 8)
+        first.release(3)
+        #expect(allowance.held == 5)
+        first.end()
+        first.end()
+        #expect(allowance.held == 0)
+        #expect(allowance.readers == 0)
+        // An ended one takes nothing more, so a last read racing the end
+        // leaves nothing counted.
+        #expect(!first.admit(1))
+        #expect(allowance.held == 0)
+        let third = StdoutBudget(allowance)
+        #expect(third.admit(10))
     }
 
     @Test("backoff grows and is capped")
