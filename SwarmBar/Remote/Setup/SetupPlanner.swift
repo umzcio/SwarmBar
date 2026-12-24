@@ -99,13 +99,13 @@ enum SetupPlanner {
         /// More changes than one plan holds. The host decides how many
         /// homes and profiles it lists, and the plan, its sheet and both
         /// artifacts are built on the main actor.
-        case tooManyChanges(Int)
+        case tooManyChanges
 
         var errorDescription: String? {
             switch self {
             case .noHome(let user): "SwarmBar found no home to set up for \(user)."
-            case .tooManyChanges(let count):
-                "This host would need \(count) changes, more than SwarmBar makes in one setup."
+            case .tooManyChanges:
+                "This host would need more than \(maxChanges) changes, which is more than SwarmBar makes in one setup."
             }
         }
     }
@@ -113,6 +113,13 @@ enum SetupPlanner {
     static let absent = "absent"
     /// The most changes one plan holds, far above an honest host's.
     static let maxChanges = 4096
+
+    /// Asked as the changes are made, not only once they all are: each one
+    /// rewrites a config, and a plan past the ceiling is thrown away.
+    private static func checkCount(_ count: Int) throws {
+        guard count <= maxChanges else { throw PlanError.tooManyChanges }
+    }
+
     /// Why an OpenCode config is a hand edit: comments a JSON round trip
     /// would eat, or a plugin list SwarmBar cannot keep as it is.
     static let openCodeRefusal = "has comments or a plugin list that isn't plain names"
@@ -156,6 +163,7 @@ enum SetupPlanner {
         var seen = Seen()
 
         for home in homes {
+            try checkCount(bridges.count + configs.count)
             let firstBridge = bridges.count, firstConfig = configs.count
             defer {
                 for index in firstBridge..<bridges.count { bridges[index].change.home = home }
@@ -197,6 +205,7 @@ enum SetupPlanner {
                     }
                 }
                 for target in targets {
+                    try checkCount(bridges.count + configs.count)
                     let events = ClaudeHookTransform.events.map(\.name)
                     let change = configChange(
                         tool: .claudeCode, file: target.file, path: target.path, relative: target.relative,
@@ -287,7 +296,7 @@ enum SetupPlanner {
         var paths = Set<String>()
         let uniqueBridges = bridges.filter { paths.insert($0.change.path).inserted }
         var all = uniqueBridges + configs
-        guard all.count <= maxChanges else { throw PlanError.tooManyChanges(all.count) }
+        try checkCount(all.count)
         markUnwritablePaths(&all)
         // Never wire a config to a bridge file SwarmBar could not check.
         // By path, as changes turn into hand edits, so the list is walked
@@ -343,6 +352,7 @@ enum SetupPlanner {
             ]
             let spellings = homeSpellings(home, probe)
             for file in probe.configs[home.path] ?? [] {
+                try checkCount(configs.count + removals.count)
                 if let key = Seen.key(file), owners[key] != home.path { continue }
                 // A config outside this home is another home's, or nobody's
                 // that SwarmBar set up from here.
@@ -408,9 +418,7 @@ enum SetupPlanner {
         // A bridge file stays while a config that names it needs a hand
         // edit, decided only once every hand edit is known: OpenCode will
         // not start with a plugin entry whose file is gone.
-        guard configs.count + removals.count <= maxChanges else {
-            throw PlanError.tooManyChanges(configs.count + removals.count)
-        }
+        try checkCount(configs.count + removals.count)
         markUnwritablePaths(&configs)
         let keep = Set(configs.filter { $0.change.action == .byHand }.compactMap(\.names))
         var paths = Set<String>()

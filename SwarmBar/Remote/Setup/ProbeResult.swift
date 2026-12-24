@@ -93,6 +93,9 @@ struct ProbeResult: Decodable, Sendable, Equatable {
     /// as it does under the narrow sudo rule; nil when it came from stdin.
     var selfSHA256: String?
     var warnings: [String] = []
+    /// Whether a home was reported in a way that can't be used, and so is
+    /// not in `homes`. Set where the reply is read, never by the host.
+    var homesLeftOut = false
 
     enum CodingKeys: String, CodingKey {
         case system, python, hostname, user, euid, homes, processes, tools, installed, configs, helper,
@@ -168,6 +171,41 @@ struct ProbeResult: Decodable, Sendable, Equatable {
         }
         guard text <= limits.textBytes else { return "\(text) bytes of config text is over the limit" }
         return nil
+    }
+
+    /// Leaves each home in `homes` once, by its path and by the realpath
+    /// reported for it. Every table here is joined to that list by path, so
+    /// a path listed 25,000 times beside 25,000 entries of its own, a reply
+    /// well inside `Limits`, had them walked 600 million times over on the
+    /// main actor.
+    ///
+    /// An honest probe names one directory twice when a renamed user's old
+    /// home was left as a link to the new one. Both names lead to the same
+    /// files, so the one that is its own realpath is kept, else the first.
+    ///
+    /// Two names that Swift calls equal and a host can tell apart (an accent
+    /// composed in one and not in the other) are two homes whose entries
+    /// were decoded into one. Whose they are is lost, so neither is used.
+    mutating func keepEachHomeOnce() {
+        func sameBytes(_ one: String, _ other: String) -> Bool { one.utf8.elementsEqual(other.utf8) }
+        var places: [String: Int] = [:]
+        var kept: [(home: RemoteHome?, real: String)] = []
+        for home in homes {
+            let real = realHomes?[home.path] ?? home.path
+            guard let place = places[real] else {
+                places[real] = kept.count
+                kept.append((home, real))
+                continue
+            }
+            guard let first = kept[place].home else { continue }
+            if !sameBytes(kept[place].real, real) || (first.path == home.path && !sameBytes(first.path, home.path)) {
+                kept[place].home = nil
+                homesLeftOut = true
+            } else if home.path == real && first.path != real {
+                kept[place].home = home
+            }
+        }
+        homes = kept.compactMap(\.home)
     }
 
     /// The probe's own failure report: `{"ok": false, "error": ...}`. Read

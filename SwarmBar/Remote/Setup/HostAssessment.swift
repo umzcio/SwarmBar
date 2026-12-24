@@ -35,6 +35,9 @@ struct HostAssessment: Equatable, Sendable {
     static let rootViewMissingReason =
         "SwarmBar couldn't look at every user's sessions on this host. Check again."
     static let processesFailedReason = "SwarmBar couldn't list the processes on this host. Check again."
+    /// A home reported in a way that can't be used (ProbeResult.homesLeftOut)
+    /// was not looked at, which must not read as nothing to do there.
+    static let homesLeftOutReason = "SwarmBar couldn't read every home on this host. Check again."
     static let noAgents = "No agents running"
     /// ps failed on the host. Not "No agents running": could not look is
     /// not the same as nothing there.
@@ -118,6 +121,7 @@ struct HostAssessment: Equatable, Sendable {
             for tool in toolsWithBridges {
                 if let reason = bridgeReason(tool, in: effective) { reasons.append(reason) }
             }
+            if effective.homesLeftOut { reasons.append(homesLeftOutReason) }
         }
         // Under the narrow rule the root view came from root's installed
         // helper, which says what it is. Unreadable (root's 700 file, seen

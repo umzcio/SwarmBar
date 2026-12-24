@@ -148,6 +148,7 @@ actor ProbeRunner {
                 if let excess = result.excess() {
                     return .failed(.other("The host's reply was too large to use: \(excess)"))
                 }
+                result.keepEachHomeOnce()
                 return .answered(result)
             }
         }

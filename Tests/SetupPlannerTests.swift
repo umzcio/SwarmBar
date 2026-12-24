@@ -258,6 +258,40 @@ import Testing
         }
     }
 
+    /// One home may list tens of thousands of configs. The ceiling was only
+    /// asked about once every one of them had been rewritten, which was then
+    /// thrown away, all on the main actor.
+    @Test func aPlanStopsAtItsCeilingRatherThanAfterIt() throws {
+        let script = "/root/.swarmbar/swarmbar-remote-hook.sh"
+        let padding = String(repeating: "x", count: 300)
+        let plain = "{\"note\": \"\(padding)\"}\n"
+        let hooked = try ClaudeHookTransform.install(plain, scriptPath: script, family: .remote)
+        func probe(_ count: Int, _ text: String) -> ProbeResult {
+            let sha = Self.sha(text)
+            return Self.probe(tools: ["/root": ["claude"]], configs: ["/root": (0..<count).map {
+                .init(tool: "claude", path: "/root/.claude-\($0)/settings.json", sha256: sha, text: text)
+            }])
+        }
+        func quickest(_ work: () -> Void) -> Duration {
+            let clock = ContinuousClock()
+            return (0..<3).map { _ in clock.measure(work) }.min() ?? .zero
+        }
+        let full = SetupPlanner.maxChanges - 10, over = 12 * SetupPlanner.maxChanges
+        #expect(try Self.plan(probe(full, plain)).changes.count == full + 1)
+        #expect(throws: SetupPlanner.PlanError.tooManyChanges) { try Self.plan(probe(over, plain)) }
+        #expect(throws: SetupPlanner.PlanError.tooManyChanges) {
+            try SetupPlanner.undoPlan(probe: probe(over, hooked), watchAs: .everyUser)
+        }
+        for (name, small, large, make) in [
+            ("plan", probe(full, plain), probe(over, plain), { (probe: ProbeResult) in _ = try? Self.plan(probe) }),
+            ("undoPlan", probe(full, hooked), probe(over, hooked),
+             { (probe: ProbeResult) in _ = try? SetupPlanner.undoPlan(probe: probe, watchAs: .everyUser) }),
+        ] {
+            let ceiling = quickest { make(small) }, past = quickest { make(large) }
+            #expect(past <= ceiling * 4 + .milliseconds(200), "\(name): \(past) against \(ceiling)")
+        }
+    }
+
     @Test func planningTheLargestPlanIsQuick() throws {
         // Planning and both artifacts run on the main actor, and scanned
         // the whole change list once for every change.
