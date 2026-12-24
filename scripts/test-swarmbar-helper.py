@@ -31,7 +31,6 @@ import tempfile
 import threading
 import time
 import unittest
-import uuid
 import zlib
 from unittest import mock
 
@@ -3785,7 +3784,7 @@ def everything_written(relay, sink):
     that came of it is written, by sending one more behind them all, and
     returns the events without it."""
     servers = [server for hub in relay.hubs.values() for server in hub.servers]
-    marker = {"event": "marker", "home": "/marker", "rid": uuid.uuid4().hex}
+    marker = {"event": "marker", "home": "/marker", "rid": os.urandom(8).hex()}
     if not (wait_until(lambda: not any(server.active for server in servers))
             and wait_until(lambda: relay.waiting == 0) and relay.emit(marker)
             and sink.wait_for(lambda e: e == marker)):
