@@ -107,11 +107,9 @@ struct GrokTree {
     var active: [Active]? = [Active(id: GrokTree.mine)]
     /// More files, by their path below ~/.grok.
     var extra: [String: Data] = [:]
-    /// What a host's helper says nothing of, by the same: too old to list.
-    var unlisted: [String] = []
-    /// Whether that helper is one that lists nothing for being open, neither
-    /// an old session's events nor what became of a subagent, and does not
-    /// say when a process began.
+    /// Whether a host's helper is one that lists nothing for being open,
+    /// neither an old session's events nor what became of a subagent, and does
+    /// not say when a process began.
     var isOldHelper = false
 
     /// The row's session, at the gate of `make test`.
@@ -212,7 +210,7 @@ struct GrokTree {
     /// only for a session that is open what is noted there.
     private func snapshot(leftOut: [String] = []) throws -> RemoteSnapshot {
         let now = Date.now.timeIntervalSince1970, grok = Self.home + "/.grok/"
-        let left = Set(leftOut + unlisted), open = Set(isOldHelper ? [] : active?.map(\.id) ?? [])
+        let left = Set(leftOut), open = Set(isOldHelper ? [] : active?.map(\.id) ?? [])
         let shipped = files.filter { path, _ in
             !left.contains(path) && (!path.hasSuffix("/meta.json") || open.contains(path.components(separatedBy: "/")[2]))
         }
