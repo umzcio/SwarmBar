@@ -158,9 +158,7 @@ struct AntigravityMonitor: SessionMonitor {
                 workspace: entry?.workspace ?? cwd(pid),
                 title: nil,
                 status: looked ?? .working(activity: DiscoveryContext.notLookedAt),
-                lastActivity: looked == nil
-                    ? touched[id] ?? now
-                    : steps.last?.createdAt ?? entry?.sentAt ?? now,
+                lastActivity: (looked == nil ? nil : steps.last?.createdAt ?? entry?.sentAt) ?? touched[id] ?? now,
                 pid: pid,
                 alive: true
             ))

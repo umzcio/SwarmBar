@@ -315,6 +315,26 @@ struct AntigravityGateTests {
         #expect(try alerts([(2, 1), (9, 0.3), (9, 5.3), (9, 10.3), (3, 1)]) == 1)
     }
 
+    /// A row is as old as what was last written of it. A host lists the
+    /// transcript for some hours only, and a session's first prompt is on
+    /// record without its id, and then the row's time was that of the look:
+    /// every one raised the alert for the same gate again.
+    @Test func aGateLeftOvernightAlertsOnce() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("agy-night-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: home) }
+        try AgyConversation(steps: [.command.since(.now - 60)])
+            .write(to: AntigravityConversation.conversationPath(home: home, conversationID: AgyConversation.id))
+        let store = SessionStore(defaults: TestPreferences())
+        var alerts = 0
+        store.attentionAlertHandler = { _ in alerts += 1 }
+        for poll in 0..<4 {
+            store.sync(tool: .antigravity, sessions: AntigravityMonitor.discover(
+                home: home, live: [AgyConversation.id: 7], transcript: { _ in nil }, cwd: { _ in "/work/p" },
+                now: .now + Double(10 * poll)))
+        }
+        #expect(store.sessions.map(\.status) == [.waitingApproval(command: AgyStep.commandShown)] && alerts == 1)
+    }
+
     /// Only what may be waiting too makes it unclear which call the gate is
     /// for. A file read beside it that goes on, or failed, does not.
     @Test func onlyWhatMayWaitTooPutsTheGateInDoubt() throws {
