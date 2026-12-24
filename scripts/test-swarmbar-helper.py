@@ -1941,16 +1941,86 @@ class SnapshotTimeTests(unittest.TestCase):
         whole = self.listed(self.snapshot()[0], other)
         self.assertEqual(len([path for path in whole if path.endswith((".jsonl", ".json"))]), 3)
         helper.SHIPPED.clear()
-        with self.slowed("file_chunks", [slow], 0.5):
-            snap, took = self.snapshot()
-        # Its share and no more, though the total is far from used up: keys
-        # and replies for every other home wait while it is looked at.
-        self.assertLessEqual(took, helper.FILE_SECONDS_PER_HOME + 0.5)
         self.assertLess(helper.FILE_BUDGET_SECONDS, self.MAC_SECONDS / 2)
-        self.assertIn("time", self.reason(snap, slow))
-        self.assertEqual(self.listed(snap, other), whole)
-        # What was reached is listed.
-        self.assertTrue([item for item in snap["files"] if item["path"].startswith(slow + "/")])
+        # First in turn, and then last, with all that the other leaves.
+        for most in (helper.FILE_BUDGET_SECONDS / 2, helper.FILE_BUDGET_SECONDS):
+            with self.slowed("file_chunks", [slow], 0.5):
+                snap, took = self.snapshot()
+            self.assertLessEqual(took, most + 0.5)
+            self.assertIn("time", self.reason(snap, slow))
+            self.assertEqual(self.listed(snap, other), whole)
+            # What was reached is listed.
+            self.assertTrue([item for item in snap["files"] if item["path"].startswith(slow + "/")])
+
+    def test_a_slow_home_has_the_time_that_others_leave(self):
+        # Cut at a fixed share, an honest home on a slow disk was cut on
+        # every snapshot and always at the same place, with most of the time
+        # for all of them unused.
+        homes = self.homes(*["h%d" % index for index in range(6)])
+        for home in (homes[0], homes[3]):
+            for index in range(40):
+                self.put(os.path.join(home, ".grok", "sessions", "w", "s%02d" % index, "events.jsonl"))
+        for name, seconds in (("file_chunks", 0.1), ("stat_or_note", 0.02)):
+            forget_snapshots()
+            with self.slowed(name, [homes[0], homes[3]], seconds):
+                for turn in range(3):
+                    snap, took = self.snapshot()
+                    # And the last file's, with the directories above it.
+                    self.assertLessEqual(took, helper.FILE_BUDGET_SECONDS + 0.5)
+                self.assertGreater(took, 2 * helper.FILE_SECONDS_PER_HOME)
+                for home in homes:
+                    self.assertIsNone(self.reason(snap, home), (name, home))
+        # Nor does one that takes all it can get have what the homes that
+        # come after it may need.
+        forget_snapshots()
+        with self.slowed("file_chunks", homes[:1], 0.5):
+            snap, took = self.snapshot()
+        self.assertLessEqual(took, helper.FILE_SECONDS_PER_HOME + 0.5)
+        self.assertEqual([self.reason(snap, home) is None for home in homes], [False] + [True] * 5)
+
+    def test_profiles_have_the_time_that_others_leave_as_well(self):
+        home, other = self.homes("a", "b")
+        for index in range(7):
+            self.put(os.path.join(home, ".claude-%d" % index, "projects", "p", "s.jsonl"))
+        with self.slowed("claude_root", [home], 0.25):
+            self.snapshot()
+            snap, took = self.snapshot()
+        self.assertGreater(took, 2 * helper.ROOT_SECONDS_PER_HOME)
+        self.assertIsNone(self.reason(snap, home))
+        self.assertEqual(len([path for path in self.listed(snap, home) if path.endswith("/p/s.jsonl")]), 8)
+
+    def test_a_cut_falls_on_the_project_folders_that_changed_longest_ago(self):
+        # They were looked through by name, so whichever sessions sorted
+        # last were never listed, however new they were.
+        home, _ = self.homes("a", "b")
+        projects = os.path.join(home, ".claude", "projects")
+        folders = [os.path.join(projects, "-w-%02d" % index) for index in range(60)]
+        for index, folder in enumerate(folders):
+            self.put(os.path.join(folder, "s.jsonl"))
+            # Neither the order of the names nor the opposite one.
+            changed = time.time() - 60 * ((index * 23) % 60) - 60
+            os.utime(folder, (changed, changed))
+        # One is a link, and what counts is when its sessions came to be.
+        moved = os.path.join(home, "elsewhere")
+        os.rename(folders[0], moved)
+        os.symlink(moved, folders[0])
+        order = sorted(folders, key=lambda folder: -os.stat(folder).st_mtime)
+        self.assertEqual(order[0], folders[0])
+        for foreign in (None, os.geteuid()):
+            forget_snapshots()
+            with mock.patch.object(helper, "cross_user", return_value=foreign), \
+                    self.slowed("stat_or_note", [projects], 0.2):
+                snap, _ = self.snapshot()
+            self.assertIn("time", self.reason(snap, home))
+            listed = set(os.path.dirname(item["path"]) for item in snap["files"]) & set(folders)
+            self.assertGreater(len(listed), 5)
+            self.assertLess(len(listed), 50)
+            self.assertEqual(listed, set(order[:len(listed)]))
+        # One that cannot be looked at is looked at last, and said to be so.
+        os.symlink("-w-loop", os.path.join(projects, "-w-loop"))
+        snap, _ = self.snapshot()
+        self.assertEqual([item["path"] for item in snap["omitted"]], [os.path.join(projects, "-w-loop")])
+        self.assertTrue(set(folders) <= set(os.path.dirname(item["path"]) for item in snap["files"]))
 
     def test_a_tool_with_more_than_fits_never_keeps_the_others_out(self):
         # The tools were looked through one after the other, always from the
@@ -1958,29 +2028,48 @@ class SnapshotTimeTests(unittest.TestCase):
         # was left out, and it was the same tools every time: a home with
         # years of transcripts on a slow disk never listed its Codex or its
         # Grok sessions at all.
-        for tool, step, crowd in (
-                ("claude", "stat_or_note", lambda home, index: self.put(
+        for name, tool, step, crowd in (
+                ("a", "claude", "stat_or_note", lambda home, index: self.put(
                     os.path.join(home, ".claude", "projects", "p", "t%03d.jsonl" % index))),
                 # Directories with nothing in them, so no path to look at
                 # ever comes of the time they take.
-                ("codex", "matching", lambda home, index: os.makedirs(
+                ("b", "codex", "matching", lambda home, index: os.makedirs(
                     os.path.join(home, ".codex", "sessions", "2025", "%03d" % index))),
-                ("grok", "matching", lambda home, index: os.makedirs(
-                    os.path.join(home, ".grok", "sessions", "w", "s%03d" % index)))):
-            home, other = self.homes(tool, tool + "-other")
+                ("c", "grok", "matching", lambda home, index: os.makedirs(
+                    os.path.join(home, ".grok", "sessions", "w", "s%03d" % index))),
+                # Nor does any while it is found out which folders changed
+                # last.
+                ("d", "claude", None, None)):
+            home, other = self.homes(name, name + "-other")
             self.put(os.path.join(home, ".gemini", "antigravity-cli", "history.jsonl"))
-            for index in range(100):
+            for index in range(300 if crowd else 0):
                 crowd(home, index)
             small = [".claude/projects/p/s.jsonl", ".codex/sessions/2026/12/23/rollout-x.jsonl",
                      ".grok/active_sessions.json", ".gemini/antigravity-cli/history.jsonl"]
-            with self.slowed(step, [os.path.join(home, "." + tool)], 0.05):
+            if step:
+                slowed = self.slowed(step, [os.path.join(home, "." + tool)], 0.05)
+            else:
+                small, slowed = small[1:], self.many_folders(home, 300, 0.05)
+            with slowed:
                 for turn in range(3):
                     snap, took = self.snapshot()
                     self.assertIn("time", self.reason(snap, home))
-                    self.assertLessEqual(took, helper.FILE_SECONDS_PER_HOME + 0.1, tool)
+                    self.assertLessEqual(took, helper.FILE_BUDGET_SECONDS + 0.1, tool)
                     listed = [item["path"] for item in snap["files"]]
                     for relative in small:
                         self.assertIn(os.path.join(home, relative), listed, (tool, turn))
+
+    def many_folders(self, home, count, seconds):
+        """So many project folders that take `seconds` each to look at."""
+        projects = os.path.join(home, ".claude", "projects")
+        for index in range(count):
+            os.makedirs(os.path.join(projects, "q%03d" % index))
+        real = helper.HomeWalk.stat
+
+        def stat(walk, path):
+            self.now[0] += seconds if os.path.dirname(path) == projects else 0
+            return real(walk, path)
+        return mock.patch.object(helper.HomeWalk, "stat", stat)
 
     def test_a_database_and_its_wal_are_read_one_after_the_other(self):
         # However long the database takes: what is written between the two
@@ -2019,9 +2108,9 @@ class SnapshotTimeTests(unittest.TestCase):
                 self.assertLess(snapshots, 10)
                 ships.update(item["path"] for item in snap["files"]
                              if item["chunks"] and item["path"].startswith(home + "/"))
-        # 63 files at a fifth of a second each, two and a half seconds of
-        # them a snapshot.
-        self.assertLessEqual(snapshots, 7)
+        # 63 files at a fifth of a second each, half of the ten seconds the
+        # first time and then all of them.
+        self.assertLessEqual(snapshots, 2)
         self.assertEqual(len(ships), 63)
         self.assertEqual(set(ships.values()), {1})
 
@@ -2225,9 +2314,10 @@ class SnapshotTimeTests(unittest.TestCase):
         slow, other = self.homes("a", "b")
         for index in range(20):
             self.put(os.path.join(slow, ".grok", "sessions", "w", "s%02d" % index, "events.jsonl"))
-        self.put(os.path.join(slow, ".claude-work", "projects", "p", "s.jsonl"))
+        for profile in (".claude-work", ".claude-rest"):
+            self.put(os.path.join(slow, profile, "projects", "p", "s.jsonl"))
         self.assertEqual(self.snapshot()[0]["warnings"], [])
-        for cut in (self.slowed("file_chunks", [slow], 0.5), self.slowed("claude_root", [slow], 0.6),
+        for cut in (self.slowed("file_chunks", [slow], 0.5), self.slowed("claude_root", [slow], 1.3),
                     mock.patch.object(helper, "MAX_RECORDS_PER_HOME", 30),
                     mock.patch.object(helper, "MAX_TEXT_BYTES_PER_HOME", 9000)):
             forget_snapshots()

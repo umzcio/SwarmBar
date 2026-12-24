@@ -523,15 +523,14 @@ def claude_roots(warnings, walks=None, deadline=None):
     # A host's only home has all the time there is, as in candidates: one
     # with many profiles on a slow disk was cut here with nearly all of it
     # left, and then nothing of the home was listed, on any snapshot.
-    share, total = (ROOT_SECONDS_PER_HOME, ROOT_BUDGET_SECONDS) if len(walks) > 1 \
-        else (FILE_BUDGET_SECONDS, FILE_BUDGET_SECONDS)
-    ends = time.monotonic() + total
+    ends = time.monotonic() + (ROOT_BUDGET_SECONDS if len(walks) > 1 else FILE_BUDGET_SECONDS)
     if deadline is not None:
         ends = min(ends, deadline)
     found, said = {}, {}
-    for home in in_turn(walks):
+    for index, home in enumerate(in_turn(walks)):
         said[home] = []
-        with walks[home].turn(min(share, ends - time.monotonic()), share):
+        seconds = part_of(ends - time.monotonic(), len(walks) - index, ROOT_SECONDS_PER_HOME)
+        with walks[home].turn(seconds, ROOT_SECONDS_PER_HOME):
             found[home] = home_claude_roots(home, walks[home], said[home])
     # In the homes' own order, whichever was looked at first: the Mac logs
     # the warnings again whenever they change.
@@ -963,10 +962,12 @@ def created_time(stat):
 
 # One row of SPECS. `tail_start` is the first tail window for "tail" and
 # "head_tail"; `gate`, when set, is a predicate a matched path must pass;
-# `stamped_head` makes a "head_tail" head run to the first timestamped line.
+# `stamped_head` makes a "head_tail" head run to the first timestamped line;
+# `newest` has the directories its first wildcard finds gone through by when
+# they last changed, the newest first (HomeWalk.newest_first).
 Spec = collections.namedtuple(
-    "Spec", "tool pattern mode windowed tail_start gate stamped_head",
-    defaults=(TAIL_BYTES, None, False))
+    "Spec", "tool pattern mode windowed tail_start gate stamped_head newest",
+    defaults=(TAIL_BYTES, None, False, False))
 
 # Patterns under this prefix expand only beneath the Claude config dirs
 # that claude_roots accepts, so backups are skipped and a symlinked second
@@ -1008,8 +1009,10 @@ _AGY = ".gemini/antigravity-cli/"
 # SQLiteSnapshot copies the pair and lets sqlite rebuild the index.
 SPECS = (
     [
+        # There can be hundreds of projects, most of them long past, and one's
+        # folder last changed when a session started there.
         Spec("claude", CLAUDE_PREFIX + "projects/*/*.jsonl", "head_tail", True,
-             stamped_head=True),
+             stamped_head=True, newest=True),
         Spec("claude", CLAUDE_PREFIX + "sessions/*.json", "whole", False),
         # CodexMonitor.parsedStatus falls back from 64 KB to 1 MB to 4 MB
         # when the newest records are ones its parser skips, so the mirror
@@ -1261,7 +1264,7 @@ class HomeWalk(object):
     @contextlib.contextmanager
     def turn(self, seconds, share):
         """Within it the home may be looked at for `seconds`, which are
-        fewer than its `share` only when the total ends first."""
+        fewer than its `share` only when the total ends first (part_of)."""
         began = time.monotonic()
         self.until, self.full = began + seconds, seconds >= share
         try:
@@ -1485,6 +1488,23 @@ class HomeWalk(object):
             self.over_budget(directory, "only partly looked at")
         return sorted(names)
 
+    def newest_first(self, paths):
+        """Returns `paths`, what one directory lists, by when each last
+        changed, the newest first. One that cannot be looked at comes last,
+        to be looked at again there and said to be so. Yields None after
+        each look, as expand_pattern does after a listing: there may be so
+        many that the other tools' part of the time would go to it."""
+        changed = []
+        for path in paths:
+            if not self.going():
+                return []
+            try:
+                changed.append((-self.stat(path).st_mtime, path))
+            except OSError:
+                changed.append((0, path))
+            yield None
+        return [path for _, path in sorted(changed)]
+
     def over_budget(self, directory, how):
         self.short = self.short or "over its home's walk budget"
         self.unreadable[directory] = "over its home's walk budget, " + how
@@ -1553,9 +1573,10 @@ def subdirectories(directory, walk):
         pending.extend((path, depth + 1) for path in children)
 
 
-def expand_pattern(base, pattern, walk):
+def expand_pattern(base, pattern, walk, newest=False):
     """Candidate paths for a glob pattern under `base`, each as it is
-    found, so a walk stopped on the way has given the first of them.
+    found, so a walk stopped on the way has given the first of them, or with
+    `newest` those in the directories that changed last (see Spec).
 
     glob.glob would do, except that it reads a directory it may not open
     as an empty one, and "found nothing" must never look like "could not
@@ -1572,13 +1593,15 @@ def expand_pattern(base, pattern, walk):
         found = subdirectories(base, walk)
     elif has_magic(part):
         found = matching(base, part, walk)
+        if newest:
+            found, newest = (yield from walk.newest_first(found)), False
     else:
         found = [os.path.join(base, part)]
     for path in found:
         if not walk.going():
             return
         if rest:
-            yield from expand_pattern(path, rest, walk)
+            yield from expand_pattern(path, rest, walk, newest)
         else:
             yield path
     if has_magic(part):
@@ -1605,7 +1628,7 @@ def expand(specs, walk, claude_dirs):
             # base the rest of this one pattern, reported as not looked at,
             # never the snapshot.
             try:
-                for path in expand_pattern(base, rest, walk):
+                for path in expand_pattern(base, rest, walk, spec.newest):
                     yield spec, path
             except Exception as error:
                 walk.unreadable[base] = "cannot expand %s: %s" % (rest, type(error).__name__)
@@ -1630,12 +1653,23 @@ def next_place(home, used, cut_off):
     return waited if cut_off else max(min(int(used * 4), 4), waited)
 
 
+def part_of(left, homes, share):
+    """How long the next of so many `homes` may be looked at, with `left`
+    seconds for all of them: its `share` at least, for as long as there is
+    any time, and an even part of what is left where that is more.
+
+    A share alone is not enough for an honest home on a slow disk. It was cut
+    on every snapshot, and at the same place, with most of the time unused.
+    Homes that take long come last (in_turn), so they have what the others
+    did not need, and a home that takes all it can get still leaves the rest
+    of them as much each as it had."""
+    return min(left, max(share, left / homes))
+
+
 def candidates(walks, claude_dirs, deadline):
     """(spec, home, path) for every candidate of every spec, a home at a
-    time, each for as long as its share of the time lasts and none past
-    `deadline`. The share is there for the other homes, whose keys and
-    replies wait as well, so a host with one home gives it all there is.
-    `claude_dirs` maps each home to its own.
+    time, each for as long as its part of the time lasts (part_of) and none
+    past `deadline`. `claude_dirs` maps each home to its own.
 
     Of a home's time every tool has an even part, and one with more to look
     at than fits in it goes on when the others have had theirs. Gone
@@ -1644,19 +1678,19 @@ def candidates(walks, claude_dirs, deadline):
     they take turns from one snapshot to the next: a file not listed is
     forgotten and ships whole again, so a home that is slow to ship would
     never have shipped everything."""
-    share = FILE_SECONDS_PER_HOME if len(walks) > 1 else FILE_BUDGET_SECONDS
     tools = collections.OrderedDict()
     for spec in SPECS:
         tools.setdefault(spec.tool, []).append(spec)
-    for home in in_turn(walks):
+    for index, home in enumerate(in_turn(walks)):
         walk = walks[home]
-        with walk.turn(min(share, deadline - time.monotonic()), share):
+        seconds = part_of(deadline - time.monotonic(), len(walks) - index, FILE_SECONDS_PER_HOME)
+        with walk.turn(seconds, FILE_SECONDS_PER_HOME):
             waiting = [expand(specs, walk, claude_dirs.get(home, ())) for specs in tools.values()]
             while waiting:
                 looking, waiting = waiting, []
-                for index, found in enumerate(looking):
+                for place, found in enumerate(looking):
                     began = time.monotonic()
-                    part = (walk.until - began) / (len(looking) - index)
+                    part = (walk.until - began) / (len(looking) - place)
                     for spec, path in found:
                         if path is not None:
                             yield spec, home, path
@@ -1734,13 +1768,13 @@ SNAPSHOT_RECORDS_BUDGET = 131072
 # look at and how slow each look is, while the Mac waits 30 seconds for a
 # snapshot and then kills the helper, and the next one starts the same work
 # over: one home that could use all of that up blinded the whole host. So
-# looking through the homes' files has a total and each home a share of it.
-# Finding the Claude roots, done for every home before any is walked, has a
-# smaller total and share within the same time. A share is there for the
-# other homes, so a host's only home has all ten seconds for both. Nor does
-# the helper look on in a home where so many paths could not be looked at.
-# Past any of these a home is summarised as one over its records is, and
-# in_turn sees that a total does not fall on the same homes every time.
+# looking through the homes' files has a total and each home a share of it,
+# or more where the others leave it more (part_of). Finding the Claude roots,
+# done for every home before any is walked, has a smaller total and share
+# within the same time, but a host's only home has all ten seconds for both.
+# Nor does the helper look on in a home where so many paths could not be
+# looked at. Past any of these a home is summarised as one over its records
+# is, and in_turn sees that a total does not fall on the same homes every time.
 FILE_BUDGET_SECONDS = 10
 FILE_SECONDS_PER_HOME = 2.5
 ROOT_BUDGET_SECONDS = 2.5
