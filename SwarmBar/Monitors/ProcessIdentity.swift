@@ -107,7 +107,7 @@ enum ProcessIdentity {
         return Facts(
             commandName: name,
             executablePath: args?.executable,
-            argv0: args?.argv0,
+            argv0: args?.arguments.first,
             uid: info.kp_eproc.e_ucred.cr_uid,
             startedAt: Date(timeIntervalSince1970:
                 TimeInterval(start.tv_sec) + TimeInterval(start.tv_usec) / 1_000_000),
@@ -117,11 +117,12 @@ enum ProcessIdentity {
         )
     }
 
-    /// The executable path and argv[0] from KERN_PROCARGS2: an int argc,
-    /// the executable path, NUL padding, then the argument strings. This is
-    /// where ps reads a process's command line, so a title the process set
-    /// for itself shows here as it does there.
-    private nonisolated static func arguments(pid: Int) -> (executable: String, argv0: String?)? {
+    /// The executable path and the arguments from KERN_PROCARGS2: an int
+    /// argc, the executable path, NUL padding, then the argument strings.
+    /// This is where ps reads a process's command line, so a title the
+    /// process set for itself shows here as it does there. Nil for a process
+    /// that has ended, and for another user's.
+    nonisolated static func arguments(pid: Int) -> (executable: String, arguments: [String])? {
         var argmax: Int32 = 0
         var size = MemoryLayout<Int32>.size
         var maxMib: [Int32] = [CTL_KERN, KERN_ARGMAX]
@@ -132,13 +133,17 @@ enum ProcessIdentity {
         guard sysctl(&mib, 3, &buffer, &length, nil, 0) == 0,
               length > MemoryLayout<Int32>.size
         else { return nil }
+        let count = buffer.withUnsafeBytes { $0.loadUnaligned(as: Int32.self) }
         let bytes = buffer[MemoryLayout<Int32>.size..<length]
         guard let pathEnd = bytes.firstIndex(of: 0) else { return nil }
         let executable = String(decoding: bytes[bytes.startIndex..<pathEnd], as: UTF8.self)
-        guard let argStart = bytes[pathEnd...].firstIndex(where: { $0 != 0 }) else {
-            return (executable, nil)
+        var arguments: [String] = []
+        var start = bytes[pathEnd...].firstIndex(where: { $0 != 0 }) ?? bytes.endIndex
+        while arguments.count < count, start < bytes.endIndex {
+            let end = bytes[start...].firstIndex(of: 0) ?? bytes.endIndex
+            arguments.append(String(decoding: bytes[start..<end], as: UTF8.self))
+            start = end + 1
         }
-        let argEnd = bytes[argStart...].firstIndex(of: 0) ?? bytes.endIndex
-        return (executable, String(decoding: bytes[argStart..<argEnd], as: UTF8.self))
+        return (executable, arguments)
     }
 }

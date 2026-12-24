@@ -303,23 +303,36 @@ enum TerminalFocuser {
         return exists && isDir.boolValue
     }
 
-    /// Sends keystrokes to the session's tty via iTerm2 (the only terminal
-    /// here with a per-session write-text verb). "\n" sends a bare newline,
-    /// "UP"/"DOWN" send arrow escape sequences, anything else is written
-    /// without a newline. Used to answer Grok's TUI permission selector
-    /// remotely. Returns false when the session has no live tty or iTerm2
-    /// isn't running.
-    nonisolated static func sendKeys(sessionID: UUID, tool: AgentTool, projectPath: URL?, keys: [String]) -> Bool {
-        guard let tty = tty(forSession: sessionID, tool: tool, projectPath: projectPath, forAnswer: true),
-              isRunning("iTerm2") else { return false }
-        return runScript(keyScript(tty: tty, keys: keys)) == "SENT"
+    /// The iTerm2 script that writes `keys` to the session on `tty`, whose
+    /// screen was looked at at `lookedAt` (see `clockHandlers`). Pure, so the
+    /// emitted script can be asserted without driving a terminal.
+    nonisolated static func keyScript(tty: String, keys: [String], lookedAt: Int) -> String {
+        """
+        tell application "iTerm2"
+          repeat with w in windows
+            repeat with t in tabs of w
+              repeat with s in sessions of t
+                if tty of s is "/dev/\(tty)" then
+                  \(keyWrites(keys, lookedAt: "\(lookedAt)"))
+                  return "SENT"
+                end if
+              end repeat
+            end repeat
+          end repeat
+          return "MISS"
+        end tell
+
+        \(clockHandlers)
+        """
     }
 
-    /// The iTerm2 script that writes `keys` to the session on `tty`. Pure, so
-    /// the emitted script can be asserted without driving a terminal.
-    nonisolated static func keyScript(tty: String, keys: [String]) -> String {
-        let writes = keys.map { key in
-            switch key {
+    /// One write for each key, and none of them late. "\n" is Enter, since
+    /// iTerm2 ends what it is told to write with a carriage return, "UP" and
+    /// "DOWN" are the arrow keys, and anything else is written without a
+    /// newline.
+    private nonisolated static func keyWrites(_ keys: [String], lookedAt: String) -> String {
+        keys.enumerated().map { index, key in
+            let write = switch key {
             case "\n":   "tell s to write text \"\""
             case "UP":   "tell s to write text ((character id 27) & \"[A\") newline NO"
             case "DOWN": "tell s to write text ((character id 27) & \"[B\") newline NO"
@@ -329,70 +342,418 @@ enum TerminalFocuser {
             // tokens above are unaffected, so existing behavior is identical.
             default:     "tell s to write text \"\(AppleScriptLiteral.escape(key))\" newline NO"
             }
-        }.joined(separator: "\n          delay 0.08\n          ")
-        return """
-        tell application "iTerm2"
-          repeat with w in windows
-            repeat with t in tabs of w
-              repeat with s in sessions of t
-                if tty of s is "/dev/\(tty)" then
-                  \(writes)
-                  return "SENT"
-                end if
-              end repeat
-            end repeat
-          end repeat
-          return "MISS"
-        end tell
+            return (index == 0 ? [] : ["delay 0.08"])
+                + ["if my isLate(\(lookedAt)) then return \"\(index == 0 ? "LATE" : "UNSURE")\"", write]
+        }.joined().joined(separator: "\n          ")
+    }
+
+    /// The clock of every script that types, and the rule it is there for:
+    /// nothing is typed more than two seconds after the look at the screen
+    /// it rests on.
+    ///
+    /// Between the two a script can be held up, by a long history to hand
+    /// over, a Mac with no time for it, or one that goes to sleep. Whoever
+    /// sees nothing happen answers in the terminal, and the key that came
+    /// after all went into whatever the agent asked next, which nobody had
+    /// read. The time of a look is the second of the day at which it began,
+    /// by the same clock wherever it is asked. That counts whole seconds, so
+    /// it can be nearly three, and at midnight it starts again, when one
+    /// answer may go to the terminal instead.
+    nonisolated static let clockHandlers = """
+        on secondOfDay()
+          return time of (current date)
+        end secondOfDay
+
+        on isLate(lookedAt)
+          set passed to (my secondOfDay()) - lookedAt
+          return passed < 0 or passed > 2
+        end isLate
         """
+
+    // MARK: - Reading the screen
+
+    /// A terminal as it was drawn when it was looked at.
+    struct Screen: Equatable, Sendable {
+        /// Its rows, and nothing that has scrolled away above them.
+        let text: String
+        let columns: Int
+        /// When that was, for whatever is typed on the strength of it (see
+        /// `clockHandlers`).
+        let lookedAt: Int
     }
 
-    /// The visible screen text of the session's terminal (iTerm2 only).
-    /// Used to read a TUI selector's actual options before answering, so
-    /// keystrokes target a verified choice instead of a guessed position.
-    nonisolated static func screenText(sessionID: UUID, tool: AgentTool, projectPath: URL?) -> String? {
-        guard let tty = tty(forSession: sessionID, tool: tool, projectPath: projectPath)
-        else { return nil }
-        return screenText(tty: tty)
-    }
-
-    /// The same read for a caller that already knows the pid, which is the
-    /// monitors: Antigravity's presence lock hands one over, and the
-    /// terminal is the only place that says whether its unsettled step is
-    /// waiting on the user or merely running.
+    /// The visible screen text of a process's terminal (iTerm2 only), for a
+    /// caller that already knows the pid, which is the monitors:
+    /// Antigravity's presence lock hands one over, and the terminal is the
+    /// only place that says whether its unsettled step is waiting on the
+    /// user or merely running.
     nonisolated static func screenText(pid: Int) -> String? {
-        let name = run("/bin/ps", ["-o", "tty=", "-p", "\(pid)"])?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let name, !name.isEmpty, name != "??" else { return nil }
-        return screenText(tty: name)
+        ttyName(pid: pid).flatMap { screen(tty: $0)?.text }
     }
 
-    nonisolated static func screenText(tty: String) -> String? {
-        guard isRunning("iTerm2") else { return nil }
-        let script = """
-        tell application "iTerm2"
-          repeat with w in windows
-            repeat with t in tabs of w
-              repeat with s in sessions of t
-                if tty of s is "/dev/\(tty)" then return (text of s)
+    /// What the terminal on `tty` shows, and how wide it is, read in one
+    /// script. Nil without iTerm2, or for a screen with nothing on it.
+    nonisolated static func screen(tty: String, in iTerm: ITerm = .live) -> Screen? {
+        guard iTerm.isRunning() else { return nil }
+        return iTerm.run(screenScript, ["/dev/\(tty)"]).flatMap(screen(fromScript:))
+    }
+
+    /// The reading half: the width and the time of the look, a line each,
+    /// and the screen exactly as it came, which a prompt's rows are compared
+    /// with. osascript ends what it prints with a line break of its own.
+    nonisolated static func screen(fromScript output: String) -> Screen? {
+        var rest = output.unicodeScalars[...]
+        func number() -> Int? {
+            guard let end = rest.firstIndex(of: "\n") else { return nil }
+            defer { rest = rest[rest.index(after: end)...] }
+            return Int(String(rest[..<end]))
+        }
+        guard let columns = number(), columns > 0, let lookedAt = number(), lookedAt >= 0 else { return nil }
+        let text = String(rest.dropLast())
+        return text.isEmpty ? nil : Screen(text: text, columns: columns, lookedAt: lookedAt)
+    }
+
+    /// The script `screen(tty:)` runs. Its one argument is the tty device.
+    /// Where the screen cannot be told from what is above it, all of it is
+    /// handed over: that can only refuse more, and the row of a prompt on it
+    /// still says that somebody is asked.
+    nonisolated static let screenScript = """
+        on run argv
+          set wantedDevice to item 1 of argv
+          tell application "iTerm2"
+            repeat with w in windows
+              repeat with t in tabs of w
+                repeat with s in sessions of t
+                  if tty of s is wantedDevice then
+                    set lookedAt to my secondOfDay()
+                    set allText to (text of s)
+                    set rowCount to (rows of s)
+                    set columnCount to (columns of s)
+                    return my drawn(allText, rowCount, columnCount, lookedAt)
+                  end if
+                end repeat
               end repeat
             end repeat
-          end repeat
-          return ""
-        end tell
-        """
-        let text = run("/usr/bin/osascript", ["-e", script])
-        return (text?.isEmpty ?? true) ? nil : text
-    }
+            return ""
+          end tell
+        end run
 
-    enum AnswerOutcome: Equatable {
-        /// The digit was written to a selector that still showed the expected
-        /// label at that number.
+        \(clockHandlers)
+
+        on drawn(allText, rowCount, columnCount, lookedAt)
+          set screenText to my visibleText(allText, rowCount)
+          if screenText is missing value then set screenText to allText
+          return (columnCount as text) & linefeed & lookedAt & linefeed & screenText
+        end drawn
+
+        \(screenHandlers)
+        """
+
+    /// The AppleScript handler every reader here cuts a terminal's text to
+    /// its screen with.
+    ///
+    /// `text of` an iTerm2 session is all the terminal holds, history
+    /// included, whatever its dictionary says. A prompt answered an hour ago
+    /// can still be in there. Taken for the screen, its title is a second
+    /// one, which refuses every answer, and its marked option a selector,
+    /// which refuses every reply. The screen is the last `rowCount` rows, as
+    /// many as the terminal shows. A line the terminal wrapped is one row
+    /// here and several there, so a little history can stay on top. That
+    /// only ever refuses more.
+    ///
+    /// They are counted from the end, so that a long history costs nothing
+    /// between the reading and the keys. AppleScript also ends a paragraph at
+    /// U+2029, which ends no row, so where one is near there is no screen
+    /// (`missing value`): cut too short, it would hide what stands on top.
+    /// The text is searched for one, and never turned into numbers whole,
+    /// which takes the square of its length (see `rowHandlers`). The search
+    /// is told to ignore marks, or it passes over one that has a mark behind
+    /// it, where a paragraph ends all the same.
+    nonisolated static let screenHandlers = """
+        on visibleText(allText, rowCount)
+          if rowCount < 1 then return missing value
+          -- The rows, the one above them, and what follows the last break.
+          set startOfEnd to -(rowCount + 2)
+          try
+            set allText to text from paragraph startOfEnd to paragraph -1 of allText
+          end try
+          set lastRow to count of paragraphs of allText
+          if lastRow is 0 then return missing value
+          if lastRow > 1 and (length of paragraph lastRow of allText) is 0 then set lastRow to lastRow - 1
+          set firstRow to lastRow - rowCount + 1
+          if firstRow < 1 then set firstRow to 1
+          set rowBefore to firstRow - 1
+          if rowBefore < 1 then set rowBefore to 1
+          set savedDelimiters to AppleScript's text item delimiters
+          ignoring diacriticals
+            set AppleScript's text item delimiters to character id 8233
+            set pieces to count of text items of (text from paragraph rowBefore to paragraph lastRow of allText)
+          end ignoring
+          set AppleScript's text item delimiters to savedDelimiters
+          if pieces > 1 then return missing value
+          return text from paragraph firstRow to paragraph lastRow of allText
+        end visibleText
+        """
+
+    /// How the scripts that type look at a row, however long it is.
+    ///
+    /// iTerm2 hands a line the terminal wrapped over as one row, so a file
+    /// without line breaks printed before the agent started, or an address
+    /// the agent wrote, is a row of a hundred thousand characters. To turn a
+    /// text into numbers, or take the blanks off its ends one by one, takes
+    /// AppleScript the square of its length. One such row on the screen, or
+    /// just above it, put seconds and then minutes between the reading and
+    /// the keys, and they went in all the same, into the prompt that was
+    /// there by then.
+    ///
+    /// A row past 4,000 characters, more than any terminal is wide, is one
+    /// that was wrapped, and no row of a prompt. All that is asked of it is
+    /// what it opens with. So its start stands for it, and a mark that is no
+    /// blank, lest the start of it be trimmed into a row it is not. Where
+    /// half of that is blank there is no telling what it opens with, and
+    /// `missing value` has to refuse. A row's characters are counted once and
+    /// gone through in a script object, since anywhere else each look at one
+    /// goes through the whole list.
+    nonisolated static let rowHandlers = """
+        on rowStart(t, blanks)
+          try
+            set start to text 1 thru 4000 of t
+          on error
+            return t
+          end try
+          if (length of (my trimmed(text 1 thru 2000 of start, blanks, ""))) is 0 then return missing value
+          return start & "…"
+        end rowStart
+
+        on trimmed(t, atStart, atEnd)
+          script held
+            property all : missing value
+          end script
+          set held's all to characters of t
+          set i to 1
+          set j to count of held's all
+          repeat while i is less than or equal to j and atStart contains (item i of held's all)
+            set i to i + 1
+          end repeat
+          repeat while j is greater than or equal to i and atEnd contains (item j of held's all)
+            set j to j - 1
+          end repeat
+          if i > j then return ""
+          return text i thru j of t
+        end trimmed
+        """
+
+    /// How a script that types ended.
+    enum PressOutcome: Equatable, Sendable {
+        /// The keys were written to a terminal that still showed what they
+        /// were to answer.
         case sent
         /// The screen changed between reading and writing, so nothing was sent.
         case promptChanged
-        /// No live tty, or iTerm2 is not running.
+        /// By the time they could go the screen had been read too long ago to
+        /// say what they would answer, so nothing was sent.
+        case tooLate
+        /// No live tty, or iTerm2 is not running. Nothing was sent.
         case noTerminal
+        /// It broke off among the keys, so some of them may have been sent.
+        case unsure
+    }
+
+    // MARK: - Answering the prompt on the screen
+
+    /// Presses the keys that answer the prompt `answer` was read from, if
+    /// the terminal on `tty` still ends in it (`PromptScreen.stillShows`).
+    ///
+    /// The read and the keys are one script, so nothing can come between
+    /// them that a second script would let in. Confirming an option's label
+    /// there said nothing: every gate of a tool carries the same ones, and a
+    /// subagent's, or the next in line, took the answer meant for the one on
+    /// the row. A Codex hotkey did not even look.
+    nonisolated static func press(_ answer: PromptAnswer, tty: String, in iTerm: ITerm = .live) -> PressOutcome {
+        guard let script = promptScript(keys: answer.keys) else { return .promptChanged }
+        guard iTerm.isRunning() else { return .noTerminal }
+        return pressOutcome(iTerm.run(script, promptArguments(answer, tty: tty)))
+    }
+
+    private nonisolated static func pressOutcome(_ said: String?) -> PressOutcome {
+        switch said?.trimmingCharacters(in: .whitespacesAndNewlines) {
+        case "SENT":    .sent
+        case "CHANGED": .promptChanged
+        case "LATE":    .tooLate
+        case "UNSURE":  .unsure
+        default:        .noTerminal
+        }
+    }
+
+    /// The arguments of `promptScript`: the tty device, how many rows,
+    /// openings of the row above and openings on the screen there are, and
+    /// then all of those.
+    nonisolated static func promptArguments(_ answer: PromptAnswer, tty: String) -> [String] {
+        let lists = [answer.rows, answer.notAbove, answer.once]
+        return ["/dev/\(tty)"] + lists.map { String($0.count) } + lists.joined()
+    }
+
+    /// The script `press` runs, or nil for keys that answer no prompt. The
+    /// prompt's rows were read off the terminal, so they are whatever the
+    /// agent printed, and they reach the script as arguments and never as
+    /// part of its source. The keys in it are fixed tokens.
+    nonisolated static func promptScript(keys: [String]) -> String? {
+        guard !keys.isEmpty, keys.allSatisfy(["UP", "DOWN", "ESC", "\n", "y"].contains) else { return nil }
+        return """
+            on run argv
+              set wantedDevice to item 1 of argv
+              set wanted to my wantedPrompt(argv)
+              tell application "iTerm2"
+                repeat with w in windows
+                  repeat with t in tabs of w
+                    repeat with s in sessions of t
+                      if tty of s is wantedDevice then
+                        set lookedAt to my secondOfDay()
+                        set allText to (text of s)
+                        set rowCount to (rows of s)
+                        if not my promptStillShown(allText, rowCount, wanted, lookedAt) then
+                          if my isLate(lookedAt) then return "LATE"
+                          return "CHANGED"
+                        end if
+                        try
+                          \(keyWrites(keys, lookedAt: "lookedAt"))
+                        on error
+                          return "UNSURE"
+                        end try
+                        return "SENT"
+                      end if
+                    end repeat
+                  end repeat
+                end repeat
+                return "MISS"
+              end tell
+            end run
+
+            \(clockHandlers)
+
+            \(screenHandlers)
+
+            \(promptHandlers)
+            """
+    }
+
+    /// `PromptScreen.stillShows` in AppleScript, which it must mean exactly,
+    /// or refuse.
+    ///
+    /// AppleScript compares texts as a person reads them. Told to consider
+    /// all it can, it still finds two rows equal that differ in a hidden
+    /// character, in how an accent is composed or in the width of a letter,
+    /// and any of those makes another command. So no text is compared here,
+    /// only the numbers of its scalars (`id of`), and what is wanted is
+    /// turned into those before the screen is read, to have as little as
+    /// possible between the reading and the keys. Rows are cut first
+    /// (`rowHandlers`), which changes no answer while nothing wanted is
+    /// longer than half of what is kept, and it gives up once its keys would
+    /// be late.
+    nonisolated static let promptHandlers = """
+        on wantedPrompt(argv)
+          set lastRow to 4 + (item 2 of argv as integer)
+          set lastEdge to lastRow + (item 3 of argv as integer)
+          set lastTitle to lastEdge + (item 4 of argv as integer)
+          return {my idsOfEach(argv, 5, lastRow), my idsOfEach(argv, lastRow + 1, lastEdge), my idsOfEach(argv, lastEdge + 1, lastTitle)}
+        end wantedPrompt
+
+        on promptStillShown(allText, rowCount, wanted, lookedAt)
+          set {wantedRows, notAbove, openings} to wanted
+          repeat with piece in wantedRows & notAbove & openings
+            set theIds to contents of piece
+            if (count of theIds) > 2000 then return false
+          end repeat
+          set screenText to my visibleText(allText, rowCount)
+          if screenText is missing value then return false
+          set shownRows to {}
+          repeat with para in paragraphs of screenText
+            if my isLate(lookedAt) then return false
+            set rowIds to my trimmedIds(contents of para)
+            if rowIds is missing value then return false
+            set end of shownRows to rowIds
+          end repeat
+          set total to count of shownRows
+          repeat while total > 0 and item total of shownRows is {}
+            set total to total - 1
+          end repeat
+          set wantedCount to count of wantedRows
+          if wantedCount is 0 or total < wantedCount then return false
+          set rowsAbove to total - wantedCount
+          repeat with i from 1 to wantedCount
+            if item (rowsAbove + i) of shownRows is not item i of wantedRows then return false
+          end repeat
+          if rowsAbove > 0 and my opensWithOne(item rowsAbove of shownRows, notAbove) then return false
+          if (count of openings) is 0 then return true
+          set seen to 0
+          repeat with i from 1 to total
+            if my opensWithOne(item i of shownRows, openings) then set seen to seen + 1
+          end repeat
+          return seen is 1
+        end promptStillShown
+
+        on idsOfEach(values, firstItem, lastItem)
+          set found to {}
+          repeat with i from firstItem to lastItem
+            set end of found to (id of (item i of values)) as list
+          end repeat
+          return found
+        end idsOfEach
+
+        on trimmedIds(t)
+          script held
+            property ids : missing value
+          end script
+          set t to my rowStart(t, " ")
+          if t is missing value then return missing value
+          set held's ids to (id of t) as list
+          set i to count of held's ids
+          repeat while i > 0 and {32, 9} contains item i of held's ids
+            set i to i - 1
+          end repeat
+          if i is 0 then return {}
+          return items 1 thru i of held's ids
+        end trimmedIds
+
+        on opensWithOne(rowIds, openings)
+          script held
+            property ids : missing value
+          end script
+          set held's ids to rowIds
+          set lastId to count of rowIds
+          set i to 1
+          repeat while i is less than or equal to lastId and item i of held's ids is 32
+            set i to i + 1
+          end repeat
+          repeat with opening in openings
+            set wanted to contents of opening
+            if (count of wanted) is 0 then return true
+            set lastItem to i + (count of wanted) - 1
+            if lastItem is less than or equal to lastId and items i thru lastItem of rowIds is wanted then return true
+          end repeat
+          return false
+        end opensWithOne
+
+        \(rowHandlers)
+        """
+
+    /// Presses `number` in the Kimi-family prompt on `tty` only if the
+    /// option drawn at `number` still carries `expectedLabel`. Read and write
+    /// happen in one script so the prompt cannot advance in between: two
+    /// round trips left a window in which a digit could land in a different
+    /// selector.
+    ///
+    /// `expectedBlock` is the prompt's panel as KimiAnswerCheck read it,
+    /// header to key hint: the same read must still show it at the bottom
+    /// of the screen, so the digit lands in the request the row showed and
+    /// not in another drawn since. For the same reason it does not go in
+    /// late (`clockHandlers`).
+    nonisolated static func answerNumbered(
+        tty: String, number: Int, expectedLabel: String, expectedBlock: String, in iTerm: ITerm = .live
+    ) -> PressOutcome {
+        guard !expectedBlock.isEmpty, iTerm.isRunning() else { return .noTerminal }
+        return pressOutcome(iTerm.run(
+            numberedAnswerScript(number: number), ["/dev/\(tty)", expectedLabel, expectedBlock]))
     }
 
     // MARK: - Inline reply
@@ -408,12 +769,19 @@ enum TerminalFocuser {
         /// whatever option the cursor sits on, so it was NOT sent, and
         /// nothing was pasted when the selector was there beforehand.
         case selectorShown
+        /// The session's agent is not known to be the one that takes what is
+        /// typed at its terminal (`TerminalInput`), or is no longer, since the
+        /// last look at it was too long ago. The shell a suspended one leaves
+        /// there would run the reply as a command. Nothing was typed, or
+        /// nothing after the paste.
+        case elsewhere(pasted: Bool)
         /// No live tty, or iTerm2 is not running.
         case noTerminal
     }
 
-    /// The iTerm2 script that pastes `text` into the session on `tty`. Pure,
-    /// so the emitted script can be asserted without driving a terminal.
+    /// The iTerm2 script that pastes `text` into the session on `tty`, whose
+    /// screen was looked at at `lookedAt` (see `clockHandlers`). Pure, so the
+    /// emitted script can be asserted without driving a terminal.
     ///
     /// Uses bracketed paste (ESC[200~ ... ESC[201~) rather than typing: a TUI
     /// that supports it takes the whole payload as literal content, so
@@ -431,7 +799,7 @@ enum TerminalFocuser {
     /// otherwise close the bracketed paste early with its own "[201~" and
     /// turn the rest of the reply into keystrokes. The two markers here are
     /// the only ESCs this script ever writes.
-    nonisolated static func pasteScript(tty: String, text: String) -> String {
+    nonisolated static func pasteScript(tty: String, text: String, lookedAt: Int) -> String {
         let payload = AppleScriptLiteral.expression(RemoteAnswerPlan.pasteText(text))
         return """
         tell application "iTerm2"
@@ -440,14 +808,17 @@ enum TerminalFocuser {
               repeat with s in sessions of t
                 if tty of s is "/dev/\(AppleScriptLiteral.escape(tty))" then
                   set payload to \(payload)
+                  if my isLate(\(lookedAt)) then return "LATE"
                   tell s to write text ((character id 27) & "[200~" & payload & (character id 27) & "[201~") newline NO
-                  return "PASTED"
+                  return "SENT"
                 end if
               end repeat
             end repeat
           end repeat
           return "MISS"
         end tell
+
+        \(clockHandlers)
         """
     }
 
@@ -457,18 +828,26 @@ enum TerminalFocuser {
     /// composer is recoverable, a half-delivered prompt that was submitted is
     /// not. See `deliverReply` for the checks.
     nonisolated static func sendReply(
-        sessionID: UUID, tool: AgentTool, projectPath: URL?, text raw: String
+        sessionID: UUID, tool: AgentTool, projectPath: URL?, text raw: String,
+        lookups: SessionLookups = .live, kernel: TerminalInput.Kernel = .live, in iTerm: ITerm = .live
     ) -> ReplyOutcome {
         // What lands is the filtered text, so the probe is taken from it too.
         let text = RemoteAnswerPlan.pasteText(raw)
-        guard let tty = tty(forSession: sessionID, tool: tool, projectPath: projectPath),
-              isRunning("iTerm2")
-        else { return .noTerminal }
+        guard iTerm.isRunning() else { return .noTerminal }
+        guard let target = typingTarget(
+            forSession: sessionID, tool: tool, projectPath: projectPath, forAnswer: false, lookups: lookups,
+            kernel: kernel)
+        else {
+            // Which of the two it is only changes what the person is told.
+            return tty(forSession: sessionID, tool: tool, projectPath: projectPath, lookups: lookups) == nil
+                ? .noTerminal : .elsewhere(pasted: false)
+        }
         return deliverReply(
             text: text,
-            readScreen: { screenText(tty: tty) },
-            paste: { runScript(pasteScript(tty: tty, text: text)) == "PASTED" },
-            pressEnter: { runScript(keyScript(tty: tty, keys: ["\n"])) == "SENT" })
+            readScreen: { screen(tty: target.tty, in: iTerm) },
+            takesKeys: { takesKeys(target, of: tool, kernel: kernel) },
+            paste: { pressOutcome(iTerm.run(pasteScript(tty: target.tty, text: text, lookedAt: $0), [])) },
+            pressEnter: { pressOutcome(iTerm.run(keyScript(tty: target.tty, keys: ["\n"], lookedAt: $0), [])) })
     }
 
     /// `sendReply`'s steps with the terminal taken out, so their order and
@@ -483,27 +862,43 @@ enum TerminalFocuser {
     /// already, so its mere presence afterwards proved nothing: a paste the
     /// TUI threw away passed, and Enter went in. The probe now has to occur
     /// more often after the paste than before it, as on the remote path.
+    ///
+    /// Who takes what is typed is asked right before each of the two scripts
+    /// that type. Neither of them reads the screen itself, so each is told
+    /// when the look it rests on was taken, and comes to nothing when it is
+    /// late.
     nonisolated static func deliverReply(
         text: String,
-        readScreen: () -> String?,
-        paste: () -> Bool,
-        pressEnter: () -> Bool
+        readScreen: () -> Screen?,
+        takesKeys: () -> Bool,
+        paste: (_ lookedAt: Int) -> PressOutcome,
+        pressEnter: (_ lookedAt: Int) -> PressOutcome
     ) -> ReplyOutcome {
         // A distinctive slice of the reply is enough, and the last line is
         // what sits nearest the cursor.
         guard let probe = verificationProbe(for: text) else { return .pasteNotVisible }
         guard let before = readScreen() else { return .noTerminal }
-        guard !showsSelector(before) else { return .selectorShown }
-        let seen = RemoteAnswerPlan.occurrences(of: probe, in: before)
-        guard paste() else { return .noTerminal }
+        guard !showsSelector(before.text) else { return .selectorShown }
+        let seen = RemoteAnswerPlan.occurrences(of: probe, in: before.text)
+        guard takesKeys() else { return .elsewhere(pasted: false) }
+        switch paste(before.lookedAt) {
+        case .sent: break
+        case .tooLate: return .elsewhere(pasted: false)
+        case .promptChanged, .noTerminal, .unsure: return .noTerminal
+        }
 
         // From here the text may be in the composer, so every refusal
         // leaves it there unsent rather than submitting it.
         guard let after = readScreen(),
-              RemoteAnswerPlan.occurrences(of: probe, in: after) > seen
+              RemoteAnswerPlan.occurrences(of: probe, in: after.text) > seen
         else { return .pasteNotVisible }
-        guard !showsSelector(after, typed: text) else { return .selectorShown }
-        return pressEnter() ? .sent : .pasteNotVisible
+        guard !showsSelector(after.text, typed: text) else { return .selectorShown }
+        guard takesKeys() else { return .elsewhere(pasted: true) }
+        switch pressEnter(after.lookedAt) {
+        case .sent: return .sent
+        case .tooLate: return .elsewhere(pasted: true)
+        case .promptChanged, .noTerminal, .unsure: return .pasteNotVisible
+        }
     }
 
     /// Whether the screen shows a selector or a permission dialog rather
@@ -560,30 +955,6 @@ enum TerminalFocuser {
         return String(trimmed.suffix(24))
     }
 
-    /// Presses `number` only if the option drawn at `number` still carries
-    /// `expectedLabel`. Read and write happen in one script so the prompt
-    /// cannot advance in between: two round trips left a window in which a
-    /// digit could land in a different selector.
-    ///
-    /// `expectedBlock` is the prompt's panel as KimiAnswerCheck read it,
-    /// header to key hint: the same read must still show it at the bottom
-    /// of the screen, so the digit lands in the request the row showed and
-    /// not in another drawn since.
-    nonisolated static func answerNumbered(
-        sessionID: UUID, tool: AgentTool, projectPath: URL?, number: Int, expectedLabel: String,
-        expectedBlock: String
-    ) -> AnswerOutcome {
-        guard !expectedBlock.isEmpty,
-              let tty = tty(forSession: sessionID, tool: tool, projectPath: projectPath, forAnswer: true),
-              isRunning("iTerm2") else { return .noTerminal }
-        let script = numberedAnswerScript(number: number)
-        switch runScript(script, arguments: ["/dev/\(tty)", expectedLabel, expectedBlock]) {
-        case "SENT":    return .sent
-        case "CHANGED": return .promptChanged
-        default:        return .noTerminal
-        }
-    }
-
     /// The script `answerNumbered` runs. Pure, so what reaches osascript can
     /// be asserted without driving a terminal.
     ///
@@ -615,13 +986,22 @@ enum TerminalFocuser {
               repeat with t in tabs of w
                 repeat with s in sessions of t
                   if tty of s is wantedDevice then
-                    set screenText to (text of s)
+                    set lookedAt to my secondOfDay()
+                    set allText to (text of s)
+                    set rowCount to (rows of s)
+                    set screenText to my visibleText(allText, rowCount)
+                    if screenText is missing value then return "CHANGED"
                     set shownLabel to my optionLabelAt(screenText, "\(number).")
                     considering case
                       set stillThere to (shownLabel is wantedLabel) and my blockStillAtBottom(screenText, wantedBlock)
                     end considering
                     if stillThere then
-                      tell s to write text "\(number)" newline NO
+                      if my isLate(lookedAt) then return "LATE"
+                      try
+                        tell s to write text "\(number)" newline NO
+                      on error
+                        return "UNSURE"
+                      end try
                       return "SENT"
                     else
                       return "CHANGED"
@@ -633,6 +1013,10 @@ enum TerminalFocuser {
             return "MISS"
           end tell
         end run
+
+        \(clockHandlers)
+
+        \(screenHandlers)
 
         \(optionLineHandlers)
         """
@@ -650,13 +1034,16 @@ enum TerminalFocuser {
     /// fixture screens, so what is tested is the source that ships.
     nonisolated static let optionLineHandlers = """
         on optionLabelAt(screenText, wantedPrefix)
+          set edges to "▶►>❯›➜│┃▏ " & tab
           set found to missing value
           considering case
             repeat with para in paragraphs of screenText
-              set lineText to my trimEdges(contents of para, "▶►>❯›➜│┃▏ " & tab)
+              set lineText to my rowStart(contents of para, edges)
+              if lineText is missing value then return missing value
+              set lineText to my trimmed(lineText, edges, edges)
               if lineText starts with wantedPrefix then
                 if (count of lineText) > (count of wantedPrefix) then
-                  set found to my trimEdges(text ((count of wantedPrefix) + 1) thru -1 of lineText, " " & tab)
+                  set found to my trimmed(text ((count of wantedPrefix) + 1) thru -1 of lineText, " " & tab, " " & tab)
                 else
                   set found to ""
                 end if
@@ -668,10 +1055,16 @@ enum TerminalFocuser {
 
         on blockStillAtBottom(screenText, wantedBlock)
           if (count of wantedBlock) is 0 then return false
+          set edges to "▶►>❯›➜│┃▏ " & tab
           considering case
+            repeat with para in paragraphs of wantedBlock
+              if (length of para) > 2000 then return false
+            end repeat
             set kept to {}
             repeat with para in paragraphs of screenText
-              set end of kept to my trimTrailing(contents of para)
+              set lineText to my rowStart(contents of para, edges)
+              if lineText is missing value then return false
+              set end of kept to my trimmed(lineText, "", " " & tab)
             end repeat
             set savedDelimiters to AppleScript's text item delimiters
             set AppleScript's text item delimiters to linefeed
@@ -681,7 +1074,7 @@ enum TerminalFocuser {
             set AppleScript's text item delimiters to savedDelimiters
             if (count of pieces) < 2 then return false
             repeat with para in paragraphs of (last item of pieces)
-              set lineText to my trimEdges(contents of para, "▶►>❯›➜│┃▏ " & tab)
+              set lineText to my trimmed(contents of para, edges, edges)
               if (count of lineText) > 1 then
                 if "123456789" contains (character 1 of lineText) and (character 2 of lineText) is "." then return false
               end if
@@ -690,117 +1083,8 @@ enum TerminalFocuser {
           return true
         end blockStillAtBottom
 
-        on trimTrailing(t)
-          set i to count of t
-          repeat while i > 0 and (" " & tab) contains (character i of t)
-            set i to i - 1
-          end repeat
-          if i is 0 then return ""
-          return text 1 thru i of t
-        end trimTrailing
-
-        on trimEdges(t, edges)
-          repeat while (count of t) > 0 and edges contains (character 1 of t)
-            if (count of t) is 1 then return ""
-            set t to text 2 thru -1 of t
-          end repeat
-          repeat while (count of t) > 0 and edges contains (character -1 of t)
-            if (count of t) is 1 then return ""
-            set t to text 1 thru -2 of t
-          end repeat
-          return t
-        end trimEdges
+        \(rowHandlers)
         """
-
-    /// Moves the selector's cursor to a labeled option and submits.
-    ///
-    /// For tools whose prompts take arrow keys rather than digits. Like
-    /// `answerNumbered`, the read and the press are one script, so the
-    /// prompt cannot advance between confirming what is on screen and
-    /// acting on it: two round trips leave a window in which the keys land
-    /// in a selector nobody read.
-    ///
-    /// The caller computes the presses from a screen it has already read,
-    /// and this re-confirms that same screen before sending. Confirming
-    /// the label alone would not be enough, since the cursor may have
-    /// moved while the label stayed put, so the marked line is checked
-    /// too, and so is the target's own line as drawn. Both lines carry
-    /// their option numbers, so together they pin the distance walked: a
-    /// selector redrawn with the cursor where it was but the options
-    /// reordered would otherwise take the same presses to another option.
-    nonisolated static func answerByNavigation(
-        sessionID: UUID,
-        tool: AgentTool,
-        projectPath: URL?,
-        key: String,
-        presses: Int,
-        expectedCursorLine: String,
-        expectedLabel: String,
-        expectedTargetLine: String
-    ) -> AnswerOutcome {
-        guard let script = navigationAnswerScript(key: key, presses: presses),
-              let tty = tty(forSession: sessionID, tool: tool, projectPath: projectPath, forAnswer: true),
-              isRunning("iTerm2")
-        else { return .noTerminal }
-        switch runScript(script, arguments: [
-            "/dev/\(tty)", expectedLabel, expectedCursorLine, expectedTargetLine,
-        ]) {
-        case "SENT":    return .sent
-        case "CHANGED": return .promptChanged
-        default:        return .noTerminal
-        }
-    }
-
-    /// The script `answerByNavigation` runs, or nil for a move it will not
-    /// make. Pure, so what reaches osascript can be asserted.
-    ///
-    /// As with `numberedAnswerScript`, nothing read off the terminal is in
-    /// the source: the tty, the label, the marked line and the target's
-    /// line are arguments 1 to 4. The marked line must appear exactly once.
-    /// It is the line that moves, so a second copy on screen (agent text
-    /// drawn to look like the selector) means the one being confirmed may
-    /// not be the one the keys will move, and nothing is pressed. Every
-    /// comparison considers case, which AppleScript otherwise ignores.
-    nonisolated static func navigationAnswerScript(key: String, presses: Int) -> String? {
-        guard presses >= 0, key == "UP" || key == "DOWN" else { return nil }
-        let arrow = key == "UP" ? "[A" : "[B"
-        let moves = (0..<presses)
-            .map { _ in "tell s to write text ((character id 27) & \"\(arrow)\") newline NO" }
-            .joined(separator: "\n                      delay 0.08\n                      ")
-        return """
-        on run argv
-          set wantedDevice to item 1 of argv
-          set wantedLabel to item 2 of argv
-          set wantedCursorLine to item 3 of argv
-          set wantedTargetLine to item 4 of argv
-          tell application "iTerm2"
-            repeat with w in windows
-              repeat with t in tabs of w
-                repeat with s in sessions of t
-                  if tty of s is wantedDevice then
-                    set screenText to (text of s)
-                    considering case
-                      set AppleScript's text item delimiters to wantedCursorLine
-                      set cursorLineCount to (count of text items of screenText) - 1
-                      set AppleScript's text item delimiters to ""
-                      set stillThere to (screenText contains wantedLabel and screenText contains wantedTargetLine and cursorLineCount is 1)
-                    end considering
-                    if stillThere then
-                      \(moves.isEmpty ? "" : moves + "\n                      delay 0.08")
-                      tell s to write text ""
-                      return "SENT"
-                    else
-                      return "CHANGED"
-                    end if
-                  end if
-                end repeat
-              end repeat
-            end repeat
-            return "MISS"
-          end tell
-        end run
-        """
-    }
 
     // MARK: - Is the user already looking at it
 
@@ -940,22 +1224,71 @@ enum TerminalFocuser {
         forSession id: UUID, tool: AgentTool, projectPath: URL?, forAnswer: Bool = false,
         lookups: SessionLookups = .live
     ) -> String? {
+        let pids = pids(
+            forSession: id, tool: tool, projectPath: projectPath, forAnswer: forAnswer, lookups: lookups)
+        return onlyTTY(of: pids, lookups: lookups)
+    }
+
+    private nonisolated static func onlyTTY(of pids: [Int], lookups: SessionLookups) -> String? {
+        let ttys = Set(pids.compactMap(lookups.tty))
+        return ttys.count == 1 ? ttys.first : nil
+    }
+
+    /// The processes that may be the row's own: the one its tool's lookup
+    /// names or, where there is no such lookup, all of the tool's processes
+    /// in the session's directory.
+    private nonisolated static func pids(
+        forSession id: UUID, tool: AgentTool, projectPath: URL?, forAnswer: Bool, lookups: SessionLookups
+    ) -> [Int] {
         switch tool {
-        case .claudeCode:  return lookups.claudePid(id).flatMap(lookups.tty)
-        case .grokBuild:   return lookups.grokPid(id).flatMap(lookups.tty)
-        case .codex:       return lookups.codexPid(id).flatMap(lookups.tty)
-        case .antigravity: return lookups.antigravityPid(id).flatMap(lookups.tty)
+        case .claudeCode:  return lookups.claudePid(id).map { [$0] } ?? []
+        case .grokBuild:   return lookups.grokPid(id).map { [$0] } ?? []
+        case .codex:       return lookups.codexPid(id).map { [$0] } ?? []
+        case .antigravity: return lookups.antigravityPid(id).map { [$0] } ?? []
         case .kimiCode, .bearCode, .openCode:
             if tool != .openCode {
-                if let pid = lookups.boundPid(id) { return lookups.tty(pid) }
-                if forAnswer { return nil }
+                if let pid = lookups.boundPid(id) { return [pid] }
+                if forAnswer { return [] }
             }
             // No session-to-process registry, so the directory, under the
             // one-terminal rule above.
-            guard let path = projectPath?.path else { return nil }
-            let ttys = Set(lookups.directoryPids(tool, path).compactMap(lookups.tty))
-            return ttys.count == 1 ? ttys.first : nil
+            return projectPath.map { lookups.directoryPids(tool, $0.path) } ?? []
         }
+    }
+
+    /// Where what is typed for a session goes.
+    struct TypingTarget: Equatable, Sendable {
+        /// The session's own agent or, for one found by its directory,
+        /// something that agent started.
+        let pid: Int
+        let tty: String
+    }
+
+    /// The terminal to type into for a session, or nil.
+    ///
+    /// `tty(forSession:)` says which terminal the session's process has,
+    /// which is all that showing it takes. What is typed goes to whatever
+    /// reads that terminal, so an answer and a reply need to know that this
+    /// is the session's own agent and no other (`TerminalInput`). A Codex
+    /// suspended with its request waiting kept its row and its terminal, and
+    /// Approve on that row answered whichever agent had been started in its
+    /// place.
+    nonisolated static func typingTarget(
+        forSession id: UUID, tool: AgentTool, projectPath: URL?, forAnswer: Bool,
+        lookups: SessionLookups = .live, kernel: TerminalInput.Kernel = .live
+    ) -> TypingTarget? {
+        let pids = pids(
+            forSession: id, tool: tool, projectPath: projectPath, forAnswer: forAnswer, lookups: lookups)
+        guard let tty = onlyTTY(of: pids, lookups: lookups) else { return nil }
+        return pids.map { TypingTarget(pid: $0, tty: tty) }.first { takesKeys($0, of: tool, kernel: kernel) }
+    }
+
+    /// Whether what is typed there goes to that agent now, and to no other.
+    /// Asked again right before every script that types.
+    nonisolated static func takesKeys(
+        _ target: TypingTarget, of tool: AgentTool, kernel: TerminalInput.Kernel = .live
+    ) -> Bool {
+        TerminalInput.goes(to: target.pid, of: tool, at: "/dev/\(target.tty)", kernel: kernel)
     }
 
     private nonisolated static func ttyName(pid: Int) -> String? {
@@ -1019,9 +1352,12 @@ enum TerminalFocuser {
         return nil
     }
 
-    /// Codex has no session-to-pid registry, but the codex process keeps
-    /// its rollout file (whose name ends in the session id) open for
-    /// appending, so lsof on that file names the owning process.
+    /// Codex has no session-to-pid registry, but the process that runs a
+    /// session keeps its rollout file (whose name ends in the session id)
+    /// open for appending, so lsof on that file names it. In a default launch
+    /// of 0.157 and later that is Codex's background server, which has no
+    /// terminal, and nothing says which program on a terminal shows the
+    /// session: such a one is answered through the server (`CodexServer`).
     nonisolated static func codexPid(forSession id: UUID) -> Int? {
         let fm = FileManager.default
         let root = fm.homeDirectoryForCurrentUser.appendingPathComponent(".codex/sessions")
@@ -1292,22 +1628,38 @@ enum TerminalFocuser {
     /// prompt panel, with the command under approval, as data). A pipe is
     /// held by the two processes alone.
     ///
-    /// The data still never becomes source. Each value is written as
-    /// `character id {…}`, the list of its scalars' numbers, so nothing in
-    /// it can end a literal or be read as a word: the only tokens are
-    /// digits and commas SwarmBar wrote. The script itself, unchanged, is
-    /// wrapped in a script object whose run handler gets the values as its
-    /// `argv`, exactly as osascript's arguments arrived before.
+    /// The data still never becomes source. Each value is written as the
+    /// list of its scalars' numbers, so nothing in it can end a literal or
+    /// be read as a word: the only tokens are digits and commas SwarmBar
+    /// wrote. Those of one value are one string, which `character id` takes
+    /// apart again. Written as a list of numbers they broke the script: it
+    /// has room for some 32,000 literals in all and a list for 10,000, which
+    /// a prompt on a tall and wide terminal is past. The script itself,
+    /// unchanged, is wrapped in a script object whose run handler gets the
+    /// values as its `argv`, exactly as osascript's arguments arrived before.
+    ///
+    /// Except for a byte order mark at the start of one. `run script` takes
+    /// that for a mark and drops it, and one the wrong way round turns every
+    /// character after it around. A row of a prompt that opened with one was
+    /// then found where there was none, so such a value is given another in
+    /// front, to lose in its place.
     nonisolated static func scriptInvocation(_ script: String, arguments: [String]) -> ScriptInvocation {
         guard !arguments.isEmpty else { return ScriptInvocation(arguments: ["-"], input: script) }
-        let values = arguments.map { value -> String in
-            let scalars = value.unicodeScalars.map { String($0.value) }
-            return scalars.isEmpty ? "\"\"" : "(character id {\(scalars.joined(separator: ", "))})"
+        let values = arguments.map { value in
+            let mark = value.unicodeScalars.first.map(["\u{FEFF}", "\u{FFFE}"].contains) == true ? "\u{FEFF}" : ""
+            return "my swarmbarText(\"\((mark + value).unicodeScalars.map { String($0.value) }.joined(separator: ","))\")"
         }
         let wrapped = """
             script swarmbarScript
             \(script)
             end script
+            on swarmbarText(spelled)
+              if (count of spelled) is 0 then return ""
+              set AppleScript's text item delimiters to ","
+              set theIds to text items of spelled
+              set AppleScript's text item delimiters to ""
+              return character id theIds
+            end swarmbarText
             return run script swarmbarScript with parameters {\(values.joined(separator: ", "))}
             """
         return ScriptInvocation(arguments: ["-"], input: wrapped)
@@ -1316,9 +1668,27 @@ enum TerminalFocuser {
     /// `arguments` reach the script's `on run argv` handler as data, never
     /// as source, which is how anything read off a terminal gets in.
     nonisolated static func runScript(_ script: String, arguments: [String] = []) -> String? {
+        osascript(script, arguments: arguments)?.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// The same with all that osascript printed, to the last blank.
+    private nonisolated static func osascript(_ script: String, arguments: [String]) -> String? {
         let invocation = scriptInvocation(script, arguments: arguments)
-        return run("/usr/bin/osascript", invocation.arguments, input: invocation.input)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return run("/usr/bin/osascript", invocation.arguments, input: invocation.input)
+    }
+
+    /// iTerm2, as far as anything here reads it or types into it. A test
+    /// brings its own, and sees which scripts reach a terminal, and when,
+    /// without one.
+    struct ITerm: Sendable {
+        var isRunning: @Sendable () -> Bool
+        /// Runs a script, which gets `arguments` as its argv, and returns
+        /// what it printed, or nil when osascript could not start.
+        var run: @Sendable (_ script: String, _ arguments: [String]) -> String?
+
+        nonisolated static let live = ITerm(
+            isRunning: { TerminalFocuser.isRunning("iTerm2") },
+            run: { TerminalFocuser.osascript($0, arguments: $1) })
     }
 
     /// `mustSucceed` gives nil for a tool that failed or was killed, whose
