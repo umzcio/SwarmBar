@@ -2708,21 +2708,50 @@ def tmux_panes(uids=None, only=None, skipped=None, seconds=TMUX_PANES_BUDGET_SEC
     return panes
 
 
-def pane_for(pid, parents, panes, uid):
-    """The pane an agent lives in, found by walking up its parents, from a
-    server owned by the agent's own uid only.
+def pane_leader(pid, parents, panes, uid):
+    """The process some pane of `panes` was started with, `pid` itself or
+    the nearest one above it, or None. Only panes of a server owned by the
+    agent's own uid count.
 
     Bounded so a ppid cycle (or a pathological chain) terminates.
     """
     current = pid
     for _ in range(ANCESTRY_LIMIT):
-        found = panes.get((current, uid))
-        if found is not None:
-            return found
+        if (current, uid) in panes:
+            return current
         current = parents.get(current)
         if current is None:
             return None
     return None
+
+
+def pane_for(pid, parents, panes, uid):
+    """The pane an agent lives in, found by walking up its parents."""
+    return panes.get((pane_leader(pid, parents, panes, uid), uid))
+
+
+def keys_could_reach(row, agents, parents, terminal):
+    """Whether what is typed at `terminal`, its pane's, could be for this
+    agent. False where a press is refused whenever it comes
+    (target_still_there), as far as the table tells: the agent is a server,
+    or is on another terminal or none. A DIRECTORY_AGENTS one may stand for
+    another of its name above it (stands_for), so any of those will do.
+    `agents` is {pid: row} of every agent. "" for `terminal` is one that is
+    not known.
+
+    A row whose process names a pane is offered Approve, Deny and Reply, and
+    a refused Approve shows nothing. So one that could never take a key says
+    from the start that it is answered in its terminal."""
+    pid = row["pid"]
+    for _ in range(ANCESTRY_LIMIT):
+        each = agents.get(pid)
+        if each is not None and (each["comm"], each["uid"]) == (row["comm"], row["uid"]) \
+                and each["tty"] and terminal in ("", each["tty"]) and not is_server(each):
+            return True
+        if row["comm"] not in DIRECTORY_AGENTS or pid not in parents:
+            return False
+        pid = parents[pid]
+    return False
 
 
 PROC_FD = "/proc/%d/fd"
@@ -2899,8 +2928,11 @@ def real_uids(pids):
 def agent_processes(warnings, screens=True, over=None, owners=None, first=()):
     """Live agent processes.
 
-    `screens` False leaves out the pane captures and the "screen" field,
-    which the probe has no use for and which cost a tmux call per agy.
+    `screens` False is for the probe. It leaves out the pane captures and
+    the "screen" field, which cost a tmux call per agy, and names the pane
+    of every process in one, since what is counted there is who is outside
+    tmux. Otherwise a process names its pane only where keys_could_reach
+    says that keys typed there could be for it.
 
     Any user may name a process after an agent, so a user with more than
     MAX_AGENT_PROCESSES_PER_USER, or whose processes no longer fit in
@@ -2988,7 +3020,9 @@ def agent_processes(warnings, screens=True, over=None, owners=None, first=()):
     if skipped:
         warnings.append("%d tmux servers not contacted (over the per-user or time budget): %s"
                         % (len(skipped), ", ".join(skipped[:5])))
-    parents = dict((each.pid, each.ppid) for listed in table.rows.values() for each in listed)
+    everyone = dict((each.pid, each) for listed in table.rows.values() for each in listed)
+    parents = dict((pid, each.ppid) for pid, each in everyone.items())
+    listed_agents = dict((row["pid"], row) for row in agents)
     # The open files listed and the descriptors read, per user and in all.
     # One process may hold any number of descriptors on matching paths, so
     # past a share its list reads as open_failed (unknown), never as
@@ -3012,7 +3046,9 @@ def agent_processes(warnings, screens=True, over=None, owners=None, first=()):
 
         def call_timeout():
             return min(PROCESS_CALL_SECONDS, left(uid, began))
-        pane = pane_for(pid, parents, panes, uid)
+        leader = pane_leader(pid, parents, panes, uid)
+        pane = panes.get((leader, uid))
+        terminal = everyone[leader].tty if leader in everyone else ""
         entry = dict(row)
         del entry["uid"]
         limit = min(MAX_FDS_PER_PROCESS, MAX_FDS_PER_USER - fds_used[uid],
@@ -3044,7 +3080,7 @@ def agent_processes(warnings, screens=True, over=None, owners=None, first=()):
         timeout = call_timeout()
         entry.update({
             "cwd": process_cwd(pid, timeout=timeout, uid=uid) if timeout > 0 else "",
-            "pane": pane,
+            "pane": pane if not screens or keys_could_reach(row, listed_agents, parents, terminal) else None,
             "open": paths,
         })
         if row["comm"] in KIMI_AGENTS:
@@ -4585,8 +4621,12 @@ def descends(row, pid, rows):
 
 
 # The agents whose sessions the Mac matches to a process by its name and
-# working directory alone, taking the newest. Every other row names its
-# session's own process, from a record of the tool's or a file it holds.
+# working directory alone, taking the newest. Every other row names the one
+# process that has its session, from a record of the tool's or a file it
+# holds, and stands for no other. For Codex that is as a rule not the one on
+# the terminal: since 0.157 its sessions run in a server in the background,
+# one for all of a home's, and the program that started it may be showing
+# any of them.
 DIRECTORY_AGENTS = KIMI_AGENTS + ("opencode",)
 
 

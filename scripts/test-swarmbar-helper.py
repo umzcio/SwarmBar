@@ -2666,7 +2666,9 @@ class ProcessTableTests(unittest.TestCase):
         self.assertIn("bearcode-cli/apps/kimi-code/dist/main.mjs", bear["args"])
 
     def test_pane_found_through_ancestry(self):
-        runner = FakeRunner(panes={"/tmp/tmux-1000/default": "%3 500\n%4 999\n"})
+        # Two steps up. What a pane was started with is on its terminal.
+        runner = FakeRunner(ps=PS_SAMPLE.replace("pts/1", "pts/2"),
+                            panes={"/tmp/tmux-1000/default": "%3 500\n%4 999\n"})
         table, _ = self.run_table(runner)
         claude = [p for p in table if p["pid"] == 700][0]
         self.assertEqual(claude["pane"], {"socket": "/tmp/tmux-1000/default", "id": "%3"})
@@ -2692,7 +2694,7 @@ class ProcessTableTests(unittest.TestCase):
         with mock.patch.object(helper, "tmux_sockets",
                                return_value=[("/tmp/tmux-0/default", 0),
                                              ("/tmp/tmux-1000/default", 1000)]):
-            runner = FakeRunner(panes={"/tmp/tmux-1000/default": "%3 500\n"})
+            runner = FakeRunner(panes={"/tmp/tmux-1000/default": "%3 610\n"})
             table, _ = self.run_table(runner)
         claude = [p for p in table if p["pid"] == 700][0]
         self.assertEqual(claude["pane"]["id"], "%3")
@@ -4220,6 +4222,94 @@ class PaneInputTests(unittest.TestCase):
         for stdin in ("pipe:[12]", "socket:[3]", "/dev/null", "/dev/pts/9", "/dev/ttys004", ""):
             self.assertFalse(self.press(self.agent(700, "codex"), {700: {"stdin": stdin}}), stdin)
         self.assertTrue(self.press(self.agent(700, "codex"), {700: {"stdin": "/dev/tty"}}))
+
+    def shipped(self, table, facts=None, **options):
+        """{pid: whether it names a pane} of the agents in a snapshot, the
+        same on both systems, or this fails."""
+        table, answers = self.SHELL + table, []
+        for system, patched in on_each_system(FakeTable(table, facts)):
+            runner = FakeRunner(ps=table, panes={self.SOCKET: "%3 610\n"}, facts=facts, capture="Allow?\n")
+            with self.subTest(system=system), patched, mock.patch.object(helper, "run_command", runner), \
+                    mock.patch.object(helper, "tmux_sockets", return_value=[(self.SOCKET, self.ME)]), \
+                    mock.patch.object(helper, "process_cwd", return_value="/w"), \
+                    mock.patch.object(helper, "held_files", return_value=([], "read", 0)):
+                self.found = helper.agent_processes([], **options)
+            for each in self.found:
+                self.assertIn(each["pane"], (None, {"socket": self.SOCKET, "id": "%3"}))
+            answers.append(dict((each["pid"], each["pane"] is not None) for each in self.found))
+        self.assertEqual(answers[0], answers[1])
+        return answers[0]
+
+    def server(self, pid, args, ppid=700):
+        """An agent's process with no terminal, in a session of its own."""
+        return "  %d %d %d a ? %s %s\n" % (pid, ppid, self.ME, args.split()[0], args)
+
+    OFF_THE_TERMINAL = {"stdin": "/dev/null", "stat": "Ss", "tpgid": "-1", "sess": "9"}
+
+    def test_a_row_no_key_could_reach_names_no_pane(self):
+        # Codex runs its sessions in a server in the background, which is
+        # the process their rows name: it holds their files, has no terminal
+        # and was started by the program that does. Every key for such a row
+        # is refused, so a pane beside it only made the Mac offer Approve,
+        # Deny and Reply, and then do nothing.
+        table = self.agent(700, "codex") + self.server(720, "codex app-server --listen unix:// --managed-daemon")
+        self.assertEqual(self.shipped(table), {700: True, 720: False})
+        # Nor one on the terminal that only says it is a server.
+        for name, args in self.SERVERS:
+            parent = "claude" if name != "claude" else "codex"
+            table = self.agent(700, parent) + self.agent(710, name, args, ppid=700)
+            self.assertEqual(self.shipped(table), {700: True, 710: False}, args)
+        self.assertEqual(self.shipped(self.agent(700, "claude", "claude -p hello")), {700: False})
+        # Nor one on another terminal inside the pane, as under `script`.
+        inside = self.agent(700, "claude").replace("pts/2", "pts/7")
+        self.assertEqual(self.shipped(inside), {700: False})
+        for name, args in self.TALKED_TO:
+            self.assertEqual(self.shipped(self.agent(700, name, args)), {700: True}, args)
+
+    def test_a_row_that_stands_for_another_process_keeps_its_pane(self):
+        # OpenCode's and the Kimi family's rows name the newest process of
+        # the name in their directory, which stands for the one above it
+        # that reads the terminal, when there is one.
+        service = self.server(720, "opencode serve --service")
+        worker = self.agent(710, "opencode", "/x/opencode run /y/pyright.js --stdio", ppid=700)
+        self.assertEqual(self.shipped(self.agent(700, "opencode") + worker + service),
+                         {700: True, 710: True, 720: True})
+        self.assertEqual(self.shipped(self.agent(700, "claude") + service), {700: True, 720: False})
+        self.assertEqual(self.shipped(self.agent(700, "opencode", "opencode serve")), {700: False})
+
+    def test_agys_screen_is_read_whether_or_not_keys_could_reach_it(self):
+        # It shows a prompt the Mac tells the person of, wherever they then
+        # have to answer it.
+        for table in (self.agent(700, "agy"), self.agent(700, "agy").replace("pts/2", "pts/7")):
+            self.shipped(table)
+            self.assertEqual([each["screen"] for each in self.found], ["Allow?"])
+
+    def test_the_probe_says_which_pane_everything_is_in(self):
+        # Setup counts the sessions outside tmux by it, and none of these is.
+        table = (self.agent(700, "codex") + self.server(720, "codex app-server --managed-daemon")
+                 + self.agent(710, "claude", "claude mcp serve", ppid=700))
+        self.assertEqual(self.shipped(table, screens=False), {700: True, 710: True, 720: True})
+
+    def test_no_pane_is_left_off_where_a_press_could_be_let_through(self):
+        group = {"pgid": "700", "tpgid": "700", "stat": "S+"}
+        piped = dict(group, stdin="pipe:[1]")
+        tables = [(self.agent(700, name, args), {}) for name, args in self.TALKED_TO + self.SERVERS]
+        tables += [
+            (self.agent(700, "codex") + self.server(720, "codex app-server"), {720: self.OFF_THE_TERMINAL}),
+            (self.agent(700, "opencode") + self.server(720, "opencode serve"), {720: self.OFF_THE_TERMINAL}),
+            (self.agent(700, "claude") + self.server(720, "opencode serve"), {720: self.OFF_THE_TERMINAL}),
+            (self.agent(700, "kimi") + self.agent(710, "kimi", "kimi --worker", ppid=700), {700: group, 710: piped}),
+            (self.agent(700, "claude").replace("pts/2", "pts/7"), {}),
+            (self.agent(700, "claude") + self.agent(710, "codex", "codex mcp-server", ppid=700),
+             {700: group, 710: piped})]
+        for table, facts in tables:
+            named = self.shipped(table, facts)
+            taken = dict((each["pid"], self.press(table, facts, (each["pid"], each["comm"])))
+                         for each in self.found)
+            self.assertFalse([pid for pid in named if taken[pid] and not named[pid]], table)
+            # And here, where nothing is stopped or shared, no row offers
+            # what a press would not do.
+            self.assertEqual(taken, named, table)
 
     def test_a_programs_file_name_changes_nothing_on_the_terminal(self):
         # What an agent runs there may be named to make a second row, and a
