@@ -143,9 +143,9 @@ final class RemoteWizardModel {
     /// ps failed, so which sessions are in tmux is unknown, not none.
     static let tmuxUnknown = "SwarmBar couldn't list the processes on this host, so it can't tell which sessions are in tmux."
     /// A plan that isn't for every home the host is watched for.
-    static let homesLeftOut = "This plan leaves out homes that list too much to set up at once."
-    static let homesLeftOutOfUndo = "This plan leaves out homes that SwarmBar couldn't read, or that list too much to "
-        + "undo at once. Its changes may still be in them."
+    static let homesLeftOut = "This plan leaves out homes with too many agent profiles to set up at once."
+    static let homesLeftOutOfUndo = "This plan leaves out homes that SwarmBar couldn't read, or with too many agent "
+        + "profiles to undo at once. Its changes may still be in them."
     static let otherHomesNotUndone =
         "SwarmBar can't look at the other users' homes right now. Its changes may still be in them."
     nonisolated static let sudoersPath = "/etc/sudoers.d/swarmbar"
