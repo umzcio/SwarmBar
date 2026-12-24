@@ -765,26 +765,28 @@ enum SetupPlanner {
             let spellings = homeSpellings(home, probe)
             for file in probe.configs[home.path] ?? [] where file.tool == "opencode" {
                 if let key = Seen.key(file), owners[key] != home.path { continue }
-                guard let sha = file.sha256, let current = file.text, let backup = file.backupText,
+                guard file.backupText != nil || file.backupUnreadable == true,
                       let relative = relative(file.path, under: spellings),
                       changes.count + restores.count + byHand.count < maxChanges, seen.first(file.path, file)
                 else { continue }
-                var text = current
+                var text = file.text
                 var description = "Put the permission rules in \(file.path) back in the order they had before SwarmBar"
                 if let change = planned[file.path], case .write(let newText, _) = change.action {
                     text = newText
                     description = "\(change.description), and put its permission rules back in the order "
                         + "they had before SwarmBar"
                 }
-                var order = OpenCodeRuleOrder.of(text, backup: backup)
-                if case .sorted = order, !isConfigShape(relative, tool: .openCode) || !isShellSafe(file.path) {
+                var order = OpenCodeRuleOrder.of(text, backup: file.backupText)
+                if case .sorted(let restored?) = order {
+                    if let sha = file.sha256, isConfigShape(relative, tool: .openCode), isShellSafe(file.path) {
+                        restores.append(PlannedChange(
+                            tool: .openCode, path: file.path, expectSHA256: sha,
+                            action: .write(newText: restored, mode: configMode), description: description, home: home))
+                        continue
+                    }
                     order = .sorted(restored: nil)
                 }
-                if case .sorted(let restored?) = order {
-                    restores.append(PlannedChange(
-                        tool: .openCode, path: file.path, expectSHA256: sha,
-                        action: .write(newText: restored, mode: configMode), description: description, home: home))
-                } else if let notice = order.notice(proseQuoted(file.path)) {
+                if let notice = order.notice(proseQuoted(file.path)) {
                     byHand.append(PlannedChange(
                         tool: .openCode, path: file.path, expectSHA256: "", action: .byHand,
                         description: "Edit by hand: \(notice)", home: home))

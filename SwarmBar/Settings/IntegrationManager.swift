@@ -79,7 +79,7 @@ final class IntegrationManager {
     private func refreshOpenCodeOrder() {
         let orders = openCodeConfigs.map { config in
             (path: (config.resolvingSymlinksInPath().path as NSString).abbreviatingWithTildeInPath,
-             order: (try? ruleOrder(config)) ?? .owners)
+             order: ruleOrder(config))
         }
         let notices = orders.compactMap { $0.order.notice($0.path) }
         openCodeOrderNotice = notices.isEmpty ? nil : notices.joined(separator: "\n")
@@ -211,7 +211,7 @@ final class IntegrationManager {
     func restoreOpenCodeOrder() {
         do {
             for config in openCodeConfigs {
-                if case .sorted(let restored?) = try ruleOrder(config) { try writeBackedUp(restored, to: config) }
+                if case .sorted(let restored?) = ruleOrder(config) { try writeBackedUp(restored, to: config) }
             }
             refresh()
         } catch {
@@ -220,10 +220,10 @@ final class IntegrationManager {
     }
 
     /// A config with no backup is one SwarmBar never changed.
-    private func ruleOrder(_ config: URL) throws -> OpenCodeRuleOrder {
+    private func ruleOrder(_ config: URL) -> OpenCodeRuleOrder {
         let backup = backupURL(for: config)
         guard fm.fileExists(atPath: backup.path) else { return .owners }
-        return .of(try readOrEmpty(config, fallback: ""), backup: try readOrEmpty(backup, fallback: ""))
+        return .of(try? readOrEmpty(config, fallback: ""), backup: try? readOrEmpty(backup, fallback: ""))
     }
 
     // MARK: - File plumbing

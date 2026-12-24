@@ -105,6 +105,39 @@ struct JSONText {
         }
     }
 
+    /// The text with a space for each comment, `//` or `/* */`, as readers
+    /// that allow them take it. For looking at a file, never for writing one.
+    static func withoutComments(_ text: String) -> String {
+        let bytes = Array(text.utf8)
+        var kept: [UInt8] = []
+        var at = 0
+        var inString = false
+        while at < bytes.count {
+            let start = at
+            switch (bytes[at], at + 1 < bytes.count ? bytes[at + 1] : 0) {
+            case (UInt8(ascii: "\\"), _) where inString:
+                at += 2
+            case (UInt8(ascii: "\""), _):
+                inString.toggle()
+                at += 1
+            case (UInt8(ascii: "/"), UInt8(ascii: "/")) where !inString:
+                while at < bytes.count, bytes[at] != UInt8(ascii: "\n"), bytes[at] != UInt8(ascii: "\r") { at += 1 }
+                kept.append(UInt8(ascii: " "))
+                continue
+            case (UInt8(ascii: "/"), UInt8(ascii: "*")) where !inString:
+                at += 3
+                while at < bytes.count, bytes[at - 1] != UInt8(ascii: "*") || bytes[at] != UInt8(ascii: "/") { at += 1 }
+                at += 1
+                kept.append(UInt8(ascii: " "))
+                continue
+            default:
+                at += 1
+            }
+            kept += bytes[start..<min(at, bytes.count)]
+        }
+        return String(decoding: kept, as: UTF8.self)
+    }
+
     /// `value` as a JSON string literal.
     static func literal(_ value: String) -> [UInt8] {
         let data = try? JSONSerialization.data(

@@ -928,6 +928,39 @@ import Testing
             == (try OpenCodeConfigTransform.uninstall(edited, family: .remote)))
     }
 
+    /// A commented config is a hand edit, for its plugin list and for its
+    /// order alike, and one that could not be read is not taken for right.
+    @Test func aHostConfigThatCannotBeEditedOrReadIsToldAnyway() throws {
+        let path = Self.openCodePath + "c"
+        let commented = "// mine\n" + (try ReorderedOpenCodeConfig.rewritten(plugins: [Self.openCodeSpec]))
+        let unread = "Edit by hand: SwarmBar can't check whether an earlier version sorted the permission rules in "
+            + "\(path). OpenCode follows the last one that matches, so compare them with \(path).backup-swarmbar."
+        for (text, line) in [(commented, Self.orderByHand(path)), (nil, unread), ("{", unread)] as [(String?, String)] {
+            let probe = Self.probe(
+                tools: ["/root": ["opencode"]], installed: ["/root": ["opencode"]],
+                configs: ["/root": [.init(
+                    tool: "opencode", path: path, sha256: String(repeating: "a", count: 64), text: text,
+                    backupText: ReorderedOpenCodeConfig.original)]])
+            for plan in [try Self.plan(probe), try SetupPlanner.undoPlan(probe: probe, watchAs: .everyUser)] {
+                #expect(plan.orderRestores.isEmpty)
+                #expect(plan.ordersByHand == [path])
+                #expect(plan.changes.last?.description == line)
+                #expect(plan.changes.last?.action == .byHand)
+            }
+        }
+        // Nor is a backup the helper could not read taken for none.
+        for (unreadable, told) in [(true, true), (nil, false)] as [(Bool?, Bool)] {
+            var file = Self.config("opencode", path, ReorderedOpenCodeConfig.original)
+            file.backupUnreadable = unreadable
+            let plan = try Self.plan(Self.probe(tools: ["/root": ["opencode"]], configs: ["/root": [file]]))
+            #expect(plan.changes.contains { $0.description == unread } == told)
+        }
+        // Fine as it is, a comment is nothing to say about the order.
+        let fine = Self.openCodeProbe("// mine\n" + ReorderedOpenCodeConfig.original,
+                                      backup: ReorderedOpenCodeConfig.original, path: path)
+        #expect(try Self.plan(fine).ordersByHand.isEmpty)
+    }
+
     /// The order is a home's own to have back: never through a config that
     /// leads out of it, or shared with another home that owns it. One in a
     /// place the helper does not write is a hand edit. And a hand edit to

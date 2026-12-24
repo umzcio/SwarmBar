@@ -560,6 +560,37 @@ struct OpenCodeToggleTests {
         #expect(manager.openCodeOrderNotice != nil)
     }
 
+    /// The file SwarmBar prefers is the one where comments are normal. One
+    /// added to it since the sort is no reason to say nothing, and neither
+    /// is a file that cannot be read at all.
+    @Test func aConfigThatCannotBeEditedOrReadIsToldAnyway() throws {
+        let jsonc = config.deletingPathExtension().appendingPathExtension("jsonc")
+        let kept = jsonc.appendingPathExtension("backup-swarmbar")
+        try Data(ReorderedOpenCodeConfig.original.utf8).write(to: kept)
+        let commented = "// my rules\n" + (try ReorderedOpenCodeConfig.rewritten())
+        let manager = IntegrationManager(home: home)
+        for (now, byHand) in [(Data(commented.utf8), true), (Data([0x7B, 0xFF, 0x7D]), false), (Data("{".utf8), false)] {
+            try now.write(to: jsonc)
+            manager.refresh()
+            let notice = try #require(manager.openCodeOrderNotice)
+            #expect(notice == (byHand
+                ? "An earlier version of SwarmBar may have sorted the permission rules in \(shown(jsonc)), and OpenCode "
+                    + "follows the last one that matches. Put them back by hand, keeping what has changed since: "
+                    + "\(shown(kept)) has the order from before."
+                : "SwarmBar can't check whether an earlier version sorted the permission rules in \(shown(jsonc)). "
+                    + "OpenCode follows the last one that matches, so compare them with \(shown(kept))."))
+            #expect(!manager.canRestoreOpenCodeOrder)
+            manager.restoreOpenCodeOrder()
+            #expect(try data(jsonc) == now)
+        }
+        // A backup that cannot be read says nothing about the order either.
+        try Data(try ReorderedOpenCodeConfig.rewritten().utf8).write(to: jsonc)
+        try Data([0xFF]).write(to: kept)
+        manager.refresh()
+        #expect(manager.openCodeOrderNotice?.hasPrefix("SwarmBar can't check whether") == true)
+        #expect(!manager.canRestoreOpenCodeOrder)
+    }
+
     /// Switched on with this version, which leaves the order alone, so the
     /// move after that is the person's own: nothing to say or to undo.
     @Test func thePersonsOwnMoveIsNotToldAsSwarmBars() throws {
@@ -813,6 +844,54 @@ struct OpenCodeRuleOrderTests {
         #expect(OpenCodeRuleOrder.of("{\(moved)}", backup: "{\(rules)}") == .sorted(restored: "{\(rules)}"))
     }
 
+    /// Comments are normal in opencode.jsonc, and SwarmBar edits no file
+    /// that has them, but it can still look. Somebody who had added one to
+    /// a file it had sorted was told nothing, as if the order were right.
+    @Test func aCommentedConfigIsToldAndLeftToThePerson() throws {
+        let sorted = try Config.rewritten()
+        for commented in [
+            "// mine\n" + sorted, sorted + "/* the end */",
+            sorted.replacingOccurrences(of: "\"bash\" : {", with: "\"bash\" : { // \"shell\" }\n /* \"a\": \"*\\/\", */"),
+        ] {
+            #expect(JSONText(commented) == nil, "\(commented)")
+            #expect(OpenCodeRuleOrder.of(commented, backup: Config.original) == .sorted(restored: nil), "\(commented)")
+        }
+        #expect(OpenCodeRuleOrder.of("// mine\n" + Config.original, backup: Config.original) == .owners)
+        // A comment in the backup is no reason not to go by it.
+        #expect(OpenCodeRuleOrder.of(sorted, backup: "/* mine */" + Config.original)
+            == .sorted(restored: try #require(Config.restored(sorted))))
+    }
+
+    /// Marks inside a string are the string's, and a comment ends where
+    /// OpenCode ends it.
+    @Test func commentsAreLeftOutAsOpenCodeDoes() {
+        for (text, read) in [
+            (#"{"a": "https://b", "c\"//": "/* d */"}"#, #"{"a": "https://b", "c\"//": "/* d */"}"#),
+            ("{// a \"b\r\n\"c\": 1 // d\n}// e", "{ \r\n\"c\": 1  \n} "),
+            ("{/**/\"a\"/* // \n * \" */: 1/*/ 2 */}", "{ \"a\" : 1 }"),
+            (#"{"a\\": 1, /* "b"#, #"{"a\\": 1,  "#), ("\"\\", "\"\\"), ("/", "/"), ("", ""),
+        ] {
+            #expect(JSONText.withoutComments(text) == read, "\(text.debugDescription)")
+        }
+    }
+
+    /// Could not look is not the same as nothing to say, unless the one
+    /// that can be read settles it: a config with no rules, or a backup with
+    /// none that a sort would have moved, has no order to lose.
+    @Test func aFileThatCannotBeReadIsNotTakenForRight() {
+        for unread in [nil, "{", "not json", "[1]", #"{"permission": {env:RULES}}"#] as [String?] {
+            let shown = unread ?? "nil"
+            #expect(OpenCodeRuleOrder.of(unread, backup: Config.original) == .unknown, "\(shown)")
+            #expect(OpenCodeRuleOrder.of(Config.original, backup: unread) == .unknown, "\(shown)")
+            #expect(OpenCodeRuleOrder.of(unread, backup: unread) == .unknown, "\(shown)")
+            for none in ["{}", "", #"{"theme": "t", "model": "m"}"#] {
+                #expect(OpenCodeRuleOrder.of(unread, backup: none) == .owners, "\(shown) after \(none)")
+                #expect(OpenCodeRuleOrder.of(none, backup: unread) == .owners, "\(none) after \(shown)")
+            }
+            #expect(OpenCodeRuleOrder.of(unread, backup: bash(#""*": "ask", "git *": "allow""#)) == .owners, "\(shown)")
+        }
+    }
+
     /// Made-up rules, sorted and then edited, from a fixed seed. Whatever is
     /// put back has the backup's order and every rule written since with
     /// the same ones before it as when it was written, worked out here the
@@ -837,6 +916,8 @@ struct OpenCodeRuleOrderTests {
             case .sorted(nil):
                 #expect(target != now && !target.keepsNewRules(of: now, since: before), "\(shown)")
                 seen.byHand += 1
+            case .unknown:
+                Issue.record("\(shown) was not read")
             }
         }
         #expect(min(seen.restored, seen.byHand, seen.owners) > 100, "\(seen)")

@@ -13,22 +13,31 @@ enum OpenCodeRuleOrder: Equatable {
     /// Still the one a sort left. `restored` is the config with its rules
     /// in the backup's order, or nil where only a person can put them back.
     case sorted(restored: String?)
+    /// Anybody's guess: one of the two files can't be read.
+    case unknown
 
-    static func of(_ text: String, backup: String) -> Self {
-        guard let config = OpenCodeConfigTransform.read(text), let before = OpenCodeConfigTransform.read(backup)
-        else { return .owners }
-        let originals = sections(before)
+    /// Either text is nil for a file that is there and can't be read.
+    static func of(_ text: String?, backup: String?) -> Self {
+        let (config, before) = (text.flatMap(look), backup.flatMap(look))
+        let (rules, originals) = (config.map(sections), before.map(sections))
+        guard let text, let config, let before, let rules, let originals else {
+            // The one that can be read may settle it: with no rules now, or
+            // none then that a sort would have moved, no order was lost.
+            let isSettled = rules?.isEmpty == true || originals?.values.contains(where: isMovedByASort) == false
+            return isSettled ? .owners : .unknown
+        }
         var edits: [JSONText.Edit] = []
-        var byHand = false
+        // SwarmBar edits no file with comments.
+        var byHand = OpenCodeConfigTransform.read(text) == nil
         // Whose "permission" has a rule written since, and whose "tools" moves.
         var changed: Set<[[UInt8]]> = [], moved: Set<[[UInt8]]> = []
-        for (path, rules) in sections(config) {
+        for (path, section) in rules {
             var restoration = Restoration(config: config, before: before)
-            let isKnown = restoration.write(rules, originals[path])
+            let isKnown = restoration.write(section, originals[path])
             if path.last == permissionKey, !isKnown { changed.insert(Array(path.dropLast())) }
             guard restoration.foundSorted else { continue }
             if path.last == toolsKey { moved.insert(Array(path.dropLast())) }
-            edits.append(.init(rules.range, restoration.text))
+            edits.append(.init(section.range, restoration.text))
             byHand = byHand || restoration.byHand
         }
         guard !edits.isEmpty, !wasNeverSorted(config.root, since: before.root) else { return .owners }
@@ -49,6 +58,9 @@ enum OpenCodeRuleOrder: Equatable {
         case .sorted(restored: nil):
             Self.sortedNotice(path) + " Put them back by hand, keeping what has changed since: "
                 + "\(path).backup-swarmbar has the order from before."
+        case .unknown:
+            "SwarmBar can't check whether an earlier version sorted the permission rules in \(path). OpenCode "
+                + "follows the last one that matches, so compare them with \(path).backup-swarmbar."
         }
     }
 
@@ -56,6 +68,11 @@ enum OpenCodeRuleOrder: Equatable {
     static func sortedNotice(_ place: String) -> String {
         "An earlier version of SwarmBar may have sorted the permission rules in \(place), "
             + "and OpenCode follows the last one that matches."
+    }
+
+    /// A config as OpenCode reads it, comments and all.
+    private static func look(_ text: String) -> JSONText? {
+        OpenCodeConfigTransform.read(text) ?? OpenCodeConfigTransform.read(JSONText.withoutComments(text))
     }
 
     /// Where OpenCode reads permission rules from, by the keys that lead
@@ -141,6 +158,12 @@ enum OpenCodeRuleOrder: Equatable {
         }
     }
 
+    /// Whether a sort would change the order of anything in here.
+    private static func isMovedByASort(_ node: JSONText.Node) -> Bool {
+        guard case .object(let members) = node.kind else { return false }
+        return !isSorted(members.map(\.key)) || members.contains { isMovedByASort($0.value) }
+    }
+
     /// Whether anything but the rules is still in an order its owner gave
     /// it. The sort took in the whole file, so then none has been near this
     /// one since the backup, and a person moved whatever has moved. Without
@@ -172,9 +195,10 @@ enum OpenCodeRuleOrder: Equatable {
     /// than their letters, so JSONSerialization, which did it, is asked.
     private static func isSorted(_ keys: [[UInt8]]) -> Bool {
         guard keys.count > 1 else { return true }
-        let names = keys.map { String(decoding: $0, as: UTF8.self) as NSString }
-        let object = NSDictionary(objects: names, forKeys: names)
-        guard let data = try? JSONSerialization.data(withJSONObject: object, options: .sortedKeys),
+        let object = NSDictionary(
+            objects: keys.map { _ in 0 }, forKeys: keys.map { String(decoding: $0, as: UTF8.self) as NSString })
+        guard let data = try? JSONSerialization.data(
+                withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes]),
               let sorted = JSONText(String(decoding: data, as: UTF8.self))
         else { return false }
         return sorted.members.map(\.key) == keys
