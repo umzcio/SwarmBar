@@ -134,6 +134,25 @@ struct ScriptInvocationTests {
         let output = try #require(TerminalFocuser.runScript(script, arguments: [tricky, "Z", "", "1"]))
         #expect(output == "4|\(tricky)|ZZ||1")
     }
+
+    /// Whatever a value opens with, scalar for scalar.
+    @Test func theDataArrivesFromItsFirstScalar() throws {
+        let script = """
+            on run argv
+              set said to ""
+              repeat with i from 1 to count of argv
+                repeat with n in (id of (item i of argv)) as list
+                  set said to said & n & " "
+                end repeat
+                set said to said & "|"
+              end repeat
+              return said
+            end run
+            """
+        let values = ["\u{FEFF}", "\u{FEFF}ab", "\u{FEFF}\u{FEFF}a", "\u{FFFE}ab", "\u{0}a", "\u{1}a", "\u{301}a", "\u{10FFFF}a", "\u{2029}a", ""]
+        let expected = values.map { $0.unicodeScalars.map { "\($0.value) " }.joined() + "|" }.joined()
+        #expect(TerminalFocuser.runScript(script, arguments: values) == expected)
+    }
 }
 
 @MainActor

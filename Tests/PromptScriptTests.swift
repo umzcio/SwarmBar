@@ -176,6 +176,14 @@ struct PromptScriptTests {
                                   isThere: !shown.unicodeScalars.starts(with: mine.unicodeScalars)))
             }
         }
+        // A byte order mark at the start of a value is taken for one on its
+        // way into a script, and dropped, or turns what follows around.
+        for (one, other) in [("\u{FEFF}$ a", "$ a"), ("\u{FEFF}\u{FEFF}$ a", "\u{FEFF}$ a"), ("\u{FFFE}$ a", "$ a")] {
+            for (mine, shown) in [(one, other), (other, one), (one, one), (other, other)] {
+                cases.append(Case(what: "\(mine.debugDescription) for \(shown.debugDescription)", answer: Self.answer([mine]),
+                                  text: "x\n" + shown, isThere: mine == shown))
+            }
+        }
         try Self.check(cases)
     }
 
@@ -419,7 +427,7 @@ struct PromptScriptTests {
     /// AppleScript splits otherwise may only be refused.
     @Test func onAnyScreenTheTwoChecksAgree() throws {
         var dice = Dice(state: 7)
-        let marks = ["a", "A", " ", " ", "\t", "\u{301}", "\u{200B}", "\u{A0}", "|", "e\u{301}", "\u{E9}", "\u{1F600}", "\r", "\u{2028}"]
+        let marks = ["a", "A", " ", " ", "\t", "\u{301}", "\u{200B}", "\u{A0}", "|", "e\u{301}", "\u{E9}", "\u{1F600}", "\r", "\u{2028}", "\u{FEFF}"]
         func text(_ most: Int) -> String { (0..<Int.random(in: 0...most, using: &dice)).map { _ in marks.randomElement(using: &dice)! }.joined() }
         var cases: [(answer: PromptAnswer, text: String, rows: Int)] = []
         for _ in 0..<600 {

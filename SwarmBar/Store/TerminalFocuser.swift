@@ -1633,10 +1633,17 @@ enum TerminalFocuser {
     /// a prompt on a tall and wide terminal is past. The script itself,
     /// unchanged, is wrapped in a script object whose run handler gets the
     /// values as its `argv`, exactly as osascript's arguments arrived before.
+    ///
+    /// Except for a byte order mark at the start of one. `run script` takes
+    /// that for a mark and drops it, and one the wrong way round turns every
+    /// character after it around. A row of a prompt that opened with one was
+    /// then found where there was none, so such a value is given another in
+    /// front, to lose in its place.
     nonisolated static func scriptInvocation(_ script: String, arguments: [String]) -> ScriptInvocation {
         guard !arguments.isEmpty else { return ScriptInvocation(arguments: ["-"], input: script) }
         let values = arguments.map { value in
-            "my swarmbarText(\"\(value.unicodeScalars.map { String($0.value) }.joined(separator: ","))\")"
+            let mark = value.unicodeScalars.first.map(["\u{FEFF}", "\u{FFFE}"].contains) == true ? "\u{FEFF}" : ""
+            return "my swarmbarText(\"\((mark + value).unicodeScalars.map { String($0.value) }.joined(separator: ","))\")"
         }
         let wrapped = """
             script swarmbarScript
