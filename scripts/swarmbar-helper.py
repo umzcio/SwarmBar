@@ -4646,9 +4646,10 @@ HOME_BYTES_PER_SECOND = 1024 * 1024
 # refused but read more slowly: its next connection is not accepted, and its
 # broker not read, until it has paid.
 #
-# An event costs about a fifth of a millisecond, and a request that asks,
-# whose process is looked up, about three. Those 480 are two thirds of a
-# second on a fast machine, and 60 a second less than a tenth of one.
+# An event costs about a fifth of a millisecond, and one that asks, whose
+# process and all above it are looked up, up to fifteen on macOS, where that
+# is a ps for each. Those 480 are two and a half seconds at the most, and
+# what twenty agents send in an ordinary minute is a small part of one.
 HOME_WORK_BURST = 3
 HOME_WORK_PER_SECOND = 0.2
 # A debt smaller than this many seconds is left to grow, so that a home at
@@ -6443,9 +6444,13 @@ class HookHome(object):
         payload = None
         if body is not None and self.relay.admit(self.home, handler.rfile.taken):
             with self.turn:
+                # Again, since as many as a home may have were accepted
+                # before the first of them was counted.
+                self.rest()
                 payload = parse_line(body)
                 if payload is not None and not mac_can_read(payload):
                     payload = None
+                self.count()
         # A follower takes no longer account either (followed_hook).
         if match is None or payload is None or self.closing \
                 or (account is not None and len(account) > HOOK_HEADER_MAX):
@@ -6535,7 +6540,11 @@ class HookHome(object):
             return
         if not gone:
             handler.answer(body if body is not None else {})
-        self.publish(self.resolved(rid))
+        # A few words, which wait for no turn: until they are out, a row goes
+        # on offering Approve.
+        over = self.resolved(rid)
+        self.broadcast(encode_lines([over]))
+        self.relay.emit(over)
 
     # Shutdown
 

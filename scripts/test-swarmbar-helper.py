@@ -5198,14 +5198,52 @@ class HookBudgetTests(unittest.TestCase):
         self.assertFalse(answered_within(waiting[0], 0.3))
         # Meanwhile the other home is served as ever.
         self.assertEqual(read_response(self.ask(self.b, "Stop"))[2], {})
-        # Nothing was refused: each is answered once the last is paid for.
-        for client in waiting:
+        # Nothing was refused: one of them is answered, whichever it is, each
+        # time the last is paid for.
+        for n in range(1, 4):
             self.clock.advance(1 / helper.HOME_WORK_PER_SECOND)
-            self.assertEqual(read_response(client)[2], {})
+            self.assertTrue(wait_until(
+                lambda: sum(answered_within(client, 0) for client in waiting) == n, 5))
+        self.assertEqual([read_response(client)[2] for client in waiting], [{}] * 3)
         self.assertEqual(len(calls), helper.HOME_WORK_BURST + 1 + 3 + 1)
         slowed = [w for w in self.relay.refresh() if "slowed" in w]
         self.assertEqual(len(slowed), 1, slowed)
         self.assertIn(self.a, slowed[0])
+
+    def test_requests_accepted_together_wait_for_each_other_to_be_paid_for(self):
+        # As many as a home may have can be in before the first is counted,
+        # and gone through one after another they were many times its share.
+        clock, gate, calls, parse = ThreadClock(), threading.Event(), [], helper.parse_line
+        self.addCleanup(gate.set)
+
+        def costly(line):
+            calls.append(line)
+            gate.wait(5)
+            clock.spend(helper.HOME_WORK_BURST + 1)
+            return parse(line)
+        with mock.patch.object(helper, "thread_seconds", clock), \
+                mock.patch.object(helper, "parse_line", costly):
+            clients = [self.ask(self.a, "Stop") for _ in range(helper.MAX_HOOK_CONNECTIONS)]
+            server = self.relay.hubs[self.a].servers[0]
+            self.assertTrue(wait_until(lambda: server.active == len(clients)))
+            gate.set()
+            for n in range(1, len(clients) + 1):
+                self.assertTrue(wait_until(
+                    lambda: sum(answered_within(client, 0) for client in clients) == n, 5))
+                self.assertFalse(wait_until(lambda: len(calls) > n, 0.2))
+                self.clock.advance(self.relay.owed(self.a))
+            self.assertEqual(len(calls), len(clients))
+
+    def test_the_end_of_a_hold_waits_for_no_turn(self):
+        # A row goes on offering Approve until it is out, and what its home
+        # has yet to pay for can be a long wait.
+        held = self.ask(self.a)
+        asked = self.sink.wait_for(lambda e: e.get("home") == self.a and e.get("held"))
+        with self.relay.hubs[self.a].turn:
+            self.assertEqual(self.relay.handle_reply({"rid": asked["rid"], "body": {"x": 1}}),
+                             {"ok": True})
+            self.assertEqual(read_response(held)[2], {"x": 1})
+            self.assertIsNotNone(self.sink.wait_for(is_resolved(asked["rid"])))
 
     def test_a_decision_is_paid_for_by_its_home(self):
         # It runs on a thread of its own, and how long it takes is up to what
