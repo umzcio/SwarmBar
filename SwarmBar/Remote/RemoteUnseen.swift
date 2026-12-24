@@ -35,6 +35,16 @@ struct RemoteUnseen: Sendable {
     /// What the home's owner has running, by the same snapshot.
     let processes: RemoteProcessFacts
 
+    /// The part of a home that `path`, beneath it, is or is in: the folder at
+    /// its top that some tool keeps its state in, the same one for all of
+    /// Claude Code's. Empty for the home itself, and nil for what is no
+    /// tool's and can hide no row. By its bytes, since the host names it.
+    nonisolated static func part(at path: some Collection<UInt8>) -> String? {
+        let name = Array(path.prefix { $0 != UInt8(ascii: "/") })
+        if name.starts(with: ".claude".utf8) { return ".claude" }
+        return ["", ".codex", ".kimi-code", ".bearcode", ".local", ".grok", ".gemini"].first { name.elementsEqual($0.utf8) }
+    }
+
     /// What the paths `left` out of `home` are to each tool that keeps its
     /// state there, by the layout the tools give it (SPECS in
     /// swarmbar-helper.py). `rowID` is the id of the row of a session, by

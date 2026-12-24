@@ -2148,6 +2148,31 @@ struct RemoteMirrorTests {
 
     // MARK: What the newest snapshot read
 
+    /// A host says at most once, if its helper is ours, that it left a home
+    /// out. One that says so as often as it likes, after leaving out as many
+    /// folders in it, had the two multiplied: two replies of a few megabytes
+    /// made gigabytes of paths. Nor may they add up from poll to poll.
+    @Test("what was left out of a home is told once, however often and of however much the host says it")
+    func whatWasLeftOutIsToldOnce() throws {
+        let mirror = makeMirror()
+        defer { try? mirror.reset() }
+        let count = 700, kept = file("/home/u/.claude/projects/p/s.jsonl", size: 3, chunks: [(0, "{}\n")])
+        func leavingOut(_ paths: [String]) throws -> [String] {
+            let next = snapshot(files: [kept], omitted: paths.map { RemoteOmission(path: $0, reason: "synthetic") })
+            try mirror.apply(next)
+            return mirror.unseen(by: next)["/home/u"] ?? []
+        }
+        #expect(try leavingOut([]).isEmpty)
+        let homes = (0..<count).map { ["/home/u", "/home/u/", "/home//u"][$0 % 3] }
+        for poll in 0..<4 {
+            let folders = (0..<count).flatMap { ["/home/u/.x\(poll)-\($0)", "/home/u/.claude-\(poll)-\($0)/projects"] }
+            #expect(try leavingOut(folders + ["/home/u/.codex/sessions"]).count == count + 1, "poll \(poll)")
+            // The parts of it that were not shown, by the tools that keep
+            // their state there, and nothing for what is nobody's.
+            #expect(try leavingOut(homes).sorted() == ["/home/u/.claude", "/home/u/.codex"], "poll \(poll)")
+        }
+    }
+
     /// An answer waits for its turn at the mirror and keeps the next poll
     /// waiting for its own, and what it asks first is which files were read.
     /// Telling that goes through every name every home lists, so it was the

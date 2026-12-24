@@ -849,31 +849,38 @@ struct RemoteMirror: Sendable {
     /// helper that ran out of time has shipped some of it. That takes a
     /// snapshot that left out nothing in it, once. `before` is what this
     /// gave the last time, nil when the stream had not listed the home. It is
-    /// told for each directory at the top of the home, one tool's or less,
-    /// so a home that never gets through all of its tools at once is still
-    /// known to have shown each.
+    /// told for each tool's part of the home (RemoteUnseen.part), so a home
+    /// that never gets through all of its tools at once is still known to
+    /// have shown each.
+    ///
+    /// Those parts are few, whatever the host calls its folders, and are told
+    /// of once, however often it says that it left out the home. As many as
+    /// it named the last time, for each time it says so now, came to
+    /// gigabytes for two short replies.
     private func unseen(
         _ leftOut: [(path: String, url: URL)], of home: String, before: [String]?
     ) -> [String] {
-        let open = before.map { Set($0.map { Self.top(of: $0, in: home) }) }
-        return leftOut.flatMap { path, url -> [String] in
+        let above = Self.exact(home).count + 1
+        func part(_ path: String) -> String? { RemoteUnseen.part(at: Self.exact(path).dropFirst(above)) }
+        // The parts not shown yet, or nil while the home itself has not been.
+        let parts = before.map { Set($0.compactMap(part)) }
+        let open = parts.flatMap { $0.contains("") ? nil : $0 }
+        var unseen: [String] = [], isLeftOut = false
+        for (path, url) in leftOut {
+            guard let part = part(path) else { continue }
             var info = stat()
-            guard lstat(url.path, &info) == 0 else { return [path] }
-            // A file kept as it was is read as it was.
-            guard info.st_mode & S_IFMT == S_IFDIR else { return [] }
-            guard let open, !open.contains("") else { return [path] }
-            let top = Self.top(of: path, in: home)
-            // Of a home left out whole, the parts that never were shown.
-            if top.isEmpty { return open.sorted().map { home + "/" + $0 } }
-            return open.contains(top) ? [path] : []
+            if lstat(url.path, &info) == 0 {
+                // A file kept as it was is read as it was.
+                guard info.st_mode & S_IFMT == S_IFDIR else { continue }
+                if let open {
+                    isLeftOut = isLeftOut || part.isEmpty
+                    guard open.contains(part) else { continue }
+                }
+            }
+            unseen.append(path)
         }
-    }
-
-    /// The name at the top of `home` that a remote path is or is in, empty
-    /// for the home itself.
-    private static func top(of path: String, in home: String) -> String {
-        let below = exact(path).dropFirst(exact(home).count + 1)
-        return String(decoding: below.prefix { $0 != slash }, as: UTF8.self)
+        // Of a home left out whole, the parts that never were shown.
+        return isLeftOut ? unseen + (open ?? []).sorted().map { home + "/" + $0 } : unseen
     }
 
     /// An amount of what the mirror is held to.
