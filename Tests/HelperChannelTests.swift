@@ -336,8 +336,9 @@ struct HelperChannelTests {
     @Test("a decision no held request takes is not reported as delivered", .enabled(if: pythonAvailable))
     func aDecisionNobodyTakesFails() async throws {
         let channel = SSHChannel(launch: try localHelper())
+        _ = try await channel.request("ping")
         await #expect {
-            try await channel.sendHookReply(rid: "0123456789abcdef", body: .object([:]))
+            try await channel.sendHookReply(rid: "0123456789abcdef", body: .object([:]), to: 1)
         } throws: { error in
             guard case SSHChannelError.badResponse(let said) = error else { return false }
             return said.contains("no request here is waiting for that answer")
@@ -727,7 +728,7 @@ struct HelperChannelTests {
         #expect(home(of: await events.next()) == a)
         #expect(home(of: await events.next()) == b)
         let answer = JSONValue.object(["decision": .string("allow")])
-        try await channel.sendHookReply(rid: "\(b)-0", body: answer)
+        try await channel.sendHookReply(rid: "\(b)-0", body: answer, to: 1)
         #expect(try await replies(channel).last == .init(rid: "\(b)-0", body: answer))
         #expect(await channel.generation == 1)
         await channel.shutdown()
@@ -826,6 +827,37 @@ struct HelperChannelTests {
         for _ in 0..<50 { await Task.yield() }
         #expect(await channel.waitingRequests == 0)
         #expect(await channel.generation == 1)
+        await channel.shutdown()
+    }
+
+    /// Another process has never heard of the request. Asking it anyway
+    /// started one where none ran, so a host that asked and went got a new
+    /// one each time however often it had failed.
+    @Test("an answer goes to the helper process that asked, and starts no other", .enabled(if: pythonAvailable))
+    func anAnswerGoesOnlyWhereItWasAsked() async throws {
+        let channel = SSHChannel(launch: try scriptedHelper(), log: { _ in })
+        _ = try await channel.request(
+            "hooks", ["home": .string("/home/a"), "count": .int(1), "held": .bool(true)])
+        var events = channel.events.makeAsyncIterator()
+        let asked = try #require(await events.next())
+        func answer() async throws {
+            try await channel.sendHookReply(rid: "/home/a-0", body: .object(["x": .int(1)]), to: asked.generation)
+        }
+        await #expect(throws: SSHChannelError.self) { _ = try await channel.request("die") }
+        #expect(await channel.currentBackoff == 2)
+
+        // Nobody is there to take it, and that is one failure, not two.
+        await #expect(throws: SSHChannelError.notRunning) { try await answer() }
+        #expect(await channel.generation == 1)
+        #expect(await channel.currentBackoff == 2)
+
+        // Somebody else is.
+        #expect(try await replies(channel).isEmpty)
+        #expect(await channel.generation == 2)
+        await #expect(throws: SSHChannelError.notRunning) { try await answer() }
+        #expect(try await replies(channel).isEmpty)
+        #expect(await channel.generation == 2)
+        #expect(await channel.currentBackoff == 2)
         await channel.shutdown()
     }
 

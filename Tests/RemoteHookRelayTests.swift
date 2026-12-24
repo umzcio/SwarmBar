@@ -528,10 +528,10 @@ struct RemoteHookRelayTests {
     // MARK: - The relay
 
     @MainActor private final class FakeReplier: RemoteHookReplying {
-        var replies: [(rid: String, body: JSONValue)] = []
+        var replies: [(rid: String, body: JSONValue, generation: Int)] = []
         var fails = false
-        func sendHookReply(rid: String, body: JSONValue) async throws {
-            replies.append((rid, body))
+        func sendHookReply(rid: String, body: JSONValue, to generation: Int) async throws {
+            replies.append((rid, body, generation))
             if fails { throw SSHChannelError.closed("synthetic") }
         }
     }
@@ -780,6 +780,40 @@ struct RemoteHookRelayTests {
         await settle { !replier.replies.isEmpty }
         #expect(replier.replies.first?.body == .object([:]))
         #expect(!server.isHolding(sessionID: rowID(raw)))
+    }
+
+    /// Declined at once, let go unread, and answered by a person: each goes
+    /// to the process that asked, whatever one runs by then.
+    @Test func everyReplyGoesToTheProcessThatAsked() async throws {
+        let (store, server) = rig()
+        let mirror = try makeMirror()
+        let replier = FakeReplier()
+        let relay = RemoteHookRelay(
+            hostID: hostID, hostName: "devbox", mirror: mirror,
+            events: AsyncStream { $0.finish() }, replier: replier, hookServer: server, approvalsOff: { [] })
+        relay.handle(try hookLine(
+            rid: "declined", path: "/hook/PermissionRequest", body: permissionBody(UUID().uuidString),
+            peer: ["sh"], held: true, generation: 7))
+        await settle { replier.replies.count == 1 }
+
+        let marks = String(repeating: "\u{301}", count: 200)
+        relay.handle(try hookLine(
+            rid: "unread", path: "/hook/PermissionRequest", body: ["session_id": UUID().uuidString, "x": "e" + marks],
+            peer: ["claude"], held: true, generation: 8))
+        await settle { replier.replies.count == 2 }
+
+        let raw = UUID().uuidString
+        relay.handle(try hookLine(
+            rid: "asked", path: "/hook/PermissionRequest", body: permissionBody(raw),
+            peer: ["claude"], held: true, generation: 9))
+        // Another says something before the person has decided.
+        relay.handle(try hookLine(
+            rid: "later", path: "/hook/Stop", body: ["session_id": UUID().uuidString],
+            peer: [], held: false, generation: 10))
+        store.approve(try #require(store.sessions.first { $0.id == rowID(raw) }))
+        await settle { replier.replies.count == 3 }
+        #expect(replier.replies.map(\.rid) == ["declined", "unread", "asked"])
+        #expect(replier.replies.map(\.generation) == [7, 8, 9])
     }
 
     // MARK: - Review round 1

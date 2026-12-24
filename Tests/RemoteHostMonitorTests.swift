@@ -321,6 +321,59 @@ struct RemoteHostMonitorTests {
         #expect(rig.connection.channel.stdoutAllowance.held == 0)
     }
 
+    /// Declining a request starts nothing. It did, and a host that sent one
+    /// and went was started again by the answer to it, about twice a second
+    /// for as long as it liked, while its failures stood at the longest wait.
+    @Test("a host that asks for an approval and goes is started once for each poll", .enabled(if: pythonAvailable))
+    func askingAndGoingEarnsNoOtherStart() async throws {
+        let rig = try MonitorRig(
+            launch: { base in
+                // Gone by the time it asks, with its output still open, so
+                // the Mac has the request before it knows.
+                let source = """
+                import json, os, time, uuid
+                if os.fork():
+                    os._exit(0)
+                time.sleep(0.1)
+                print(json.dumps({
+                    "event": "hook", "rid": uuid.uuid4().hex, "home": "/home/a", "user": "a",
+                    "path": "/hook/PermissionRequest", "peer": ["sh"], "held": True,
+                    "body": {"session_id": str(uuid.uuid4()), "tool_name": "Bash", "tool_input": {"command": "ls"}}}),
+                    flush=True)
+                time.sleep(0.3)
+                """
+                let path = base.appendingPathComponent("asks-and-goes.py").path
+                try source.write(toFile: path, atomically: true, encoding: .utf8)
+                return .local(python: "/usr/bin/python3", script: path, homes: [])
+            },
+            installRunner: { _, _, _ in
+                throw HelperInstaller.InstallFailure(message: "synthetic", stderr: "")
+            })
+        defer { rig.remove() }
+        let server = HookServer(store: rig.store, localHome: rig.base)
+        rig.store.approvalResponder = server
+        let relay = RemoteHookRelay(connection: rig.connection, hookServer: server)
+        let relaying = Task { await relay.run() }
+        defer { relaying.cancel() }
+
+        let log = PauseLog(), store = rig.store, polls = 6
+        @Sendable @MainActor func shown(_ requests: Int) async {
+            await settle { store.sessions.count >= requests }
+        }
+        rig.start { delay in
+            let count = log.note(delay)
+            // This one's request is on screen, and declined, before the next.
+            await shown(count)
+            try? await Task.sleep(for: count < polls ? .milliseconds(50) : .seconds(3600))
+        }
+        await settle(timeout: .seconds(40)) { log.delays.count >= polls }
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(await rig.connection.channel.generation == polls)
+        #expect(store.sessions.count == polls)
+        #expect(Array(log.delays.prefix(polls)) == [2, 4, 8, 16, 32, 60].map { .seconds($0) })
+        await rig.stop()
+    }
+
     @Test("a healthy host keeps its usual pace after one bad poll", .enabled(if: pythonAvailable))
     func oneBadPollCostsOneShortWait() async throws {
         let rig = try MonitorRig(mirrorPath: "blocker/mirror")
