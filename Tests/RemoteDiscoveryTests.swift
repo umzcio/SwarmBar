@@ -703,6 +703,70 @@ struct RemoteDiscoveryMirrorTests {
         #expect(result.warnings.contains { $0.contains("/home/u/../../etc/session_a") })
     }
 
+    /// A compromised helper names a home's owner with megabytes of text, or
+    /// with line breaks and bidi marks. The home is read, its processes
+    /// matched by the helper's exact spelling, but no row or warning
+    /// carries the name, and its rows, whose owner cannot be told, are not
+    /// read as anybody's to answer. Every other home is as it was.
+    @Test(arguments: [false, true])
+    func anImplausibleOwnerIsNeverShownAndTakesNoKeys(huge: Bool) throws {
+        defer { try? FileManager.default.removeItem(at: mirror.root) }
+        let user = huge ? String(repeating: "x", count: 1 << 20) : "root\n\u{202E}root"
+        try writeKimiSession()
+        let other = UUID()
+        try write(
+            try fixture("claude-working"),
+            remote: "/home/v/.claude/projects/-home-v-demo/\(other.uuidString.lowercased()).jsonl")
+        let homes = [RemoteHome(path: "/home/u", user: user), RemoteHome(path: "/home/v", user: "v")]
+        let kimi = Rig.record(300, "kimi-code", cwd: "/home/u/proj")
+        let process = RemoteProcessRecord(
+            pid: kimi.pid, ppid: 1, user: user, comm: kimi.comm, args: kimi.args, cwd: kimi.cwd,
+            tty: "pts/1", pane: nil, open: [], openFailed: false, screen: nil)
+
+        let result = discover(snapshot(homes: homes, processes: [process]))
+        let row = try #require(result.sessions[.kimiCode]?.first)
+        #expect(row.processAlive)
+        #expect(row.pid == 300)
+        #expect(row.remoteOwner == RemoteHome.unnamedOwner)
+        #expect(RemoteRowLabel.badge(for: row) == "unknown user@devbox")
+        let theirs = try #require(result.sessions[.claudeCode]?.first)
+        #expect(theirs.remoteOwner == "v")
+        // Only a row whose owner is known may take keys or a reply.
+        #expect(RemoteDiscovery.carryingFrozenHomes(result, previous: [:]).read == [theirs.id: "v"])
+
+        // Left out over the helper's process budget, it is still matched by
+        // its exact name, and still never quoted.
+        let cut = discover(snapshot(homes: homes, processes: [], over: [user]))
+        #expect(cut.frozenHomes == ["/home/u"])
+        #expect(cut.warnings.count == 1)
+        for warning in cut.warnings + result.warnings {
+            #expect(!warning.contains(user))
+            #expect(DisplayText.line(warning) == warning)
+        }
+    }
+
+    /// A path in a warning is the host's to choose too, and one no mirror
+    /// could hold can be any length.
+    @Test func aWarningQuotesAPathAsOneBoundedLine() throws {
+        defer { try? FileManager.default.removeItem(at: mirror.root) }
+        let long = "/home/u/" + String(repeating: "d\n", count: 1 << 19)
+        let index = (0..<200).map {
+            "{\"sessionId\":\"session_\($0)\",\"sessionDir\":\"/home/u/../../etc/\($0)\",\"workDir\":\"/home/u/p\"}\n"
+        }
+        try write(index.joined(), remote: "/home/v/.kimi-code/session_index.jsonl")
+        let result = discover(snapshot(
+            homes: [RemoteHome(path: long, user: "u"), RemoteHome(path: "/home/v", user: "v")], processes: []))
+        #expect(result.warnings.contains { $0.hasPrefix("skipped home /home/u/d d d") })
+        // Every refused directory is counted, and only the first few named.
+        #expect(result.warnings.contains { $0.contains("/home/u/../../etc/0") })
+        #expect(result.warnings.contains { $0.contains("184 more session directories") })
+        #expect(result.warnings.count <= 1 + RemoteDiscovery.maxNamedDirectories + 1)
+        for warning in result.warnings {
+            #expect(warning.unicodeScalars.count <= DisplayText.maxScalars + 100)
+            #expect(!warning.unicodeScalars.contains("\n"))
+        }
+    }
+
     /// The Codex enumerator returns real paths, so the mirror root under
     /// /var/folders comes back as /private/var/folders. Eviction has to
     /// reach entries spelled that way, or a rollout that left the window

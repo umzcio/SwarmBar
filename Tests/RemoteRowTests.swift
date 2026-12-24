@@ -89,4 +89,59 @@ struct RemoteRowTests {
         #expect(RemoteRowLabel.replyHeading(for: theirs) == "Reply to Claude Code on other@devbox")
         #expect(RemoteRowLabel.replyHeading(for: session(host: nil)) == "Reply to Claude Code")
     }
+
+    /// Owners a compromised helper could name: megabytes of text, line
+    /// breaks, a right-to-left override, an escape sequence, and one letter
+    /// under a million combining marks. Tested by index, or every run would
+    /// print them.
+    static let hostileOwners = [
+        String(repeating: "x", count: 4 << 20),
+        "root\n\n\n\nroot\r\nroot\u{2028}root",
+        "\u{202E}toor\u{2066}",
+        "root\u{1B}[2K\u{7F}\u{0}",
+        "a" + String(repeating: "\u{301}", count: 1 << 20),
+    ]
+
+    /// The owner reaches the badge, the reply heading, the notification
+    /// title and what VoiceOver reads. Whatever the helper called it, each
+    /// is one bounded line of visible text, whether the owner came with the
+    /// session or was set on it later, as discovery does.
+    @Test("a hostile owner is one short visible line in every label", arguments: hostileOwners.indices)
+    func hostileOwnerIsBoundedInEveryLabel(index: Int) throws {
+        let owner = Self.hostileOwners[index]
+        let built = AgentSession(
+            tool: .claudeCode, projectName: "AIF", status: .idle, host: "devbox",
+            remoteHome: "/home/a", remoteOwner: owner)
+        var assigned = session(host: "devbox")
+        assigned.remoteOwner = owner
+        for row in [built, assigned, built.withID(UUID(), host: "devbox")] {
+            let labels = [
+                try #require(row.remoteOwner),
+                try #require(RemoteRowLabel.badge(for: row)),
+                RemoteRowLabel.replyHeading(for: row),
+                RemoteRowLabel.subject(of: row) + " needs your approval",
+            ]
+            for label in labels {
+                #expect(label.unicodeScalars.count <= DisplayText.maxScalars)
+                // Already in the form row text takes, so nothing in it can
+                // break the line, reorder it or draw over the row above.
+                #expect(DisplayText.line(label) == label)
+                #expect(!label.unicodeScalars.contains { "\n\r\u{2028}\u{202E}\u{2066}\u{1B}\u{7F}\u{0}\u{301}".unicodeScalars.contains($0) })
+            }
+            // However long the owner, the label still says which host.
+            for label in labels.dropFirst() { #expect(label.contains("@devbox")) }
+        }
+    }
+
+    /// The account and host come after the project, whose name the
+    /// account's own directory decides, so a long one gives way to them.
+    @Test("a long project name never pushes the account off a notification")
+    func longProjectKeepsTheAccountInTheSubject() {
+        var row = AgentSession(
+            tool: .codex, projectName: String(repeating: "p", count: 5_000), status: .idle, host: "devbox")
+        row.remoteOwner = "other"
+        let subject = RemoteRowLabel.subject(of: row)
+        #expect(subject.hasSuffix(" on other@devbox"))
+        #expect((subject + " needs your approval").unicodeScalars.count <= DisplayText.maxScalars)
+    }
 }

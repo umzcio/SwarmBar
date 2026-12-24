@@ -41,9 +41,10 @@ struct RemoteHookOrigin: Sendable {
     /// PermissionRequest, which is the only process that session's keys
     /// may go to. Nil for every other event, and from an older helper.
     var agent: RemoteProcessBinding.Agent? = nil
-    /// The account that owns `home`, as the newest snapshot's `homes` names
-    /// it, so a row the hook creates says whose it is from the start. Nil
-    /// before any snapshot, and for a home that snapshot did not list.
+    /// The account that owns `home`, as discovery's rows name it from the
+    /// newest snapshot (RemoteHome.ownerLabel), so a row the hook creates
+    /// says whose it is from the start. Nil before any snapshot, and for a
+    /// home that snapshot did not list.
     var owner: String? = nil
 }
 
@@ -83,8 +84,8 @@ final class RemoteHookRelay {
     /// Told when the helper process exits, so what the Mac learned from it
     /// (which pane each agent sits in) is dropped with the holds.
     private let onHelperExited: @MainActor () -> Void
-    /// The owner of a home by its path on the host, from the newest
-    /// snapshot. Never from the event, which the host writes.
+    /// What to call the owner of a home, by its path on the host, from the
+    /// newest snapshot. Never from the event, which the host writes.
     private let ownerOf: @MainActor (String) -> String?
     /// The newest helper process known to have exited. Its events, and any
     /// older one's, can still be draining from the old reader, and a hold
@@ -108,7 +109,9 @@ final class RemoteHookRelay {
                 onHelperExited?()
             },
             ownerOf: { [weak connection] home in
-                connection?.lastSnapshot?.homes.first { $0.path == home }?.user
+                // By bytes: a String equals another spelled with its accents
+                // composed differently, which on the host is another home.
+                connection?.lastSnapshot?.homes.first { $0.path.utf8.elementsEqual(home.utf8) }?.ownerLabel
             })
     }
 

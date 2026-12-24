@@ -581,6 +581,41 @@ struct RemoteHookRelayTests {
         #expect(RemoteRowLabel.badge(for: row) == "u@devbox")
     }
 
+    /// The owner a relayed event's row is given comes from the connection's
+    /// newest snapshot, under the same rule as discovery's: an account name
+    /// or "unknown user", never the helper's raw text. Two homes whose
+    /// paths are only canonically equal are two accounts' homes.
+    @Test func aRelayedRowsOwnerIsNamedAsDiscoveryNamesIt() async throws {
+        let raw = "root\n\u{202E}" + String(repeating: "x", count: 1 << 20)
+        let composed = "/home/caf\u{E9}", decomposed = "/home/cafe\u{301}"
+        for (home, owner) in [
+            ("/home/a", RemoteHome.unnamedOwner), ("/home/b", "b"),
+            (composed, "composed"), (decomposed, "decomposed"),
+        ] {
+            let (store, server) = rig()
+            let connection = RemoteHostConnection(
+                host: RemoteHost(alias: "devbox"),
+                channel: SSHChannel(launch: .local(python: "/usr/bin/false", script: "", homes: [])),
+                mirror: try makeMirror())
+            defer { try? FileManager.default.removeItem(at: connection.mirror.root) }
+            connection.noteApplied(RemoteSnapshot(
+                ok: true, protocolVersion: 3, stream: "s", hostname: "devbox", system: "Linux", now: 0,
+                homes: [RemoteHome(path: "/home/a", user: raw), RemoteHome(path: "/home/b", user: "b"),
+                        RemoteHome(path: composed, user: "composed"),
+                        RemoteHome(path: decomposed, user: "decomposed")],
+                files: [], dirs: [], omitted: [], warnings: [], processes: [], processesFailed: false))
+            let relay = RemoteHookRelay(connection: connection, hookServer: server)
+            let payload = try JSONSerialization.data(withJSONObject: [
+                "event": "hook", "rid": "o1", "home": home, "path": "/hook/PermissionRequest", "held": false,
+                "peer": ["curl", "bash", "claude"], "body": permissionBody(UUID().uuidString),
+            ])
+            relay.handle(HelperEvent(name: "hook", payload: payload))
+            let row = try #require(store.sessions.first)
+            #expect(row.remoteOwner == owner)
+            #expect(RemoteRowLabel.badge(for: row) == "\(owner)@devbox")
+        }
+    }
+
     @Test func relayRepliesEmptyAtOnceWhenTheMacDeclines() async throws {
         let (_, server) = rig()
         let mirror = try makeMirror()

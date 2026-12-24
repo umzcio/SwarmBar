@@ -50,9 +50,11 @@ enum RemoteDiscovery {
         /// process freezes only its own rows.
         var frozenTools: [String: Set<AgentTool>] = [:]
         /// The owner of the home each row this pass read came from, by the
-        /// row's remote id: the user the snapshot's `homes` names for it.
-        /// Only such a row may take keys or a reply, and only into a
-        /// process that user runs (RemoteMonitorSupervisor.paneTarget).
+        /// row's remote id: the user the snapshot's `homes` names for it,
+        /// in the helper's exact spelling. Only such a row may take keys or
+        /// a reply, and only into a process that user runs
+        /// (RemoteMonitorSupervisor.paneTarget). A home whose owner cannot
+        /// be named (RemoteHome.owner) puts none of its rows here.
         var owners: [UUID: String] = [:]
         /// Every home the snapshot listed, read or not. The record kept for
         /// frozen homes holds these and no others (carryingFrozenHomes).
@@ -182,15 +184,16 @@ enum RemoteDiscovery {
             // session would end; the home keeps its last reading instead,
             // and only this home, so one user cannot freeze the others.
             if over.contains(home.user) {
-                warnings.append("processes of \(home.user) were not listed, so sessions in "
-                    + "\(home.path) keep their last reading")
+                warnings.append("processes of \(home.ownerLabel) were not listed, so sessions in "
+                    + "\(DisplayText.line(home.path)) keep their last reading")
                 frozen.insert(home.path)
                 continue
             }
             guard let local = mirror.local(home.path) else {
                 // Its sessions are not missing, only unreadable here, and any
                 // tool could have had some. Syncing would delete them.
-                warnings.append("skipped home \(home.path): it cannot be mapped into the mirror")
+                warnings.append("skipped home \(DisplayText.line(home.path)): "
+                    + "it cannot be mapped into the mirror")
                 unverified = Set(AgentTool.allCases)
                 continue
             }
@@ -232,7 +235,7 @@ enum RemoteDiscovery {
                 let sessions = capped(all)
                 if sessions.count < all.count {
                     warnings.append("kept the newest \(sessions.count) of \(all.count) "
-                        + "\(tool.rawValue) sessions in \(home.path)")
+                        + "\(tool.rawValue) sessions in \(DisplayText.line(home.path))")
                 }
                 // Rekeyed per home, because the same local id can sit in
                 // two homes and must still give two rows.
@@ -246,21 +249,25 @@ enum RemoteDiscovery {
                            }) {
                         vouched.insert(id)
                     }
-                    owners[id] = home.user
+                    if home.owner != nil { owners[id] = home.user }
                     // Whose session this is goes on the row itself, so the
                     // popover can say so (RemoteRowLabel) and a home not
                     // looked at later keeps only its own rows.
                     var row = $0.withID(id, host: hostName)
                     row.remoteHome = home.path
-                    row.remoteOwner = home.user
+                    row.remoteOwner = home.ownerLabel
                     return row
                 }
                 found[tool, default: []] += rekeyed
                 byHome[home.path, default: [:]][tool, default: []] += rekeyed
             }
         }
-        warnings += refused.paths.map {
-            "skipped session directory \($0): it cannot be mapped into the mirror"
+        warnings += refused.paths.prefix(maxNamedDirectories).map {
+            "skipped session directory \(DisplayText.line($0)): it cannot be mapped into the mirror"
+        }
+        if refused.paths.count > maxNamedDirectories {
+            warnings.append("skipped \(refused.paths.count - maxNamedDirectories) more session directories "
+                + "that cannot be mapped into the mirror")
         }
 
         return Result(
@@ -269,6 +276,11 @@ enum RemoteDiscovery {
             vouched: vouched, byHome: byHome, frozenHomes: frozen, frozenTools: frozenTools,
             owners: owners, listedHomes: Set(snapshot.homes.map(\.path)))
     }
+
+    /// How many refused session directories one pass names in its warnings.
+    /// An account's own index can name tens of thousands; the rest are
+    /// counted.
+    nonisolated static let maxNamedDirectories = 16
 
     /// The most rows one tool may contribute from one home. A home's state
     /// directories are its user's to fill, and every row found goes into

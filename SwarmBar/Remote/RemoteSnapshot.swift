@@ -90,7 +90,35 @@ struct RemoteOmission: Decodable, Sendable, Equatable {
 /// A home the helper scanned, and the user who owns it.
 struct RemoteHome: Decodable, Sendable, Equatable {
     let path: String
+    /// The owner, spelled exactly as the helper spells the user of a
+    /// process and of `processes_over`. For matching those and never for
+    /// showing: what a person reads is `ownerLabel`.
     let user: String
+
+    /// The longest name taken for an account's, in UTF-8 bytes. Linux makes
+    /// none past 32 characters, and a directory account spelled with its
+    /// domain runs to several dozen.
+    static let maxOwnerBytes = 128
+
+    /// `user` when it can be an account's name: short, not blank, and one
+    /// line of text that shows as itself. The helper decides what it sends,
+    /// and a name of megabytes, or one with line breaks or bidi marks in
+    /// it, went into every badge, reply heading and banner of the home's
+    /// rows. Nil for such a name: the home is still read, but nobody can be
+    /// told whose it is, so its rows say so and take no keys or reply.
+    var owner: String? {
+        guard user.utf8.count <= Self.maxOwnerBytes,
+              !user.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              DisplayText.line(user) == user
+        else { return nil }
+        return user
+    }
+
+    /// Who the home's rows say it belongs to. Never empty: a row that named
+    /// nobody would read as the person's own.
+    var ownerLabel: String { owner ?? Self.unnamedOwner }
+
+    static let unnamedOwner = "unknown user"
 }
 
 /// The tmux pane an agent runs in, which is how keystrokes reach it.
