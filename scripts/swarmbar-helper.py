@@ -1145,6 +1145,8 @@ class HomeWalk(object):
         return self.stopped is None
 
     def stop(self, reason, cut_off=False):
+        """Looks no further into the home, for `reason`: a limit of its
+        own, or with `cut_off` one that all of the homes share."""
         if self.stopped is None:
             self.stopped = reason
             if cut_off:

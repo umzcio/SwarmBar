@@ -1963,7 +1963,8 @@ class SnapshotTimeTests(unittest.TestCase):
                 self.assertLess(snapshots, 10)
                 ships.update(item["path"] for item in snap["files"]
                              if item["chunks"] and item["path"].startswith(home + "/"))
-        # Two at the least for each second and a half of shipping.
+        # 63 files at a fifth of a second each, two and a half seconds of
+        # them a snapshot.
         self.assertLessEqual(snapshots, 7)
         self.assertEqual(len(ships), 63)
         self.assertEqual(set(ships.values()), {1})
@@ -2564,16 +2565,17 @@ class CrossUserReadTests(unittest.TestCase):
                          set())
 
     def unplaceable(self):
-        """What a home may hold where a directory is looked for, and how
-        looking in it fails: (name, the error's kind, its errno)."""
-        self.put(os.path.join(self.a, "file"), b"")
-        self.chain(os.path.join(self.a, "chain"))
-        os.symlink("loop", os.path.join(self.a, "loop"))
-        os.symlink(self.outside, os.path.join(self.a, "out"))
-        os.symlink("nothing", os.path.join(self.a, "dangling"))
-        return (("gone", FileNotFoundError, errno.ENOENT), ("dangling", FileNotFoundError, errno.ENOENT),
-                ("file", NotADirectoryError, errno.ENOTDIR), ("loop", OSError, errno.ELOOP),
-                ("chain", OSError, errno.ELOOP), ("out", helper.LeadsOutside, errno.EPERM))
+        """Fills a home with everything that may stand where a tool's
+        directory is looked for, and says how looking in it fails: (name,
+        the error's kind, its errno)."""
+        self.put(os.path.join(self.a, ".kimi-code"), b"")
+        self.chain(os.path.join(self.a, ".gemini"))
+        os.symlink(".bearcode", os.path.join(self.a, ".bearcode"))
+        os.symlink(self.outside, os.path.join(self.a, ".local"))
+        os.symlink("nothing", os.path.join(self.a, ".claude"))
+        return ((".codex", FileNotFoundError, errno.ENOENT), (".claude", FileNotFoundError, errno.ENOENT),
+                (".kimi-code", NotADirectoryError, errno.ENOTDIR), (".bearcode", OSError, errno.ELOOP),
+                (".gemini", OSError, errno.ELOOP), (".local", helper.LeadsOutside, errno.EPERM))
 
     def test_a_directory_that_cannot_be_looked_in_fails_alike_every_time(self):
         with self.foreign():
@@ -2598,11 +2600,7 @@ class CrossUserReadTests(unittest.TestCase):
         # the snapshot with all they had built among them. Only a full
         # collection freed a circle like that, so replies of tens of
         # megabytes stayed in memory after they were sent, several at a time.
-        for name, _, _ in self.unplaceable():
-            if name != "gone":
-                os.rename(os.path.join(self.a, name), os.path.join(
-                    self.a, {"file": ".kimi-code", "loop": ".bearcode", "chain": ".gemini",
-                             "out": ".local", "dangling": ".claude"}[name]))
+        self.unplaceable()
         self.put(os.path.join(self.a, ".codex", "sessions", "2026", "12", "23", "rollout-x.jsonl"))
         self.put(os.path.join(self.a, ".grok", "sessions", "w", "a-file"))
         walks, real = weakref.WeakSet(), helper.HomeWalk.__init__
