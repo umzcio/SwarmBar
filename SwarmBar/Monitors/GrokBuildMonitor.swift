@@ -223,10 +223,13 @@ struct GrokBuildMonitor: SessionMonitor {
     }
 
     /// The entries of active_sessions.json, or nil when it cannot be read.
+    /// One that is not there has none: no session is open, and no terminal
+    /// is found for any.
     nonisolated static func activeEntries(root: URL) -> [ActiveEntry]? {
-        guard let data = BoundedRead.data(of: root.appendingPathComponent("active_sessions.json")),
-              let array = BoundedRead.json(data) as? [Any]
-        else { return nil }
+        let path = root.appendingPathComponent("active_sessions.json")
+        var info = stat()
+        if lstat(path.path, &info) != 0, errno == ENOENT { return [] }
+        guard let data = BoundedRead.data(of: path), let array = BoundedRead.json(data) as? [Any] else { return nil }
         return array.map { element in
             guard let entry = element as? [String: Any] else { return ActiveEntry(id: BoundedRead.name(element)) }
             return ActiveEntry(

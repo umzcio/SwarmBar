@@ -693,16 +693,19 @@ struct GrokSharedTerminalTests {
         #expect(try seen(ids(100)).all(Self.behindSubagent))
     }
 
-    /// Which sessions a process has is told from a file as well.
+    /// Which sessions a process has is told from a file as well. With none
+    /// there, no session is open and no terminal is found to answer in.
     @Test func aSessionListThatCannotBeReadSaysNothing() throws {
-        let tree = GrokTree(sessions: [GrokTree.asking()])
+        var tree = GrokTree(sessions: [GrokTree.asking()])
         #expect(try tree.read().all(Self.shown))
-        for list in [nil, Data("[{".utf8)] {
-            var broken = tree
-            broken.active = nil
-            broken.extra = list.map { ["active_sessions.json": $0] } ?? [:]
-            let press = try broken.read().press
-            #expect(press?.prompt == Self.behindSession && press?.asked == nil, "\(String(describing: press))")
+        tree.active = nil
+        for list in ["[{", "{}", #"["\u0"]"#, ""] {
+            tree.extra = ["active_sessions.json": Data(list.utf8)]
+            let press = try tree.read().press
+            #expect(press?.prompt == Self.behindSession && press?.asked == nil, "\(list) \(String(describing: press))")
         }
+        tree.extra = [:]
+        let seen = try tree.read()
+        #expect(seen.row == nil && seen.press?.prompt == Self.shown, "\(seen)")
     }
 }
