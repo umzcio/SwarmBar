@@ -349,6 +349,10 @@ final class HookServer: ApprovalResponding {
                 let id = context.rowID(StableID.uuid(for: raw))
                 cancelPending(sessionID: id)
                 store.clearHookOverride(sessionID: id)
+                // Not at the next poll: until then the row went on asking,
+                // with its buttons gone, and a host that asked and replied
+                // in turn kept it changing height over everyone below it.
+                leaveApproval(sessionID: id)
             }
             context.release()
             return

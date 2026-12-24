@@ -141,7 +141,32 @@ final class SessionStore {
     // Derived slices the popover renders. Active includes live sessions
     // that just finished a turn: their process is still up and their
     // terminal is a click away, so they are not history yet.
-    var attention: [AgentSession] { sessions.filter { $0.status.needsAttention } }
+
+    /// Needs you: this Mac's sessions, then the hosts', and in each the
+    /// order they came to ask what they are asking. A row that asks
+    /// something else, or that went and came back, goes to the end.
+    ///
+    /// So a row is moved only when one above it goes, which each can do
+    /// once, and no host's is ever above one of this Mac's. In the order of
+    /// `sessions` a new one went on top and kept its place there, and one
+    /// account on a watched host that raised a request and dropped it once
+    /// a second kept every row under it moving. Approve waits for its row to
+    /// stand still (`approvalHasSettled`), so it never counted on any of
+    /// them.
+    var attention: [AgentSession] {
+        var places: [UUID: Int] = [:]
+        for (place, row) in attentionShown.enumerated() { places[row.id] = place }
+        func place(_ session: AgentSession) -> Int {
+            guard let place = places[session.id],
+                  attentionShown[place].status == session.status || keysSentStatus(session.id) == session.status
+            else { return attentionShown.count }
+            return place
+        }
+        return sessions.enumerated().filter { $1.status.needsAttention }
+            .map { (order: ($1.host == nil ? 0 : 1, place($1), $0), session: $1) }
+            .sorted { $0.order < $1.order }
+            .map(\.session)
+    }
     var active: [AgentSession] {
         sessions.filter { session in
             if session.status.isActive { return true }
@@ -182,7 +207,7 @@ final class SessionStore {
 
     /// What the popover actually lists; the header counts this, not the
     /// full discovery set.
-    var visibleCount: Int { attention.count + active.count + recent.count }
+    var visibleCount: Int { attentionCount + active.count + recent.count }
 
     var anyActive: Bool { !active.isEmpty }
 
@@ -191,7 +216,7 @@ final class SessionStore {
     /// process is still open, and keying the icon off it kept the fill cycle
     /// running whenever any agent was merely sitting in a terminal.
     var anyWorking: Bool { sessions.contains { $0.status.isActive } }
-    var attentionCount: Int { attention.count }
+    var attentionCount: Int { sessions.count { $0.status.needsAttention } }
 
     /// Pending approvals only. The icon's flash is reserved for these;
     /// waiting-on-you sessions surface through the count text so the fill
@@ -363,8 +388,13 @@ final class SessionStore {
     /// store has settled after a change (as alerts are), so a poll's passing
     /// flicker does not restart the clock, and a different request, or the
     /// same text asked again, does.
-    @ObservationIgnored private var approvalShownAt:
-        [UUID: (prompt: ApprovalPrompt, eventID: String?, at: Date)] = [:]
+    @ObservationIgnored private var approvalShownAt: [UUID: ApprovalShown] = [:]
+
+    private struct ApprovalShown {
+        let prompt: ApprovalPrompt
+        let eventID: String?
+        var at: Date
+    }
 
     /// Needs you as it last stood: which rows, in what order, showing what.
     /// That section is the first in the popover, so together with the rows'
@@ -374,22 +404,25 @@ final class SessionStore {
     private func noteApprovalsShown() {
         let now = clock()
         let rows = attention
-        var shown: [UUID: (prompt: ApprovalPrompt, eventID: String?, at: Date)] = [:]
+        var shown: [UUID: ApprovalShown] = [:]
         // True while every row so far is the one that stood there before,
-        // showing the same thing, and so has not moved the next one. A poll
-        // that changes nothing above a request leaves its time alone, and
-        // so does anything below it; otherwise a busy list could never be
-        // answered.
+        // and so has not moved the next one. A poll that changes nothing
+        // above a request leaves its time alone, and so does anything below
+        // it; otherwise a busy list could never be answered. What a row
+        // above says moves nothing unless it changes the row's height,
+        // which only the popover can tell.
         var still = true
         for (index, session) in rows.enumerated() {
-            still = still && index < attentionShown.count
-                && attentionShown[index] == (session.id, session.status)
+            still = still && index < attentionShown.count && attentionShown[index].id == session.id
             guard case .waitingApproval(let prompt) = session.status, prompt.offersApprove else { continue }
-            if still, let last = approvalShownAt[session.id], last.eventID == session.attentionEventID {
-                shown[session.id] = last
-            } else {
-                shown[session.id] = (prompt, session.attentionEventID, now)
+            let new = ApprovalShown(prompt: prompt, eventID: session.attentionEventID, at: now)
+            guard still, let last = approvalShownAt[session.id],
+                  last.prompt == new.prompt, last.eventID == new.eventID
+            else {
+                shown[session.id] = new
+                continue
             }
+            shown[session.id] = last
         }
         approvalShownAt = shown
         attentionShown = rows.map { ($0.id, $0.status) }
@@ -399,17 +432,15 @@ final class SessionStore {
     /// were just drawn somewhere they were not before, so each Approve among
     /// them starts its wait again. The popover reports here what the store
     /// cannot see: a row that changed height (a request opened in full, a
-    /// note in it) or whose Approve has only now appeared, and the whole
-    /// list moving. A row not in the list says nothing about which ones
-    /// moved, so it counts as all.
+    /// note in it) and the whole list moving. A row not in the list says
+    /// nothing about which ones moved, so it counts as all.
     func noteRowsMoved(from row: UUID? = nil) {
-        let now = clock()
         let first = row.flatMap { id in attentionShown.firstIndex { $0.id == id } } ?? 0
-        for moved in attentionShown[first...] { approvalShownAt[moved.id]?.at = now }
+        for moved in attentionShown[first...] { noteApproveMoved(moved.id) }
     }
 
     /// The same for one row's Approve, which has just been drawn further
-    /// left or right in it.
+    /// left or right in it, or has only now appeared there.
     func noteApproveMoved(_ id: UUID) {
         approvalShownAt[id]?.at = clock()
     }
@@ -451,7 +482,7 @@ final class SessionStore {
               answered == nil || answered == prompt
         else { return }
         answeredPrompts[sessionID] = (session.attentionEventID, prompt, allow, session.tool)
-        noteKeysSent(sessionID, allow: allow, tool: session.tool)
+        noteKeysSent(sessionID)
     }
 
     /// What a row whose answer went out by keystroke says until the
@@ -467,10 +498,16 @@ final class SessionStore {
             : "Deny was sent to the terminal. If \(tool.label) is still asking, answer it in the terminal."
     }
 
-    private func noteKeysSent(_ id: UUID, allow: Bool, tool: AgentTool) {
-        update(id: id) {
-            $0.status = .waitingApproval(command: .unreadable(Self.keysSentReason(allow: allow, tool: tool)))
+    /// The status of a row whose prompt was answered by keystroke.
+    private func keysSentStatus(_ id: UUID) -> SessionStatus? {
+        answeredPrompts[id].map {
+            .waitingApproval(command: .unreadable(Self.keysSentReason(allow: $0.allow, tool: $0.tool)))
         }
+    }
+
+    private func noteKeysSent(_ id: UUID) {
+        guard let status = keysSentStatus(id) else { return }
+        update(id: id) { $0.status = status }
     }
 
     private func holdAnsweredPrompts() {
@@ -484,7 +521,7 @@ final class SessionStore {
                 answeredPrompts.removeValue(forKey: id)
                 continue
             }
-            noteKeysSent(id, allow: answered.allow, tool: answered.tool)
+            noteKeysSent(id)
         }
     }
 

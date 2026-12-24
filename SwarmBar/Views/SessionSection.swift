@@ -44,7 +44,7 @@ struct SessionSection: View {
                 // A remote row's Approve comes and goes with whatever can
                 // take the answer, and in a compact row it stands where the
                 // note about the terminal did, at the same height.
-                .onChange(of: saysTerminalOnly(session)) { store.noteRowsMoved(from: session.id) }
+                .onChange(of: saysTerminalOnly(session)) { store.noteApproveMoved(session.id) }
             }
         }
         .animation(reduceMotion ? nil : .smooth(duration: 0.3), value: sessions.map(\.id))
