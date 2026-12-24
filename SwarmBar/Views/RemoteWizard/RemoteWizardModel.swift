@@ -628,13 +628,15 @@ final class RemoteWizardModel {
     }
 
     /// One line per tool whose sessions here are outside tmux, where a
-    /// remote keystroke can't reach them. A process list that failed says
-    /// so, since "could not look" must not read as "all in tmux".
+    /// remote keystroke can't reach them. Not Codex's own server, which has
+    /// no terminal and takes its answers itself. A process list that failed
+    /// says so, since "could not look" must not read as "all in tmux".
     func notInTmuxLines(for alias: String) -> [String] {
         guard let (probe, only) = watchedView(alias) else { return [] }
         if probe.processesFailed { return [Self.tmuxUnknown] }
         var counts: [AgentTool: Int] = [:]
-        for process in probe.processes where process.pane == nil && (only == nil || process.user == only) {
+        for process in probe.processes
+        where process.pane == nil && !process.isServer && (only == nil || process.user == only) {
             if let tool = ProbeResult.tool(forProcess: process.comm), Self.toolsNeedingTmux.contains(tool) {
                 counts[tool, default: 0] += 1
             }
