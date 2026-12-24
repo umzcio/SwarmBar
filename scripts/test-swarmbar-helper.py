@@ -4432,7 +4432,8 @@ class PaneInputTests(unittest.TestCase):
 # A pane's own processes, for real: a session that has a terminal, a shell's
 # part in it (which group is in front), and agents that are really a shell
 # asleep. Not sleep itself: where coreutils is one program, that goes by the
-# name it is started under.
+# name it is started under. One that is "piped" is a shell too, does what it
+# is then told through its input, and prints to the terminal.
 A_REAL_PANE = r"""
 import fcntl, json, os, signal, subprocess, sys, termios, time
 terminal = os.open(sys.argv[1], os.O_RDWR)
@@ -4442,12 +4443,21 @@ def run(name, group, stdin):
     return subprocess.Popen([name, "-c", "sleep 60; :"], executable="/bin/sh", stdin=stdin,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             preexec_fn=lambda: os.setpgid(0, group)).pid
-children = {}
+children, pipes = {}, {}
 for line in sys.stdin:
     order = json.loads(line)
     if order[0] == "run":
         _, name, group, piped = order
         children[name] = run(name, children.get(group, 0), subprocess.PIPE if piped else terminal)
+    elif order[0] == "piped":
+        _, name, group, words = order
+        child = subprocess.Popen([name, "-s"] + words, executable="/bin/sh", stdin=subprocess.PIPE,
+                                 stdout=terminal, stderr=terminal,
+                                 preexec_fn=lambda: os.setpgid(0, children.get(group, 0)))
+        children[name], pipes[name] = child.pid, child.stdin
+    elif order[0] == "say":
+        pipes[order[1]].write(order[2].encode() + b"\n")
+        pipes[order[1]].flush()
     elif order[0] == "front":
         os.tcsetpgrp(terminal, os.getpgid(children[order[1]]) if order[1] else os.getpgrp())
     elif order[0] == "stop":
@@ -4520,6 +4530,34 @@ class RealPaneTests(unittest.TestCase):
         self.tell("run", "codex", "claude", False)
         for name in ("codex", "claude"):
             self.assertFalse(self.takes_keys(name), name)
+
+    def told(self, name, words):
+        """Has a piped one do this, and waits until it has."""
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        done = os.path.join(directory, "done")
+        self.tell("say", name, "%s; : > '%s'" % (words, done))
+        self.assertTrue(wait_until(lambda: os.path.exists(done), 20), words)
+
+    def test_what_a_server_holds_open_is_seen(self):
+        # In the group of the agent it belongs to, as most of them are.
+        self.tell("run", "codex", None, False)
+        self.tell("front", "codex")
+        self.tell("piped", "claude", "codex", ["mcp", "serve"])
+        for words, expected in ((":", True), ("exec 4<>%s" % self.terminal, True), ("exec 4</dev/tty", False),
+                                ("exec 4<>/dev/tty", False), ("exec 4>/dev/tty", True),
+                                ("exec 4<%s" % self.terminal, False), ("exec 4<&-", True),
+                                ("exec 4<>%s >/dev/null 2>&1" % self.terminal, False)):
+            self.told("claude", words)
+            self.assertIs(self.takes_keys("codex"), expected, words)
+
+    def test_an_agent_with_its_input_piped_in_takes_keys_while_it_reads_them(self):
+        self.tell("piped", "codex", None, [])
+        self.tell("front", "codex")
+        for words, expected in ((":", False), ("exec 4</dev/tty", True), ("exec 4<&-", False),
+                                ("exec 4<>%s" % self.terminal, False), ("exec 4<>/dev/tty", True)):
+            self.told("codex", words)
+            self.assertIs(self.takes_keys("codex"), expected, words)
 
     def test_an_agent_that_does_not_read_the_terminal_takes_no_keys(self):
         self.tell("run", "codex", None, True)
