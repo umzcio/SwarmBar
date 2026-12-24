@@ -166,7 +166,8 @@ struct AntigravityMonitor: SessionMonitor {
                     ? touched[id] ?? now
                     : steps.last?.createdAt ?? entry?.sentAt ?? now,
                 pid: pid,
-                alive: true
+                alive: true,
+                questionID: looked.flatMap { AntigravityTranscript.questionID($0, in: steps) }
             ))
         }
         if unread > 0 {
@@ -275,7 +276,8 @@ struct AntigravityMonitor: SessionMonitor {
         status: SessionStatus,
         lastActivity: Date,
         pid: Int?,
-        alive: Bool
+        alive: Bool,
+        questionID: String? = nil
     ) -> AgentSession {
         let path = workspace.map(URL.workingDirectory)
         return AgentSession(
@@ -290,7 +292,8 @@ struct AntigravityMonitor: SessionMonitor {
             lastActivityAt: lastActivity,
             pid: pid.flatMap { pid_t(processID: $0) },
             title: title,
-            processAlive: alive
+            processAlive: alive,
+            attentionEventID: questionID
         )
     }
 }

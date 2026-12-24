@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import Synchronization
 import Testing
 @testable import SwarmBar
@@ -180,7 +181,7 @@ struct RemoteRestartTests {
 /// forgets a file it did not list.
 private struct Host {
     var homes = [RemoteHome(path: "/home/u", user: "u"), RemoteHome(path: "/home/v", user: "v")]
-    var files: [String: (text: String, at: Date)] = [:]
+    var files: [String: (data: Data, at: Date)] = [:]
     var processes: [RemoteProcessRecord] = []
     private var shipped: [String: Date] = [:]
 
@@ -192,10 +193,10 @@ private struct Host {
         for (path, file) in files.sorted(by: { $0.key < $1.key }) {
             let left = omitting.contains { path == $0 || path.hasPrefix($0 + "/") }
             guard reached.contains(path) || !left, homes.contains(where: { path.hasPrefix($0.path + "/") }) else { continue }
-            let isKnown = shipped[path] == file.at, data = Data(file.text.utf8)
+            let isKnown = shipped[path] == file.at
             records.append(RemoteFileRecord(
-                path: path, size: data.count, mtime: file.at.timeIntervalSince1970, created: nil, reset: !isKnown,
-                chunks: isKnown ? [] : [RemoteChunk(offset: 0, data: data)]))
+                path: path, size: file.data.count, mtime: file.at.timeIntervalSince1970, created: nil, reset: !isKnown,
+                chunks: isKnown ? [] : [RemoteChunk(offset: 0, data: file.data)]))
             next[path] = file.at
         }
         shipped = next
@@ -215,7 +216,7 @@ private final class Watcher {
     static let hostID = UUID(uuidString: "11111111-2222-4333-8444-555555555555")!
     let mirror: RemoteMirror
     let store = SessionStore(defaults: TestPreferences())
-    private(set) var alerts: [UUID] = []
+    private(set) var alerts: [UUID] = [], announced: [SessionStatus] = []
     private(set) var result: RemoteDiscovery.Result!
     private(set) var read: [UUID: String] = [:]
     private var byHome: [String: [AgentTool: [AgentSession]]] = [:]
@@ -225,7 +226,10 @@ private final class Watcher {
         mirror = RemoteMirror(
             root: FileManager.default.temporaryDirectory.appendingPathComponent("remote-unseen-\(UUID().uuidString)"),
             budget: budget)
-        store.attentionAlertHandler = { [unowned self] in alerts.append($0.id) }
+        store.attentionAlertHandler = { [unowned self] in
+            alerts.append($0.id)
+            announced.append($0.status)
+        }
     }
 
     func poll(_ snapshot: RemoteSnapshot, at now: Date) throws {
@@ -272,11 +276,11 @@ struct RemoteUnseenTests {
         "\(home)/.claude/projects/-demo/\(session.uuidString.lowercased()).jsonl"
     }
 
-    private func asks(_ question: String) -> String {
-        #"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"\#(question)"}]},"cwd":"/w/demo"}"# + "\n"
+    private func asks(_ question: String) -> Data {
+        Data((#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"\#(question)"}]},"cwd":"/w/demo"}"# + "\n").utf8)
     }
 
-    private let works = #"{"type":"user","message":{"role":"user","content":"Go on."},"cwd":"/w/demo"}"# + "\n"
+    private let works = Data((#"{"type":"user","message":{"role":"user","content":"Go on."},"cwd":"/w/demo"}"# + "\n").utf8)
 
     private func process(_ pid: Int, _ comm: String, cwd: String = "/w/demo", user: String = "u", started: Date) -> RemoteProcessRecord {
         RemoteProcessRecord(
@@ -325,9 +329,16 @@ struct RemoteUnseenTests {
         #expect(watcher.row(Self.two) == before)
         #expect(watcher.store.sessions.count == 3)
 
+        // One that is read is let go after half an hour in which nothing came
+        // of it, and so is this.
+        try poll(1790)
+        #expect(watcher.row(Self.two) == before)
+        try poll(1810)
+        #expect(watcher.row(Self.two)?.status == .idle)
+
         host.files[transcript(Self.one)] = (works, start + 7 * Self.hour)
         try poll(8 * Self.hour - 1)
-        #expect(watcher.row(Self.two) == before)
+        #expect(watcher.row(Self.two)?.lastActivityAt == before.lastActivityAt)
         #expect(watcher.row(ahead) != nil)
         try poll(8 * Self.hour + 1)
         #expect(watcher.row(Self.two) == nil, "as quiet as one that would no longer be looked for")
@@ -389,7 +400,7 @@ struct RemoteUnseenTests {
         var host = host(at: start)
         for (session, pid) in [(Self.one, 4101), (Self.two, 4102)] {
             let record = "{\"sessionId\":\"\(session.uuidString.lowercased())\",\"pid\":\(pid),\"startedAt\":\(Int(start.timeIntervalSince1970 * 1000))}"
-            host.files["/home/u/.claude/sessions/\(pid).json"] = (record, start)
+            host.files["/home/u/.claude/sessions/\(pid).json"] = (Data(record.utf8), start)
             host.processes.append(process(pid, "claude", started: start - 600))
         }
         try watcher.poll(host.snapshot(), at: start)
@@ -426,7 +437,7 @@ struct RemoteUnseenTests {
         }
         var host = Host()
         host.files[agy + "history.jsonl"] = (
-            "{\"conversationId\":\"c1\",\"workspace\":\"/w/demo\",\"display\":\"Go on.\",\"timestamp\":\(Int(start.timeIntervalSince1970 * 1000))}\n", start)
+            Data("{\"conversationId\":\"c1\",\"workspace\":\"/w/demo\",\"display\":\"Go on.\",\"timestamp\":\(Int(start.timeIntervalSince1970 * 1000))}\n".utf8), start)
         host.processes = [open("c1")]
         try watcher.poll(host.snapshot(), at: start)
         #expect(watcher.row(StableID.uuid(for: "c1"))?.status.isActive == true)
@@ -468,8 +479,8 @@ struct RemoteUnseenTests {
         let rollout = "/home/u/.codex/sessions/2026/08/01/rollout-2026-08-01T10-00-00-\(Self.one.uuidString.lowercased()).jsonl"
         let other = "/home/u/.codex/sessions/2026/08/01/rollout-2026-08-01T10-00-00-\(Self.two.uuidString.lowercased()).jsonl"
         for (path, id) in [(rollout, Self.one), (other, Self.two)] {
-            host.files[path] = (CodexLines.meta(id: id.uuidString.lowercased(), session: id.uuidString.lowercased()) + "\n"
-                + CodexLines.ended + "\n", start)
+            let id = id.uuidString.lowercased()
+            host.files[path] = (Data((CodexLines.meta(id: id, session: id) + "\n" + CodexLines.ended + "\n").utf8), start)
         }
         // All of Claude's state is shown, and part of Codex's.
         var next = host.snapshot(omitting: ["/home/u/.codex"], reached: [rollout])
@@ -508,7 +519,7 @@ struct RemoteUnseenTests {
         let watcher = Watcher(budget: RemoteMirror.Budget(allocatedBytes: 600 * 1024, entries: 1000))
         defer { watcher.remove() }
         var host = host(at: start)
-        let filler = String(repeating: "x", count: 200 * 1024) + "\n"
+        let filler = Data(repeating: UInt8(ascii: "x"), count: 200 * 1024) + Data("\n".utf8)
         host.files[transcript(Self.one)] = (filler + asks("Shall I?"), start - 60)
         host.files[transcript(Self.two)] = (filler + asks("Which one?"), start)
         try watcher.poll(host.snapshot(), at: start)
@@ -573,129 +584,226 @@ struct RemoteUnseenTests {
             if file != .updates { #expect(row == before && watcher.read.isEmpty, "poll \(poll)") }
             #expect(watcher.result.vouched.isEmpty)
         }
-        // What never comes is not waited for: the rest is worth more by then.
-        try watcher.poll(host.snapshot(omitting: [file]), at: start + RemoteDiscovery.maxCarriedOverPart + 11)
-        let late = try #require(watcher.store.sessions.first)
-        #expect(late.status.needsAttention == [.updates, .summary].contains(file))
+        // Nothing that is here says otherwise, however long it takes.
+        try watcher.poll(host.snapshot(omitting: [file]), at: start + 7 * Self.hour)
+        #expect(watcher.store.sessions.first?.status.needsAttention == true)
 
-        try watcher.poll(host.snapshot(), at: start + 700)
+        try watcher.poll(host.snapshot(), at: start + 7 * Self.hour + 10)
         #expect(watcher.store.sessions.first?.status == before.status)
         #expect(watcher.read == [before.id: "u"] && watcher.result.vouched == [before.id])
         #expect(watcher.alerts == [before.id])
     }
 
-    private func unseen(_ paths: [String], home: String = "/home/u", processes: [RemoteProcessRecord] = []) -> [AgentTool: RemoteUnseen] {
-        let facts = RemoteProcessFacts(
-            processes: processes, failed: false, mirror: RemoteMirror(root: URL(fileURLWithPath: "/nowhere")))
-        return RemoteUnseen.byTool(paths, of: home, processes: facts) { $0 }
+    /// What `paths` left out are, of a home of which `here` is what the
+    /// mirror has.
+    private func unseen(
+        _ paths: [String], home: String = "/home/u", here: [String: String] = [:], processes: [RemoteProcessRecord] = [],
+        isOut: () -> Bool = { false }
+    ) throws -> [AgentTool: RemoteUnseen] {
+        let mirror = RemoteMirror(
+            root: FileManager.default.temporaryDirectory.appendingPathComponent("remote-unseen-\(UUID().uuidString)"))
+        defer { try? mirror.reset() }
+        let local = try #require(mirror.local(home))
+        for (path, text) in here {
+            let file = local.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(text.utf8).write(to: file)
+        }
+        let facts = RemoteProcessFacts(processes: processes, failed: false, mirror: mirror)
+        return RemoteUnseen.byTool(paths, of: home, at: local, processes: facts, isOut: isOut) { $0 }
     }
 
-    /// What is told of a session by files that were read is not put aside for
-    /// an earlier word on it.
-    @Test("only what the missing file would have said is missing")
-    func onlyWhatTheMissingFileSays() {
+    /// What is told of a session by files that are here is not put aside for
+    /// an earlier word on it, though its home was left out.
+    @Test("only what a file that is not here would have said is open")
+    func onlyWhatTheMissingFileSays() throws {
         let start = Date.now, id = StableID.uuid(for: "c1")
         let prompt = SessionStatus.waitingApproval(command: "make test"), question = SessionStatus.waitingInput(prompt: "Which?")
-        let working = SessionStatus.working(activity: "Working…")
-        func row(_ tool: AgentTool, _ status: SessionStatus, at date: Date = start, alive: Bool = true) -> AgentSession {
-            AgentSession(
-                id: id, tool: tool, projectName: "demo", projectPath: URL.workingDirectory("/w/demo"), status: status,
-                lastActivityAt: date, pid: 70, processAlive: alive)
+        let working = SessionStatus.working(activity: "Working…"), done = SessionStatus.done(summary: "Tidied.")
+        let agents = ["grok", "agy", "kimi-code", "opencode", "claude"].map { comm in
+            var agent = process(70, comm, started: start - 60)
+            if comm == "agy" {
+                agent = RemoteProcessRecord(
+                    pid: 70, ppid: 1, user: "u", comm: comm, args: comm, cwd: "/w/demo", tty: "pts/1", pane: nil,
+                    open: ["c1", "c2"].map { "/home/u/.gemini/antigravity-cli/presence/\($0).lock" }, openFailed: false, screen: nil)
+            }
+            return agent
         }
-        let agents = ["grok", "agy", "kimi-code", "opencode", "claude"].map { process(70, $0, started: start) }
-        func isCutShort(
-            _ tool: AgentTool, without path: String, now: SessionStatus = working, was: SessionStatus,
-            wasAlive: Bool = true, at date: Date = start, alive: Bool = true, running: [RemoteProcessRecord]? = nil
-        ) -> Bool {
-            let found = row(tool, now, at: date, alive: alive), earlier = row(tool, was, alive: wasAlive)
-            let kept = unseen(["/home/u/" + path], processes: running ?? agents)[tool]?
-                .kept(of: [earlier], beside: [found], now: start)
-            return kept?.cutShort == [earlier.id: earlier]
+        let grok = ".grok/sessions/p/c1/", kimi = ".kimi-code/sessions/wd/c1/", database = ".local/share/opencode/opencode.db"
+        let agy = ".gemini/antigravity-cli/", transcript = agy + "brain/c1/.system_generated/logs/transcript.jsonl"
+        let list = ".grok/active_sessions.json", record = ".claude/sessions/70.json"
+        // The 19th byte of a database is 2 when it keeps its newest in a log.
+        let logged = String(repeating: "\u{1}", count: 18) + "\u{2}"
+        let files = [
+            list: "[{\"session_id\":\"c1\",\"pid\":70,\"opened_at\":\(start.timeIntervalSince1970)}]", record: "{}",
+            grok + "summary.json": "", grok + "events.jsonl": "", grok + "updates.jsonl": "",
+            kimi + "state.json": "", kimi + "agents/main/wire.jsonl": "", database: logged, database + "-wal": "",
+            agy + "conversations/c1.db": logged, agy + "conversations/c1.db-wal": "", transcript: "",
+            // Another session, of which next to nothing is here.
+            ".grok/sessions/p/c2/summary.json": "", ".kimi-code/sessions/wd/c2/state.json": "",
+        ]
+        typealias Reading = (status: SessionStatus, alive: Bool, date: Date)
+        /// What the row says when it said `was` and is now read as `now`.
+        func says(
+            _ tool: AgentTool, without path: String, was: SessionStatus, now: SessionStatus = working, wasAlive: Bool = true,
+            at: Date = start, alive: Bool = true, isTurn: Bool = false, look: Date? = nil, kept since: Date = start + 60,
+            running: [RemoteProcessRecord]? = nil
+        ) throws -> Reading {
+            func row(_ status: SessionStatus, _ date: Date, _ alive: Bool, _ event: String?) -> AgentSession {
+                AgentSession(
+                    id: id, tool: tool, projectName: "demo", projectPath: URL.workingDirectory("/w/demo"), status: status,
+                    lastActivityAt: date, pid: alive ? 70 : nil, processAlive: alive, attentionEventID: event)
+            }
+            var here = files
+            here[path] = nil
+            let earlier = row(was, start, wasAlive, isTurn ? "step:1" : nil), found = row(now, at, alive, nil)
+            let kept = try #require(try unseen(["/home/u"], here: here, processes: running ?? agents)[tool])
+                .kept(
+                    of: [earlier], beside: [found], tool: tool, now: look ?? start + 60, since: [id: since],
+                    stands: { _ in true })
+            #expect(kept.rows.count == 1)
+            let whole = kept.rows.first ?? found
+            // Only a question, or a process, that was not read keeps a row
+            // from taking a reply.
+            let isUnread = whole.status != now && whole.status.needsAttention || whole.processAlive != alive
+            #expect(kept.unread == (isUnread ? [id] : []))
+            #expect((whole.pid == 70) == whole.processAlive)
+            return (whole.status, whole.processAlive, whole.lastActivityAt)
         }
-        let grok = ".grok/sessions/p/c1/", agy = ".gemini/antigravity-cli/", kimi = ".kimi-code/sessions/wd/c1/"
-        #expect(isCutShort(.grokBuild, without: grok + "events.jsonl", was: prompt))
-        #expect(!isCutShort(.grokBuild, without: grok + "events.jsonl", was: question))
-        #expect(!isCutShort(.grokBuild, without: grok + "updates.jsonl", was: prompt))
-        #expect(isCutShort(.grokBuild, without: grok + "updates.jsonl", was: question))
-        #expect(isCutShort(.antigravity, without: agy + "conversations/c1.db", was: prompt))
-        #expect(isCutShort(.antigravity, without: agy + "conversations/c1.db-wal", was: question))
-        #expect(!isCutShort(.antigravity, without: agy + "brain/c1/.system_generated/logs/transcript.jsonl", was: prompt))
-        #expect(isCutShort(.antigravity, without: agy + "brain/c1/.system_generated/logs/transcript.jsonl", was: question))
-        #expect(isCutShort(.kimiCode, without: kimi + "agents/main/wire.jsonl", was: question))
-        #expect(!isCutShort(.kimiCode, without: kimi + "state.json", was: question))
-        #expect(isCutShort(.openCode, without: ".local/share/opencode/opencode.db-wal", was: question))
-        // Another session's file says nothing of this one.
-        #expect(!isCutShort(.grokBuild, without: ".grok/sessions/p/c2/events.jsonl", was: prompt))
+        #expect(try says(.grokBuild, without: grok + "events.jsonl", was: prompt).status == prompt)
+        #expect(try says(.grokBuild, without: grok + "events.jsonl", was: question).status == working)
+        #expect(try says(.grokBuild, without: grok + "updates.jsonl", was: prompt).status == working)
+        #expect(try says(.grokBuild, without: grok + "updates.jsonl", was: question).status == question)
+        #expect(try says(.grokBuild, without: grok + "updates.jsonl", was: done).status == done)
+        #expect(try says(.grokBuild, without: grok + "summary.json", was: prompt).status == working)
+        for file in ["c1.db", "c1.db-wal"] {
+            #expect(try says(.antigravity, without: agy + "conversations/" + file, was: prompt).status == prompt)
+            #expect(try says(.antigravity, without: agy + "conversations/" + file, was: question).status == question)
+            #expect(try says(.antigravity, without: agy + "conversations/" + file, was: question, isTurn: true).status == working)
+        }
+        #expect(try says(.antigravity, without: transcript, was: prompt).status == working)
+        #expect(try says(.antigravity, without: transcript, was: question).status == working)
+        #expect(try says(.antigravity, without: transcript, was: question, isTurn: true).status == question)
+        #expect(try says(.kimiCode, without: kimi + "agents/main/wire.jsonl", was: question).status == question)
+        #expect(try says(.kimiCode, without: kimi + "state.json", was: question).status == working)
+        for file in [database, database + "-wal"] {
+            #expect(try says(.openCode, without: file, was: question).status == question)
+            // The one here is older, and so is what it asks.
+            #expect(try says(.openCode, without: file, was: working, now: question, at: start - 9).status == working)
+        }
+        // With all of it here, the earlier reading is of no account.
+        for tool in [AgentTool.grokBuild, .antigravity, .kimiCode, .openCode] {
+            for was in [prompt, question, done] { #expect(try says(tool, without: ".x", was: was).status == working, "\(tool)") }
+        }
+
         // Which process has which session is in a file of its own.
-        for (tool, path) in [(AgentTool.grokBuild, ".grok/active_sessions.json"), (.claudeCode, ".claude/sessions/70.json"),
-                             (.claudeCode, ".claude-work/sessions")] {
-            #expect(isCutShort(tool, without: path, now: .idle, was: working, alive: false))
-            #expect(!isCutShort(tool, without: path, was: prompt), "it is seen to be open")
+        for (tool, path) in [(AgentTool.grokBuild, list), (.claudeCode, record)] {
+            #expect(try says(tool, without: path, was: working, now: .idle, alive: false).alive)
+            #expect(try !says(tool, without: ".x", was: working, now: .idle, alive: false).alive, "it says who has it, and not this one")
+            #expect(try !says(tool, without: path, was: working, now: .idle, alive: false, running: []).alive)
+            #expect(try !says(tool, without: path, was: working, now: .idle, wasAlive: false, alive: false).alive)
         }
-        // A later word, a question of its own and a process that is gone all
-        // stand against the earlier reading.
-        #expect(!isCutShort(.grokBuild, without: grok + "events.jsonl", was: prompt, at: start + 1))
-        #expect(!isCutShort(.grokBuild, without: grok + "events.jsonl", now: question, was: prompt))
-        #expect(!isCutShort(.grokBuild, without: grok + "events.jsonl", was: prompt, running: []))
-        #expect(!isCutShort(.grokBuild, without: grok + "events.jsonl", was: prompt, wasAlive: false))
-        // A question put earlier is told from the transcript alone.
-        #expect(!isCutShort(.claudeCode, without: ".claude/projects/p/\(id.uuidString).jsonl", was: question))
+        // Grok's list is what the rest is looked at for, and Claude's is not.
+        #expect(try says(.grokBuild, without: list, was: prompt, now: .idle, alive: false).status == prompt)
+        #expect(try says(.claudeCode, without: record, was: question, now: working, at: start + 1, alive: false) == (working, true, start + 1))
+
+        // A question of its own, a call that is running and a process that is
+        // gone all stand against the earlier reading. So does a later time,
+        // once what it is the time of has had long enough to come.
+        let events = grok + "events.jsonl", wire = kimi + "agents/main/wire.jsonl", doubt: TimeInterval = 10 * 60, late = start + 60 + doubt
+        for (tool, path, was, then) in [
+            (AgentTool.grokBuild, events, prompt, working), (.kimiCode, wire, question, working),
+            (.antigravity, agy + "conversations/c1.db", prompt, working),
+            (.openCode, database + "-wal", question, .working(activity: DiscoveryContext.notLookedAt)),
+        ] {
+            #expect(try says(tool, without: path, was: was, at: start + 1) == (was, true, start), "\(tool)")
+            #expect(try says(tool, without: path, was: was, at: start + 1, look: late - 1).status == was, "\(tool)")
+            #expect(try says(tool, without: path, was: was, at: start + 1, look: late).status == then, "\(tool)")
+            #expect(try says(tool, without: path, was: was, look: late).status == was, "\(tool)")
+            // Nothing else that it said is worth the doubt.
+            #expect(try says(tool, without: path, was: done, at: start + 1).status == then, "\(tool)")
+        }
+        #expect(try says(.grokBuild, without: events, was: prompt, now: question).status == question)
+        #expect(try says(.grokBuild, without: events, was: prompt, running: []).status == working)
+        #expect(try says(.grokBuild, without: events, was: prompt, wasAlive: false).status == working)
+        let runs = SessionStatus.runningTool(activity: "Running tests")
+        #expect(try says(.antigravity, without: transcript, was: question, now: runs, isTurn: true).status == runs)
+        #expect(try says(.antigravity, without: agy + "conversations/c1.db", was: prompt, now: runs).status == prompt)
+        // An old database may say that one is, or ask something, over a turn
+        // that has ended. The transcript has something newer if it goes on.
+        for now in [runs, prompt] {
+            let log = agy + "conversations/c1.db-wal"
+            #expect(try says(.antigravity, without: log, was: question, now: now, isTurn: true) == (question, true, start))
+            #expect(try says(.antigravity, without: log, was: question, now: now, at: start + 1, isTurn: true).status
+                == .working(activity: DiscoveryContext.notLookedAt))
+        }
+        // And its reader's own patience, for the ones that have any. What an
+        // old database says is no better for that.
+        for (tool, path, then) in [(AgentTool.kimiCode, wire, working), (.openCode, database, .idle), (.grokBuild, grok + "updates.jsonl", question)] {
+            #expect(try says(tool, without: path, was: question, look: start + 1799).status == question)
+            #expect(try says(tool, without: path, was: question, look: start + 1801).status == then)
+        }
+
+        // With nothing here that dates an Antigravity row, it has the time of
+        // the look, and that is not when it did anything.
+        let look = start + 60
+        #expect(try says(.antigravity, without: transcript, was: question, at: look, isTurn: true) == (question, true, start))
+        #expect(try says(.antigravity, without: transcript, was: prompt, now: prompt, at: look) == (prompt, true, start), "the same, still up")
+        #expect(try says(.antigravity, without: transcript, was: prompt, now: question, at: look) == (question, true, look), "another")
+        #expect(try says(.antigravity, without: transcript, was: question, at: start + 9, isTurn: true).status == working, "a prompt since")
+        #expect(try says(.antigravity, without: transcript, was: question, at: start + 0.9, isTurn: true).status == question, "the one it answers")
     }
 
     @Test("what was left out is told to the sessions it may be", arguments: [
-        ("", AgentTool.allCases, true, true),
-        (".claude", [.claudeCode], true, true), (".claude-work/projects", [.claudeCode], true, false),
-        (".claude/projects/p", [.claudeCode], true, false), (".claude/sessions/70.json", [.claudeCode], false, true),
-        (".codex", [.codex], true, false), (".codex/sessions/2026/08/01/rollout-x.jsonl", [.codex], true, false),
-        (".kimi-code/session_index.jsonl", [.kimiCode], true, false), (".bearcode/sessions/wd", [.bearCode], true, false),
-        (".local/share/opencode/opencode.db", [.openCode], true, true),
-        (".grok", [.grokBuild], true, true), (".grok/sessions/p", [.grokBuild], true, false),
-        (".grok/active_sessions.json", [.grokBuild], false, true),
-        (".gemini/antigravity-cli", [.antigravity], true, false), (".gemini/antigravity-cli/history.jsonl", [.antigravity], true, false),
-        (".swarmbar/x", [], false, false),
-    ] as [(String, [AgentTool], Bool, Bool)])
-    func whatWasLeftOutMayBe(path: String, tools: [AgentTool], hides: Bool, isShared: Bool) {
+        ("", AgentTool.allCases, true), (".claude", [.claudeCode], true), (".claude-work/projects", [.claudeCode], true),
+        (".claude/projects/p", [.claudeCode], true), (".claude/sessions/70.json", [.claudeCode], false),
+        (".codex", [.codex], true), (".codex/sessions/2026/08/01/rollout-x.jsonl", [.codex], true),
+        (".kimi-code/session_index.jsonl", [.kimiCode], true), (".bearcode/sessions/wd", [.bearCode], true),
+        (".local/share/opencode/opencode.db", [.openCode], true), (".grok", [.grokBuild], true),
+        (".grok/sessions/p", [.grokBuild], true), (".grok/active_sessions.json", [.grokBuild], false),
+        (".gemini/antigravity-cli", [.antigravity], true), (".gemini/antigravity-cli/history.jsonl", [.antigravity], true),
+        (".swarmbar/x", [], false),
+    ] as [(String, [AgentTool], Bool)])
+    func whatWasLeftOutMayBe(path: String, tools: [AgentTool], hides: Bool) throws {
         for home in ["/home/u", "/home/u/", "/srv/homes/u"] {
-            let found = unseen([home + "/" + path], home: home)
+            let found = try unseen([home + "/" + path], home: home)
             #expect(Set(found.keys) == Set(tools))
-            for tool in found.values {
-                #expect(tool.mayHideRows == hides && tool.isShared == isShared && tool.rows.isEmpty)
-            }
+            for tool in found.values { #expect(tool.mayHideRows == hides && tool.sessions.isEmpty) }
         }
     }
 
     @Test("a session's own file is told to it alone")
-    func whoseAFileIs() {
+    func whoseAFileIs() throws {
         let id = Self.one.uuidString.lowercased(), hashed = StableID.uuid(for: id)
         let paths = [
             (".claude/projects/p/\(id).jsonl", AgentTool.claudeCode, Self.one), (".grok/sessions/p/\(id)/summary.json", .grokBuild, Self.one),
             (".grok/sessions/p/s1/events.jsonl", .grokBuild, StableID.uuid(for: "s1")), (".kimi-code/sessions/wd/\(id)/state.json", .kimiCode, hashed),
             (".bearcode/sessions/wd/\(id)", .bearCode, hashed), (".gemini/antigravity-cli/conversations/\(id).db", .antigravity, hashed),
             (".gemini/antigravity-cli/conversations/\(id).db-wal", .antigravity, hashed),
+            (".gemini/antigravity-cli/brain/\(id)/.system_generated/logs/transcript.jsonl", .antigravity, hashed),
         ]
         for (path, tool, row) in paths {
-            let found = unseen(["/home/u/" + path])
+            let found = try unseen(["/home/u/" + path])
             #expect(found.keys.map { $0 } == [tool])
-            #expect(found[tool]?.rows.keys.map { $0 } == [row], "\(path)")
-            #expect(found[tool]?.mayHideRows == false && found[tool]?.isShared == false, "\(path)")
+            #expect(found[tool]?.sessions == [row] && found[tool]?.mayHideRows == false, "\(path)")
         }
         // None of these makes a row.
-        for path in [".claude/projects/p/notes.jsonl", ".claude/projects/p/\(id).json", ".grok/sessions/p/\(id)/subagents/x"] {
-            #expect(unseen(["/home/u/" + path]).values.allSatisfy { $0.rows.isEmpty && !$0.mayHideRows && !$0.isShared }, "\(path)")
+        for path in [".claude/projects/p/notes.jsonl", ".claude/projects/p/\(id).json", ".claude/todos/x"] {
+            #expect(try unseen(["/home/u/" + path]).isEmpty, "\(path)")
         }
     }
 
-    /// The home's owner decides how many there are to go through.
-    @Test("with no time to tell one from another, they may be anybody's")
-    func noTimeToTell() {
-        let facts = RemoteProcessFacts(
-            processes: [], failed: false, mirror: RemoteMirror(root: URL(fileURLWithPath: "/nowhere")))
+    /// The home's owner decides how many paths and how many sessions there
+    /// are to go through.
+    @Test("with no time to tell one from another, they may be anybody's", arguments: [0, 3, 103])
+    func noTimeToTell(looksInTime: Int) throws {
+        let here = Dictionary(uniqueKeysWithValues: (0..<50).map { (".grok/sessions/p/s\($0)/summary.json", "") })
         var looks = 0
-        let found = RemoteUnseen.byTool(
-            Array(repeating: "/home/u/.codex/x", count: 100), of: "/home/u", processes: facts,
-            isOut: { looks += 1; return looks > 3 }) { $0 }
-        #expect(looks == 4)
-        #expect(Set(found.keys) == Set(AgentTool.allCases) && found.values.allSatisfy { $0.mayHideRows && $0.isShared })
+        let found = try unseen(
+            Array(repeating: "/home/u/.grok/sessions/p", count: 100), here: here, isOut: { looks += 1; return looks > looksInTime })
+        #expect(looks < looksInTime + 10)
+        #expect(Set(found.keys) == Set(AgentTool.allCases))
+        #expect(found.allSatisfy { $1.mayHideRows && $1.untold == .all(of: $0) && $1.open == nil && $1.doubt == 0 })
     }
 
     // MARK: Homes that are not looked at at all
@@ -774,5 +882,609 @@ struct RemoteUnseenTests {
             #expect(!hasEnded(tool, (70, comm, "/elsewhere"), (71, comm, "")), "nobody could see where that one is")
             #expect(!hasEnded(tool, at: nil))
         }
+    }
+}
+
+// MARK: - Sessions that are here in part
+
+/// A session that asks something, as each tool keeps one: Grok asks in two
+/// ways, and Antigravity in three. The last three have a database whose
+/// newest pages are still in the log beside it, and which without that asks
+/// what has long been answered.
+private enum Asking: String, CaseIterable, Sendable {
+    case claude, codex, kimi, bearCode, openCode, grokGate, grokQuestion, agyGate, agyQuestion, agyTurn
+    case openCodeLog, agyQuestionLog, agyTurnLog
+
+    typealias File = (path: String, data: Data, at: Date)
+
+    static let one = UUID(uuidString: "3a9b7c1d-2e4f-4a6b-8c0d-1e2f3a4b5c6d")!
+    static let two = UUID(uuidString: "7f1c2a44-0b7e-4d0e-9a51-3c2d8e7f9a10")!
+    static let pid = 70
+
+    var tool: AgentTool {
+        switch self {
+        case .claude: .claudeCode
+        case .codex: .codex
+        case .kimi: .kimiCode
+        case .bearCode: .bearCode
+        case .openCode, .openCodeLog: .openCode
+        case .grokGate, .grokQuestion: .grokBuild
+        case .agyGate, .agyQuestion, .agyTurn, .agyQuestionLog, .agyTurnLog: .antigravity
+        }
+    }
+
+    /// Where in the home the tool keeps its state.
+    var folder: String {
+        switch tool {
+        case .claudeCode: "/home/u/.claude"
+        case .codex: "/home/u/.codex"
+        case .kimiCode: "/home/u/.kimi-code"
+        case .bearCode: "/home/u/.bearcode"
+        case .openCode: "/home/u/.local"
+        case .grokBuild: "/home/u/.grok"
+        case .antigravity: "/home/u/.gemini"
+        }
+    }
+
+    /// What the tool calls the session, and the id of its row.
+    func name(_ session: UUID) -> String {
+        let id = session.uuidString.lowercased()
+        return switch tool {
+        case .kimiCode, .bearCode: "session_" + id
+        case .openCode: "ses_" + id
+        case .claudeCode, .codex, .grokBuild, .antigravity: id
+        }
+    }
+
+    func row(_ session: UUID) -> UUID {
+        switch tool {
+        case .claudeCode, .codex, .grokBuild: session
+        case .kimiCode, .bearCode, .openCode, .antigravity: StableID.uuid(for: name(session))
+        }
+    }
+
+    /// How many of `files` it takes to know what it asks.
+    var telling: Int {
+        switch self {
+        case .claude, .codex, .openCode: 1
+        case .agyTurn, .agyTurnLog, .openCodeLog: 2
+        case .kimi, .bearCode, .grokGate, .agyGate, .agyQuestion: 3
+        case .grokQuestion, .agyQuestionLog: 4
+        }
+    }
+
+    func process(_ session: UUID = Self.one, pid: Int = Self.pid, from start: Date) -> RemoteProcessRecord {
+        let open: [String] = switch tool {
+        case .codex: [files(session, from: start)[0].path]
+        case .antigravity: ["/home/u/.gemini/antigravity-cli/presence/\(name(session)).lock"]
+        default: []
+        }
+        let comm = switch tool {
+        case .claudeCode: "claude"
+        case .codex: "codex"
+        case .kimiCode: "kimi-code"
+        case .bearCode: "bearcode"
+        case .openCode: "opencode"
+        case .grokBuild: "grok"
+        case .antigravity: "agy"
+        }
+        return RemoteProcessRecord(
+            pid: pid, ppid: 1, user: "u", comm: comm, args: comm, cwd: "/w/demo", tty: "pts/1",
+            pane: RemotePane(socket: "/tmp/tmux-1000/default", id: "%\(pid)"), open: open, openFailed: false,
+            screen: self == .agyGate ? "Allow this?\n> 1. Yes, allow\n  2. No, deny\n\n  \u{2191}/\u{2193} Navigate \u{B7} enter Select" : nil,
+            startedAt: start.timeIntervalSince1970 - 900)
+    }
+
+    /// Its files, in the order the helper gets to them. It asked half a
+    /// minute before `start`. By `answered` it has been told, and is at work.
+    func files(
+        _ session: UUID = Self.one, from start: Date, asking question: String = "Shall I go on?", answered: Date? = nil
+    ) -> [File] {
+        let name = name(session), asked = start - 30, at = answered ?? asked
+        func iso(_ date: Date) -> String { ISO8601DateFormatter().string(from: date) }
+        func millis(_ date: Date) -> Int { Int(date.timeIntervalSince1970 * 1000) }
+        func file(_ path: String, _ lines: [String]) -> File {
+            (path, Data(lines.map { $0 + "\n" }.joined().utf8), at)
+        }
+        let goesOn = answered != nil
+        switch self {
+        case .claude:
+            return [
+                file("\(folder)/projects/-w-demo/\(name).jsonl", [
+                    #"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"\#(question)"}]},"cwd":"/w/demo"}"#,
+                ] + (goesOn ? [#"{"type":"user","message":{"role":"user","content":"Yes."},"cwd":"/w/demo"}"#] : [])),
+                file("\(folder)/sessions/\(Self.pid).json", [#"{"sessionId":"\#(name)","pid":\#(Self.pid),"startedAt":\#(millis(start - 600))}"#]),
+            ]
+        case .codex:
+            return [file(
+                "\(folder)/sessions/2026/08/01/rollout-2026-08-01T10-00-00-\(name).jsonl",
+                ([CodexLines.meta(id: name, session: name)] + CodexLines.turn()
+                    + [CodexLines.line("event_msg", #"{"type":"task_complete","turn_id":"t1","last_agent_message":"\#(question)"}"#)]
+                    + (goesOn ? [CodexLines.line("event_msg", #"{"type":"task_started","turn_id":"t2"}"#)] : []))
+                    .map { $0.replacingOccurrences(of: "2026-08-01T10:04:00.000Z", with: iso(at)) })]
+        case .kimi, .bearCode:
+            let directory = "\(folder)/sessions/wd_demo_ab12/\(name)"
+            func event(_ event: String) -> String { #"{"type":"context.append_loop_event","event":\#(event)}"# }
+            return [
+                file("\(folder)/session_index.jsonl", [Self.one, Self.two].map {
+                    #"{"sessionId":"\#(self.name($0))","sessionDir":"\#(folder)/sessions/wd_demo_ab12/\#(self.name($0))","workDir":"/w/demo"}"#
+                }),
+                file("\(directory)/state.json", [#"{"cwd":"/w/demo","updatedAt":\#(millis(at))}"#]),
+                file("\(directory)/agents/main/wire.jsonl", [
+                    #"{"type":"turn.prompt","input":[]}"#, event(#"{"type":"content.part","part":{"type":"text","text":"\#(question)"}}"#),
+                    event(#"{"type":"step.end","finishReason":"stop"}"#),
+                ] + (goesOn ? [#"{"type":"turn.prompt","input":[]}"#] : [])),
+            ]
+        case .openCode, .openCodeLog:
+            let path = "\(folder)/share/opencode/opencode.db"
+            func says(_ step: Int, _ parts: [String], at date: Date) -> String {
+                """
+                INSERT INTO message VALUES('m\(step)', '\(name)', \(millis(date)));
+                \(parts.enumerated().map { "INSERT INTO part VALUES('p\(step)\($0)', 'm\(step)', '\($1)');" }.joined(separator: "\n"))
+                UPDATE session SET time_updated = \(millis(date)) WHERE id = '\(name)';
+                """
+            }
+            return database(path, before: """
+                CREATE TABLE session(id TEXT, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER, parent_id TEXT);
+                CREATE TABLE message(id TEXT, session_id TEXT, time_created INTEGER);
+                CREATE TABLE part(id TEXT, message_id TEXT, data TEXT);
+                INSERT INTO session VALUES('\(name)', '/w/demo', '', \(millis(start - 90)), \(millis(start - 90)), NULL);
+                """ + says(1, [#"{"type":"text","text":"Shall I start?"}"#, #"{"type":"step-finish"}"#], at: start - 60),
+                then: says(2, [#"{"type":"text","text":"\#(question)"}"#, #"{"type":"step-finish"}"#], at: asked)
+                    + (goesOn ? says(3, [#"{"type":"step-start"}"#], at: at) : ""), at: at)
+        case .grokGate, .grokQuestion:
+            let directory = "\(folder)/sessions/%2Fw%2Fdemo/\(name)", isGate = self == .grokGate
+            func update(_ update: String) -> String { #"{"params":{"update":\#(update)}}"# }
+            let done = update(#"{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"completed"}"#)
+            return [
+                file("\(folder)/active_sessions.json", [#"[{"session_id":"\#(name)","pid":\#(Self.pid),"opened_at":"\#(iso(start - 600))"}]"#]),
+                file("\(directory)/summary.json", [#"{"info":{"id":"\#(name)","cwd":"/w/demo"},"created_at":"\#(iso(start - 600))","updated_at":"\#(iso(at))"}"#]),
+                file("\(directory)/events.jsonl", isGate ? [
+                    #"{"type":"phase_changed","phase":"permission_prompt"}"#, #"{"type":"permission_requested","tool_name":"run_terminal_command"}"#,
+                ] + (goesOn ? [#"{"type":"phase_changed","phase":"tool_execution"}"#] : []) : [#"{"type":"phase_changed","phase":"tool_execution"}"#]),
+                file("\(directory)/updates.jsonl", [update(isGate
+                    ? #"{"sessionUpdate":"tool_call","toolCallId":"c1","title":"run_terminal_command","rawInput":{"command":"make test","description":"Run the tests"}}"#
+                    : #"{"sessionUpdate":"tool_call","toolCallId":"c1","title":"ask_user_question","rawInput":{"questions":[{"question":"\#(question)"}]}}"#)]
+                    + (goesOn ? [done] : [])),
+            ]
+        case .agyGate, .agyQuestion, .agyQuestionLog, .agyTurn, .agyTurnLog:
+            let agy = folder + "/antigravity-cli", isTurn = [.agyTurn, .agyTurnLog].contains(self)
+            func prompt(_ date: Date) -> String {
+                #"{"conversationId":"\#(name)","workspace":"/w/demo","display":"Go on.","timestamp":\#(millis(date))}"#
+            }
+            func step(_ index: Int, _ type: String, _ date: Date, _ more: String) -> String {
+                #"{"step_index":\#(index),"source":"MODEL","type":"\#(type)","status":"DONE","created_at":"\#(iso(date))",\#(more)}"#
+            }
+            let call = self == .agyGate
+                ? agyCall("run_command", #"{"CommandLine":"make test"}"#)
+                : agyCall("ask_question", #"{"questions":[{"question":"\#(question)","options":["Yes","No"]}]}"#)
+            func hex(_ call: Data) -> String { call.map { String(format: "%02x", $0) }.joined() }
+            let before = agyCall("ask_question", #"{"questions":[{"question":"Shall I start?","options":["Yes","No"]}]}"#)
+            return [
+                file("\(agy)/history.jsonl", [prompt(start - 60)] + (isTurn && goesOn ? [prompt(at)] : [])),
+                file("\(agy)/brain/\(name)/.system_generated/logs/transcript.jsonl", [
+                    step(1, "PLANNER_RESPONSE", asked, isTurn ? #""content":"\#(question)""# : #""tool_calls":[{"name":"ask_question","args":{}}]"#),
+                ] + (goesOn ? [step(2, "VIEW_FILE", at, #""content":"x""#)] : [])),
+            ] + database("\(agy)/conversations/\(name).db", before: """
+                CREATE TABLE steps(idx INTEGER PRIMARY KEY, status INTEGER, metadata BLOB);
+                INSERT INTO steps VALUES(1, 9, x'\(hex(before))');
+                """, then: "UPDATE steps SET status = 3;"
+                    + (isTurn ? "" : "INSERT INTO steps VALUES(2, \(goesOn ? 3 : 9), x'\(hex(call))');"), at: at)
+        }
+    }
+
+    /// A database at `path` once `before` and `then` have been run on it. The
+    /// ones that keep a log have `before` in the database itself, and the
+    /// rest of it in the log.
+    private func database(_ path: String, before: String, then: String, at: Date) -> [File] {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("asking-\(UUID().uuidString)")
+        try! FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("state.db").path, hasLog = rawValue.hasSuffix("Log")
+        var db: OpaquePointer?
+        #expect(sqlite3_open(file, &db) == SQLITE_OK)
+        defer { sqlite3_close(db) }
+        func run(_ sql: String) {
+            #expect(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK, "\(String(cString: sqlite3_errmsg(db)))")
+        }
+        run("PRAGMA journal_mode = \(hasLog ? "WAL" : "DELETE")")
+        run(before)
+        run("PRAGMA wal_checkpoint(TRUNCATE)")
+        run(then)
+        return ([""] + (hasLog ? ["-wal"] : [])).map { end in
+            (path + end, try! Data(contentsOf: URL(fileURLWithPath: file + end)), at)
+        }
+    }
+}
+
+private struct NoPolls: SessionMonitor {
+    func start(into store: SessionStore) async {
+        try? await Task.sleep(for: .seconds(3600))
+    }
+}
+
+extension Host {
+    fileprivate mutating func hold(_ files: [Asking.File]) {
+        for file in files { self.files[file.path] = (file.data, file.at) }
+    }
+}
+
+/// A helper that is stopped part way through a home names the home, and has
+/// shipped some of it. So what a session says is judged by the files of it
+/// that are here.
+@MainActor
+@Suite("A session of which only some files are here")
+struct RemotePartTests {
+    /// As far as the home, or the tool's part of it, at every place there is
+    /// to stop.
+    private func eachStop(_ asking: Asking, _ files: [Asking.File], from first: Int = 0, _ body: (String, [String]) throws -> Void) rethrows {
+        for left in ["/home/u", asking.folder] {
+            for count in first...files.count { try body(left, files.prefix(count).map(\.path)) }
+        }
+    }
+
+    /// A row made of part of a session's files read as at work: whatever said
+    /// that it asks was not there. So a question left Needs you when the
+    /// connection broke, for as long as the helper stopped at the same place.
+    @Test("a question stays up wherever a new helper stops, and is announced once", arguments: Asking.allCases)
+    fileprivate func aQuestionStaysUp(asking: Asking) throws {
+        let start = Date.now, files = asking.files(from: start)
+        try eachStop(asking, files) { left, reached in
+            let watcher = Watcher()
+            defer { watcher.remove() }
+            var host = Host()
+            host.hold(files)
+            host.processes = [asking.process(from: start)]
+            try watcher.poll(host.snapshot(), at: start)
+            let id = asking.row(Asking.one), before = try #require(watcher.row(id))
+            #expect(before.status.needsAttention && before.processAlive && before.pid == pid_t(Asking.pid))
+
+            host.restart()
+            try watcher.restart()
+            // Long enough for ten minutes and more to have gone by.
+            for poll in 1...3 {
+                try watcher.poll(host.snapshot(omitting: [left], reached: reached), at: start + 330 * Double(poll))
+                let row = watcher.row(id), at = "poll \(poll), without \(left) but for \(reached.count): \(String(describing: row?.status))"
+                #expect(row?.status.needsAttention == true, "\(at)")
+                #expect(row?.processAlive == true && row?.pid == before.pid, "\(at)")
+                if reached.count < asking.telling { #expect(row?.status == before.status && !watcher.isRead(id), "\(at)") }
+            }
+            try watcher.poll(host.snapshot(), at: start + 1000)
+            #expect(watcher.row(id)?.status == before.status && watcher.isRead(id))
+            #expect(watcher.alerts == [before.id], "without \(left) but for \(reached.count)")
+        }
+    }
+
+    /// Something was written meanwhile, and the file that says whether it was
+    /// an answer is not here. It is waited for, but not for ever.
+    @Test("a question in a session that did something since stays up until that can have come", arguments: Asking.allCases)
+    fileprivate func aQuestionInDoubt(asking: Asking) throws {
+        let start = Date.now
+        var later = asking.files(from: start + 100)
+        // Not another prompt, which would leave no doubt.
+        if asking.tool == .antigravity { later[0] = asking.files(from: start)[0] }
+        for reached in 0..<asking.telling {
+            let watcher = Watcher()
+            defer { watcher.remove() }
+            var host = Host()
+            host.hold(asking.files(from: start))
+            host.processes = [asking.process(from: start)]
+            try watcher.poll(host.snapshot(), at: start)
+            let id = asking.row(Asking.one), before = try #require(watcher.row(id))
+            host.restart()
+            try watcher.restart()
+            host.hold(later)
+            for after in [100, 110, 699] as [TimeInterval] {
+                try watcher.poll(host.snapshot(omitting: ["/home/u"], reached: later.prefix(reached).map(\.path)), at: start + after)
+                #expect(watcher.row(id)?.status == before.status && !watcher.isRead(id), "\(reached) after \(after) s")
+            }
+            #expect(watcher.alerts == [before.id])
+            // What then stands is no more than what is here says of it.
+            try watcher.poll(host.snapshot(omitting: ["/home/u"], reached: later.prefix(reached).map(\.path)), at: start + 700)
+            let row = try #require(watcher.row(id))
+            #expect(row.status == before.status || !row.status.needsAttention)
+            try watcher.poll(host.snapshot(), at: start + 710)
+            #expect(watcher.row(id)?.status == before.status && watcher.isRead(id))
+        }
+    }
+
+    /// The one file that says what a session asks can be left out for good.
+    /// An open Antigravity session has its row however long it is quiet, and
+    /// that is then all the others say of it. Grok's go by that time anyway.
+    @Test("a prompt whose file never comes stands for eight hours and no longer",
+          arguments: [Asking.agyGate, .agyQuestion, .agyQuestionLog, .agyTurn])
+    fileprivate func aPromptThatNeverComes(asking: Asking) throws {
+        let start = Date.now, watcher = Watcher(), files = asking.files(from: start)
+        defer { watcher.remove() }
+        var host = Host()
+        host.hold(files)
+        host.processes = [asking.process(from: start)]
+        try watcher.poll(host.snapshot(), at: start)
+        let id = asking.row(Asking.one), before = try #require(watcher.row(id))
+        host.restart()
+        try watcher.restart()
+        let first = start + 10, last = first + RemoteDiscovery.maxCarried
+        for (time, stands) in [(first, true), (last - 1, true), (last, false), (last + 10, false)] {
+            try watcher.poll(host.snapshot(omitting: [files[asking.telling - 1].path]), at: time)
+            let row = try #require(watcher.row(id))
+            #expect(row.processAlive && row.status.needsAttention == stands, "\(time.timeIntervalSince(start)) s: \(row.status)")
+        }
+        #expect(watcher.alerts == [before.id])
+    }
+
+    /// The first look at a host is as likely to stop somewhere.
+    @Test("a question first seen in part is announced once", arguments: Asking.allCases)
+    fileprivate func aQuestionFirstSeenInPart(asking: Asking) throws {
+        let start = Date.now, files = asking.files(from: start)
+        try eachStop(asking, files) { left, reached in
+            let watcher = Watcher()
+            defer { watcher.remove() }
+            var host = Host()
+            host.hold(files)
+            host.processes = [asking.process(from: start)]
+            for poll in 0..<3 {
+                try watcher.poll(host.snapshot(omitting: [left], reached: reached), at: start + 10 * Double(poll))
+            }
+            for poll in 3..<5 { try watcher.poll(host.snapshot(), at: start + 10 * Double(poll)) }
+            let id = asking.row(Asking.one), row = try #require(watcher.row(id))
+            #expect(row.status.needsAttention && watcher.isRead(id))
+            #expect(watcher.alerts == [row.id], "without \(left) but for \(reached.count)")
+            // What Grok asks for is in another file than that it asks.
+            if asking != .grokGate { #expect(watcher.announced == [row.status]) }
+        }
+    }
+
+    /// Nor is the home named for nothing: what it has shipped is as good as
+    /// ever.
+    @Test("a question answered in a file that is here is gone, whatever else is left out", arguments: Asking.allCases)
+    fileprivate func anAnswerThatIsHere(asking: Asking) throws {
+        let start = Date.now, files = asking.files(from: start), later = asking.files(from: start, answered: start + 5)
+        try eachStop(asking, files, from: asking.telling) { left, reached in
+            let watcher = Watcher()
+            defer { watcher.remove() }
+            var host = Host()
+            host.hold(files)
+            host.processes = [asking.process(from: start)]
+            try watcher.poll(host.snapshot(), at: start)
+            host.restart()
+            try watcher.restart()
+            host.hold(later)
+            try watcher.poll(host.snapshot(omitting: [left], reached: reached), at: start + 10)
+            let row = watcher.row(asking.row(Asking.one))
+            #expect(row?.status.isActive == true && row?.processAlive == true, "without \(left) but for \(reached.count): \(String(describing: row?.status))")
+        }
+    }
+
+    /// Antigravity dates its row by the transcript, or by the history, and
+    /// with neither here by the look. Each look then asked the same thing
+    /// anew, and so did the one that at last had its time.
+    @Test("an Antigravity question whose time is not here yet is announced once", arguments: [Asking.agyGate, .agyQuestion, .agyQuestionLog])
+    fileprivate func aQuestionWithoutItsTime(asking: Asking) throws {
+        let start = Date.now, files = asking.files(from: start)
+        for left in [files.prefix(2), files[1...1]].map({ $0.map(\.path) }) {
+            let watcher = Watcher()
+            defer { watcher.remove() }
+            var host = Host()
+            host.hold(files)
+            host.processes = [asking.process(from: start)]
+            try watcher.poll(host.snapshot(), at: start)
+            let id = asking.row(Asking.one), before = try #require(watcher.row(id))
+            func restart(at after: TimeInterval, _ body: () throws -> Void) throws {
+                host.restart()
+                try watcher.restart()
+                for poll in 0..<3 {
+                    try watcher.poll(host.snapshot(omitting: left), at: start + after + 10 * Double(poll))
+                    // It was read, for all that: only its time was not.
+                    #expect(watcher.isRead(id))
+                    try body()
+                }
+            }
+            for after in [10, 100] as [TimeInterval] {
+                try restart(at: after) {
+                    #expect(watcher.row(id)?.status == before.status && watcher.row(id)?.lastActivityAt == before.lastActivityAt)
+                }
+            }
+            #expect(watcher.alerts == [before.id])
+            // Another is another, whatever is known of when it was asked.
+            guard asking != .agyGate else { continue }
+            host.hold(asking.files(from: start + 200, asking: "Which file?"))
+            try restart(at: 300) { #expect(watcher.row(id)?.status == .waitingInput(prompt: "Which file?")) }
+            #expect(watcher.alerts == [before.id, before.id])
+            try watcher.poll(host.snapshot(), at: start + 330)
+            #expect(watcher.row(id)?.status == .waitingInput(prompt: "Which file?"))
+            #expect(watcher.row(id)?.lastActivityAt == ISO8601DateFormatter().date(from: ISO8601DateFormatter().string(from: start + 170)))
+            #expect(watcher.alerts == [before.id, before.id], "without \(left)")
+        }
+    }
+
+    /// Its time is the host's, whose clock may be ahead of this Mac's. What
+    /// is here of it was written by that clock too.
+    @Test("a question from a host whose clock is ahead is announced once", arguments: [Asking.agyGate, .agyQuestion, .agyQuestionLog])
+    fileprivate func aQuestionFromAheadOfNow(asking: Asking) throws {
+        let start = Date.now, watcher = Watcher(), files = asking.files(from: start + 300)
+        defer { watcher.remove() }
+        var host = Host()
+        host.hold(files)
+        host.processes = [asking.process(from: start)]
+        for poll in 0..<4 {
+            let left = poll < 2 ? files.prefix(2).map(\.path) : []
+            try watcher.poll(host.snapshot(omitting: left), at: start + 10 * Double(poll))
+            #expect(watcher.row(asking.row(Asking.one))?.status.needsAttention == true)
+        }
+        #expect(watcher.alerts == [Watcher.id(asking.row(Asking.one))])
+    }
+
+    /// A turn that ends in a question has it in the transcript, and a call
+    /// that asks one has it in the database. Either file can be here without
+    /// the other, and only for the one that said so is there any doubt.
+    @Test("an Antigravity question is in doubt only without the file it was in")
+    func whichFileAskedIt() throws {
+        let start = Date.now
+        for (asking, left, stands) in [(Asking.agyTurn, 1, true), (.agyTurn, 2, true), (.agyQuestion, 1, false), (.agyQuestion, 2, true)] {
+            let watcher = Watcher(), files = asking.files(from: start)
+            defer { watcher.remove() }
+            var host = Host()
+            host.hold(files)
+            host.processes = [asking.process(from: start)]
+            try watcher.poll(host.snapshot(), at: start)
+            let id = asking.row(Asking.one), before = try #require(watcher.row(id))
+            // Answered, where it is in the database, and nothing else said.
+            if asking == .agyQuestion { host.files[files[2].path] = (asking.files(from: start, answered: start + 5)[2].data, start + 5) }
+            host.restart()
+            try watcher.restart()
+            for poll in 1...3 {
+                try watcher.poll(host.snapshot(omitting: [files[left].path]), at: start + 300 * Double(poll))
+                let row = watcher.row(id)
+                #expect(row?.processAlive == true)
+                #expect((row?.status == before.status) == stands, "\(asking) without \(files[left].path): \(String(describing: row?.status))")
+            }
+        }
+    }
+
+    // MARK: A session its process has left
+
+    /// The person goes on to another session in the same agent: /clear, /new,
+    /// a resume, one archived. What a helper left out of the one before kept
+    /// that up as it was, still asking, and with its process; and a process
+    /// that two rows claim takes no keys and no reply for either.
+    @Test("a session its process has left is over, though nothing of it is here", arguments: [
+        Asking.codex, .grokGate, .grokQuestion, .agyQuestion,
+    ])
+    fileprivate func aSessionThatWasLeft(asking: Asking) throws {
+        let start = Date.now, watcher = Watcher(), old = asking.files(from: start)
+        defer { watcher.remove() }
+        var host = Host()
+        host.hold(old)
+        host.processes = [asking.process(from: start)]
+        try watcher.poll(host.snapshot(), at: start)
+        let id = asking.row(Asking.one), next = asking.row(Asking.two)
+        #expect(watcher.row(id)?.status.needsAttention == true)
+
+        host.restart()
+        try watcher.restart()
+        // Where both sessions are told of in one file, it is of the next.
+        host.hold(asking.files(Asking.two, from: start + 60, answered: start + 40))
+        host.processes = [asking.process(Asking.two, from: start)]
+        let left = old.map(\.path).filter { $0.contains(asking.name(Asking.one)) }
+        for poll in 1...3 {
+            try watcher.poll(host.snapshot(omitting: left), at: start + 50 + 10 * Double(poll))
+            #expect(watcher.row(next)?.pid == pid_t(Asking.pid) && watcher.isRead(next))
+            let row = watcher.row(id)
+            #expect(row.map { $0.status == .idle && !$0.processAlive && $0.pid == nil } ?? true, "\(String(describing: row))")
+        }
+        #expect(watcher.alerts == [Watcher.id(id)])
+    }
+
+    /// What that comes to for the person: the row of the session that is open
+    /// takes the answer and the reply, as it would beside no other.
+    @Test("the session that is open takes keys and a reply, whatever is kept of the one before it",
+          arguments: [Asking.codex, .grokGate, .agyQuestion])
+    fileprivate func theOpenSessionTakesReplies(asking: Asking) throws {
+        let start = Date.now, watcher = Watcher(), host = RemoteHost(id: Watcher.hostID, alias: "devbox")
+        defer { watcher.remove() }
+        let registry = RemoteHostRegistry(defaults: TestPreferences())
+        let supervisor = RemoteMonitorSupervisor(store: watcher.store, registry: registry, factory: { host in
+            (NoPolls(), RemoteHostConnection(
+                host: host, channel: SSHChannel(launch: .local(python: "/usr/bin/false", script: "", homes: [])),
+                mirror: watcher.mirror))
+        })
+        supervisor.keystrokeToggles = { (grok: true, antigravity: true) }
+        registry.upsert(host)
+        supervisor.reconcile()
+        let connection = try #require(supervisor.connection(forHostID: host.id))
+        var state = Host()
+        func poll(_ after: TimeInterval, omitting: [String] = []) throws {
+            let snapshot = state.snapshot(omitting: omitting)
+            try watcher.poll(snapshot, at: start + after)
+            connection.noteHelperCurrent(true)
+            connection.noteApplied(snapshot)
+            connection.noteVouched(watcher.result.vouched.intersection(watcher.read.keys))
+            connection.noteRead(watcher.read)
+            watcher.store.noteRemoteReachability(host: "devbox", .reachable)
+        }
+        state.hold(asking.files(from: start))
+        state.processes = [asking.process(from: start)]
+        try poll(0)
+        let old = try #require(watcher.row(asking.row(Asking.one)))
+        #expect(supervisor.canReply(old))
+
+        state.restart()
+        try watcher.restart()
+        state.hold(asking.files(Asking.two, from: start + 40))
+        state.processes = [asking.process(Asking.two, from: start)]
+        let left = asking.files(from: start).map(\.path).filter { $0.contains(asking.name(Asking.one)) }
+        for after in [10, 20, 3600] as [TimeInterval] {
+            try poll(after, omitting: left)
+            let next = try #require(watcher.row(asking.row(Asking.two)))
+            #expect(supervisor.canReply(next), "after \(after) s")
+            if asking == .grokGate { #expect(supervisor.answerability(for: next) == .keystrokes, "after \(after) s") }
+            #expect(watcher.row(asking.row(Asking.one)).map(supervisor.canReply) != true)
+        }
+    }
+
+    /// A home that the helper never gets through is named at every poll, for
+    /// good. Its rows are as good as any other's all the same, wherever their
+    /// files are here, and first of all once a session is left.
+    @Test("a home left out in name alone reads as it does whole", arguments: Asking.allCases)
+    fileprivate func aHomeLeftOutInName(asking: Asking) throws {
+        let start = Date.now, named = Watcher(), whole = Watcher()
+        defer { named.remove(); whole.remove() }
+        var host = Host(), other = Host()
+        /// Both of them polled for the same home, and what differs.
+        func poll(_ after: TimeInterval, _ files: [Asking.File], _ processes: [RemoteProcessRecord]) throws {
+            host.hold(files)
+            host.processes = processes
+            (other.files, other.processes) = (host.files, processes)
+            let all = Array(host.files.keys)
+            try named.poll(host.snapshot(omitting: ["/home/u"], reached: all), at: start + after)
+            try whole.poll(other.snapshot(), at: start + after)
+            #expect(named.read == whole.read, "after \(after) s")
+            for session in [Asking.one, Asking.two].map(asking.row) {
+                // An Antigravity conversation that is over is on no list its
+                // monitor reads. Its row goes later here, and says no more.
+                guard let row = whole.row(session) else {
+                    #expect(named.row(session).map { $0 == RemoteUnseen.over($0) } ?? true, "after \(after) s")
+                    continue
+                }
+                var mine = try #require(named.row(session), "after \(after) s")
+                // When its file was made here, for want of a better time.
+                mine.startedAt = row.startedAt
+                #expect(mine == row, "after \(after) s")
+            }
+        }
+        let first = asking.files(from: start), one = [asking.process(from: start)]
+        try poll(0, first, one)
+        try poll(10, [], one)
+        // The person goes on to another session, and then does both.
+        let next = asking.files(Asking.two, from: start + 45), two = [asking.process(Asking.two, from: start)]
+        for after in [20, 30, 700] as [TimeInterval] { try poll(after, after == 20 ? next : [], two) }
+        #expect(whole.row(asking.row(Asking.two))?.pid == pid_t(Asking.pid))
+        try poll(710, [], one + [asking.process(Asking.two, pid: Asking.pid + 1, from: start)])
+        try poll(720, asking.files(from: start, answered: start + 715), one)
+        try poll(730, [], [])
+        if asking.tool != .antigravity { #expect(named.alerts == whole.alerts) }
+    }
+
+    /// Left and opened again meanwhile, in another process.
+    @Test("a session that is open in another process now is still open", arguments: [Asking.codex, .agyQuestion])
+    fileprivate func aSessionOpenedAgain(asking: Asking) throws {
+        let start = Date.now, watcher = Watcher(), files = asking.files(from: start)
+        defer { watcher.remove() }
+        var host = Host()
+        host.hold(files)
+        host.processes = [asking.process(from: start)]
+        try watcher.poll(host.snapshot(), at: start)
+        let id = asking.row(Asking.one), before = try #require(watcher.row(id))
+        host.restart()
+        try watcher.restart()
+        host.processes = [asking.process(pid: Asking.pid + 1, from: start)]
+        for poll in 1...2 {
+            try watcher.poll(host.snapshot(omitting: [asking.folder]), at: start + 10 * Double(poll))
+            let row = try #require(watcher.row(id))
+            #expect(row.status == before.status && row.processAlive && row.pid != before.pid)
+        }
+        host.processes = []
+        try watcher.poll(host.snapshot(omitting: [asking.folder]), at: start + 30)
+        #expect(watcher.row(id)?.status == .idle && watcher.row(id)?.processAlive == false)
     }
 }

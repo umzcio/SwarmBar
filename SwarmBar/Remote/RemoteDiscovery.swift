@@ -79,8 +79,9 @@ enum RemoteDiscovery {
     ///
     /// Of a home whose stream has yet to show all of it (Result.unseen),
     /// what this pass read stands. Beside it stand the earlier rows it may
-    /// only have missed, and in place of a row it read from part of its files
-    /// the earlier reading of that, for a while (RemoteUnseen).
+    /// only have missed, and in a row it read from part of its files stands
+    /// whatever only the others tell (RemoteUnseen). One that asks what was
+    /// not read now, or goes by a process that was not, takes no keys either.
     ///
     /// No row stands for ever. A home can be left out for good, by its owner
     /// or for want of time, so a row that nobody has read in eight hours goes,
@@ -117,9 +118,9 @@ enum RemoteDiscovery {
         var carried: [UUID: Date] = [:]
         lazy var stored = Dictionary(grouping: existing, by: \.remoteHome)
         /// Whether a row nobody read this time stands once more.
-        func stands(_ row: AgentSession, for limit: TimeInterval = maxCarried) -> Bool {
+        func stands(_ row: AgentSession) -> Bool {
             let first = since[row.id] ?? now
-            guard now.timeIntervalSince(first) < limit else { return false }
+            guard now.timeIntervalSince(first) < maxCarried else { return false }
             carried[row.id] = first
             return true
         }
@@ -130,6 +131,9 @@ enum RemoteDiscovery {
         for (tool, rows) in result.sessions where !result.unverifiedTools.contains(tool) {
             for row in rows { read[row.id] = result.owners[row.id] }
         }
+        /// The rows that were read, with what was not here to be read put
+        /// back in them.
+        var completed: [UUID: AgentSession] = [:]
         for home in result.listedHomes.sorted() {
             var entry: [AgentTool: [AgentSession]]
             let notRead: Set<AgentTool>
@@ -141,7 +145,7 @@ enum RemoteDiscovery {
                 notRead = result.frozenTools[home] ?? []
             }
             for tool in notRead {
-                guard let kept = previous[home]?[tool]?.filter({ stands($0) }) else {
+                guard let kept = previous[home]?[tool]?.filter(stands) else {
                     unknown[home, default: []].insert(tool)
                     entry[tool] = nil
                     continue
@@ -153,14 +157,16 @@ enum RemoteDiscovery {
             where !notRead.contains(tool) && !result.unverifiedTools.contains(tool) {
                 let found = entry[tool] ?? []
                 let earlier = previous[home]?[tool] ?? (stored[home] ?? []).filter { $0.tool == tool }
-                let (missed, cutShort) = unseen.kept(of: earlier, beside: found, now: now)
-                let beside = capped(missed, limit: max(0, maxSessionsPerToolAndHome - found.count)).filter { stands($0) }
-                let instead = cutShort.filter { stands($0.value, for: maxCarriedOverPart) }
-                entry[tool] = found.map { instead[$0.id] ?? $0 } + beside
-                sessions[tool] = (sessions[tool] ?? []).map { instead[$0.id] ?? $0 } + beside
-                for id in instead.keys { read[id] = nil }
+                let (rows, unread) = unseen.kept(
+                    of: earlier, beside: found, tool: tool, now: now, since: since, stands: stands)
+                entry[tool] = rows
+                for id in unread { read[id] = nil }
+                let foundIDs = Set(found.map(\.id))
+                for row in rows {
+                    if foundIDs.contains(row.id) { completed[row.id] = row } else { sessions[tool, default: []].append(row) }
+                }
             }
-            for tool in result.unverifiedTools { entry[tool] = previous[home]?[tool]?.filter { stands($0) } }
+            for tool in result.unverifiedTools { entry[tool] = previous[home]?[tool]?.filter(stands) }
             if !entry.isEmpty { byHome[home] = entry }
         }
         if !unknown.isEmpty {
@@ -177,18 +183,12 @@ enum RemoteDiscovery {
                 }
             }
         }
-        return (sessions, byHome, read, carried)
+        return (sessions.mapValues { $0.map { completed[$0.id] ?? $0 } }, byHome, read, carried)
     }
 
     /// How long a row stands that nobody can read: as long as discovery
     /// itself follows a session nothing happens in.
     nonisolated static let maxCarried = ClaudeCodeMonitor.discoveryWindow
-    /// How long the earlier reading of a row stands over one from part of
-    /// its files. Longer than the helper takes to ship all that one home may
-    /// have here, at twenty megabytes a poll: what has not come by then may
-    /// never, and part of what a session says now is worth more than all it
-    /// said before.
-    nonisolated static let maxCarriedOverPart: TimeInterval = 10 * 60
 
     /// Which process name proves liveness for a tool through held files
     /// alone. A process of that name whose open files are unknown leaves
@@ -358,7 +358,9 @@ enum RemoteDiscovery {
             }
             if let paths = leftOut[home.path] {
                 unseen[home.path] = context.budget.timed {
-                    RemoteUnseen.byTool(paths, of: home.path, processes: facts, isOut: { context.budget.isSpent }) {
+                    RemoteUnseen.byTool(
+                        paths, of: home.path, at: local, processes: facts, isOut: { context.budget.isSpent }
+                    ) {
                         RemoteIdentity.sessionID(hostID: hostID, home: home.path, localID: $0)
                     }
                 }

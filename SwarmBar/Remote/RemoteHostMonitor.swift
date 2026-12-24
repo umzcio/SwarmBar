@@ -289,10 +289,10 @@ struct RemoteHostMonitor: SessionMonitor {
         for tool in synced {
             store.sync(tool: tool, host: name, sessions: carried.sessions[tool] ?? [])
         }
-        // Only rows this poll synced can be vouched for: a tool it could
-        // not vouch for keeps rows read on an earlier pass.
-        let syncedIDs = Set(synced.flatMap { carried.sessions[$0] ?? [] }.map(\.id))
-        if connection.noteVouched(result.vouched.intersection(syncedIDs)) {
+        // Only rows this poll read and synced can be vouched for: a tool it
+        // could not vouch for keeps rows read on an earlier pass, and so does
+        // a session of which it read some files.
+        if connection.noteVouched(result.vouched.intersection(carried.read.keys)) {
             store.noteRemotePanesChanged()
         }
         if connection.noteRead(carried.read) { store.noteRemotePanesChanged() }
