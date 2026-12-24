@@ -6833,8 +6833,37 @@ class ProbeTests(unittest.TestCase):
         self.put(".bearcode/config.toml", "[hooks]\n")
         by_path = dict((c["path"], c) for c in self.probe()["configs"][self.home])
         self.assertEqual(by_path[os.path.realpath(path)]["backup_text"], original)
-        self.assertIsNone(by_path[os.path.realpath(
-            os.path.join(self.home, ".bearcode/config.toml"))]["backup_text"])
+        self.assertNotIn("backup_unreadable", by_path[os.path.realpath(path)])
+        without = by_path[os.path.realpath(os.path.join(self.home, ".bearcode/config.toml"))]
+        self.assertIsNone(without["backup_text"])
+        self.assertNotIn("backup_unreadable", without)
+
+    def test_probe_tells_an_unreadable_backup_from_none(self):
+        # Null text alone read as a config that never had a backup, and the
+        # Mac said nothing where it could not look.
+        backup = os.path.join(self.home, ".config/opencode/opencode.json" + helper.BACKUP_SUFFIX)
+        self.put(".config/opencode/opencode.json", "{}\n")
+
+        def reported():
+            entry = self.probe()["configs"][self.home][0]
+            return entry["text"], entry["backup_text"], entry.get("backup_unreadable")
+
+        self.assertEqual(reported(), ("{}\n", None, None))
+        with open(backup, "wb") as handle:
+            handle.write(b"\xff")
+        self.assertEqual(reported(), ("{}\n", None, True))
+        with open(backup, "w") as handle:
+            handle.write("x" * (helper.CONFIG_TEXT_MAX + 1))
+        self.assertEqual(reported(), ("{}\n", None, True))
+        os.unlink(backup)
+        os.symlink("opencode.json", backup)
+        self.assertEqual(reported(), ("{}\n", None, True))
+        # Read, and then left out of the reply for its size.
+        os.unlink(backup)
+        self.put(".config/opencode/opencode.json" + helper.BACKUP_SUFFIX, "{}\n")
+        with mock.patch.object(helper, "PROBE_TEXT_PER_HOME", 4):
+            self.assertEqual(reported(), (None, None, True))
+        self.assertEqual(reported(), ("{}\n", "{}\n", None))
 
     def test_probe_skips_backup_claude_roots(self):
         self.put(".claude/settings.json", "{}\n")

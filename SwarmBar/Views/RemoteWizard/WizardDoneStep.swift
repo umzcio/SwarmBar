@@ -32,7 +32,8 @@ struct WizardDoneStep: View {
 
     private func title(_ rows: [RemoteWizardModel.Row]) -> String {
         if model.mode == .undo, rows.count == 1, let row = rows.first {
-            return WizardCopy.undoTitle(name: model.watchedName(row.id), undone: model.isUndone(row.id))
+            return WizardCopy.undoTitle(name: model.watchedName(row.id), undone: model.isUndone(row.id),
+                                        mayBeSorted: model.mayBeSorted(row.id))
         }
         return rows.isEmpty ? "No hosts added" : "Watching \(WizardCopy.hosts(rows.count))"
     }

@@ -40,9 +40,19 @@ enum WizardCopy {
             : "\(count) sessions run as \(users) and aren't shown"
     }
 
-    /// The done step's title for an undo.
-    static func undoTitle(name: String, undone: Bool) -> String {
-        undone ? "SwarmBar's changes were removed from \(name)." : "SwarmBar's changes are still on \(name)."
+    /// Said beside "Restore order".
+    static func orderNotice(_ paths: [String]) -> String? {
+        guard let path = paths.first else { return nil }
+        return OpenCodeRuleOrder.sortedNotice(paths.count == 1 ? path : "\(paths.count) OpenCode configs here")
+    }
+
+    /// The done step's title for an undo. An OpenCode config that changed
+    /// since an earlier version sorted it keeps that order unless the person
+    /// asks for theirs, and "removed" alone would not be so.
+    static func undoTitle(name: String, undone: Bool, mayBeSorted: Bool = false) -> String {
+        guard undone else { return "SwarmBar's changes are still on \(name)." }
+        return "SwarmBar's changes were removed from \(name)"
+            + (mayBeSorted ? ", except perhaps the order of its OpenCode permission rules." : ".")
     }
 
     /// The lead for changes the paste prompt leaves out, naming only the

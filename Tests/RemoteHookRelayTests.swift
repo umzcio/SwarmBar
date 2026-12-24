@@ -120,7 +120,7 @@ struct RemoteHookRelayTests {
         let body: [String: Any] = [
             "id": "per_1", "sessionID": "ses_abc", "permission": "bash",
             "patterns": ["ls -la"], "directory": "/home/u/web",
-            "call": ["tool": "bash", "input": ["command": "ls -la"]],
+            "call": ["sessionID": "ses_abc", "tool": "bash", "input": ["command": "ls -la"]],
         ]
         server.handleRemote(
             event: "OpenCodePermission", body: body, accountLabel: nil,
@@ -208,7 +208,7 @@ struct RemoteHookRelayTests {
         let body: [String: Any] = [
             "id": "per_1", "sessionID": "ses_abc", "permission": "bash",
             "patterns": ["ls -la"], "directory": "/home/u/web",
-            "call": ["tool": "bash", "input": ["command": "ls -la"]],
+            "call": ["sessionID": "ses_abc", "tool": "bash", "input": ["command": "ls -la"]],
         ]
         server.handleRemote(
             event: "OpenCodePermission", body: body, accountLabel: nil,
@@ -219,7 +219,7 @@ struct RemoteHookRelayTests {
 
         var huge = body
         huge["id"] = "per_2"
-        huge["call"] = ["tool": "bash", "input": [
+        huge["call"] = ["sessionID": "ses_abc", "tool": "bash", "input": [
             "command": String(repeating: "x", count: ApprovalPrompt.maxScalars + 1)]]
         server.handleRemote(
             event: "OpenCodePermission", body: huge, accountLabel: nil,

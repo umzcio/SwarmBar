@@ -676,7 +676,7 @@ final class HookServer: ApprovalResponding {
             return
         }
         let sessionID = context.rowID(StableID.uuid(for: rawSessionID))
-        let prompt = Self.openCodePrompt(body)
+        let prompt = Self.openCodePrompt(body, onHost: context.host != nil)
         let holding = mayHold(.openCodePlugin, .openCode, context)
         // As for Claude: a request nobody holds must not replace a held
         // row's text, and a held one that cannot be shown ends the hold it
@@ -762,7 +762,7 @@ final class HookServer: ApprovalResponding {
 
     /// What Approve on an OpenCode request releases: the tool call the
     /// permission gates, from the call's own input, which the plugin sends
-    /// as `call: {tool, input}`. For a shell call that is the whole
+    /// as `call: {sessionID, tool, input}`. For a shell call that is the whole
     /// command and anything else that changes what runs; for any other
     /// tool, its name and every argument.
     ///
@@ -774,13 +774,27 @@ final class HookServer: ApprovalResponding {
     /// part as the whole, and Approve released the rest. A request without
     /// the call (an older plugin, or one that could not find it) is
     /// unreadable, so it is not held and the row offers the terminal.
-    nonisolated static func openCodePrompt(_ body: [String: Any]) -> ApprovalPrompt {
+    ///
+    /// So is one whose call does not say it is the asking session's own.
+    /// An id means one call only within its session, and the plugin once
+    /// looked calls up by id alone, so a request came with whichever
+    /// session's call had used the id last. OpenCode keeps the plugin it
+    /// started with, and a host the one last installed there, so that one
+    /// can still be running.
+    nonisolated static func openCodePrompt(_ body: [String: Any], onHost: Bool = false) -> ApprovalPrompt {
         guard let call = body["call"] as? [String: Any],
               let tool = (call["tool"] as? String).flatMap({ $0.isEmpty ? nil : $0 }),
               var input = call["input"] as? [String: Any]
         else {
             return .unreadable(
                 "SwarmBar cannot read the exact call OpenCode is asking about. Review it in the terminal.")
+        }
+        guard call["sessionID"] as? String == body["sessionID"] as? String else {
+            return .unreadable(onHost
+                ? "This host has SwarmBar's older OpenCode plugin. Review this in the terminal, "
+                    + "then set the host up again and restart OpenCode."
+                : "OpenCode is still running SwarmBar's older plugin. Review this in the terminal, "
+                    + "then restart OpenCode to answer from here.")
         }
         // Taken out of the arguments only once it is known to be a string:
         // removeValue runs before the cast, so removing first dropped an

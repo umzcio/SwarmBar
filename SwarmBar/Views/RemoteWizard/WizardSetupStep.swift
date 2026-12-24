@@ -60,6 +60,13 @@ struct WizardSetupStep: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
+            if let notice = model.orderNotice(for: alias) {
+                VStack(alignment: .leading, spacing: 8) {
+                    WizardNotice(text: notice)
+                    Button("Restore order") { model.restoreOrder(for: alias) }
+                        .disabled(model.isBusy)
+                }
+            }
             if plan != nil {
                 paths(alias, row)
                 handEdits(alias)

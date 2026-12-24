@@ -15,6 +15,7 @@ explained below.
   fallbacks for older systems)
 - Xcode with the macOS 26 SDK
 - [XcodeGen](https://github.com/yonaskolb/XcodeGen): `brew install xcodegen`
+- Node, to run the OpenCode plugin tests, which are skipped without it: `brew install node`
 
 ```bash
 git clone https://github.com/umzcio/SwarmBar.git

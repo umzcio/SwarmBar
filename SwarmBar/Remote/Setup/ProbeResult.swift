@@ -24,10 +24,15 @@ struct ProbeResult: Decodable, Sendable, Equatable {
         /// The .backup-swarmbar beside it, which Undo writes back when it
         /// means what removing SwarmBar's entries made.
         var backupText: String? = nil
+        /// True when there is one and it could not be read, which is not
+        /// the same as there being none. A helper that predates this says
+        /// nothing either way.
+        var backupUnreadable: Bool? = nil
 
         enum CodingKeys: String, CodingKey {
             case tool, path, sha256, text, dev, ino
             case backupText = "backup_text"
+            case backupUnreadable = "backup_unreadable"
         }
     }
 

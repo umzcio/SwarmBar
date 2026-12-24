@@ -763,6 +763,132 @@ struct RemoteWizardModelTests {
         #expect(model.step == .setup(hostIndex: 0))
     }
 
+    // MARK: OpenCode's rule order
+
+    private static let openCode = "/home/u/.config/opencode/opencode.json"
+
+    /// A host whose OpenCode config reads `text`, with the order its owner
+    /// wrote still in the backup, and whose plugin file is there or gone.
+    static func openCodeHost(_ host: String, _ text: String, hasPlugin: Bool = true) -> HostAssessmentInput {
+        (probe(host, processes: [process("opencode")], tools: ["opencode"], installed: hasPlugin ? ["opencode"] : [],
+               configs: ["/home/u": [SetupPlannerTests.config(
+                   "opencode", openCode, text, backup: ReorderedOpenCodeConfig.original)]],
+               bridges: ["/home/u": [.init(
+                   path: SetupPlanner.plugin(home: "/home/u"),
+                   sha256: hasPlugin ? SetupPlannerTests.sha(SetupPlannerTests.bridges.openCodePlugin) : nil)]]), nil, nil)
+    }
+
+    /// The sheet says a config's rules moved and changes nothing about it
+    /// until asked. Asked, it is part of the plan like any other change,
+    /// and the host is not done until a fresh look finds the order right,
+    /// even one that has nothing else left to set up.
+    @Test func aReorderedConfigIsToldAndPutBackWhenAsked() async throws {
+        let sorted = try ReorderedOpenCodeConfig.rewritten(plugins: [SetupPlanner.pluginSpec(home: "/home/u")])
+        let restored = try #require(ReorderedOpenCodeConfig.restored(sorted))
+        services.outcomes = ["beta": [sorted, sorted, restored].map { Self.openCodeHost("beta", $0) }]
+        let (model, registry) = model()
+        registry.upsert(RemoteHost(alias: "beta", watchAs: .loginUser))
+        await model.startSetUp(alias: "beta")
+        #expect(try row(model, "beta").assessment?.status == .ready)
+        #expect(model.orderNotice(for: "beta") == "An earlier version of SwarmBar may have sorted the permission rules "
+            + "in \(Self.openCode), and OpenCode follows the last one that matches.")
+        #expect(model.sentChanges(for: "beta").isEmpty)
+
+        model.restoreOrder(for: "beta")
+        #expect(model.orderNotice(for: "beta") == nil)
+        #expect(model.changeGroups(for: "beta").flatMap(\.lines)
+            == ["Put the permission rules in \(Self.openCode) back in the order they had before SwarmBar"])
+        #expect(model.sentChanges(for: "beta").first.flatMap(SetupPlannerTests.newText) == restored)
+
+        // The file changed under the plan, so nothing was written.
+        services.applyOutcomes = [Self.openCode: .changed]
+        await model.makeChanges()
+        #expect(model.step == .setup(hostIndex: 0))
+        #expect(model.unfinishedRun)
+        #expect(model.sentChanges(for: "beta").map(\.path) == [Self.openCode])
+
+        services.applyOutcomes = [:]
+        await model.makeChanges()
+        #expect(model.step == .done)
+    }
+
+    /// Not asked for, the order is no reason to keep a host in step 3, and
+    /// an undo of a file its owner has changed since takes only SwarmBar's
+    /// entry out.
+    @Test func theOrderIsLeftAloneUnlessAsked() async throws {
+        let spec = SetupPlanner.pluginSpec(home: "/home/u")
+        let sorted = try ReorderedOpenCodeConfig.rewritten(plugins: [spec])
+            .replacingOccurrences(of: "\"provider\" : {", with: "\"model\" : \"m\",\n  \"provider\" : {")
+        let undone = try OpenCodeConfigTransform.uninstall(sorted, family: .remote)
+        services.outcomes = ["beta": [
+            Self.openCodeHost("beta", sorted), Self.openCodeHost("beta", undone, hasPlugin: false),
+        ]]
+        let (model, registry) = model()
+        registry.upsert(RemoteHost(alias: "beta", watchAs: .loginUser))
+        await model.startUndo(alias: "beta")
+        #expect(model.orderNotice(for: "beta") != nil)
+        #expect(model.sentChanges(for: "beta").first.flatMap(SetupPlannerTests.newText) == undone)
+        await model.makeChanges()
+        let texts = services.applied.flatMap(\.plan.changes).compactMap(SetupPlannerTests.newText)
+        #expect(texts == [undone])
+        // Done, and it says what was left.
+        #expect(model.step == .done)
+        #expect(model.isUndone("beta") && model.mayBeSorted("beta"))
+        #expect(WizardCopy.undoTitle(name: "beta", undone: true, mayBeSorted: true) == "SwarmBar's changes were removed "
+            + "from beta, except perhaps the order of its OpenCode permission rules.")
+    }
+
+    /// Undone while nobody had touched the config since an earlier version
+    /// sorted it, the host has its owner's own file, and nothing is left.
+    @Test func undoingAnUntouchedOlderInstallLeavesNothing() async throws {
+        let sorted = try ReorderedOpenCodeConfig.rewritten(plugins: [SetupPlanner.pluginSpec(home: "/home/u")])
+        services.outcomes = ["beta": [
+            Self.openCodeHost("beta", sorted),
+            Self.openCodeHost("beta", ReorderedOpenCodeConfig.original, hasPlugin: false),
+        ]]
+        let (model, registry) = model()
+        registry.upsert(RemoteHost(alias: "beta", watchAs: .loginUser))
+        await model.startUndo(alias: "beta")
+        #expect(model.orderNotice(for: "beta") == nil)
+        #expect(model.sentChanges(for: "beta").first.flatMap(SetupPlannerTests.newText)
+            == ReorderedOpenCodeConfig.original)
+        await model.makeChanges()
+        #expect(model.step == .done)
+        #expect(model.isUndone("beta") && !model.mayBeSorted("beta"))
+    }
+
+    /// Asked for, and then the file changed so that only a person can put
+    /// the order back. The host is not called done: step 3 stays and says
+    /// what is left to do, until a fresh look finds it done.
+    @Test func anOrderAskedForStaysUntilItIsRight() async throws {
+        let sorted = try ReorderedOpenCodeConfig.rewritten(plugins: [SetupPlanner.pluginSpec(home: "/home/u")])
+        let restored = try #require(ReorderedOpenCodeConfig.restored(sorted))
+        let changed = sorted.replacingOccurrences(of: "\"git *\" : \"allow\"", with: "\"git *\" : \"ask\"")
+        #expect(OpenCodeRuleOrder.of(changed, backup: ReorderedOpenCodeConfig.original) == .sorted(restored: nil))
+        services.outcomes = ["beta": [sorted, changed, restored].map { Self.openCodeHost("beta", $0) }]
+        let (model, registry) = model()
+        registry.upsert(RemoteHost(alias: "beta", watchAs: .loginUser))
+        await model.startSetUp(alias: "beta")
+        model.restoreOrder(for: "beta")
+
+        services.applyOutcomes = [Self.openCode: .changed]
+        await model.makeChanges()
+        #expect(try row(model, "beta").assessment?.status == .ready)
+        #expect(model.step == .setup(hostIndex: 0))
+        #expect(model.orderNotice(for: "beta") == nil)
+        #expect(model.sentChanges(for: "beta").isEmpty)
+        #expect(model.handEdits(for: "beta").map { $0.hasSuffix("has the order from before.") } == [true])
+
+        await model.confirmPastedOrRan()
+        #expect(model.step == .done)
+    }
+
+    @Test func theOrderNoticeCountsConfigs() {
+        #expect(WizardCopy.orderNotice([]) == nil)
+        #expect(WizardCopy.orderNotice(["/a", "/b"]) == "An earlier version of SwarmBar may have sorted the permission "
+            + "rules in 2 OpenCode configs here, and OpenCode follows the last one that matches.")
+    }
+
     @Test func backDoesNothingWhenOpenedFromSettings() async {
         let (model, registry) = model()
         registry.upsert(RemoteHost(alias: "beta", watchAs: .loginUser))

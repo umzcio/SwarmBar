@@ -3315,8 +3315,9 @@ def fit_config_text(entries, budget):
             continue
         cut += 1
         entry["text"] = None
-        if "backup_text" in entry:
+        if entry.get("backup_text") is not None:
             entry["backup_text"] = None
+            entry["backup_unreadable"] = True
     return used, cut
 
 
@@ -3436,6 +3437,8 @@ def home_configs(home, warnings):
     """The agent config files in a home that exist, each once by realpath.
 
     Each readable one carries backup_text: its .backup-swarmbar, if any.
+    One that is there and could not be read adds "backup_unreadable": true,
+    or the Mac would take it for a config that never had one.
 
     One that exists but cannot be read is still listed, with a null hash
     and text and a warning: dropping it would make the plan create a file
@@ -3499,6 +3502,8 @@ def home_configs(home, warnings):
                     text = None
             entry["sha256"], entry["text"] = digest[0], text
             entry["backup_text"] = config_backup_text(home, resolved, uid)
+            if entry["backup_text"] is None and lookup_state(resolved + BACKUP_SUFFIX) != "absent":
+                entry["backup_unreadable"] = True
             configs.append(entry)
     return configs
 
