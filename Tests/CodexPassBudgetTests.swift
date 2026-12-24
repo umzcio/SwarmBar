@@ -55,10 +55,11 @@ struct CodexPassBudgetTests {
     /// One pass over `home`. `meanwhile` happens while the look for open
     /// files does.
     private func pass(
-        _ home: URL, _ budget: Budget, open: [String]? = [], meanwhile: @escaping @Sendable () -> Void = {}
+        _ home: URL, _ budget: Budget, open: [String]? = [], now: Date = CodexPassBudgetTests.now,
+        meanwhile: @escaping @Sendable () -> Void = {}
     ) -> [UUID: AgentSession] {
         let rows = CodexMonitor.discover(
-            now: Self.now,
+            now: now,
             context: DiscoveryContext(
                 home: home,
                 processes: CodexHoldersAsked(
@@ -351,6 +352,119 @@ struct CodexPassBudgetTests {
         }) { home in
             let took = processorSeconds { _ = pass(home, Budget(seconds: 0.2)) }
             #expect(took < 3, "\(took) s")
+        }
+    }
+
+    /// The shortest record Codex can write, with a payload of nothing.
+    private static let shortest = CodexLines.line("event_msg", "{}")
+
+    /// What a window costs to parse goes by the records in it, not its
+    /// bytes, and a rollout of the shortest lines there are held every poll
+    /// of its host for fifteen seconds, unchanged. So a window holds no more
+    /// of them than one of Codex's own could, and what lies further back is
+    /// out of its reach, as it is behind any other window.
+    @Test func aWindowHoldsNoMoreRecordsThanARealOne() throws {
+        let tiny = Array(repeating: "{}", count: 70_000)
+        let asked = [CodexLines.meta(id: Self.session, session: Self.session)] + CodexLines.turn()
+            + tiny + [CodexLines.escalation("ls", id: "call_shown")]
+        try inHome({ dir in
+            try rollout(dir, Self.session, asked)
+            try rollout(dir, Self.other, [CodexLines.meta(id: Self.other, session: Self.other)] + CodexLines.turn() + tiny)
+        }) { home in
+            let rows = pass(home, Budget(uptime: Self.still))
+            #expect(rows[Self.sessionID]?.status.needsAttention == true)
+            #expect(rows[Self.sessionID]?.offersApprove == false)
+            #expect(rows[Self.otherID] == nil, "nothing in reach says anything of it")
+        }
+        // The widest window full of the shortest records there can be.
+        #expect(Self.shortest.utf8.count + 1 > CodexMonitor.minRecordBytes)
+        let most = (ClaudeCodeMonitor.maxTailBytes - 2000) / (Self.shortest.utf8.count + 1)
+        try inHome({ dir in
+            try rollout(dir, Self.session, [CodexLines.meta(id: Self.session, session: Self.session)] + bulk(100_000)
+                + CodexLines.turn() + Array(repeating: Self.shortest, count: most) + [CodexLines.escalation("ls", id: "call_shown")])
+        }) { home in
+            #expect(pass(home, Budget(uptime: Self.still))[Self.sessionID]?.status == .waitingApproval(command: "ls"))
+        }
+    }
+
+    /// The same, as time: one rollout as wide as any window, of records as
+    /// costly as its owner can make them.
+    @Test func oneWideRolloutDoesNotOutlastThePass() throws {
+        for line in ["1", "{}", #"{"a":{}}"#] {
+            try inHome({ dir in
+                try rollout(dir, Self.session, [CodexLines.meta(id: Self.session, session: Self.session)]
+                    + Array(repeating: line, count: 4 * mega / (line.utf8.count + 1)))
+            }) { home in
+                let took = processorSeconds { _ = pass(home, Budget(uptime: Self.still)) }
+                #expect(took < 3, "\(line): \(took) s")
+            }
+        }
+    }
+
+    /// A rollout does not change while its prompt waits, and what it took to
+    /// read the request, megabytes of its turn, was read and parsed again at
+    /// every poll for as long as it did. So was one with nothing to say.
+    @Test func anUnchangedRolloutIsReadOnce() throws {
+        let silent = [CodexLines.meta(id: Self.other, session: Self.other)] + bulk(300_000)
+        try inHome({ dir in
+            try rollout(dir, Self.session, askingBehindTheTail(Self.session, reviewer: "user"))
+            try rollout(dir, Self.other, silent, age: 60)
+        }) { home in
+            let first = Budget(uptime: Self.still), second = Budget(uptime: Self.still)
+            #expect(pass(home, first)[Self.sessionID]?.status == .waitingApproval(command: "ls"))
+            #expect(first.spent > 500_000)
+            let again = pass(home, second)
+            #expect(second.spent == 0)
+            #expect(again[Self.sessionID]?.status == .waitingApproval(command: "ls"))
+            #expect(again[Self.otherID] == nil)
+            // Nor does it take a pass any time, so one that has none left
+            // still knows it.
+            #expect(pass(home, Budget(seconds: 0, uptime: Self.still))[Self.sessionID]?.status
+                == .waitingApproval(command: "ls"))
+        }
+    }
+
+    /// What is kept is only what the file alone decides. A session at work
+    /// goes idle without writing a word, and a request that a pass could not
+    /// read back to its turn's start is there for the next one to read.
+    @Test func whatIsKeptIsOnlyWhatTheFileDecides() throws {
+        try inHome({ dir in
+            try rollout(dir, Self.session, askingBehindTheTail(Self.session, reviewer: "user"))
+            try rollout(dir, Self.other, [CodexLines.meta(id: Self.other, session: Self.other)] + CodexLines.turn())
+        }) { home in
+            // Its cells read, all that is left to pay for is the wide read.
+            let file = try #require(CodexMonitor.realPath(
+                home.path + "/.codex/sessions/2026/08/01/" + CodexOpenRolloutTests.name(Self.session)))
+            _ = CodexCellLedger.mayHaveRunningCell(URL(fileURLWithPath: file), budget: Budget(uptime: Self.still))
+            let short = pass(home, bytes(1000))
+            #expect(short[Self.sessionID]?.offersApprove == false)
+            #expect(short[Self.otherID]?.status == .working(activity: "Working…"))
+            #expect(pass(home, Budget(uptime: Self.still))[Self.sessionID]?.status == .waitingApproval(command: "ls"))
+
+            let later = Self.now.addingTimeInterval(CodexSessionParser.staleAfter + 60)
+            let rows = pass(home, Budget(uptime: Self.still), now: later)
+            #expect(rows[Self.otherID]?.status == .idle)
+            #expect(rows[Self.sessionID]?.status == .waitingApproval(command: "ls"), "nothing answers a prompt but a person")
+        }
+    }
+
+    /// A request that has not changed is still the only one only if no other
+    /// thread has started asking, and a rollout whose head there was no time
+    /// to read may be another thread of any session.
+    @Test func anUnreadThreadBlocksARequestThatHasNotChanged() throws {
+        try inHome({ dir in
+            try rollout(dir, Self.session, CodexOpenRolloutTests.parent)
+            try rollout(dir, Self.other, [CodexLines.meta(id: Self.other, session: Self.other), CodexLines.ended], age: 60)
+        }) { home in
+            #expect(pass(home, Budget(uptime: Self.still))[Self.sessionID]?.offersApprove == true)
+            #expect(pass(home, Budget(seconds: 0, uptime: Self.still))[Self.sessionID]?.offersApprove == true)
+            let handle = try FileHandle(forWritingTo: home.appendingPathComponent(
+                ".codex/sessions/2026/08/01/" + CodexOpenRolloutTests.name(Self.other)))
+            try handle.seekToEnd()
+            try handle.write(contentsOf: Data((CodexLines.ended + "\n").utf8))
+            try handle.close()
+            #expect(pass(home, Budget(seconds: 0, uptime: Self.still))[Self.sessionID]?.offersApprove == false)
+            #expect(pass(home, Budget(uptime: Self.still))[Self.sessionID]?.offersApprove == true)
         }
     }
 

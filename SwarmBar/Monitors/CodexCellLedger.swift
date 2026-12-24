@@ -57,11 +57,13 @@ enum CodexCellLedger {
     /// file of one pass, for the ledger and for everything else CodexMonitor
     /// reads past a rollout's cached tail and head.
     ///
-    /// The time is there because bytes do not bound it: a megabyte of
-    /// two-byte records takes a tenth of a second to parse, ten times what
-    /// real ones do, and whoever owns a home chooses its records. A host's
-    /// homes are read one after another, so one home's pass is what every
-    /// other home waits for.
+    /// The time is there because bytes do not bound it. A megabyte of records
+    /// takes a tenth of a second to parse, so all the bytes there are would
+    /// keep a pass going for half a minute, and a host's homes are read one
+    /// after another: one home's pass is what every other home waits for. It
+    /// is looked at before each read and not during one, so what a single
+    /// read can cost is held to its size as well (CodexRecord,
+    /// CodexMonitor.minRecordBytes).
     ///
     /// The clock starts at the first read and not when the pass does. Before
     /// that a pass on this Mac asks lsof which rollouts are open and walks
