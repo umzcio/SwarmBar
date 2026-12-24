@@ -236,8 +236,9 @@ struct GrokHost {
     }
 
     /// Grok asks about `command`, its last call approved and done, having
-    /// printed `output`.
-    mutating func ask(_ command: String, output: String = "ok") {
+    /// printed `output`. A real call says what it is for, which its gate has
+    /// for a title.
+    mutating func ask(_ command: String, description: String? = nil, output: String = "ok") {
         if calls > 0 {
             events += Self.line(["ts": "t", "type": "permission_resolved", "tool_name": GrokUpdatesParser.shellTool, "decision": "allow"])
             events += Self.line(["ts": "t", "type": "phase_changed", "phase": "tool_execution"])
@@ -250,7 +251,7 @@ struct GrokHost {
         events += Self.line(["ts": "t", "type": "permission_requested", "tool_name": GrokUpdatesParser.shellTool])
         updates += Self.line(["params": ["update": [
             "sessionUpdate": "tool_call", "toolCallId": "call_\(calls)", "title": GrokUpdatesParser.shellTool,
-            "rawInput": ["command": command],
+            "rawInput": ["command": command].merging(description.map { ["description": $0] } ?? [:]) { $1 },
         ]]])
     }
 

@@ -1154,22 +1154,6 @@ final class SessionStore {
         allow ? .runningTool(activity: running(command)) : .working(activity: "Rethinking after deny…")
     }
 
-    /// A remote answer's keys landed. The answer took a round trip, so the
-    /// row is moved on only if it is still asking the SAME question: a poll
-    /// that has already seen the prompt settle knows better than this does,
-    /// and a row now asking about another command was not answered.
-    func noteRemoteAnswerSent(_ session: AgentSession, allow: Bool) {
-        guard case .waitingApproval(let answered) = session.status,
-              let current = sessions.first(where: { $0.id == session.id }),
-              case .waitingApproval(let command) = current.status,
-              command == answered
-        else { return }
-        // Held until the host's own state moves past the prompt, as on
-        // this Mac: the next snapshot can still describe it, and a second
-        // click would answer whatever the agent drew next.
-        noteKeysAnswered(session.id, allow: allow, answered: command)
-    }
-
     private func running(_ command: ApprovalPrompt) -> String {
         "Running \(ApprovalPreviewText.firstWord(command))"
     }

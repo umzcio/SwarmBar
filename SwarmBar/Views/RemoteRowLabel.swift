@@ -60,10 +60,11 @@ enum RemoteRowLabel {
     }
 
     /// Shown in place of Approve and Deny on a remote prompt nothing here
-    /// can answer: no held request, no tmux pane, a request read from files
-    /// that were not read this time, or approvals switched off for that tool
-    /// on that host. Buttons that silently did nothing would leave the user
-    /// waiting on an agent that is waiting on them.
+    /// can answer: no held request, no tmux pane or one with another agent
+    /// in it, a request read from files that were not read this time, or
+    /// approvals switched off for that tool on that host. And beside why an
+    /// answer was not sent. Buttons that silently did nothing would leave the
+    /// user waiting on an agent that is waiting on them.
     static func terminalOnlyNote(host: String) -> String {
         "Answer in the terminal on \(host)"
     }

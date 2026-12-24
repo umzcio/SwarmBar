@@ -111,9 +111,13 @@ struct CompactSessionRow: View {
                             .swarmFont(.monoCompact)
                             .foregroundStyle(.orange)
                             .help("Open the full request to review it")
-                    } else {
-                        Text("Request not readable here")
+                    } else if case .unreadable(let reason) = prompt.fidelity {
+                        // Why there is nothing to approve, which can be what
+                        // became of an answer: "not readable" once stood here
+                        // for a request that had just been approved.
+                        Text(reason)
                             .foregroundStyle(.orange)
+                            .help(reason)
                     }
                 case .waitingInput(let prompt):
                     Text(prompt.isEmpty ? "Waiting on you" : "\u{201C}\(prompt)\u{201D}")
@@ -140,13 +144,7 @@ struct CompactSessionRow: View {
             // neither can reach it the row says where to go instead.
             if case .waitingApproval = session.status {
                 if let note = terminalOnlyNote {
-                    // As tall as the buttons it stands in for, so that the
-                    // rows below stay put when those come and go.
-                    Text(note)
-                        .swarmFont(.meta)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .frame(minHeight: 20 * scale)
+                    terminalNote(note)
                 } else if approvesInline {
                     MicroButton(.approve, help: "Approve") { store.approve(session) }
                         .countsOnceStill(session)
@@ -155,7 +153,10 @@ struct CompactSessionRow: View {
                     MicroButton(.review, help: reviewing ? "Hide request" : "Review request") {
                         reviewing.toggle()
                     }
-                } else if session.host == nil, session.projectPath != nil {
+                } else if let host = session.host {
+                    // Opened for review, it says so there.
+                    if !reviewing { terminalNote(RemoteRowLabel.terminalOnlyNote(host: host)) }
+                } else if session.projectPath != nil {
                     MicroButton(.terminal, help: "Open terminal") { store.openInTerminal(session) }
                 }
             }
@@ -178,6 +179,16 @@ struct CompactSessionRow: View {
                 .lineLimit(1)
                 .frame(width: session.status.needsAttention ? ElapsedTimeText.slot * scale : nil, alignment: .trailing)
         }
+    }
+
+    /// As tall as the buttons it stands in for, so that the rows below stay
+    /// put when those come and go.
+    private func terminalNote(_ note: String) -> some View {
+        Text(note)
+            .swarmFont(.meta)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .frame(minHeight: 20 * scale)
     }
 }
 

@@ -8,11 +8,11 @@ import Foundation
 /// mirror already held, because "could not look" is not "nothing there". An
 /// omitted directory keeps its whole subtree. Discovery then re-parses that
 /// old copy and draws the same row, request included, while the session may
-/// have moved on to another one. Codex's `y` and agy's walk name no request,
-/// so an answer aimed by such a row approves whatever is on screen. Only a
-/// row whose state files this snapshot shipped or listed as unchanged may
-/// therefore be answered by keystroke, and the fresh-state wait counts only
-/// such a snapshot (RemoteMonitorSupervisor.performAnswer).
+/// have moved on to another one. What a file says is asked is what the screen
+/// and Codex's server are then held to, and neither shows all there is about
+/// a request. Only a row whose state files this snapshot shipped or listed as
+/// unchanged may therefore be answered, and when an answer reads them again
+/// it goes by such a snapshot only (RemoteMonitorSupervisor.performAnswer).
 ///
 /// The state files are the ones the request is read from: a Codex session's
 /// rollout, an Antigravity conversation's database and its WAL, and all of
