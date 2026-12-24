@@ -113,40 +113,50 @@ enum HostRowText {
     /// backups are named because they are the one thing removing never
     /// deletes: they are the user's own configs. Whenever the helper or its
     /// sudo rule stays, or may have, it says how to delete them: the rule
-    /// lets an account act as root until someone does. `rootFiles` is
-    /// whether they are root's (RemoteMonitorSupervisor.hasRootFiles).
+    /// lets an account act as root until someone does. `rootFiles` is what
+    /// was known of them (RemoteMonitorSupervisor.rootFiles).
     static func removalNote(
-        name: String, _ cleanup: RemoteMonitorSupervisor.Cleanup, rootFiles: Bool
+        _ host: RemoteHost, _ cleanup: RemoteMonitorSupervisor.Cleanup, rootFiles: RemoteMonitorSupervisor.RootFiles
     ) -> String {
-        let byHand = rootFiles ? rootByHand : ownByHand
-        return switch cleanup {
-        case .cleaned(let kept) where kept.isEmpty:
-            "Removed \(name). SwarmBar's helper and its files are gone from it. "
+        let name = host.displayName
+        switch cleanup {
+        case .cleaned(let kept, rootUnknown: false) where kept.isEmpty:
+            return "Removed \(name). SwarmBar's helper and its files are gone from it. "
                 + "Any .backup-swarmbar copies of your configs are still there."
-        case .cleaned(let kept):
+        case .cleaned(let kept, let rootUnknown):
             // Not "the helper is gone": it may be one of the things kept.
-            "Removed \(name). SwarmBar cleared what it could from it. "
-                + "Left in place: \(DisplayText.line(kept.joined(separator: ", ")))."
-                + (kept.contains(where: rootPaths.contains) ? rootByHand
-                   : kept.contains { $0.hasSuffix("/.swarmbar/swarmbar-helper") } ? ownByHand : "")
+            return "Removed \(name). SwarmBar cleared what it could from it."
+                + (kept.isEmpty ? "" : " Left in place: \(DisplayText.line(kept.joined(separator: ", "))).")
+                + (rootUnknown ? " It can't tell whether root's helper is still there." : "")
+                + byHand(own: kept.contains { $0.hasSuffix("/.swarmbar/swarmbar-helper") },
+                         root: rootUnknown || kept.contains(where: rootPaths.contains))
         case .shared:
             // A connection, not necessarily another Mac: one this Mac left
             // half-open counts too, and nothing on the host can tell them apart.
-            "Removed \(name) from this Mac. Another SwarmBar is still connected to it, "
-                + "so its files there were left in place." + byHand
+            return "Removed \(name) from this Mac. Another SwarmBar is still connected to it, "
+                + "so its files there were left in place."
+                + byHand(own: host.watchAs == .loginUser, root: rootFiles != .absent)
         case .failed(let why):
             // "May": a cleanup cut short has already removed some of them.
-            "Removed \(name) from this Mac, but SwarmBar's files may still be on it: \(why)." + byHand
+            return "Removed \(name) from this Mac, but SwarmBar's files may still be on it: \(why)."
+                + byHand(own: host.watchAs == .loginUser, root: rootFiles != .absent)
         }
     }
 
     private static let rootPaths = [HelperLaunch.rootHelperPath, RemoteWizardModel.sudoersPath]
-    /// Commands to run, so only SwarmBar's own words, whatever the host said
-    /// it kept. `-f`, since either file may not be there.
-    private static let rootByHand = " If no other SwarmBar watches it, delete SwarmBar's root helper and sudo rule "
-        + "by running this on the host: sudo rm -f \(rootPaths.joined(separator: " "))"
-    private static let ownByHand = " If no other SwarmBar watches it, delete SwarmBar's helper "
-        + "by running this on the host: rm -f ~/.swarmbar/swarmbar-helper"
+
+    /// How to delete the login user's own helper, root's, or both. Commands
+    /// to run, so only SwarmBar's own words, whatever the host said it kept.
+    /// `-f`, since any of the files may not be there.
+    private static func byHand(own: Bool, root: Bool) -> String {
+        guard own || root else { return "" }
+        let what = !root ? "SwarmBar's helper"
+            : own ? "SwarmBar's helpers and sudo rule" : "SwarmBar's root helper and sudo rule"
+        let commands = (own ? ["rm -f ~/.swarmbar/swarmbar-helper"] : [])
+            + (root ? ["sudo rm -f \(rootPaths.joined(separator: " "))"] : [])
+        return " If no other SwarmBar watches it, delete \(what) by running this on the host: "
+            + commands.joined(separator: "; ")
+    }
 
     /// A check that could not connect is wrong about a host the monitor is
     /// connected to right now, so it is set aside rather than shown.
@@ -350,10 +360,10 @@ private struct HostSettingsRow: View {
             titleVisibility: .visible
         ) {
             Button("Remove", role: .destructive) {
-                let name = host.displayName, rootFiles = supervisor.hasRootFiles(host)
+                let rootFiles = supervisor.rootFiles(host)
                 Task {
                     if let cleanup = await supervisor.remove(hostID: host.id) {
-                        reportRemoval(HostRowText.removalNote(name: name, cleanup, rootFiles: rootFiles))
+                        reportRemoval(HostRowText.removalNote(host, cleanup, rootFiles: rootFiles))
                     }
                 }
             }

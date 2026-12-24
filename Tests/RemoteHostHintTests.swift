@@ -262,15 +262,12 @@ struct RemoteHostHintTests {
 
     @Test func removalNoteSaysWhatHappenedOnTheHost() {
         typealias Cleanup = RemoteMonitorSupervisor.Cleanup
+        let every = RemoteHost(alias: "devbox"), login = RemoteHost(alias: "devbox", watchAs: .loginUser)
         let notes = [
-            HostRowText.removalNote(name: "devbox", .cleaned(kept: []), rootFiles: true),
-            HostRowText.removalNote(name: "devbox", .cleaned(kept: ["/root/.swarmbar"]), rootFiles: true),
-            HostRowText.removalNote(name: "devbox", .cleaned(kept: ["/root/.swarmbar", "/etc/sudoers.d/swarmbar"]),
-                                    rootFiles: true),
-            HostRowText.removalNote(name: "devbox", .cleaned(kept: ["/usr/local/lib/swarmbar-helper"]), rootFiles: true),
-            HostRowText.removalNote(name: "devbox", .shared, rootFiles: true),
-            HostRowText.removalNote(name: "devbox", .failed("it couldn't be reached"), rootFiles: true),
-        ]
+            Cleanup.cleaned(kept: []), .cleaned(kept: ["/root/.swarmbar"]),
+            .cleaned(kept: ["/root/.swarmbar", "/etc/sudoers.d/swarmbar"]),
+            .cleaned(kept: ["/usr/local/lib/swarmbar-helper"]), .shared, .failed("it couldn't be reached"),
+        ].map { HostRowText.removalNote(every, $0, rootFiles: .there) }
         // Root's helper, or the rule that runs it, stays in force until
         // someone deletes it, so a note that leaves either says how.
         let byHand = " If no other SwarmBar watches it, delete SwarmBar's root helper and sudo rule "
@@ -291,19 +288,33 @@ struct RemoteHostHintTests {
         // Watched as just the login user, the helper is that account's own.
         let ownByHand = " If no other SwarmBar watches it, delete SwarmBar's helper "
             + "by running this on the host: rm -f ~/.swarmbar/swarmbar-helper"
-        #expect(HostRowText.removalNote(name: "devbox", .failed("it didn't answer"), rootFiles: false)
+        #expect(HostRowText.removalNote(login, .cleaned(kept: []), rootFiles: .absent) == notes[0])
+        #expect(HostRowText.removalNote(login, .failed("it didn't answer"), rootFiles: .absent)
             == "Removed devbox from this Mac, but SwarmBar's files may still be on it: it didn't answer." + ownByHand)
-        #expect(HostRowText.removalNote(name: "devbox", .shared, rootFiles: false).hasSuffix(ownByHand))
-        #expect(HostRowText.removalNote(
-            name: "devbox", .cleaned(kept: ["/home/u/.swarmbar/swarmbar-helper"]), rootFiles: false)
+        #expect(HostRowText.removalNote(login, .shared, rootFiles: .absent).hasSuffix(ownByHand))
+        #expect(HostRowText.removalNote(login, .cleaned(kept: ["/home/u/.swarmbar/swarmbar-helper"]), rootFiles: .absent)
             == "Removed devbox. SwarmBar cleared what it could from it. "
                 + "Left in place: /home/u/.swarmbar/swarmbar-helper." + ownByHand)
-        // Switched to the login user since, it still has root's.
-        #expect(HostRowText.removalNote(
-            name: "devbox", .cleaned(kept: ["/usr/local/lib/swarmbar-helper"]), rootFiles: true).hasSuffix(byHand))
+
+        // Switched to the login user since, it still has root's, or may.
+        #expect(HostRowText.removalNote(login, .cleaned(kept: ["/usr/local/lib/swarmbar-helper"]), rootFiles: .there) == notes[3])
+        #expect(HostRowText.removalNote(login, .cleaned(kept: [], rootUnknown: true), rootFiles: .unknown)
+            == "Removed devbox. SwarmBar cleared what it could from it. "
+                + "It can't tell whether root's helper is still there." + byHand)
+        #expect(HostRowText.removalNote(login, .cleaned(kept: ["/home/u/.swarmbar"], rootUnknown: true), rootFiles: .unknown)
+            == "Removed devbox. SwarmBar cleared what it could from it. Left in place: /home/u/.swarmbar. "
+                + "It can't tell whether root's helper is still there." + byHand)
+        // Nothing done there leaves that account's own helper as well.
+        let bothByHand = " If no other SwarmBar watches it, delete SwarmBar's helpers and sudo rule by running this on "
+            + "the host: rm -f ~/.swarmbar/swarmbar-helper; sudo rm -f /usr/local/lib/swarmbar-helper /etc/sudoers.d/swarmbar"
+        for known in [RemoteMonitorSupervisor.RootFiles.there, .unknown] {
+            for cleanup in [Cleanup.shared, .failed("it couldn't be reached")] {
+                #expect(HostRowText.removalNote(login, cleanup, rootFiles: known).hasSuffix(bothByHand))
+            }
+        }
         // The command is SwarmBar's own words whatever the host said.
         let said = HostRowText.removalNote(
-            name: "devbox", .cleaned(kept: ["/etc/sudoers.d/swarmbar; id", "/etc/sudoers.d/swarmbar"]), rootFiles: true)
+            every, .cleaned(kept: ["/etc/sudoers.d/swarmbar; id", "/etc/sudoers.d/swarmbar"]), rootFiles: .there)
         #expect(said.hasSuffix(byHand))
     }
 

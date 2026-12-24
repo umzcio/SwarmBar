@@ -37,6 +37,9 @@ final class RemoteHostRegistry {
             host.displayName = "\(base) \(n)"
         }
         if let i = hosts.firstIndex(where: { $0.id == host.id }) {
+            // Root's helper doesn't leave a host because it is watched some
+            // other way now, whatever copy of the host this is.
+            if hosts[i].watchAs == .everyUser || hosts[i].rootHelper == true { host.rootHelper = true }
             hosts[i] = host
         } else {
             hosts.append(host)

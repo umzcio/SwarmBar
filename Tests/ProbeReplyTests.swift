@@ -322,12 +322,12 @@ struct ProbeReplyTests {
                 "ok": true, "shared": false, "kept": Array(repeating: ["path": words, "reason": words], count: 40),
             ])
             let cleanup = RemoteMonitorSupervisor.cleanup(from: kept)
-            guard case .cleaned(let paths) = cleanup, paths.count == 40 else {
+            guard case .cleaned(let paths, rootUnknown: false) = cleanup, paths.count == 40 else {
                 Issue.record("a cleanup was not reported")
                 continue
             }
             Self.expectShowable(paths)
-            let note = HostRowText.removalNote(name: "devbox", cleanup, rootFiles: true).unicodeScalars.count
+            let note = HostRowText.removalNote(RemoteHost(alias: "devbox"), cleanup, rootFiles: .there).unicodeScalars.count
             #expect(note < 3 * DisplayText.maxScalars)
         }
         #expect(SetupApplier.outcome(of: Data(#"{"ok":false,"error":"not allowed"}"#.utf8)) == .failed("not allowed"))
