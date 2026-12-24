@@ -95,8 +95,10 @@ struct ApprovalRowPlacementTests {
         var offset: CGFloat { list?.contentView.bounds.origin.y ?? 0 }
 
         /// Every Approve as it is drawn, top first, found by its color: the
-        /// only orange wider than a letter, beside Claude Code's chip, which
-        /// rows drawn here leave out. `strength` is how orange it is.
+        /// only orange wider and taller than a letter, beside Claude Code's
+        /// chip, which rows drawn here leave out. A row of pixels through a
+        /// word can be as wide where text is drawn heavier, as macOS 26 does.
+        /// `strength` is how orange it is.
         func drawnApproves() throws -> [(spot: Spot, strength: CGFloat)] {
             layout()
             // Two pixels to a point on any screen, or none.
@@ -136,7 +138,7 @@ struct ApprovalRowPlacementTests {
                     x += 1
                 }
             }
-            return found.map { (Spot(x: $0.frame.midX, y: $0.frame.midY), $0.strength) }
+            return found.filter { $0.frame.height >= 12 }.map { (Spot(x: $0.frame.midX, y: $0.frame.midY), $0.strength) }
         }
 
         /// Scrolls to the end of the list, as a person would.
@@ -293,11 +295,23 @@ struct ApprovalRowPlacementTests {
         #expect(width <= ElapsedTimeText.slot * scale.factor)
     }
 
+    /// Puts `style` in place of how this Mac shows its scroll bars, until
+    /// what this gives back is called.
+    private func showingScrollBars(_ style: NSScroller.Style) throws -> () -> Void {
+        let setting = try #require(class_getClassMethod(NSScroller.self, NSSelectorFromString("preferredScrollerStyle")))
+        let shown: @convention(block) (AnyObject) -> Int = { _ in style.rawValue }
+        let own = method_setImplementation(setting, imp_implementationWithBlock(shown))
+        return { method_setImplementation(setting, own) }
+    }
+
     /// Scroll bars that are always shown, as macOS has them once a mouse is
     /// plugged in, take their width from the list. One that comes or goes
     /// with a row below moves the buttons at the end of a compact line, and
-    /// leaves those of a comfortable row where they were.
+    /// leaves those of a comfortable row where they were. Where they are the
+    /// setting, room is kept for one (the next test).
     @Test(arguments: [false, true]) func aScrollBarComingAndGoingMovesApproveSideways(compact: Bool) throws {
+        let restore = try showingScrollBars(.overlay)
+        defer { restore() }
         let row = approval("ls", tool: .codex)
         let working = (1...30).map { session(.working(activity: "Step \($0)"), tool: .antigravity) }
         let popover = Popover([row], compact: compact, animations: false)
@@ -320,13 +334,10 @@ struct ApprovalRowPlacementTests {
     }
 
     /// Where every scroll bar is always shown the rows leave room for one,
-    /// so none of this happens. The setting is this Mac's, so it is put in
-    /// place of, for as long as the popover takes to lay out.
+    /// so none of this happens.
     @Test(arguments: [false, true]) func roomIsKeptForAScrollBarThatIsAlwaysShown(compact: Bool) throws {
-        let setting = try #require(class_getClassMethod(NSScroller.self, NSSelectorFromString("preferredScrollerStyle")))
-        let always: @convention(block) (AnyObject) -> Int = { _ in NSScroller.Style.legacy.rawValue }
-        let own = method_setImplementation(setting, imp_implementationWithBlock(always))
-        defer { method_setImplementation(setting, own) }
+        let restore = try showingScrollBars(.legacy)
+        defer { restore() }
 
         let row = approval("ls", tool: .codex)
         let working = (1...30).map { session(.working(activity: "Step \($0)"), tool: .antigravity) }
