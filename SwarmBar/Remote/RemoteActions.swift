@@ -342,10 +342,9 @@ extension RemoteMonitorSupervisor: RemoteActing {
     /// A Kimi-family answer: the digit of the option read off the pane.
     ///
     /// It is bound to the request the row showed, as on this Mac
-    /// (SessionStore.answerNumberedPrompt): that must be the one request the
-    /// session's relayed hooks say is waiting, and the captured pane must
-    /// draw it as the panel at its bottom. A pane drawing another call
-    /// presses nothing.
+    /// (LocalAnswer): that must be the one request the session's relayed
+    /// hooks say is waiting, and the captured pane must draw it as the panel
+    /// at its bottom. A pane drawing another call presses nothing.
     private func pressDigit(
         _ session: AgentSession, shown: ApprovalPrompt, allow: Bool
     ) async throws(NothingSent) -> AnswerOutcome {

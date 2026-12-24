@@ -149,8 +149,8 @@ final class RemoteWizardModel {
     static let otherHomesNotUndone =
         "SwarmBar can't look at the other users' homes right now. Its changes may still be in them."
     nonisolated static let sudoersPath = "/etc/sudoers.d/swarmbar"
-    /// Answered with keystrokes or walked by label, so nothing is installed
-    /// for them.
+    /// Answered in their own prompt, or by Codex's own server, so nothing is
+    /// installed for them.
     static let keystrokeTools: [AgentTool] = [.codex, .grokBuild, .antigravity]
     /// Answered with keystrokes or screen reads into a tmux pane on a remote
     /// host. Claude Code and OpenCode answer over their hooks instead.

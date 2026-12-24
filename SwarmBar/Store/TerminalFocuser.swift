@@ -1021,8 +1021,9 @@ enum TerminalFocuser {
     /// `blockStillAtBottom` is the panel check the digit script makes (see
     /// `answerNumbered`): the lines, right-trimmed as KimiAnswerCheck trims
     /// them, contain the panel whole, and nothing after its last copy
-    /// opens with "N.". Shared by the scripts and by the tests that run these handlers on
-    /// fixture screens, so what is tested is the source that ships.
+    /// opens with "N.". Shared by the script and by the tests that run these
+    /// handlers on fixture screens, so what is tested is the source that
+    /// ships.
     nonisolated static let optionLineHandlers = """
         on optionLabelAt(screenText, wantedPrefix)
           set edges to "▶►>❯›➜│┃▏ " & tab

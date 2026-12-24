@@ -21,8 +21,8 @@ import Foundation
 /// The summaries table is still read, for conversations that have ended
 /// recently enough to belong in Recent.
 ///
-/// Approve and deny are keystrokes, walked to by label on the terminal's
-/// own selector (verified live on both prompt shapes), and on by default
+/// Approve and deny are keystrokes, pressed only while the terminal draws
+/// the row's own gate or question (AgyPromptScreen), and on by default
 /// through `antigravityKeystrokeAnswers`. The approval row shows the gated
 /// call's real arguments from the conversation database, never the
 /// model's summary of them; where those cannot be read the row says so

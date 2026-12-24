@@ -79,7 +79,8 @@ enum HostRowText {
 
     /// Hooks hold Claude Code's and OpenCode's prompts and the Kimi family
     /// reads its own selector, so those are "approvals". Codex, Grok and
-    /// Antigravity are answered by typing into the terminal.
+    /// Antigravity are answered by typing into the terminal, or, for Codex,
+    /// by its own server, which its switch turns off as well.
     static func toggleTitle(_ tool: AgentTool) -> String {
         switch tool {
         case .codex, .grokBuild, .antigravity: "\(tool.label) keystroke answers"
