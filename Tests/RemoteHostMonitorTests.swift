@@ -212,6 +212,25 @@ struct RemoteHostMonitorTests {
         await rig.stop()
     }
 
+    /// Paused, SwarmBar reads nothing by itself. Somebody who answers a row
+    /// all the same means what its session asks now, which an answer on this
+    /// Mac reads whether or not anything is paused.
+    @Test("an answer gets its poll while SwarmBar is paused, and nothing else does", .enabled(if: pythonAvailable))
+    func aWantedPollComesWhilePaused() async throws {
+        let rig = try MonitorRig()
+        defer { rig.remove() }
+        rig.start(pollInterval: .seconds(120))
+        await settle { rig.rows.count == 2 }
+        rig.store.pauseAll()
+        let polls = rig.connection.snapshotsRequested
+        for asked in 1...2 {
+            #expect(await RemoteMonitorSupervisor.awaitFreshPoll(rig.connection, tool: .claudeCode, timeout: .seconds(10)))
+            #expect(rig.connection.snapshotsRequested == polls + asked)
+        }
+        #expect(rig.store.isPaused)
+        await rig.stop()
+    }
+
     @Test("a failed poll keeps the rows and says the host is unreachable", .enabled(if: pythonAvailable))
     func failedPollKeepsRows() async throws {
         let rig = try MonitorRig()

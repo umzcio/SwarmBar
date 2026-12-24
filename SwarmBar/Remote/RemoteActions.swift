@@ -606,8 +606,8 @@ extension RemoteMonitorSupervisor: RemoteActing {
 
     /// Asks the host's monitor for a poll now and waits until one that sent
     /// its request after this call has synced the tool's rows. False when
-    /// none does in time (a failing, paused or disabled host), and then
-    /// nothing is pressed.
+    /// none does in time (a failing or disabled host), and then nothing is
+    /// pressed.
     static func awaitFreshPoll(
         _ connection: RemoteHostConnection, tool: AgentTool, timeout: Duration = .seconds(30)
     ) async -> Bool {

@@ -86,8 +86,9 @@ final class RemoteHostConnection {
     /// rows, so it is not counted as synced by that poll.
     private var syncedThrough: [AgentTool: Int] = [:]
     /// Set by an answer that wants a poll now rather than at the end of the
-    /// usual wait; the monitor takes it when it next rests.
-    private var pollWanted = false
+    /// usual wait. The monitor stops resting for it, and takes it as it polls,
+    /// paused or not.
+    private(set) var isPollWanted = false
 
     func noteSnapshotRequested() -> Int {
         snapshotsRequested += 1
@@ -132,12 +133,12 @@ final class RemoteHostConnection {
 
     func syncedThrough(_ tool: AgentTool) -> Int { syncedThrough[tool] ?? 0 }
 
-    func wantPoll() { pollWanted = true }
+    func wantPoll() { isPollWanted = true }
 
     /// Whether a poll was wanted, clearing the request.
     func takePollWanted() -> Bool {
-        defer { pollWanted = false }
-        return pollWanted
+        defer { isPollWanted = false }
+        return isPollWanted
     }
 
     /// Each process an answer could reach, and the pane it does so in, or
