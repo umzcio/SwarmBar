@@ -851,9 +851,10 @@ struct RemoteDiscoveryMirrorTests {
             homes: [RemoteHome(path: long, user: "u"), RemoteHome(path: "/home/v", user: "v")], processes: []))
         #expect(result.warnings.contains { $0.hasPrefix("skipped home /home/u/d d d") })
         // Every refused directory is counted, and only the first few named.
-        #expect(result.warnings.contains { $0.contains("/home/u/../../etc/0") })
+        let named = result.warnings.filter { $0.hasPrefix("skipped session directory /home/u/../../etc/") }
+        #expect(Set(named).count == RemoteDiscovery.maxNamedDirectories)
         #expect(result.warnings.contains { $0.contains("184 more session directories") })
-        #expect(result.warnings.count <= 1 + RemoteDiscovery.maxNamedDirectories + 1)
+        #expect(result.warnings.count == 1 + RemoteDiscovery.maxNamedDirectories + 1)
         for warning in result.warnings {
             #expect(warning.unicodeScalars.count <= DisplayText.maxScalars + 100)
             #expect(!warning.unicodeScalars.contains("\n"))
