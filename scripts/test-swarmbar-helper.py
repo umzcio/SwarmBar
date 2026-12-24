@@ -1995,7 +1995,7 @@ class ProcessCostTests(unittest.TestCase):
                       mock.patch.object(helper, "process_cwd", return_value="/work"),
                       mock.patch.object(helper, "process_started_at", return_value=1.0),
                       mock.patch.object(helper, "real_uids", return_value={}),
-                      mock.patch.dict(helper._LOOKING, clear=True),
+                      mock.patch.dict(helper._LATE, clear=True),
                       mock.patch("pwd.getpwuid", side_effect=KeyError("no such uid"))):
             patch.start()
             self.addCleanup(patch.stop)
@@ -2269,10 +2269,110 @@ class ProcessCostTests(unittest.TestCase):
             # One is left waiting, not one more for every snapshot.
             self.assertEqual(reads, [10000])
             gate.set()
-            self.assertTrue(wait_until(lambda: not helper._LOOKING[1000].is_alive()))
+            self.assertTrue(wait_until(lambda: helper.late_looks((1000, "arguments")) == 0))
             over = []
             helper.agent_processes([], over=over, owners={1000, 1001})
             self.assertEqual(over, [])
+
+    def held(self, table, *pids):
+        """proc_bytes over `table`, reads of these processes' arguments held
+        up until the gate opens; the gate; and the pids so read."""
+        gate, reads = threading.Event(), []
+        self.addCleanup(gate.set)
+
+        def proc_bytes(pid, name, limit):
+            if name == "cmdline" and pid in pids:
+                reads.append(pid)
+                gate.wait(30)
+            return table.proc_bytes(pid, name, limit)
+        return proc_bytes, gate, reads
+
+    def test_no_request_waits_for_the_process_a_row_names(self):
+        # OpenCode's row may name its background service, which is not on the
+        # terminal and so is looked at by itself. One loop answers for every
+        # user, and that service's user can keep its arguments from being
+        # read.
+        me, socket_path = os.geteuid(), "/tmp/tmux-x/default"
+        table = ("  610 500 %d a pts/2 bash -bash\n  700 610 %d a pts/2 opencode opencode\n"
+                 "  720 700 %d a ? opencode opencode serve --service\n" % (me, me, me))
+        facts = {700: {"tpgid": "700"},
+                 720: {"stdin": "/dev/null", "stat": "Ss", "tpgid": "-1", "sess": "720"}}
+        fake = FakeTable(table, facts)
+        proc_bytes, gate, reads = self.held(fake, 720)
+        recorder = TmuxRecorder(ps=table, panes={socket_path: "%3 610\n"}, facts=facts)
+
+        def answers(*requests):
+            out = EventSink()
+            loop = threading.Thread(target=helper.serve_requests, args=(
+                [json.dumps(dict(request, id=n)) for n, request in enumerate(requests)], mock.Mock()))
+            loop.daemon = True
+            with mock.patch.object(helper, "_OUT", out):
+                loop.start()
+                loop.join(10)
+                self.assertFalse(loop.is_alive(), "a request is still waiting")
+            return [(event.get("sent"), event.get("ok")) for event in out.events]
+        paste = {"cmd": "paste", "text": "hi", "pane": {}, "pid": 720, "comm": "opencode"}
+        with on_linux(fake), mock.patch.object(helper, "proc_bytes", proc_bytes), \
+                mock.patch.object(helper, "run_command", recorder), \
+                mock.patch.object(helper, "valid_pane", return_value={
+                    "socket": socket_path, "id": "%3", "uid": me}), \
+                mock.patch.object(helper, "tmux_socket", return_value=[(socket_path, me)]):
+            with mock.patch.object(helper, "TERMINAL_SECONDS", 0.2):
+                self.assertEqual(answers(paste, {"cmd": "ping"}, paste, paste, {"cmd": "ping"}),
+                                 [(False, None), (None, True), (False, None), (False, None), (None, True)])
+            # One read is left behind, not one for every click.
+            self.assertEqual(reads, [720])
+            gate.set()
+            self.assertTrue(wait_until(lambda: helper.late_looks((me, "process")) == 0))
+            self.assertEqual(answers(paste), [(True, None)])
+
+    def test_looks_side_by_side_are_not_in_each_others_way(self):
+        # Hooks are decided on threads of their own, several at once for one
+        # user and beside a snapshot's look at the same user. Each of these
+        # reads waits here until all three are under way.
+        table = FakeTable("  900 800 1000 u ? sh sh\n  800 1 1000 u ? claude claude\n")
+        together, found = threading.Barrier(3), []
+
+        def proc_bytes(pid, name, limit):
+            if name == "cmdline":
+                together.wait(10)
+            return table.proc_bytes(pid, name, limit)
+        with on_linux(table), mock.patch.object(helper, "proc_bytes", proc_bytes), \
+                mock.patch.object(helper, "peer_pid", return_value=900), \
+                mock.patch.object(helper, "peer_uid", return_value=1000), \
+                mock.patch.object(helper, "PEER_PS_TIMEOUT", 20):
+            threads = [threading.Thread(target=lambda work=work: found.append(work())) for work in (
+                lambda: helper.peer_chain(None), lambda: helper.peer_chain(None),
+                lambda: sorted(helper.arguments(1000, [900, 800], 20).values()))]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(30)
+        self.assertEqual(sorted(found), [["claude", "sh"], ["sh", "claude"], ["sh", "claude"]])
+
+    def test_a_stuck_look_is_charged_to_whose_process_it_is(self):
+        # The process above a hook need not be its user's: a set-uid program
+        # runs as root wherever anybody started it. Whoever's arguments
+        # cannot be read, only looks at that user's processes are given up,
+        # and only looks for the same purpose.
+        table = FakeTable("  900 800 0 root ? su su\n  800 1 1000 u ? claude claude\n"
+                          "  801 1 1000 u ? sh sh\n   50 1 0 root ? claude claude\n")
+        proc_bytes, gate, reads = self.held(table, 800)
+        with on_linux(table), mock.patch.object(helper, "proc_bytes", proc_bytes), \
+                mock.patch.object(helper, "peer_uid", return_value=0), \
+                mock.patch.object(helper, "PEER_PS_TIMEOUT", 0.2):
+            with mock.patch.object(helper, "peer_pid", return_value=900):
+                for _ in range(3):
+                    self.assertEqual(helper.peer_chain(None), [])
+            self.assertEqual(reads, [800])
+            with mock.patch.object(helper, "peer_pid", return_value=50):
+                self.assertEqual(helper.peer_chain(None), ["claude"])
+            with self.assertRaises(subprocess.SubprocessError):
+                helper.process_row(801, 5, 0)
+            self.assertEqual(helper.arguments(1000, [801], 5), {801: "sh"})
+            gate.set()
+            self.assertTrue(wait_until(lambda: helper.late_looks((1000, "process")) == 0))
+            self.assertEqual(helper.process_row(801, 5, 0)["args"], "sh")
 
     def test_names_are_looked_up_only_for_the_users_listed(self):
         # An account with subordinate uids may run a process under each of

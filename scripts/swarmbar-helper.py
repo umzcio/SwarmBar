@@ -1901,7 +1901,7 @@ def kill_marked(marker, uid):
     needle = ("%s=%s" % (RUN_MARKER, marker)).encode("ascii")
     pids = []
     if os.path.isdir("/proc/self"):
-        pids = look_for(uid, lambda: marked_in_proc(needle, uid), SWEEP_SECONDS) or []
+        pids = look_for((uid, "environment"), lambda: marked_in_proc(needle, uid), SWEEP_SECONDS) or []
     else:
         try:
             listing = run_command(["ps", "-x", "-E", "-ww", "-o", "pid=,command=", "-u", str(uid)],
@@ -1938,20 +1938,34 @@ def marked_in_proc(needle, uid):
     return found
 
 
-# Looks still running past their time, by the uid of the processes looked at.
-_LOOKING = {}
-_LOOKING_LOCK = threading.Lock()
+# Looks still running past their time, by (uid of the processes looked at,
+# what was read).
+_LATE = {}
+_LATE_LOCK = threading.Lock()
 
 
-def look_for(uid, work, seconds):
-    """work(), a read of `uid`'s processes through /proc, or None when it
-    raised, did not finish in `seconds`, or could not be begun.
+def late_looks(key):
+    """How many looks under `key` ran out of time and are still running."""
+    with _LATE_LOCK:
+        for each in list(_LATE):
+            _LATE[each] = [thread for thread in _LATE[each] if thread.is_alive()]
+            if not _LATE[each]:
+                del _LATE[each]
+        return len(_LATE.get(key, ()))
+
+
+def look_for(key, work, seconds):
+    """work(), a read through /proc of the processes of one user, or None
+    when it raised, did not finish in `seconds`, or could not be begun.
 
     A process's arguments and environment are read out of its own memory,
     which its user can arrange not to have at hand, and unlike a child a
     read in this process cannot be killed. So it runs on a thread, and
-    while one is stuck no other is started for that user: theirs are
-    processes that could not be looked at, and nobody else waits."""
+    while one that ran out of time is stuck no other is started under its
+    `key`, that user and what is read: those are processes that could not
+    be looked at, and nobody else waits. Only a late one counts. Hooks are
+    decided side by side, and beside a snapshot, so another that is merely
+    under way must not stand for one that is stuck."""
     result = []
 
     def run():
@@ -1959,17 +1973,18 @@ def look_for(uid, work, seconds):
             result.append(work())
         except Exception:
             pass
-    with _LOOKING_LOCK:
-        if uid in _LOOKING and _LOOKING[uid].is_alive():
-            return None
-        thread = threading.Thread(target=run, name="swarmbar-look")
-        thread.daemon = True
-        try:
-            thread.start()
-        except RuntimeError:
-            return None
-        _LOOKING[uid] = thread
+    if late_looks(key):
+        return None
+    thread = threading.Thread(target=run, name="swarmbar-look")
+    thread.daemon = True
+    try:
+        thread.start()
+    except RuntimeError:
+        return None
     thread.join(max(seconds, 0))
+    if thread.is_alive():
+        with _LATE_LOCK:
+            _LATE.setdefault(key, []).append(thread)
     return result[0] if result else None
 
 
@@ -2220,7 +2235,8 @@ def arguments(uid, pids, seconds):
     if seconds <= 0:
         return None
     if platform.system() != "Darwin":
-        return look_for(uid, lambda: dict((pid, proc_arguments(pid)) for pid in pids), seconds)
+        return look_for((uid, "arguments"), lambda: dict((pid, proc_arguments(pid)) for pid in pids),
+                        seconds)
     try:
         done = run_command(["ps", "-ww", "-o", "pid=,args=", "-p", ",".join(str(pid) for pid in pids)],
                            timeout=seconds, line_limit=ARGS_MAX, charge=uid)
@@ -2238,7 +2254,8 @@ def arguments(uid, pids, seconds):
 
 
 def proc_arguments(pid):
-    """arguments() for one process, from /proc; "" when it has none."""
+    """arguments() for one process, from /proc; "" when it has none. It may
+    never come back, so it is only ever called through look_for."""
     try:
         data = proc_bytes(pid, "cmdline", ARGS_MAX)
     except OSError as error:
@@ -5684,7 +5701,9 @@ def process_row(pid, seconds, charge):
     """One process as parse_ps gives it (pid, ppid, uid, raw, comm, args cut
     to ARGS_MAX), or None when there is no such process to be seen. Raises
     OSError or SubprocessError when it could not be looked at in `seconds`.
-    `charge` is the user a ps that never ends is counted against."""
+    `charge` is the user a ps that never ends is counted against. On Linux
+    a read of its arguments that never ends counts against whoever started
+    the process."""
     if seconds <= 0:
         raise subprocess.TimeoutExpired("ps", seconds)
     if platform.system() != "Darwin":
@@ -5699,12 +5718,16 @@ def process_row(pid, seconds, charge):
         raw = stat[stat.find(b"(") + 1:stat.rfind(b")")].decode("utf-8", "replace")
         uids = [line.split() for line in status.split(b"\n") if line.startswith(b"Uid:")]
         try:
-            # The effective uid, as ps prints: real, effective, saved, fs.
-            ppid, uid = int(stat[stat.rfind(b")") + 1:].split()[1]), int(uids[0][2])
+            # Real, effective, saved, fs. ps prints the effective one.
+            ppid, started_by, uid = (int(stat[stat.rfind(b")") + 1:].split()[1]),
+                                     int(uids[0][1]), int(uids[0][2]))
         except (IndexError, ValueError):
             raise subprocess.SubprocessError("/proc did not describe process %d" % pid)
+        args = look_for((started_by, "process"), lambda: proc_arguments(pid), seconds)
+        if args is None:
+            raise subprocess.SubprocessError("could not read the arguments of process %d" % pid)
         return {"pid": pid, "ppid": ppid, "uid": uid, "raw": raw, "comm": raw.split("/")[-1],
-                "args": proc_arguments(pid)}
+                "args": args}
     done = run_command(["ps", "-ww", "-o", "pid=,ppid=,uid=,user=,tty=,comm=,args=", "-p", str(pid)],
                        timeout=seconds, line_limit=ARGS_MAX, charge=charge)
     rows = [row for row in parse_ps(done.stdout.decode("utf-8", "replace")) if row["pid"] == pid]
