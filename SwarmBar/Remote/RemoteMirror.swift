@@ -431,12 +431,21 @@ struct RemoteMirror: Sendable {
     /// snapshot, nor after one that failed part way.
     ///
     /// Waits for as long as a snapshot takes to write, so never call it on
-    /// the main actor.
+    /// the main actor. And a poll waits for what is read here, so it is
+    /// handed the index as worked out when the snapshot landed: that goes
+    /// through every file of every home, and an answer needs those of one.
     func betweenSnapshots<T>(_ read: (RemoteStateVouch.Index) -> T) -> T {
         notes.turn.withLock {
-            read(notes.current.whole.map { RemoteStateVouch.index($0, mirror: self) }
-                ?? RemoteStateVouch.Index(listed: [], omitted: []))
+            read(notes.current.read ?? RemoteStateVouch.Index(listed: [], omitted: []))
         }
+    }
+
+    /// What `snapshot` read (RemoteStateVouch.index), not worked out again
+    /// for the one written here last.
+    func index(of snapshot: RemoteSnapshot) -> RemoteStateVouch.Index {
+        let notes = notes.current
+        if let read = notes.read, notes.whole?.id == snapshot.id { return read }
+        return RemoteStateVouch.index(snapshot, mirror: self)
     }
 
     /// The processes the newest snapshot listed for the user of `home`, for
@@ -472,6 +481,7 @@ struct RemoteMirror: Sendable {
         let earlier = notes.current
         // Until this one is written whole, what is here is no snapshot's.
         notes.current.whole = nil
+        notes.current.read = nil
         // Every home's files went at once, which is this Mac's doing (a
         // cleaner emptied Caches) and no home's. What follows on the stream
         // cannot bring them back, so it has to start over.
@@ -798,6 +808,8 @@ struct RemoteMirror: Sendable {
         listing.files = snapshot.files.map(\.asListed)
         notes.current = StreamNotes.Notes(
             begun: true, whole: listing, behind: behind, sharedHomes: shared, writers: writers)
+        // From the notes just made, which say what is behind.
+        notes.current.read = RemoteStateVouch.index(listing, mirror: self)
         return warnings
     }
 
@@ -1523,6 +1535,8 @@ private final class StreamNotes: Sendable {
         /// left them. Nil as the next one is written, and after one that
         /// failed.
         var whole: RemoteSnapshot?
+        /// What that one read. Nil whenever it is.
+        var read: RemoteStateVouch.Index?
         /// See RemoteMirror.behind.
         var behind: Set<String> = []
         /// The homes the newest snapshot listed that are not read

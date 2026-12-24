@@ -217,6 +217,10 @@ extension RemoteProcessRecord: Decodable {
 /// a RemoteMirror, and the same readers the local monitors use run against
 /// it, so there is no second parser to drift.
 struct RemoteSnapshot: Decodable, Sendable {
+    /// Which snapshot this is, on this Mac alone, so that what was worked
+    /// out of one is not taken for another's. Nothing in it can say that,
+    /// since the host decides every field.
+    var id = UUID()
     let ok: Bool
     let protocolVersion: Int
     /// Fixed for the life of one helper process. A new value means the

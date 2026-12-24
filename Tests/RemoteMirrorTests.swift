@@ -2139,4 +2139,46 @@ struct RemoteMirrorTests {
         #expect(budget.homeBytes >= 16_384 * 3 * 4096 + 20 * Self.megabyte)
         #expect(budget.allocatedBytes >= 131_072 * 3 * 4096 + 48 * Self.megabyte)
     }
+
+    // MARK: What the newest snapshot read
+
+    /// An answer waits for its turn at the mirror and keeps the next poll
+    /// waiting for its own, and what it asks first is which files were read.
+    /// Telling that goes through every name every home lists, so it was the
+    /// other homes that decided what each press cost.
+    @Test("what a snapshot read is worked out once, however many answers ask")
+    func whatASnapshotReadIsWorkedOutOnce() throws {
+        let mirror = makeMirror()
+        defer { try? mirror.reset() }
+        let accents = String(repeating: "\u{E9}", count: 60)
+        let paths = (0..<200).map { "/home/u/.codex/sessions/\(accents)\($0 % 7)/\(accents)\($0).jsonl" }
+        let first = snapshot(files: paths.map { file($0, size: 3, chunks: [(0, "{}\n")]) })
+        try mirror.apply(first)
+        let next = snapshot(
+            files: paths.dropFirst().map { file($0, size: 3, reset: false, chunks: []) },
+            omitted: [RemoteOmission(path: paths[0], reason: "synthetic")])
+        try mirror.apply(next)
+
+        var worked = RemoteStateVouch.Index(listed: [], omitted: []), told = worked, passed = worked
+        let once = processorSeconds { worked = RemoteStateVouch.index(next, mirror: mirror) }
+        let presses = processorSeconds { for _ in 0..<40 { told = mirror.betweenSnapshots { $0 } } }
+        #expect(presses < once, "forty took \(presses) s, and working it out \(once) s")
+        // The pass that draws the rows is told the same, at no more cost.
+        let passes = processorSeconds { for _ in 0..<40 { passed = mirror.index(of: next) } }
+        #expect(passes < once, "forty took \(passes) s, and working it out \(once) s")
+        #expect(worked.listed.count == paths.count - 1 && worked.omitted == [paths[0]])
+        for read in [told, passed] {
+            #expect(read.listed == worked.listed && read.omitted == worked.omitted)
+        }
+
+        // Of any other snapshot it says what that one says, though it be the
+        // same but for a word.
+        let other = snapshot(files: next.files, omitted: [])
+        #expect(mirror.index(of: other).omitted.isEmpty)
+        #expect(mirror.betweenSnapshots { $0 }.omitted == [paths[0]])
+        // And of none once there is none.
+        try mirror.reset()
+        #expect(mirror.betweenSnapshots { $0.listed.isEmpty && $0.omitted.isEmpty })
+        #expect(mirror.index(of: next).listed.count == paths.count - 1)
+    }
 }

@@ -185,7 +185,7 @@ enum RemoteDiscovery {
         var owners: [UUID: String] = [:]
         // By their bytes, as RemoteProcessRecord.isRun compares names.
         let over = Set((snapshot.processesOver ?? []).map { Array($0.utf8) })
-        let read = RemoteStateVouch.index(snapshot, mirror: mirror)
+        let read = mirror.index(of: snapshot)
         let refused = RefusedPaths()
         let shared = mirror.sharedHomes(in: snapshot)
         if !shared.isEmpty {
