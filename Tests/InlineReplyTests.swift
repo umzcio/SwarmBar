@@ -286,16 +286,27 @@ struct LocalReplyDeliveryTests {
     /// record of what was pasted and pressed.
     final class FakeTerminal {
         var screens: [String?]
+        /// Whether the session's agent is the one that reads the terminal,
+        /// each time that is asked. Past these, it is.
+        var isRead: [Bool] = []
         var pastes = 0
         var enters = 0
+        var steps: [String] = []
         init(_ screens: [String?]) { self.screens = screens }
 
         func deliver(_ text: String) -> TerminalFocuser.ReplyOutcome {
             TerminalFocuser.deliverReply(
                 text: text,
-                readScreen: { self.screens.isEmpty ? nil : self.screens.removeFirst() },
-                paste: { self.pastes += 1; return true },
-                pressEnter: { self.enters += 1; return true })
+                readScreen: {
+                    self.steps.append("screen")
+                    return self.screens.isEmpty ? nil : self.screens.removeFirst()
+                },
+                takesKeys: {
+                    self.steps.append("reader")
+                    return self.isRead.isEmpty ? true : self.isRead.removeFirst()
+                },
+                paste: { self.steps.append("paste"); self.pastes += 1; return true },
+                pressEnter: { self.steps.append("enter"); self.enters += 1; return true })
         }
     }
 
@@ -310,6 +321,33 @@ struct LocalReplyDeliveryTests {
         #expect(terminal.deliver("main") == .sent)
         #expect(terminal.pastes == 1)
         #expect(terminal.enters == 1)
+    }
+
+    /// A suspended agent leaves its composer on the screen and the shell
+    /// reading what is typed, which would run the reply as a command.
+    @Test func aReplyIsNotPastedForTheShellToRun() {
+        let terminal = FakeTerminal([composer, composer + "main"])
+        terminal.isRead = [false]
+        #expect(terminal.deliver("main") == .elsewhere(pasted: false))
+        #expect(terminal.pastes == 0)
+        #expect(terminal.enters == 0)
+    }
+
+    /// Suspended just after the paste, it leaves Enter to the shell.
+    @Test func anAgentThatStoppedReadingGetsNoEnter() {
+        let terminal = FakeTerminal([composer, composer + "main"])
+        terminal.isRead = [true, false]
+        #expect(terminal.deliver("main") == .elsewhere(pasted: true))
+        #expect(terminal.pastes == 1)
+        #expect(terminal.enters == 0)
+    }
+
+    /// Who reads the terminal is the last thing asked before each script
+    /// that types.
+    @Test func theReaderIsLookedAtRightBeforeEachThingTyped() {
+        let terminal = FakeTerminal([composer, composer + "main"])
+        #expect(terminal.deliver("main") == .sent)
+        #expect(terminal.steps == ["screen", "reader", "paste", "screen", "reader", "enter"])
     }
 
     /// "main" is already on screen in the question. A paste the TUI threw

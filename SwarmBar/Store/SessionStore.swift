@@ -1228,6 +1228,9 @@ final class SessionStore {
                     TerminalFocuser.focus(sessionID: id, tool: tool, projectPath: path)
                     completion(.failed(
                         "This session is showing a list of choices, so nothing was submitted. Answer it in the terminal."))
+                case .elsewhere(let pasted):
+                    TerminalFocuser.focus(sessionID: id, tool: tool, projectPath: path)
+                    completion(.failed(pasted ? Self.replyLeftUnsent : Self.replyNotTyped))
                 case .noTerminal:
                     completion(.failed(
                         "Could not reach this session's terminal. Inline reply needs iTerm2."))
@@ -1235,6 +1238,11 @@ final class SessionStore {
             }
         }
     }
+
+    nonisolated static let replyNotTyped =
+        "SwarmBar can't tell that this session's agent is the one reading its terminal, so nothing was sent. Reply in the terminal."
+    nonisolated static let replyLeftUnsent =
+        "SwarmBar can't tell that this session's agent is still the one reading its terminal, so the reply was not submitted. The text may be waiting there. Check the terminal."
 
     /// A reply was submitted, here or on a host: the session's next turn
     /// has started.

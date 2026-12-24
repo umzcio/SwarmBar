@@ -642,6 +642,11 @@ enum TerminalFocuser {
         /// whatever option the cursor sits on, so it was NOT sent, and
         /// nothing was pasted when the selector was there beforehand.
         case selectorShown
+        /// The session's agent is not known to be the one that takes what is
+        /// typed at its terminal (`TerminalInput`). The shell a suspended one
+        /// leaves there would run the reply as a command. Nothing was typed,
+        /// or nothing after the paste.
+        case elsewhere(pasted: Bool)
         /// No live tty, or iTerm2 is not running.
         case noTerminal
     }
@@ -695,14 +700,20 @@ enum TerminalFocuser {
     ) -> ReplyOutcome {
         // What lands is the filtered text, so the probe is taken from it too.
         let text = RemoteAnswerPlan.pasteText(raw)
-        guard let tty = tty(forSession: sessionID, tool: tool, projectPath: projectPath),
-              isRunning("iTerm2")
-        else { return .noTerminal }
+        guard isRunning("iTerm2") else { return .noTerminal }
+        guard let target = typingTarget(
+            forSession: sessionID, tool: tool, projectPath: projectPath, forAnswer: false)
+        else {
+            // Which of the two it is only changes what the person is told.
+            return tty(forSession: sessionID, tool: tool, projectPath: projectPath) == nil
+                ? .noTerminal : .elsewhere(pasted: false)
+        }
         return deliverReply(
             text: text,
-            readScreen: { screen(tty: tty)?.text },
-            paste: { runScript(pasteScript(tty: tty, text: text)) == "PASTED" },
-            pressEnter: { runScript(keyScript(tty: tty, keys: ["\n"])) == "SENT" })
+            readScreen: { screen(tty: target.tty)?.text },
+            takesKeys: { takesKeys(target, of: tool) },
+            paste: { runScript(pasteScript(tty: target.tty, text: text)) == "PASTED" },
+            pressEnter: { runScript(keyScript(tty: target.tty, keys: ["\n"])) == "SENT" })
     }
 
     /// `sendReply`'s steps with the terminal taken out, so their order and
@@ -717,9 +728,13 @@ enum TerminalFocuser {
     /// already, so its mere presence afterwards proved nothing: a paste the
     /// TUI threw away passed, and Enter went in. The probe now has to occur
     /// more often after the paste than before it, as on the remote path.
+    ///
+    /// Who takes what is typed is asked right before each of the two scripts
+    /// that type.
     nonisolated static func deliverReply(
         text: String,
         readScreen: () -> String?,
+        takesKeys: () -> Bool,
         paste: () -> Bool,
         pressEnter: () -> Bool
     ) -> ReplyOutcome {
@@ -729,6 +744,7 @@ enum TerminalFocuser {
         guard let before = readScreen() else { return .noTerminal }
         guard !showsSelector(before) else { return .selectorShown }
         let seen = RemoteAnswerPlan.occurrences(of: probe, in: before)
+        guard takesKeys() else { return .elsewhere(pasted: false) }
         guard paste() else { return .noTerminal }
 
         // From here the text may be in the composer, so every refusal
@@ -737,6 +753,7 @@ enum TerminalFocuser {
               RemoteAnswerPlan.occurrences(of: probe, in: after) > seen
         else { return .pasteNotVisible }
         guard !showsSelector(after, typed: text) else { return .selectorShown }
+        guard takesKeys() else { return .elsewhere(pasted: true) }
         return pressEnter() ? .sent : .pasteNotVisible
     }
 
