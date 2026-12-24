@@ -387,14 +387,18 @@ def claude_roots(warnings, walks=None, deadline=None):
     """
     if walks is None:
         walks = collections.OrderedDict((home, HomeWalk(home)) for home in home_dirs())
-    ends = time.monotonic() + ROOT_BUDGET_SECONDS
+    # A host's only home has all the time there is, as in candidates: one
+    # with many profiles on a slow disk was cut here with nearly all of it
+    # left, and then nothing of the home was listed, on any snapshot.
+    share, total = (ROOT_SECONDS_PER_HOME, ROOT_BUDGET_SECONDS) if len(walks) > 1 \
+        else (FILE_BUDGET_SECONDS, FILE_BUDGET_SECONDS)
+    ends = time.monotonic() + total
     if deadline is not None:
         ends = min(ends, deadline)
     found, said = {}, {}
     for home in in_turn(walks):
         said[home] = []
-        left = ends - time.monotonic()
-        with walks[home].turn(min(ROOT_SECONDS_PER_HOME, left), ROOT_SECONDS_PER_HOME):
+        with walks[home].turn(min(share, ends - time.monotonic()), share):
             found[home] = home_claude_roots(home, walks[home], said[home])
     # In the homes' own order, whichever was looked at first: the Mac logs
     # the warnings again whenever they change.
@@ -1560,10 +1564,11 @@ SNAPSHOT_RECORDS_BUDGET = 131072
 # over: one home that could use all of that up blinded the whole host. So
 # looking through the homes' files has a total and each home a share of it.
 # Finding the Claude roots, done for every home before any is walked, has a
-# smaller total and share within the same time. Nor does the helper look on
-# in a home where so many paths could not be looked at. Past any of these a
-# home is summarised as one over its records is, and in_turn sees that a
-# total does not fall on the same homes every time.
+# smaller total and share within the same time. A share is there for the
+# other homes, so a host's only home has all ten seconds for both. Nor does
+# the helper look on in a home where so many paths could not be looked at.
+# Past any of these a home is summarised as one over its records is, and
+# in_turn sees that a total does not fall on the same homes every time.
 FILE_BUDGET_SECONDS = 10
 FILE_SECONDS_PER_HOME = 2.5
 ROOT_BUDGET_SECONDS = 2.5

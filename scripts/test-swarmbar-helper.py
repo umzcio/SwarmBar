@@ -2051,15 +2051,28 @@ class SnapshotTimeTests(unittest.TestCase):
 
     def test_a_home_alone_may_use_the_whole_time(self):
         # A share protects the other homes. With none to protect, a home
-        # that is honestly large and slow gets all there is.
+        # that is honestly large and slow gets all there is, whether it is
+        # its files or its Claude profiles that take the time.
         home, = self.homes("a")
         for index in range(60):
             self.put(os.path.join(home, ".grok", "sessions", "w", "s%02d" % index, "events.jsonl"))
-        with self.slowed("file_chunks", [home], 0.125):
+        for index in range(7):
+            self.put(os.path.join(home, ".claude-%d" % index, "projects", "p", "s.jsonl"))
+        for name, seconds in (("file_chunks", 0.125), ("claude_root", 1)):
+            forget_snapshots()
+            with self.slowed(name, [home], seconds):
+                snap, took = self.snapshot()
+            self.assertGreater(took, helper.FILE_SECONDS_PER_HOME * 2)
+            self.assertLessEqual(took, helper.FILE_BUDGET_SECONDS, name)
+            self.assertIsNone(self.reason(snap, home), name)
+            listed = self.listed(snap, home)
+            self.assertEqual(len([path for path in listed if "events" in path]), 60, name)
+            self.assertEqual(len([path for path in listed if path.endswith("/p/s.jsonl")]), 8, name)
+        # All there is, not all it asks for.
+        with self.slowed("claude_root", [home], 4):
             snap, took = self.snapshot()
-        self.assertGreater(took, helper.FILE_SECONDS_PER_HOME * 2)
-        self.assertIsNone(self.reason(snap, home))
-        self.assertEqual(len([path for path in self.listed(snap, home) if "events" in path]), 60)
+        self.assertLessEqual(took, helper.FILE_BUDGET_SECONDS + 4)
+        self.assertIn("time", self.reason(snap, home))
 
     def test_a_home_of_unresolvable_names_costs_a_fixed_number_of_looks(self):
         # As many names as a walk will list, each as dear to resolve as a
