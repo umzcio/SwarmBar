@@ -4611,13 +4611,15 @@ class ProcessTableTests(unittest.TestCase):
 def with_terminals(text, table, argv):
     """`list-panes` output, with what else is asked for of each pane: how
     many panes what is typed into it goes to, 1 unless a third word says
-    otherwise, and its terminal, the one the process it started is on."""
+    otherwise, whether it is in a mode, not unless a fourth does, and its
+    terminal, the one the process it started is on."""
     lines = []
     for line in text.splitlines():
         words = line.split()
         row = table.find(words[1])
         fields = {"#{pane_id}": words[0], "#{pane_pid}": words[1],
                   "#{?pane_synchronized,#{window_panes},1}": words[2] if len(words) > 2 else "1",
+                  "#{?pane_in_mode,1,0}": words[3] if len(words) > 3 else "0",
                   "#{pane_tty}": "/dev/" + row["tty"] if row else ""}
         lines.append(" ".join(fields[each] for each in argv[-1].split()) + "\n")
     return "".join(lines)
@@ -5453,6 +5455,13 @@ class PaneInputTests(unittest.TestCase):
         for panes, expected in ((1, True), (2, False), (4, False)):
             self.assertIs(self.press(self.agent(700, "codex"), pane="%%3 610 %d\n%%4 999\n" % panes), expected)
 
+    def test_a_pane_somebody_is_scrolling_takes_no_keys(self):
+        # In copy mode, or any other of tmux's, the pane takes the keys
+        # itself and tmux still calls them sent. A paste goes past it, to
+        # the agent, without the markers around it that a key sends.
+        for mode, expected in (("0", True), ("1", False), ("2", False)):
+            self.assertIs(self.press(self.agent(700, "codex"), pane="%3 610 1 " + mode + "\n"), expected)
+
     def test_an_agent_suspended_behind_another_neither_takes_keys(self):
         table = self.agent(700, "codex") + self.agent(710, "claude")
         facts = {700: {"stat": "T"}}
@@ -5973,16 +5982,16 @@ class PaneInputTests(unittest.TestCase):
                         lambda argv, answer: completed(argv, 1, "x") if argv[0] == "ps" else answer,
                         # The pane has no terminal, or names something else.
                         lambda argv, answer: completed(argv, 0, "%3 610\n") if argv[0] == "tmux" else answer,
-                        lambda argv, answer: completed(argv, 0, "%3 610 /etc/passwd 1\n")
+                        lambda argv, answer: completed(argv, 0, "%3 610 /etc/passwd 1 0\n")
                         if argv[0] == "tmux" else answer,
-                        lambda argv, answer: completed(argv, 0, "%3 610 /dev/pts/2 1\n%3 611 /dev/pts/3 1\n")
+                        lambda argv, answer: completed(argv, 0, "%3 610 /dev/pts/2 1 0\n%3 611 /dev/pts/3 1 0\n")
                         if argv[0] == "tmux" else answer,
-                        lambda argv, answer: completed(argv, 0, "%3 610 /dev/pts/2\n")
+                        lambda argv, answer: completed(argv, 0, "%3 610 /dev/pts/2 1\n")
                         if argv[0] == "tmux" else answer):
                     self.assertFalse(pressed(system, patched, spoil))
                 # The words those leave out or spoil are all it takes.
                 self.assertTrue(pressed(system, patched, lambda argv, answer: completed(
-                    argv, 0, "%3 610 /dev/pts/2 1\n") if argv[0] == "tmux" else answer))
+                    argv, 0, "%3 610 /dev/pts/2 1 0\n") if argv[0] == "tmux" else answer))
         with on_darwin():
             self.assertFalse(pressed("Darwin", Together(), lambda argv, answer: fails(argv, answer)
                                      if argv[0] == "lsof" else answer))
@@ -6080,7 +6089,7 @@ class RealPaneTests(unittest.TestCase):
 
     def takes_keys(self, name):
         pane = {"socket": "/tmp/tmux-x/default", "id": "%3", "uid": os.geteuid()}
-        entry = {"socket": pane["socket"], "id": "%3", "tty": self.terminal, "typed": "1"}
+        entry = {"socket": pane["socket"], "id": "%3", "tty": self.terminal, "typed": "1", "mode": "0"}
         with mock.patch.object(helper, "tmux_panes",
                                return_value={(self.pids["shell"], os.geteuid()): entry}):
             return helper.target_still_there(self.pids[name], name, pane)
