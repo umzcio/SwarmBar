@@ -61,6 +61,7 @@ if sys.argv[1:2] == ["probe"]:
 
 import base64
 import collections
+import contextlib
 import errno
 import fcntl
 import fnmatch
@@ -171,7 +172,8 @@ def write_line(obj):
         _OUT.flush()
 
 # Only files touched inside this window are worth shipping. Matches
-# ClaudeCodeMonitor.discoveryWindow on the Mac.
+# ClaudeCodeMonitor.discoveryWindow on the Mac. A Codex rollout that is still
+# open is listed however old it is (held_rollouts).
 DISCOVERY_WINDOW_SECONDS = 8 * 60 * 60
 
 TAIL_BYTES = 64 * 1024
@@ -186,6 +188,13 @@ MAX_TAIL_BYTES = 4 * 1024 * 1024
 # window grows from HEAD_BYTES until it holds a newline.
 HEAD_BYTES = 32 * 1024
 MAX_HEAD_BYTES = 1024 * 1024
+
+# How many of a head's lines are looked at for Claude's first timestamp. It
+# sits on one of the first few records (the 39th at the latest across a
+# thousand and more real transcripts), while a megabyte of a hostile one's
+# holds a million lines. RemoteMirror.headTimestamp reads the same head on
+# the Mac.
+HEAD_LINES_MAX = 256
 
 # A "whole" file over this is listed in `omitted` rather than shipped. These
 # are small JSON indexes and sqlite databases; anything this size is not
@@ -352,7 +361,7 @@ def top_level(home):
     return sorted(names), True
 
 
-def claude_roots(warnings, partial=None):
+def claude_roots(warnings, walks=None, deadline=None):
     """<home>/.claude*/projects, excluding backup directories and second
     names for a root already found.
 
@@ -370,94 +379,202 @@ def claude_roots(warnings, partial=None):
     process's own home may have one) is a second name only when nothing
     in its own home already holds that directory.
 
-    A home whose top level holds more than MAX_ROOT_LISTING names is not
-    looked at for roots; it is appended to `partial` when a list is passed.
+    `walks` holds each home's HomeWalk, and stands in for home_dirs. Every
+    home is looked at here before any is walked, since a second name can
+    lead into any of them, so this has its own share of the time, a home's
+    and in all, the whole of it over by `deadline`. A home not looked at
+    whole is stopped, and the snapshot keeps its mirror as it was.
     """
-    found = []
-    for home in home_dirs():
-        try:
-            entries, whole = top_level(home)
-        except OSError:
-            continue
-        if not whole:
-            # A partial listing may leave out a live root, and a root left
-            # out would read as its sessions having ended, so the home goes
-            # into `partial` and the snapshot keeps its mirror as it was.
-            warnings.append("Claude roots in %s only partly looked at: more than %d entries "
-                            "at its top level" % (home, MAX_ROOT_LISTING))
-            if partial is not None:
-                partial.append(home)
-            continue
-        real_home = os.path.realpath(home)
-        foreign = cross_user(home)
-        # The home's owner chooses how many names warn here, and the Mac
-        # counts every warning, so only a share is named and the rest are
-        # counted.
-        noted = [0]
-
-        def note(message):
-            noted[0] += 1
-            if noted[0] <= MAX_ROOT_WARNINGS_PER_HOME:
-                warnings.append(message)
-        for entry in entries:
-            if not entry.startswith(".claude"):
-                continue
-            if is_backup_name(entry):
-                note("skipped backup-looking root: %s" % os.path.join(home, entry))
-                continue
-            projects = os.path.join(home, entry, "projects")
-            if not os.path.isdir(projects):
-                continue
-            try:
-                resolved = real_path(projects)
-            except OSError:
-                continue
-            at_home = inside(resolved, real_home)
-            if foreign is not None:
-                try:
-                    owner = os.stat(resolved).st_uid
-                except OSError:
-                    continue
-                if not at_home or owner != foreign:
-                    note("skipped root that leads outside its user's own files: %s" % projects)
-                    continue
-            found.append((projects, resolved, at_home))
-        if noted[0] > MAX_ROOT_WARNINGS_PER_HOME:
-            warnings.append("skipped %d more backup-looking or outside roots in %s"
-                            % (noted[0] - MAX_ROOT_WARNINGS_PER_HOME, home))
+    if walks is None:
+        walks = collections.OrderedDict((home, HomeWalk(home)) for home in home_dirs())
+    # A host's only home has all the time there is, as in candidates: one
+    # with many profiles on a slow disk was cut here with nearly all of it
+    # left, and then nothing of the home was listed, on any snapshot.
+    share, total = (ROOT_SECONDS_PER_HOME, ROOT_BUDGET_SECONDS) if len(walks) > 1 \
+        else (FILE_BUDGET_SECONDS, FILE_BUDGET_SECONDS)
+    ends = time.monotonic() + total
+    if deadline is not None:
+        ends = min(ends, deadline)
+    found, said = {}, {}
+    for home in in_turn(walks):
+        said[home] = []
+        with walks[home].turn(min(share, ends - time.monotonic()), share):
+            found[home] = home_claude_roots(home, walks[home], said[home])
+    # In the homes' own order, whichever was looked at first: the Mac logs
+    # the warnings again whenever they change.
+    for home in walks:
+        warnings.extend(said[home])
+    roots = [root for home in walks for root in found[home]]
     # Deduped by realpath, but returned as found: a root symlinked elsewhere
     # still has to mirror under the home it was found in, or its files lose
     # their place relative to that home.
     kept = set()
     seen = set()
-    for projects, resolved, at_home in found:
+    for projects, resolved, at_home in roots:
         if at_home and resolved not in seen:
             seen.add(resolved)
             kept.add(projects)
-    for projects, resolved, at_home in found:
+    for projects, resolved, at_home in roots:
         if not at_home and resolved not in seen:
             seen.add(resolved)
             kept.add(projects)
-    return [projects for projects, _, _ in found if projects in kept]
+    return [projects for projects, _, _ in roots if projects in kept]
+
+
+def home_claude_roots(home, walk, warnings):
+    """[(projects, real path, whether that lies in the home)] for one home.
+    A partial look may leave out a live root, and a root left out would read
+    as its sessions having ended, so it stops the home's walk: past
+    MAX_ROOT_LISTING names at the top level, or past the home's share."""
+    # Before the listing too: once the time for every home is up, listing
+    # each one left would spend the files' time as well, on every snapshot.
+    if not walk.going():
+        return []
+    try:
+        entries, whole = top_level(home)
+    except OSError:
+        return []
+    if not whole:
+        walk.stop("more than %d entries at its top level, the rest not listed" % MAX_ROOT_LISTING)
+        return []
+    # The home's owner chooses how many names warn here, and the Mac counts
+    # every warning, so only a share is named and the rest are counted.
+    noted = [0]
+
+    def note(message):
+        noted[0] += 1
+        if noted[0] <= MAX_ROOT_WARNINGS_PER_HOME:
+            warnings.append(message)
+    found = []
+    for entry in entries:
+        if not entry.startswith(".claude"):
+            continue
+        if is_backup_name(entry):
+            note("skipped backup-looking root: %s" % os.path.join(home, entry))
+            continue
+        if not walk.going():
+            break
+        projects = os.path.join(home, entry, "projects")
+        try:
+            root = claude_root(projects, walk)
+        except NotShipped:
+            note("skipped root that leads outside its user's own files: %s" % projects)
+            continue
+        except OSError as error:
+            # There, but not to be resolved: not looked at, never gone.
+            walk.missed(projects, "resolve", error)
+            continue
+        if root is not None:
+            found.append((projects,) + root)
+    if noted[0] > MAX_ROOT_WARNINGS_PER_HOME:
+        warnings.append("skipped %d more backup-looking or outside roots in %s"
+                        % (noted[0] - MAX_ROOT_WARNINGS_PER_HOME, home))
+    return found
+
+
+def claude_root(projects, walk):
+    """(real path, whether it lies in its home) of a projects directory, or
+    None when there is none. In another user's home it must lie there and be
+    theirs, or this raises NotShipped."""
+    if walk.foreign is None:
+        if not os.path.isdir(projects):
+            return None
+        resolved = real_path(projects)
+        return resolved, inside(resolved, walk.real_home)
+    at, info = walk.find(projects)
+    if not stat_module.S_ISDIR(info.st_mode):
+        return None
+    if info.st_uid != walk.foreign:
+        raise NotShipped(errno.EPERM, "not its home's owner's own")
+    return os.path.join(walk.real_home, *at), True
+
+
+# The most names one path may take to resolve: its own, and those the text of
+# each link on it adds. An honest path takes a few dozen, links and all,
+# while one link's text alone may name two thousand.
+MAX_RESOLVED_NAMES = 256
 
 
 def real_path(path):
-    """os.path.realpath, failing only with OSError. Before Python 3.13 it
-    follows each link in a Python frame of its own, with no limit of the
-    kernel's, so a chain of a thousand links, which any user may build in
-    their own home, raised RecursionError past every handler expecting
-    OSError, and one home failed the snapshot for every user."""
-    try:
-        return os.path.realpath(path)
-    except RecursionError:
-        raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), path)
+    """What os.path.realpath answers, in a bounded number of steps: at most
+    LINK_HOPS_MAX links, as the kernel allows, and MAX_RESOLVED_NAMES
+    names, then ELOOP. Fails only with OSError.
+
+    os.path.realpath bounds neither, and any user may build a chain of
+    links in their own home. Before Python 3.13 it follows each link in a
+    frame of its own, so a chain of a thousand raised RecursionError past
+    every handler expecting OSError; from 3.13 on it follows any number to
+    the end. Either way every name leading into the chain cost all of it.
+
+    As there, a name that is missing or cannot be examined is taken as it
+    stands, so a path to nothing resolves to where it would be. The path
+    is followed wherever it leads; what may be touched in another user's
+    home is HomeWalk.find's to say.
+    """
+    if not path.startswith("/"):
+        path = os.path.join(os.getcwd(), path)
+    current, links, names = "/", 0, path.count("/")
+    pending = path.split("/")[::-1]
+    while pending:
+        if links > LINK_HOPS_MAX or names > MAX_RESOLVED_NAMES:
+            raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), path)
+        name = pending.pop()
+        if name in ("", "."):
+            continue
+        if name == "..":
+            current = os.path.dirname(current)
+            continue
+        current = os.path.join(current, name)
+        try:
+            if not stat_module.S_ISLNK(os.lstat(current).st_mode):
+                continue
+            target = os.readlink(current)
+        except OSError:
+            continue
+        except ValueError:
+            # A null byte, which no file's name holds.
+            raise OSError(errno.EINVAL, os.strerror(errno.EINVAL), path)
+        links += 1
+        names += target.count("/") + 1
+        current = "/" if target.startswith("/") else os.path.dirname(current)
+        pending.extend(target.split("/")[::-1])
+    return current
 
 
 class NotShipped(OSError):
     """A file the snapshot must not read, with the reason."""
 
 
+class LeadsOutside(NotShipped):
+    """A path in another user's home that a link takes out of it."""
+
+    def __init__(self, code=errno.EPERM, reason="leads outside its home"):
+        NotShipped.__init__(self, code, reason)
+
+
+# What a walk keeps of a directory it could not place: what it takes to raise
+# the error again, never the error. One that was raised holds every frame it
+# passed through, the snapshot's own among them with all they have built, in
+# a circle only a full collection frees. Tens of megabytes stayed in memory
+# that way after each reply was sent, and a home of a hundred thousand files
+# where directories belong took half a gigabyte.
+Unplaced = collections.namedtuple("Unplaced", "kind code reason")
+
+
 DIRECTORY_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW
+
+
+def owned_child_fd(directory, name, uid):
+    """A descriptor for `name` in the directory open as `directory`, no
+    link followed, which must be `uid`'s own directory."""
+    fd = os.open(name, DIRECTORY_FLAGS, dir_fd=directory)
+    try:
+        if os.fstat(fd).st_uid != uid:
+            raise NotShipped(errno.EPERM, "not its home's owner's own")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 def owned_dir_fd(real_home, uid, parts):
@@ -471,11 +588,9 @@ def owned_dir_fd(real_home, uid, parts):
         if os.fstat(fd).st_uid != uid:
             raise NotShipped(errno.EPERM, "not its home's owner's own")
         for part in parts:
-            child = os.open(part, DIRECTORY_FLAGS, dir_fd=fd)
+            child = owned_child_fd(fd, part, uid)
             os.close(fd)
             fd = child
-            if os.fstat(fd).st_uid != uid:
-                raise NotShipped(errno.EPERM, "not its home's owner's own")
     except BaseException:
         os.close(fd)
         raise
@@ -483,55 +598,15 @@ def owned_dir_fd(real_home, uid, parts):
 
 
 def shipped_opener(home):
-    """The `opener` every snapshot read of a file in `home` goes through.
-
-    Never blocking: a FIFO swapped in after the stat opens at once and is
-    refused, rather than stalling the one request loop every hook reply
-    waits on. Only a regular file is read.
-
-    In another user's home (cross_user), the file is reached from the home
-    down one component at a time, never following a link, through
-    directories that user owns, and must be their own regular file, all
-    checked on the descriptors actually opened. A link in the home that
-    leads anywhere else, to /etc/shadow or to another user's transcripts,
-    is not read. One leading elsewhere in the same home is: the walk is of
-    the path it resolves to.
-    """
-    foreign = cross_user(home)
-    real_home = os.path.realpath(home)
-
-    def check(fd, kind):
-        info = os.fstat(fd)
-        if kind == "file" and not stat_module.S_ISREG(info.st_mode):
-            raise NotShipped(errno.EINVAL, "not a regular file")
-        if foreign is not None and info.st_uid != foreign:
-            raise NotShipped(errno.EPERM, "not its home's owner's own")
+    """The `opener` for one read of a file in `home`, by the rules the
+    snapshot's own reads follow (HomeWalk.opener)."""
+    walk = HomeWalk(home)
 
     def opener(name, flags):
-        flags |= os.O_NONBLOCK
-        if foreign is None:
-            fd = os.open(name, flags)
-            try:
-                check(fd, "file")
-            except BaseException:
-                os.close(fd)
-                raise
-            return fd
-        resolved = real_path(name)
-        if not inside(resolved, real_home):
-            raise NotShipped(errno.EPERM, "leads outside its home")
-        parts = resolved[len(real_home.rstrip("/")) + 1:].split("/")
-        fd = owned_dir_fd(real_home, foreign, parts[:-1])
         try:
-            leaf = os.open(parts[-1], flags | os.O_NOFOLLOW, dir_fd=fd)
+            return walk.opener(name, flags)
         finally:
-            os.close(fd)
-        try:
-            check(leaf, "file")
-        except BaseException:
-            os.close(leaf)
-            raise
-        return leaf
+            walk.close()
     return opener
 
 
@@ -549,7 +624,17 @@ def whole_lines(data):
     return data
 
 
-def tail_window(path, size, start=TAIL_BYTES, opener=None):
+def metered(handle, count, meter):
+    """handle.read(count), its bytes added to `meter`, a list holding one
+    count, when there is one. What is read costs the home it is read from
+    whether or not any of it ships."""
+    data = handle.read(count)
+    if meter is not None:
+        meter[0] += len(data)
+    return data
+
+
+def tail_window(path, size, start=TAIL_BYTES, opener=None, meter=None):
     """Locates the trailing complete records of a JSONL file.
 
     Starts at `start` bytes and doubles until the window holds at least one
@@ -568,24 +653,28 @@ def tail_window(path, size, start=TAIL_BYTES, opener=None):
     OVERSIZED / INCOMPLETE sentinels when no complete record could be
     obtained. The read stops at `size` so the bytes always agree with the
     stat the caller reports, even while the file is being appended to.
-    `opener` is how the file is opened, as for open() (see shipped_opener).
+    `opener` is how the file is opened, as for open() (see shipped_opener),
+    and `meter` counts what is read (metered): each byte once, since a
+    wider window reads only what lies in front of the one before.
     """
     try:
         with open(path, "rb", opener=opener) as handle:
-            window = start
+            window, held, data = start, size, b""
             while True:
                 offset = size - window if size > window else 0
                 handle.seek(offset)
-                data = handle.read(size - offset)
+                front = metered(handle, held - offset, meter)
+                if data and len(front) < held - offset:
+                    # Cut short meanwhile: the two would not meet.
+                    return None
+                data, held = front + data, offset
+                newline = data.find(b"\n")
                 if offset == 0:
-                    if not whole_lines(data):
-                        return INCOMPLETE
-                    return 0, data, 0
+                    return (0, data, 0) if newline != -1 else INCOMPLETE
                 # The window's first newline ends the partial first record.
                 # Anything after it is whole; nothing after it means one
                 # oversized record fills the window and it has to grow.
-                newline = data.find(b"\n")
-                if newline != -1 and whole_lines(data[newline + 1:]):
+                if newline != -1 and data.find(b"\n", newline + 1) != -1:
                     return offset, data, newline + 1
                 if window >= MAX_TAIL_BYTES:
                     return OVERSIZED
@@ -608,7 +697,7 @@ def tail_of(path, size):
     return whole_lines(data[first:]).decode("utf-8", "replace")
 
 
-def tail_chunk(path, size, start=TAIL_BYTES, opener=None):
+def tail_chunk(path, size, start=TAIL_BYTES, opener=None, meter=None):
     """The tail as one chunk at its true offset: ((offset, bytes), covered).
 
     Unlike tail_of, the chunk runs through `size`, partial last line
@@ -624,7 +713,7 @@ def tail_chunk(path, size, start=TAIL_BYTES, opener=None):
     and the chunk, so a tail reader whose window starts anywhere from
     `covered` on sees the same lines in the mirror as in the file.
     """
-    found = tail_window(path, size, start, opener)
+    found = tail_window(path, size, start, opener, meter)
     if not isinstance(found, tuple):
         return found
     offset, data, first = found
@@ -633,7 +722,7 @@ def tail_chunk(path, size, start=TAIL_BYTES, opener=None):
     return (offset + first, data[first:]), offset
 
 
-def head_chunk(path, size, opener=None):
+def head_chunk(path, size, opener=None, meter=None):
     """The first line, newline included, as (0, bytes).
 
     Grows from HEAD_BYTES the way CodexMonitor.headText does. With no
@@ -646,7 +735,7 @@ def head_chunk(path, size, opener=None):
             window = HEAD_BYTES
             limit = min(size, MAX_HEAD_BYTES)
             while len(data) < limit:
-                piece = handle.read(min(window, limit - len(data)))
+                piece = metered(handle, min(window, limit - len(data)), meter)
                 if not piece:
                     break
                 data += piece
@@ -662,9 +751,13 @@ def head_chunk(path, size, opener=None):
 def has_timestamp(line):
     """Whether a JSONL line is an object with a top-level string timestamp.
 
-    A line nested deeper than the decoder will go raises RecursionError,
-    not ValueError, and is just as malformed: one user's transcript must
-    not fail the whole host's snapshot."""
+    A blank line, or one that does not open an object, is told without the
+    decoder, which is what each line costs. A line nested deeper than the
+    decoder will go raises RecursionError, not ValueError, and is just as
+    malformed: one user's transcript must not fail the whole host's
+    snapshot."""
+    if not line.startswith(b"{"):
+        return False
     try:
         record = loads_untrusted(line.decode("utf-8"))
     except (ValueError, RecursionError):
@@ -672,38 +765,52 @@ def has_timestamp(line):
     return isinstance(record, dict) and isinstance(record.get("timestamp"), str)
 
 
-def stamped_head_chunk(path, size, limit=None, opener=None):
+def stamped_head_chunk(path, size, limit=None, opener=None, meter=None):
     """Claude's head: (0, bytes) from the start through the first complete
     line carrying a top-level timestamp, newline included.
 
     The Mac dates a session from that timestamp when the remote reports no
     birth time, which is always on Linux. A first-line-only head almost
     never has one: most transcripts open with a `last-prompt` record that
-    carries none, and the first timestamp is on the record after it. With
-    no such line within `limit` (MAX_HEAD_BYTES) this ships the first line
-    alone, exactly as head_chunk would.
+    carries none, and the first timestamp is on a record soon after it.
+    With no such line among the first HEAD_LINES_MAX, or within `limit`
+    (MAX_HEAD_BYTES), this ships the first line alone, exactly as head_chunk
+    would. Both caps matter: the file's owner chooses how its bytes split
+    into lines, and looking at every line of a megabyte of short ones took
+    seconds, for each such file, with every other home waiting. Read a
+    piece at a time as head_chunk reads, so a head found early costs no more
+    than it holds.
     """
-    limit = MAX_HEAD_BYTES if limit is None else limit
+    limit = min(size, MAX_HEAD_BYTES if limit is None else limit)
+    data = b""
+    window = HEAD_BYTES
+    start = looked = 0
     try:
         with open(path, "rb", opener=opener) as handle:
-            data = handle.read(min(size, limit))
+            while len(data) < limit and looked < HEAD_LINES_MAX:
+                piece = metered(handle, min(window, limit - len(data)), meter)
+                if not piece:
+                    break
+                data += piece
+                window *= 2
+                while looked < HEAD_LINES_MAX:
+                    newline = data.find(b"\n", start)
+                    if newline == -1:
+                        break
+                    if has_timestamp(data[start:newline]):
+                        return 0, data[:newline + 1]
+                    start = newline + 1
+                    looked += 1
     except OSError:
         return None
-    start = 0
-    while True:
-        newline = data.find(b"\n", start)
-        if newline == -1:
-            break
-        if has_timestamp(data[start:newline]):
-            return 0, data[:newline + 1]
-        start = newline + 1
-    return head_chunk(path, size, opener)
+    first = data.find(b"\n")
+    return 0, data if first == -1 else data[:first + 1]
 
 
-def whole_chunk(path, size, opener=None):
+def whole_chunk(path, size, opener=None, meter=None):
     try:
         with open(path, "rb", opener=opener) as handle:
-            return 0, handle.read(size)
+            return 0, metered(handle, size, meter)
     except OSError:
         return None
 
@@ -811,6 +918,18 @@ SPECS = (
 Shipped = collections.namedtuple("Shipped", "size mtime covered last_newline")
 SHIPPED = {}
 
+# Files read to no purpose, per path: Barren(size, mtime, reason). One with
+# no complete record costs up to MAX_TAIL_BYTES to find that out and ships
+# nothing, so SHIPPED never holds it, and it was read again on every poll.
+# While its size and mtime stand the answer does too. Kept as SHIPPED is,
+# and for no more files than a home may list.
+Barren = collections.namedtuple("Barren", "size mtime reason")
+BARREN = {}
+
+# Each home's place in the order the next snapshot takes them, the lowest
+# first (in_turn, next_place). Like SHIPPED, only snapshot() replaces it.
+PLACE_IN_TURN = {}
+
 
 def ship_decision(prev_size, prev_mtime, size, mtime):
     """What to ship for a file: "none", "growth" or "fresh".
@@ -858,11 +977,11 @@ def growth_is_mirrored(prev, size, data, start):
     return reader_offset(size, last_break, start) >= prev.covered
 
 
-def growth_chunk(path, start, size, opener=None):
+def growth_chunk(path, start, size, opener=None, meter=None):
     try:
         with open(path, "rb", opener=opener) as handle:
             handle.seek(start)
-            return start, handle.read(size - start)
+            return start, metered(handle, size - start, meter)
     except OSError:
         return None
 
@@ -888,10 +1007,12 @@ def last_newline_in(chunks, fallback):
     return found
 
 
-def file_chunks(spec, path, size, mtime, prev, opener=None):
-    """(reset, [(offset, bytes)], Shipped or None) for one file, or a
-    reason string to omit it. `prev` is SHIPPED's entry, or None. Every
-    read opens the file through `opener` (see shipped_opener)."""
+def file_chunks(spec, path, size, mtime, prev, opener=None, meter=None):
+    """(reset, [(offset, bytes)], Shipped or None) for one file, or what to
+    omit it for: a reason string, or OVERSIZED or INCOMPLETE when it was
+    read for a complete record and holds none. `prev` is SHIPPED's entry,
+    or None. Every read opens the file through `opener` (see
+    shipped_opener) and adds to `meter` (see metered)."""
     if spec.mode == "listing":
         return False, [], None
     if spec.mode == "whole" and size > WHOLE_MAX_BYTES:
@@ -901,26 +1022,28 @@ def file_chunks(spec, path, size, mtime, prev, opener=None):
     if decision == "none":
         return False, [], prev
     if spec.mode == "whole":
-        found = whole_chunk(path, size, opener)
+        found = whole_chunk(path, size, opener, meter)
         return omission_reason(found) or (
             True, [found], Shipped(size, mtime, None, None))
     if decision == "growth":
-        found = growth_chunk(path, prev.size, size, opener)
+        found = growth_chunk(path, prev.size, size, opener, meter)
         reason = omission_reason(found)
         if reason:
             return reason
         if growth_is_mirrored(prev, size, found[1], spec.tail_start):
             return False, [found], Shipped(
                 size, mtime, prev.covered, last_newline_in([found], prev.last_newline))
-    tail = tail_chunk(path, size, spec.tail_start, opener)
+    tail = tail_chunk(path, size, spec.tail_start, opener, meter)
+    if tail in (OVERSIZED, INCOMPLETE):
+        return tail
     reason = omission_reason(tail)
     if reason:
         return reason
     chunk, covered = tail
     chunks = [chunk]
     if spec.mode == "head_tail":
-        head = (stamped_head_chunk(path, size, opener=opener) if spec.stamped_head
-                else head_chunk(path, size, opener))
+        head = (stamped_head_chunk if spec.stamped_head else head_chunk)(
+            path, size, opener=opener, meter=meter)
         reason = omission_reason(head)
         if reason:
             return reason
@@ -934,125 +1057,332 @@ def has_magic(part):
 
 # How many directory entries one snapshot examines in any one home. A real
 # agent tree holds a few thousand; past this the rest of that home's
-# directories are reported as not looked at, and no other home waits.
+# directories are reported as not looked at, and no other home waits. Each
+# is held as a whole path, which its owner can make thousands of characters
+# long, so an entry counts once for every so many its directory's path has.
 MAX_WALK_ENTRIES = 100000
+WALK_ENTRY_PATH = 256
+
+# How many of a home's directories a walk keeps open at once, enough for
+# every agent's own layout.
+MAX_HELD_DIRECTORIES = 8
 
 
 class HomeWalk(object):
-    """How one snapshot looks into one home's directories, and where what
-    it could not look at is recorded (`unreadable`, path -> reason).
+    """How one snapshot looks into one home, and where what it could not
+    look at is recorded (`unreadable`, path -> reason).
 
-    In another user's home (cross_user) that user chooses every name, so a
-    directory is listed, and a file tested for, only at the path it
-    resolves to inside that home, reached one component at a time with no
-    link followed, through directories that user owns (owned_dir_fd), the
-    rule every file read there already follows. A link leading anywhere
-    else is reported as leading outside, the same whatever lies behind it,
-    and nothing behind it is listed or tested. A link elsewhere in the same
-    home is followed, as reads follow it.
+    In another user's home (cross_user) that user chooses every name and
+    where every link leads, so a path there is followed by `find`, never by
+    the kernel: one component at a time from the home's own descriptor,
+    through directories that user owns. A link is read instead of followed.
+    One whose text leads elsewhere in the same home goes on from there, as
+    a dotfiles checkout needs; one whose text leaves the home ends there,
+    before anything it names is touched. A stat alone would mount what an
+    automounter keeps at that path, or wait on a mount that has stalled,
+    and every other home would wait too. So a path that leads outside reads
+    the same whatever lies behind it.
+
+    Where a directory leads is worked out once a snapshot, not once for
+    every name in it, and the directory last looked in stays open for the
+    next name, so whoever makes a walk must `close` it.
+
+    How many looks a home takes, how slow each is and how many fail are its
+    owner's to choose too, so `going` is asked before every one: past the
+    home's share the walk is `stopped`, for the reason that holds, and
+    nothing more of the home is looked at this snapshot.
     """
 
-    def __init__(self, home, unreadable):
-        self.unreadable = unreadable
+    def __init__(self, home):
+        self.home = home.rstrip("/") or "/"
+        self.unreadable = {}
         self.foreign = cross_user(home)
         self.real_home = os.path.realpath(home)
         self.left = MAX_WALK_ENTRIES
+        # When this turn at looking ends and whether that is a full share of
+        # the time, and the most of a share that any turn has used.
+        self.until, self.full, self.used = None, True, 0.0
+        self.stopped = None
+        # Which limit of its own, if any, left some of the home out, and
+        # whether a total ran out where the home's own share had not.
+        self.short, self.cut_off = None, False
+        # The home as spelled and as it really is, by components: a link
+        # may name it either way (/home/u when /home is itself a link).
+        self.spelled = [part for part in self.home.split("/") if part]
+        self.real = [part for part in self.real_home.split("/") if part]
+        # directory -> where it leads, as (components below the home, links
+        # and names that took), or Unplaced.
+        self.places = {self.home: ((), 0, 0)}
+        # The directories `directory` keeps open, each beneath the last.
+        self.held = []
 
-    def resolved_parts(self, path):
-        """The components of where `path` resolves below the home, or None
-        when it resolves outside. Raises OSError when it cannot resolve."""
-        resolved = real_path(path)
-        if resolved == self.real_home:
-            return []
-        if not inside(resolved, self.real_home):
-            return None
-        return resolved[len(self.real_home.rstrip("/")) + 1:].split("/")
+    def close(self):
+        while self.held:
+            os.close(self.held.pop()[1])
 
-    def list(self, directory):
-        """Names in a directory. A directory that is not there is empty;
-        one that is there but cannot be read is recorded, never read as
-        empty. Only as many entries as the walk has left are read, so one
-        directory of any size costs at most the home's budget, and one
-        holding more is recorded as only partly looked at."""
-        if self.left <= 0:
-            self.unreadable[directory] = "over its home's walk budget, not looked at"
-            return []
+    @contextlib.contextmanager
+    def turn(self, seconds, share):
+        """Within it the home may be looked at for `seconds`, which are
+        fewer than its `share` only when the total ends first."""
+        began = time.monotonic()
+        self.until, self.full = began + seconds, seconds >= share
         try:
-            if self.foreign is None:
-                names, whole = self.read_names(directory)
-            else:
-                parts = self.resolved_parts(directory)
-                if parts is None:
-                    self.unreadable[directory] = "leads outside its home"
-                    return []
-                fd = owned_dir_fd(self.real_home, self.foreign, parts)
-                try:
-                    names, whole = self.read_names(fd)
-                finally:
-                    os.close(fd)
-        except OSError as error:
-            if error.errno not in (errno.ENOENT, errno.ENOTDIR):
-                self.unreadable[directory] = "cannot list: %s" % error.strerror
-            return []
-        self.left -= len(names) + 1
-        if not whole:
-            self.unreadable[directory] = "over its home's walk budget, only partly looked at"
-        return sorted(names)
+            yield
+        finally:
+            self.used = max(self.used, (time.monotonic() - began) / share)
+            self.close()
+            # As many as the home has directories, so no home's outlast it.
+            self.places = {self.home: ((), 0, 0)}
 
-    def read_names(self, directory):
-        """(names, whole): at most `left` names from a directory, a path or
-        a descriptor, and whether that was all of them."""
-        names = []
-        with os.scandir(directory) as entries:
-            for entry in entries:
-                if len(names) >= self.left:
-                    return names, False
-                names.append(entry.name)
-        return names, True
+    def going(self):
+        """Whether more of the home may be looked at this snapshot."""
+        if self.stopped is None:
+            if len(self.unreadable) >= MAX_FAILED_LOOKS_PER_HOME:
+                self.stop("%d paths could not be looked at, the rest not listed"
+                          % len(self.unreadable))
+            elif self.until is not None and time.monotonic() >= self.until:
+                self.stop("out of time to look at it, the rest not listed", not self.full)
+        return self.stopped is None
+
+    def stop(self, reason, cut_off=False):
+        """Looks no further into the home, for `reason`: a limit of its
+        own, or with `cut_off` one that all of the homes share."""
+        if self.stopped is None:
+            self.stopped = reason
+            if cut_off:
+                self.cut_off = True
+            else:
+                self.short = self.short or reason
+
+    def directory(self, at):
+        """A descriptor on one of this user's own directories, by its
+        components below the home, each on the way opened from the one
+        above it with no link followed. It and the few above it stay open
+        until another is wanted, so going through a tree opens each of its
+        directories about once. Only a few, however deep the tree goes:
+        descriptors are the whole process's, every home's hooks included."""
+        while self.held and at[:len(self.held[-1][0])] != self.held[-1][0]:
+            os.close(self.held.pop()[1])
+        if not self.held:
+            self.held.append(((), owned_dir_fd(self.real_home, self.foreign, ())))
+        above, fd = self.held[-1]
+        for name in at[len(above):]:
+            above, fd = above + (name,), owned_child_fd(fd, name, self.foreign)
+            self.held.append((above, fd))
+            if len(self.held) > MAX_HELD_DIRECTORIES:
+                os.close(self.held.pop(0)[1])
+        return fd
+
+    def follow(self, place, name):
+        """(components below the home, links, names, lstat result) of where
+        `name` leads in a directory already placed, the links and names
+        counted from the home down. Past LINK_HOPS_MAX links or
+        MAX_RESOLVED_NAMES names it is ELOOP."""
+        at, links, names = place
+        names += 1
+        # How far above the home a ".." has climbed. The way back down is
+        # the home's own real path, so it needs no look at anything.
+        above = 0
+        pending, info = [name], None
+        while pending:
+            part = pending.pop()
+            if part in ("", "."):
+                continue
+            if part == "..":
+                if at:
+                    at, info = at[:-1], None
+                else:
+                    above = min(above + 1, len(self.real))
+                continue
+            if above:
+                if part != self.real[-above]:
+                    raise LeadsOutside()
+                above -= 1
+                continue
+            info = os.stat(part, dir_fd=self.directory(at), follow_symlinks=False)
+            if not stat_module.S_ISLNK(info.st_mode):
+                if pending and not stat_module.S_ISDIR(info.st_mode):
+                    raise OSError(errno.ENOTDIR, os.strerror(errno.ENOTDIR))
+                at += (part,)
+                continue
+            target, info = os.readlink(part, dir_fd=self.directory(at)), None
+            links += 1
+            names += target.count("/") + 1
+            if links > LINK_HOPS_MAX or names > MAX_RESOLVED_NAMES:
+                raise OSError(errno.ELOOP, os.strerror(errno.ELOOP))
+            steps = target.split("/")
+            if target.startswith("/"):
+                at, above = (), len(self.real)
+                # All but the last, which when empty asks for a directory.
+                steps = [step for step in steps[:-1] if step not in ("", ".")] + steps[-1:]
+                if steps[:len(self.spelled)] == self.spelled:
+                    steps, above = steps[len(self.spelled):], 0
+            pending.extend(reversed(steps))
+        if above:
+            raise LeadsOutside()
+        if info is None:
+            info = os.fstat(self.directory(at))
+        return at, links, names, info
+
+    def place(self, directory):
+        """Where a directory leads, as `places` holds it, each directory
+        on the way worked out the first time it is asked for. One that is
+        not to be found, or is no directory, fails the same way every time
+        after, and is never opened to find out."""
+        if directory != self.home and not inside(directory, self.home):
+            raise LeadsOutside()
+        beneath = []
+        while directory not in self.places:
+            directory, name = os.path.split(directory)
+            beneath.append(name)
+        found = self.places[directory]
+        while beneath and not isinstance(found, Unplaced):
+            name = beneath.pop()
+            directory = os.path.join(directory, name)
+            try:
+                at, links, names, info = self.follow(found, name)
+                if not stat_module.S_ISDIR(info.st_mode):
+                    raise OSError(errno.ENOTDIR, os.strerror(errno.ENOTDIR))
+                found = at, links, names
+            except OSError as error:
+                found = Unplaced(type(error), error.errno, error.strerror)
+            self.places[directory] = found
+        if isinstance(found, Unplaced):
+            raise found.kind(found.code, found.reason)
+        return found
+
+    def find(self, path):
+        """(components below the home, lstat result) of where a path in
+        another user's home leads. Raises OSError when it leads out of the
+        home (LeadsOutside), takes too long to follow (ELOOP), passes a
+        directory that is not theirs (NotShipped), or is not there."""
+        if path in self.places:
+            at = self.place(path)[0]
+            return at, os.fstat(self.directory(at))
+        directory, name = os.path.split(path)
+        at, _, _, info = self.follow(self.place(directory), name)
+        return at, info
+
+    def stat(self, path):
+        """os.stat, which in another user's home follows only what `find`
+        does."""
+        return os.stat(path) if self.foreign is None else self.find(path)[1]
+
+    def leads_to(self, path):
+        """The real path of a path in the home, as `stat` may look."""
+        if self.foreign is None:
+            return real_path(path)
+        return os.path.join(self.real_home, *self.find(path)[0])
 
     def holds(self, path):
-        """Whether `path` exists, tested in another user's home only as
-        list() would reach it."""
+        """Whether `path` exists, as `stat` may look."""
         if self.foreign is None:
             return os.path.exists(path)
         try:
-            parts = self.resolved_parts(path)
-        except OSError:
-            return False
-        if not parts:
-            return False
-        try:
-            fd = owned_dir_fd(self.real_home, self.foreign, parts[:-1])
-        except OSError:
-            return False
-        try:
-            os.stat(parts[-1], dir_fd=fd, follow_symlinks=False)
+            self.find(path)
             return True
         except OSError:
             return False
-        finally:
+
+    def opener(self, name, flags):
+        """The `opener` every read of a file here goes through.
+
+        Never blocking: a FIFO swapped in after the stat opens at once and
+        is refused, rather than stalling the one request loop every hook
+        reply waits on. Only a regular file is read, and in another user's
+        home only their own, both checked on the descriptor actually
+        opened, in the directory `find` leads to. A link in the home that
+        leads anywhere else, to /etc/shadow or to another user's
+        transcripts, is not read.
+        """
+        flags |= os.O_NONBLOCK
+        if self.foreign is None:
+            fd = os.open(name, flags)
+        else:
+            at, _ = self.find(name)
+            if not at:
+                raise NotShipped(errno.EINVAL, "not a regular file")
+            fd = os.open(at[-1], flags | os.O_NOFOLLOW, dir_fd=self.directory(at[:-1]))
+        try:
+            info = os.fstat(fd)
+            if not stat_module.S_ISREG(info.st_mode):
+                raise NotShipped(errno.EINVAL, "not a regular file")
+            if self.foreign is not None and info.st_uid != self.foreign:
+                raise NotShipped(errno.EPERM, "not its home's owner's own")
+        except BaseException:
             os.close(fd)
+            raise
+        return fd
+
+    def missed(self, path, doing, error):
+        """Records a path that is there but could not be looked at. One
+        that is simply not there says nothing."""
+        if isinstance(error, LeadsOutside):
+            self.unreadable[path] = error.strerror
+        elif error.errno not in (errno.ENOENT, errno.ENOTDIR):
+            self.unreadable[path] = "cannot %s: %s" % (doing, error.strerror)
+
+    def list(self, directory, directories=False):
+        """Names in a directory, or with `directories` only those of real
+        directories in it, links left out. A directory that is not there is
+        empty; one that is there but cannot be read is recorded, never read
+        as empty. Only as many entries as the walk has left are read, so
+        one directory of any size costs at most the home's budget, and one
+        holding more is recorded as only partly looked at."""
+        if not self.going():
+            return []
+        if self.left <= 0:
+            self.over_budget(directory, "not looked at")
+            return []
+        weight = 1 + len(directory) // WALK_ENTRY_PATH
+        try:
+            names, read, whole = self.read_names(
+                directory if self.foreign is None else self.directory(self.place(directory)[0]),
+                directories, self.left // weight)
+        except OSError as error:
+            self.missed(directory, "list", error)
+            return []
+        self.left -= (read + 1) * weight
+        if not whole and self.stopped is None:
+            self.over_budget(directory, "only partly looked at")
+        return sorted(names)
+
+    def over_budget(self, directory, how):
+        self.short = self.short or "over its home's walk budget"
+        self.unreadable[directory] = "over its home's walk budget, " + how
+
+    def read_names(self, directory, directories, limit):
+        """(names, read, whole): names from a directory, a path or a
+        descriptor, how many entries that read, at most `limit` and no more
+        once the home's time is up, and whether that was all of them.
+        Whether an entry is a directory comes with it, where the file
+        system says so."""
+        names, read = [], 0
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if read >= limit or (read % 256 == 255 and not self.going()):
+                    return names, read, False
+                read += 1
+                if not directories or is_real_directory(entry):
+                    names.append(entry.name)
+        return names, read, True
 
 
-def list_dir(directory, walk):
-    """Names in a directory, as `walk` (a HomeWalk) may list them."""
-    return walk.list(directory)
-
-
-def matching(directory, part, walk):
-    """Entries of `directory` matching one pattern component. Like glob, a
+def matching(directory, part, walk, directories=False):
+    """Entries of `directory` matching one pattern component, as `walk` (a
+    HomeWalk) may list them, only real directories when asked. Like glob, a
     wildcard never matches a hidden name unless the component asks for one."""
     hidden = part.startswith(".")
     return [os.path.join(directory, name)
-            for name in list_dir(directory, walk)
+            for name in walk.list(directory, directories)
             if (hidden or not name.startswith("."))
             and fnmatch.fnmatchcase(name, part)]
 
 
-def is_real_directory(path):
-    """A directory and not a link to one, read without following it."""
+def is_real_directory(entry):
+    """Whether a directory entry is a directory and not a link to one."""
     try:
-        return stat_module.S_ISDIR(os.lstat(path).st_mode)
+        return entry.is_dir(follow_symlinks=False)
     except OSError:
         return False
 
@@ -1065,84 +1395,149 @@ MAX_WALK_DEPTH = 32
 
 
 def subdirectories(directory, walk):
-    """`directory` and every directory beneath it, for "**", in the same
-    depth-first order a recursive walk gives. Symlinked directories are not
-    followed, so a link loop cannot run forever, and are told apart without
-    following them. Iterative and bounded at MAX_WALK_DEPTH: a directory
-    past it is recorded in the walk's `unreadable` and not entered, so it
-    reads as not looked at rather than as empty. The base itself is listed
-    as `walk` allows, so in another user's home a linked base leading out
-    of it walks nothing."""
-    found = []
+    """`directory` and every directory beneath it, for "**", depth first and
+    the last names first: Codex names its directories by date, so whichever
+    budget runs out, it is the oldest that go without. Symlinked directories
+    are not followed, so a link loop cannot run forever, and are told apart
+    without following them. Iterative and bounded at MAX_WALK_DEPTH: a
+    directory past it is recorded in the walk's `unreadable` and not
+    entered, so it reads as not looked at rather than as empty. The base
+    itself is listed as `walk` allows, so in another user's home a linked
+    base leading out of it walks nothing."""
     pending = [(directory, 0)]
-    while pending:
+    while pending and walk.going():
         current, depth = pending.pop()
-        found.append(current)
-        children = [path for path in matching(current, "*", walk) if is_real_directory(path)]
+        yield current
+        children = matching(current, "*", walk, directories=True)
         if children and depth >= MAX_WALK_DEPTH:
             walk.unreadable[current] = "deeper than %d levels, not walked" % MAX_WALK_DEPTH
             continue
-        pending.extend((path, depth + 1) for path in reversed(children))
-    return found
+        pending.extend((path, depth + 1) for path in children)
 
 
 def expand_pattern(base, pattern, walk):
-    """Candidate paths for a glob pattern under `base`.
+    """Candidate paths for a glob pattern under `base`, each as it is
+    found, so a walk stopped on the way has given the first of them.
 
     glob.glob would do, except that it reads a directory it may not open
     as an empty one, and "found nothing" must never look like "could not
     look". This records such directories in the walk's `unreadable`
     instead. Literal components are joined without a check; the caller
     decides, after its own check of where the path leads.
+
+    None comes after the last of each directory listed, since one may take
+    its time and hold nothing that matches: whoever goes through these can
+    turn to something else there too (candidates).
     """
-    paths = [base]
-    for part in pattern.split("/"):
-        following = []
-        for current in paths:
-            if part == "**":
-                following.extend(subdirectories(current, walk))
-            elif has_magic(part):
-                following.extend(matching(current, part, walk))
-            else:
-                following.append(os.path.join(current, part))
-        paths = following
-    return paths
+    part, _, rest = pattern.partition("/")
+    if part == "**":
+        found = subdirectories(base, walk)
+    elif has_magic(part):
+        found = matching(base, part, walk)
+    else:
+        found = [os.path.join(base, part)]
+    for path in found:
+        if not walk.going():
+            return
+        if rest:
+            yield from expand_pattern(path, rest, walk)
+        else:
+            yield path
+    if has_magic(part):
+        yield None
 
 
-def expand(spec, homes, claude_dirs, walks):
-    """(home, path) for every candidate of one spec, in a stable order.
-    `walks` holds each home's HomeWalk.
+def expand(specs, walk, claude_dirs):
+    """(spec, path) for every candidate of one tool's `specs` in one home,
+    in a stable order, as its `walk` may look, None among the paths as in
+    expand_pattern. `claude_dirs` are the home's Claude config dirs.
 
     The expansion runs here, inside the privileged process, never in a
     calling shell that cannot read the homes it names.
     """
-    if spec.pattern.startswith(CLAUDE_PREFIX):
-        rest = spec.pattern[len(CLAUDE_PREFIX):]
-        bases = claude_dirs
-    else:
-        rest = spec.pattern
-        bases = [(home, home) for home in homes]
-    for home, base in bases:
-        # Anything a hostile tree can make the walk raise costs this base
-        # this one pattern, reported as not looked at, never the snapshot.
+    for spec in specs:
+        if spec.pattern.startswith(CLAUDE_PREFIX):
+            rest = spec.pattern[len(CLAUDE_PREFIX):]
+            bases = claude_dirs
+        else:
+            rest = spec.pattern
+            bases = [walk.home]
+        for base in bases:
+            # Anything a hostile tree can make the walk raise costs this
+            # base the rest of this one pattern, reported as not looked at,
+            # never the snapshot.
+            try:
+                for path in expand_pattern(base, rest, walk):
+                    yield spec, path
+            except Exception as error:
+                walk.unreadable[base] = "cannot expand %s: %s" % (rest, type(error).__name__)
+
+
+def in_turn(homes):
+    """`homes` in the order this snapshot takes them.
+
+    The totals keep a snapshot inside the Mac's timeout and its limits, and
+    a few homes that use all their shares can use up a total. Taken in the
+    same order every time, whichever homes came after them would never be
+    looked at again, so the order follows from the last snapshot."""
+    return sorted(homes, key=lambda home: PLACE_IN_TURN.get(home, 0))
+
+
+def next_place(home, used, cut_off):
+    """`home`'s place in the next snapshot's order: the more it `used` of
+    its shares (1 is all of one), in quarters, the later it comes, wearing
+    off by one a snapshot. One that a total `cut_off` had no full turn, so
+    it only moves forward, ahead of every home that had one before long."""
+    waited = PLACE_IN_TURN.get(home, 0) - 1
+    return waited if cut_off else max(min(int(used * 4), 4), waited)
+
+
+def candidates(walks, claude_dirs, deadline):
+    """(spec, home, path) for every candidate of every spec, a home at a
+    time, each for as long as its share of the time lasts and none past
+    `deadline`. The share is there for the other homes, whose keys and
+    replies wait as well, so a host with one home gives it all there is.
+    `claude_dirs` maps each home to its own.
+
+    Of a home's time every tool has an even part, and one with more to look
+    at than fits in it goes on when the others have had theirs. Gone
+    through one after the other, whatever came after a tool that was slow
+    to look through was left out, and the same tools every time. Nor can
+    they take turns from one snapshot to the next: a file not listed is
+    forgotten and ships whole again, so a home that is slow to ship would
+    never have shipped everything."""
+    share = FILE_SECONDS_PER_HOME if len(walks) > 1 else FILE_BUDGET_SECONDS
+    tools = collections.OrderedDict()
+    for spec in SPECS:
+        tools.setdefault(spec.tool, []).append(spec)
+    for home in in_turn(walks):
         walk = walks[home]
-        try:
-            paths = expand_pattern(base, rest, walk)
-        except Exception as error:
-            walk.unreadable[base] = "cannot expand %s: %s" % (rest, type(error).__name__)
-            continue
-        for path in paths:
-            yield home, path
+        with walk.turn(min(share, deadline - time.monotonic()), share):
+            waiting = [expand(specs, walk, claude_dirs.get(home, ())) for specs in tools.values()]
+            while waiting:
+                looking, waiting = waiting, []
+                for index, found in enumerate(looking):
+                    began = time.monotonic()
+                    part = (walk.until - began) / (len(looking) - index)
+                    for spec, path in found:
+                        if path is not None:
+                            yield spec, home, path
+                        # Not after a path the pattern names outright, which
+                        # may be a database with its WAL to come: the further
+                        # apart the two are read, the less they match.
+                        if has_magic(spec.pattern) and time.monotonic() - began >= part:
+                            waiting.append(found)
+                            break
 
 
-def stat_or_note(path, unreadable):
-    """os.stat, or None. A path that is simply gone stays silent; one that
-    exists but cannot be examined is recorded in `unreadable`."""
+def stat_or_note(path, walk):
+    """walk.stat, or None. A path that is simply gone stays silent; one that
+    exists but cannot be examined, or leads out of another user's home, is
+    recorded as not looked at."""
     try:
-        return os.stat(path)
+        return walk.stat(path)
     except OSError as error:
-        if error.errno not in (errno.ENOENT, errno.ENOTDIR):
-            unreadable[path] = "cannot stat: %s" % error.strerror
+        walk.missed(path, "examine", error)
         return None
 
 
@@ -1161,17 +1556,30 @@ def stat_entry(path, info):
     return {"path": path, "mtime": info.st_mtime, "created": created_time(info)}
 
 
-# What one snapshot takes from any one home, and in all. Each home's owner
+# What one snapshot reads from any one home, and in all. Each home's owner
 # decides how much state it holds, and a file over a budget is read whole
 # into memory and then base64 inside one reply line, so without these a few
 # sparse files could grow the root helper by gigabytes and push the reply
-# past the Mac's line cap, failing every user's view of the host. A file
-# left over is omitted, so the Mac keeps what it has, and ships on a later
-# snapshot: anything already shipped costs nothing to list again. One home
-# fits a whole file at WHOLE_MAX_BYTES, and the total fits two such homes.
+# past the Mac's line cap, failing every user's view of the host. It is what
+# is read that counts, whether or not any of it ships: files that end in an
+# omission once cost nothing here and hundreds of megabytes of reading. A
+# file left over is omitted, so the Mac keeps what it has, and ships on a
+# later snapshot: anything already shipped costs nothing to list again. One
+# home fits a whole file at WHOLE_MAX_BYTES, and the total fits two such
+# homes.
 HOME_BYTES_BUDGET = 20 * 1024 * 1024
 SNAPSHOT_BYTES_BUDGET = 48 * 1024 * 1024
 MAX_FILES_PER_HOME = 4096
+# And what holding them costs the Mac. Its mirror is sparse, but its file
+# system allocates and zero-fills the gap before a chunk written less than
+# ZERO_FILL_REACH past what is there, so a file that ships a few hundred
+# bytes, a head and a far-off tail, costs up to that much writing. The Mac
+# bounds the same estimate with the same numbers (RemoteMirror), and a
+# snapshot past them, which one home of sparse files could make every time,
+# was refused whole.
+ZERO_FILL_REACH = 16 * 1024 * 1024
+HOME_FILL_BUDGET = 512 * 1024 * 1024
+SNAPSHOT_FILL_BUDGET = 1536 * 1024 * 1024
 # And the records it lists, per home and in all: each file and each of its
 # chunks, each directory, and each omission or path not looked at. Empty
 # files cost nothing against the byte budgets, and the Mac refuses a
@@ -1184,6 +1592,26 @@ MAX_FILES_PER_HOME = 4096
 # directories and omissions.
 MAX_RECORDS_PER_HOME = 16384
 SNAPSHOT_RECORDS_BUDGET = 131072
+# And the time it takes to look. A home's owner chooses how much there is to
+# look at and how slow each look is, while the Mac waits 30 seconds for a
+# snapshot and then kills the helper, and the next one starts the same work
+# over: one home that could use all of that up blinded the whole host. So
+# looking through the homes' files has a total and each home a share of it.
+# Finding the Claude roots, done for every home before any is walked, has a
+# smaller total and share within the same time. A share is there for the
+# other homes, so a host's only home has all ten seconds for both. Nor does
+# the helper look on in a home where so many paths could not be looked at.
+# Past any of these a home is summarised as one over its records is, and
+# in_turn sees that a total does not fall on the same homes every time.
+FILE_BUDGET_SECONDS = 10
+FILE_SECONDS_PER_HOME = 2.5
+ROOT_BUDGET_SECONDS = 2.5
+ROOT_SECONDS_PER_HOME = 0.5
+MAX_FAILED_LOOKS_PER_HOME = 1024
+# From the start of a snapshot to the end of its files. The processes come
+# first, within limits of their own, and what they leave of this bounds the
+# files as well, since the Mac waits for the two together.
+SNAPSHOT_SECONDS = 22
 # The rest of what the Mac counts is bounded too, since an account sizes
 # each: the names at a home's top level (read for Claude roots), the
 # warnings they raise, agent-named processes (any user may name one so),
@@ -1288,65 +1716,120 @@ def path_text(path, reason=None):
     return cost
 
 
+def held_rollouts(processes):
+    """{user: {file name: real paths}} of the Codex rollouts each user's
+    own codex processes hold open.
+
+    A rollout stops being written exactly while its prompt waits, so its
+    age says nothing about whether one does. A subagent that had asked the
+    evening before was left out by age, without a word, and the Mac took
+    its session's one fresh request for the only one: the key that meant
+    yes to it approved the subagent's. One that is still open is listed
+    however old it is. Only the user's own process says so, since anyone
+    may hold a file open that they can read."""
+    held = {}
+    for entry in processes or ():
+        if entry.get("comm") == "codex":
+            names = held.setdefault(entry.get("user"), {})
+            for path in entry.get("open") or ():
+                names.setdefault(os.path.basename(path), set()).add(path)
+    return held
+
+
+def is_held(path, walk, held):
+    """Whether a file is one of those `held` open, a home's share of
+    held_rollouts. Told by name first, since resolving every old rollout a
+    home has kept would cost a look at each."""
+    paths = held.get(os.path.basename(path))
+    try:
+        return bool(paths) and walk.leads_to(path) in paths
+    except OSError:
+        # Perhaps it is: listed, whatever fails about it is said.
+        return True
+
+
 def read_cost(spec, info, prev):
-    """The most a file's chunks can hold this snapshot: nothing when it is
-    unchanged since it last shipped, its size when shipped whole, and at
-    most a head and the widest tail otherwise."""
+    """The most a file can take to read this snapshot: nothing when it is
+    unchanged since it last shipped or too large to ship, its size when
+    shipped whole, and the widest tail, with a head where one ships,
+    otherwise. Growth read and then found not to be enough comes on top."""
     if spec.mode == "listing":
         return 0
     if ship_decision(prev.size if prev else None, prev.mtime if prev else None,
                      info.st_size, info.st_mtime) == "none":
         return 0
     if spec.mode == "whole":
-        return info.st_size
-    return min(info.st_size, MAX_TAIL_BYTES + MAX_HEAD_BYTES)
+        return info.st_size if info.st_size <= WHOLE_MAX_BYTES else 0
+    head = min(info.st_size, MAX_HEAD_BYTES) if spec.mode == "head_tail" else 0
+    return min(info.st_size, MAX_TAIL_BYTES) + head
 
 
-def manifest(now, warnings, shipped_before):
+def fill_cost(spec, info, prev):
+    """The most a file's gap can be this snapshot, before it is read: one
+    that ships fresh, all of it past the first tail window, is a gap up to
+    ZERO_FILL_REACH ahead of its tail."""
+    if spec.mode not in ("tail", "head_tail") or info.st_size <= spec.tail_start \
+            or ship_decision(prev.size if prev else None, prev.mtime if prev else None,
+                             info.st_size, info.st_mtime) != "fresh":
+        return 0
+    return min(info.st_size, ZERO_FILL_REACH)
+
+
+def fill_estimate(chunks):
+    """What the Mac may have to fill to write a fresh file's chunks, by the
+    sum RemoteMirror.estimatedFill makes: each gap before one, in offset
+    order, up to ZERO_FILL_REACH. Growth lands where the mirror ends, so it
+    opens none."""
+    end = fill = 0
+    for offset, data in sorted(chunks, key=lambda chunk: chunk[0]):
+        fill += min(max(offset - end, 0), ZERO_FILL_REACH)
+        end = max(end, offset + len(data))
+    return fill
+
+
+def manifest(now, warnings, shipped_before, barren=None, turns=None, held=None, until=None):
     """files, dirs, omitted, and the SHIPPED map to commit if the snapshot
-    that asked for them completes. It never touches SHIPPED itself."""
-    homes = home_dirs()
-    partial = []
-    claude_dirs = [(os.path.dirname(os.path.dirname(projects)),
-                    os.path.dirname(projects))
-                   for projects in claude_roots(warnings, partial)]
+    that asked for them completes. It never touches SHIPPED itself. `barren`
+    and `turns`, when given, are filled with the BARREN and PLACE_IN_TURN
+    to commit beside it. `held` is each home's part of held_rollouts, and
+    `until` the time by which the looking must be over, whatever is left of
+    its own budget."""
+    held = held or {}
+    deadline = time.monotonic() + FILE_BUDGET_SECONDS
+    if until is not None:
+        deadline = min(deadline, until)
+    # What could not be looked at stays with each home's walk, so it counts
+    # against its own home.
+    walks = collections.OrderedDict((home, HomeWalk(home)) for home in home_dirs())
+    spelled = dict((walk.home, home) for home, walk in walks.items())
+    claude_dirs = {}
+    for projects in claude_roots(warnings, walks, deadline):
+        directory = os.path.dirname(projects)
+        claude_dirs.setdefault(spelled[os.path.dirname(directory)], []).append(directory)
     files, dirs, omitted = [], {}, []
-    # Paths not looked at, per home, so each counts against its own home.
-    unreadable = {}
     seen = set()
     shipped = {}
-    spent, listed, spent_total = collections.Counter(), collections.Counter(), 0
-    records, records_total, summarised = collections.Counter(), 0, []
+    listed = collections.Counter()
+    # What a file costs, against each home's share and the total: used[what]
+    # is counted by home, and by None for all of them.
+    budgets = {"byte": (HOME_BYTES_BUDGET, SNAPSHOT_BYTES_BUDGET),
+               "fill": (HOME_FILL_BUDGET, SNAPSHOT_FILL_BUDGET)}
+    used = dict((what, collections.Counter()) for what in budgets)
+    records, records_total = collections.Counter(), 0
     texts, text_total = collections.Counter(), 0
-    openers, foreign, walks = {}, {}, {}
-    for home in homes:
-        openers[home] = shipped_opener(home)
-        walks[home] = HomeWalk(home, unreadable.setdefault(home, {}))
-        if cross_user(home) is not None:
-            foreign[home] = os.path.realpath(home)
-    for home, _ in claude_dirs:
-        walks.setdefault(home, HomeWalk(home, unreadable.setdefault(home, {})))
-    # A home only partly looked at for Claude roots lists nothing this
-    # snapshot and is summarised as one omission of itself, which keeps
-    # its whole mirror as it was.
-    for home in partial:
-        if home not in summarised:
-            summarised.append(home)
-            walks.setdefault(home, HomeWalk(home, unreadable.setdefault(home, {}))).left = 0
 
     def take(home, count, text):
         """Whether `home` may list `count` more records, taking `text`
-        bytes of the reply line. The first refusal summarises the home and
-        stops its walk: nothing more of it is listed this snapshot."""
+        bytes of the reply line. The first refusal stops its walk: nothing
+        more of it is listed this snapshot."""
         nonlocal records_total, text_total
-        if home in summarised:
+        if walks[home].stopped:
             return False
-        if records[home] + count > MAX_RECORDS_PER_HOME \
-                or records_total + count > SNAPSHOT_RECORDS_BUDGET \
-                or texts[home] + text > MAX_TEXT_BYTES_PER_HOME \
+        own = records[home] + count > MAX_RECORDS_PER_HOME \
+            or texts[home] + text > MAX_TEXT_BYTES_PER_HOME
+        if own or records_total + count > SNAPSHOT_RECORDS_BUDGET \
                 or text_total + text > SNAPSHOT_TEXT_BUDGET:
-            summarised.append(home)
-            walks[home].left = 0
+            walks[home].stop("over its home's record budget, the rest not listed", not own)
             return False
         records[home] += count
         records_total += count
@@ -1359,29 +1842,31 @@ def manifest(now, warnings, shipped_before):
         if take(home, 1, path_text(path, reason)):
             omitted.append({"path": path, "reason": reason})
 
-    for spec in SPECS:
-        for home, path in expand(spec, homes, claude_dirs, walks):
-            if path in seen or home in summarised:
+    def fits(home, path, what, amount):
+        """Whether `amount` more fits the budget for `what`. A file that
+        does not is omitted, for a later snapshot to ship."""
+        share, total = budgets[what]
+        own = used[what][home] + amount > share
+        if not amount or not (own or used[what][None] + amount > total):
+            return True
+        walks[home].cut_off = walks[home].cut_off or not own
+        omit(home, path, "over this snapshot's %s budget, ships later" % what)
+        return False
+
+    def spend(home, what, amount):
+        used[what][home] += amount
+        used[what][None] += amount
+
+    with contextlib.closing(candidates(walks, claude_dirs, deadline)) as looks:
+        for spec, home, path in looks:
+            walk = walks[home]
+            if path in seen or path in walk.unreadable:
                 continue
             # Another user's link out of their home is never followed, not
             # even to stat or to learn whether its target exists: what it
             # leads to is not theirs to show, so it reads the same whatever
-            # is there.
-            #
-            # This check and the gate below run on names the home's owner
-            # chose, so whatever they raise is that one path's, recorded as
-            # not looked at, never the snapshot's.
-            try:
-                leads_out = home in foreign and not inside(real_path(path), foreign[home])
-            except OSError as error:
-                seen.add(path)
-                unreadable[home][path] = "cannot resolve: %s" % error.strerror
-                continue
-            if leads_out:
-                seen.add(path)
-                omit(home, path, "leads outside its home")
-                continue
-            info = stat_or_note(path, unreadable[home])
+            # is there (HomeWalk.find).
+            info = stat_or_note(path, walk)
             if info is None:
                 continue
             is_dir = stat_module.S_ISDIR(info.st_mode)
@@ -1389,12 +1874,16 @@ def manifest(now, warnings, shipped_before):
                 continue
             if not is_dir and not stat_module.S_ISREG(info.st_mode):
                 continue
-            if spec.windowed and now - info.st_mtime >= DISCOVERY_WINDOW_SECONDS:
+            if spec.windowed and now - info.st_mtime >= DISCOVERY_WINDOW_SECONDS \
+                    and not is_held(path, walk, held.get(home, {})):
                 continue
+            # The gate runs on names the home's owner chose, so whatever it
+            # raises is that one path's, recorded as not looked at, never
+            # the snapshot's.
             try:
-                gated = spec.gate is not None and not spec.gate(path, walks[home])
+                gated = spec.gate is not None and not spec.gate(path, walk)
             except Exception as error:
-                unreadable[home][path] = "cannot examine: %s" % type(error).__name__
+                walk.unreadable[path] = "cannot examine: %s" % type(error).__name__
                 continue
             if gated:
                 continue
@@ -1410,23 +1899,38 @@ def manifest(now, warnings, shipped_before):
                     continue
                 dirs[path] = stat_entry(path, info)
             else:
-                cost = read_cost(spec, info, shipped_before.get(path))
                 if listed[home] >= MAX_FILES_PER_HOME:
+                    walk.short = walk.short or "over its home's file budget"
                     omit(home, path, "over its home's file budget")
                     continue
-                if cost and (spent[home] + cost > HOME_BYTES_BUDGET
-                             or spent_total + cost > SNAPSHOT_BYTES_BUDGET):
-                    omit(home, path, "over this snapshot's byte budget, ships later")
+                # Counted however it ends, or files that all end in an
+                # omission would never reach the limit.
+                listed[home] += 1
+                known = BARREN.get(path)
+                if known is not None \
+                        and (known.size, known.mtime) == (info.st_size, info.st_mtime):
+                    omit(home, path, known.reason)
+                    if barren is not None:
+                        barren[path] = known
+                    continue
+                prev = shipped_before.get(path)
+                if not fits(home, path, "byte", read_cost(spec, info, prev)) \
+                        or not fits(home, path, "fill", fill_cost(spec, info, prev)):
                     continue
                 # One file's failure is that file's omission, never the
                 # snapshot's: a user who can plant a file must not be able
                 # to blind the host for everyone.
+                meter = [0]
                 try:
                     result = file_chunks(spec, path, info.st_size, info.st_mtime,
-                                         shipped_before.get(path),
-                                         openers.get(home) or shipped_opener(home))
+                                         prev, walk.opener, meter)
                 except Exception as error:
                     result = "cannot read: %s" % type(error).__name__
+                spend(home, "byte", meter[0])
+                if result in (OVERSIZED, INCOMPLETE):
+                    result = omission_reason(result)
+                    if barren is not None:
+                        barren[path] = Barren(info.st_size, info.st_mtime, result)
                 # Omitting the file says nothing about the session, which is
                 # recoverable on the next poll. Shipping it empty would wipe
                 # the Mac's copy and delete its row, which is not.
@@ -1434,13 +1938,14 @@ def manifest(now, warnings, shipped_before):
                     omit(home, path, result)
                     continue
                 reset, chunks, record = result
+                # Growth that had to ship fresh after all opens a gap too.
+                fill = fill_estimate(chunks) if reset else 0
+                if not fits(home, path, "fill", fill):
+                    continue
                 if not take(home, 1 + len(chunks),
                             path_text(path) + CHUNK_TEXT_OVERHEAD * len(chunks)):
                     continue
-                taken = sum(len(data) for _, data in chunks)
-                spent[home] += taken
-                spent_total += taken
-                listed[home] += 1
+                spend(home, "fill", fill)
                 item = stat_entry(path, info)
                 item.update({
                     "size": info.st_size,
@@ -1454,22 +1959,48 @@ def manifest(now, warnings, shipped_before):
             for parent in ancestors(home, path):
                 if parent in dirs:
                     continue
-                parent_info = stat_or_note(parent, unreadable[home])
+                parent_info = stat_or_note(parent, walk)
                 if parent_info is not None:
                     if not take(home, 1, path_text(parent)):
                         break
                     dirs[parent] = stat_entry(parent, parent_info)
     notes = []
-    for home, table in unreadable.items():
-        for path in sorted(table):
-            if not take(home, 1, path_text(path, table[path])):
+    for home, walk in walks.items():
+        for path in sorted(walk.unreadable):
+            reason = walk.unreadable[path]
+            if not take(home, 1, path_text(path, reason)):
                 break
-            notes.append({"path": path, "reason": table[path]})
+            notes.append({"path": path, "reason": reason})
     omitted.extend(sorted(notes, key=lambda note: note["path"]))
-    # One record for all the rest of each home over its share, outside the
-    # share: there is one per home, and the homes are root's to make.
-    omitted.extend({"path": home, "reason": "over its home's record budget, the rest not listed"}
-                   for home in summarised)
+    # One record for all the rest of each home that was stopped, outside its
+    # share: there is one per home, and the homes are root's to make. It
+    # keeps the home's whole mirror as it was: could not look, not nothing
+    # there.
+    omitted.extend({"path": home, "reason": walk.stopped}
+                   for home, walk in walks.items() if walk.stopped)
+    # The Mac keeps what it has of whatever is omitted and says nothing of
+    # it, so these are the one word a person can find about rows that are
+    # old or missing. A home with more than a limit of its own allows is
+    # named, and so is a host's only home, which has every total to itself.
+    # Which of several a total leaves out changes every time, and the Mac
+    # logs all of the warnings again whenever one does, so those are not.
+    takes_turns = False
+    for home, walk in walks.items():
+        short = walk.short or (walk.stopped if len(walks) == 1 else None)
+        if short:
+            warnings.append("home %s only partly looked at, so its rows may be out of date: %s"
+                            % (home, short))
+        elif walk.stopped:
+            takes_turns = True
+    if takes_turns:
+        warnings.append("not every home fits in one snapshot, so they take turns and their rows "
+                        "may be out of date")
+    if turns is not None:
+        for home, walk in walks.items():
+            most = max([walk.used, records[home] / MAX_RECORDS_PER_HOME,
+                        texts[home] / MAX_TEXT_BYTES_PER_HOME]
+                       + [used[what][home] / budgets[what][0] for what in budgets])
+            turns[home] = next_place(home, most, walk.cut_off)
     return files, [dirs[path] for path in sorted(dirs)], omitted, shipped
 
 
@@ -2594,21 +3125,29 @@ def fit_process_text(processes, warnings, over):
 
 
 def snapshot():
-    now = time.time()
+    now, began = time.time(), time.monotonic()
     warnings = []
     home_omitted = []
     homes = home_entries(warnings, home_omitted)
-    files, dirs, omitted, shipped = manifest(now, warnings, SHIPPED)
-    # An unlistable home can also surface from the manifest's own walk, so
-    # each path is reported once.
-    named = set(item["path"] for item in home_omitted)
-    omitted = home_omitted + [item for item in omitted if item["path"] not in named]
     over = []
     # The uids owning the homes listed, whose processes are fitted first.
     owners = set(uid for uid in (home_owner(home["path"])[1] for home in homes)
                  if uid is not None)
+    # Before the files, since which rollouts are listed follows from which
+    # are open. With no table they are listed by age alone, and the Mac,
+    # told so, takes no keys.
     processes = agent_processes(warnings, over=over, owners=owners)
+    held = held_rollouts(processes)
     processes = fit_process_text(processes, warnings, over)
+    barren, turns = {}, {}
+    files, dirs, omitted, shipped = manifest(
+        now, warnings, SHIPPED, barren, turns,
+        dict((home["path"], held.get(home["user"], {})) for home in homes),
+        began + SNAPSHOT_SECONDS)
+    # An unlistable home can also surface from the manifest's own walk, so
+    # each path is reported once.
+    named = set(item["path"] for item in home_omitted)
+    omitted = home_omitted + [item for item in omitted if item["path"] not in named]
     # Every warning is a record the Mac counts. The sources are each
     # bounded, and this bounds their sum, and each one's bytes.
     if len(warnings) > MAX_WARNINGS:
@@ -2643,8 +3182,9 @@ def snapshot():
     # Last, after everything that can raise. A snapshot that fails never
     # reaches the Mac, so it must not count its chunks as shipped either, or
     # the next one would send growth on top of bytes the mirror never got.
-    SHIPPED.clear()
-    SHIPPED.update(shipped)
+    for memory, after in ((SHIPPED, shipped), (BARREN, barren), (PLACE_IN_TURN, turns)):
+        memory.clear()
+        memory.update(after)
     return payload
 
 

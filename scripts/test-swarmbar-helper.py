@@ -13,6 +13,10 @@ python 3.9 compatible, like the helper itself.
 
 import atexit
 import base64
+import collections
+import contextlib
+import errno
+import gc
 import hashlib
 import importlib.util
 import io
@@ -30,7 +34,9 @@ import sys
 import tempfile
 import threading
 import time
+import tracemalloc
 import unittest
+import weakref
 import zlib
 from unittest import mock
 
@@ -80,6 +86,113 @@ def too_deep_under(*heads):
             raise RecursionError("maximum recursion depth exceeded")
         return real(path, *args, **kwargs)
     return resolve
+
+
+class CountedReads(object):
+    """Stands in for open(), adding up the bytes read of each path, whatever
+    became of them."""
+
+    def __init__(self):
+        self.read = {}
+        self.real = open
+
+    def __call__(self, path, *args, **kwargs):
+        handle, counts = self.real(path, *args, **kwargs), self.read
+
+        class Counted(object):
+            def __enter__(self):
+                handle.__enter__()
+                return self
+
+            def __exit__(self, *info):
+                return handle.__exit__(*info)
+
+            def __getattr__(self, name):
+                return getattr(handle, name)
+
+            def read(self, *args):
+                data = handle.read(*args)
+                counts[path] = counts.get(path, 0) + len(data)
+                return data
+        return Counted()
+
+    def total(self, under=""):
+        return sum(count for path, count in self.read.items() if str(path).startswith(under))
+
+
+class Touched(object):
+    """Every path the os calls a snapshot makes really reach, links the
+    kernel follows on the way included, so a test can say that nothing
+    behind a link was touched. `calls` counts each kind."""
+
+    KINDS = ("stat", "lstat", "readlink", "open", "scandir", "listdir")
+
+    def __init__(self):
+        self.paths, self.calls = [], dict((kind, 0) for kind in self.KINDS)
+        self.fds = {}
+        self.real = dict((kind, getattr(os, kind)) for kind in self.KINDS)
+        self.busy = False
+
+    def __enter__(self):
+        self.patches = [mock.patch.object(helper.os, kind, self.watching(kind))
+                        for kind in self.KINDS]
+        for patch in self.patches:
+            patch.start()
+        return self
+
+    def __exit__(self, *info):
+        for patch in self.patches:
+            patch.stop()
+
+    def follows(self, kind, args, kwargs):
+        if kind == "stat":
+            return kwargs.get("follow_symlinks", True)
+        return kind in ("scandir", "listdir") or (kind == "open" and not args[1] & os.O_NOFOLLOW)
+
+    def watching(self, kind):
+        def call(*args, **kwargs):
+            if self.busy:
+                return self.real[kind](*args, **kwargs)
+            self.busy = True
+            try:
+                self.calls[kind] += 1
+                path = args[0] if args else "."
+                if isinstance(path, int):
+                    full = self.fds.get(path)
+                else:
+                    base = self.fds.get(kwargs.get("dir_fd"))
+                    full = os.path.join(base, path) if base else os.path.abspath(path)
+                    parent, name = os.path.split(full)
+                    full = os.path.realpath(full) if self.follows(kind, args, kwargs) \
+                        else os.path.join(os.path.realpath(parent), name)
+                if full is not None:
+                    self.paths.append(full)
+                result = self.real[kind](*args, **kwargs)
+                if kind == "open":
+                    self.fds[result] = full
+                return result
+            finally:
+                self.busy = False
+        return call
+
+    def under(self, directory):
+        return [path for path in self.paths
+                if path == directory or path.startswith(directory + "/")]
+
+
+def stop_the_clock(test):
+    """No time passes for the helper while `test` runs. Each home's look has
+    a share of the time, and a test about something else must not depend on
+    how busy the machine is."""
+    clock = mock.patch.object(helper.time, "monotonic", lambda: 1000.0)
+    clock.start()
+    test.addCleanup(clock.stop)
+
+
+def forget_snapshots():
+    """Everything one snapshot leaves for the next, as a new helper has it."""
+    for memory in (helper.SHIPPED, helper.BARREN, helper.PLACE_IN_TURN):
+        memory.clear()
 
 
 class TailOfTests(unittest.TestCase):
@@ -161,6 +274,51 @@ class TailOfTests(unittest.TestCase):
         finally:
             helper.MAX_TAIL_BYTES = original
 
+    def test_widening_the_window_reads_only_what_is_in_front(self):
+        # Each doubling read the whole window again, so a file with no
+        # complete record in its last 4 MB cost 8 MB on every snapshot.
+        for text, read in ((record('{"first":1}') * 90000 + big_record("wide", 300000), 512 * 1024),
+                           ("x" * (helper.MAX_TAIL_BYTES + 5), helper.MAX_TAIL_BYTES),
+                           (record('{"a":1}'), 8)):
+            path, size = self.write("wide.jsonl", text)
+            reads = CountedReads()
+            with mock.patch("builtins.open", reads):
+                found = helper.tail_window(path, size)
+            self.assertEqual(reads.total(), read)
+            if isinstance(found, tuple):
+                offset, data, first = found
+                self.assertEqual(data, text.encode("utf-8")[offset:])
+                self.assertEqual(text[offset + first - 1] if offset + first else "\n", "\n")
+
+    def test_a_file_cut_short_while_it_is_read_is_unreadable(self):
+        # The part in front no longer reaches the bytes already held, and
+        # joined they would be bytes the file never had in a row.
+        path, size = self.write("cut.jsonl", record('{"a":1}') + "x" * (helper.TAIL_BYTES * 3))
+        real, seeks = open, []
+
+        def cutting(*args, **kwargs):
+            handle = real(*args, **kwargs)
+
+            class Cutting(object):
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *info):
+                    handle.close()
+
+                def seek(self, offset):
+                    seeks.append(offset)
+                    if len(seeks) == 2:
+                        os.truncate(path, 100)
+                    return handle.seek(offset)
+
+                def read(self, count):
+                    return handle.read(count)
+            return Cutting()
+        with mock.patch("builtins.open", cutting):
+            self.assertIsNone(helper.tail_window(path, size))
+        self.assertEqual(len(seeks), 2)
+
     def test_unreadable_file_returns_none(self):
         self.assertIsNone(helper.tail_of(os.path.join(self.dir, "nope.jsonl"), 10))
 
@@ -188,6 +346,7 @@ class ManifestTests(unittest.TestCase):
     """
 
     def setUp(self):
+        stop_the_clock(self)
         self.home = os.path.realpath(tempfile.mkdtemp(prefix="swarmbar-manifest-"))
         self.env = mock.patch.dict(os.environ, {"SWARMBAR_HELPER_HOMES": self.home})
         self.env.start()
@@ -330,6 +489,48 @@ class ManifestTests(unittest.TestCase):
         # Within a cap that reaches it, the same file runs to the stamp.
         self.assertEqual(helper.stamped_head_chunk(path, size)[1], content.encode("utf-8"))
 
+    def test_a_head_of_minimal_lines_costs_a_few_looks_not_a_million(self):
+        # Every line of a head was decoded until one carried a timestamp,
+        # and a home's owner chooses how the bytes split into lines: a
+        # megabyte of empty ones took seconds of a snapshot, for each file.
+        size = helper.MAX_HEAD_BYTES
+        for line, decodes in ((b"\n", 0), (b"[]\n", 0), (b" {}\n", 0),
+                              (b"{}\n", helper.HEAD_LINES_MAX)):
+            path = self.put(".claude/projects/-p/minimal.jsonl", line * (size // len(line)))
+            decoded, reads = [], CountedReads()
+            real = helper.loads_untrusted
+            with mock.patch.object(helper, "loads_untrusted",
+                                   lambda text: decoded.append(text) or real(text)), \
+                    mock.patch("builtins.open", reads):
+                found = helper.stamped_head_chunk(path, os.stat(path).st_size)
+            self.assertEqual(found, (0, line), line)
+            self.assertLessEqual(len(decoded), decodes, line)
+            # Nor is the rest of a head read once the looking is over.
+            self.assertLessEqual(reads.total(), helper.HEAD_BYTES, line)
+
+    def test_a_stamp_past_the_line_cap_leaves_the_first_line(self):
+        # The cap is far past any transcript seen: the stamp is on one of
+        # the first few records, after a prompt, a mode and a snapshot.
+        self.assertGreaterEqual(helper.HEAD_LINES_MAX, 64)
+        plain = record('{"type":"mode"}')
+        for before, reached in ((helper.HEAD_LINES_MAX - 1, True), (helper.HEAD_LINES_MAX, False)):
+            path = self.put(".claude/projects/-p/late.jsonl", plain * before + self.STAMPED)
+            head = helper.stamped_head_chunk(path, os.stat(path).st_size)[1].decode("utf-8")
+            self.assertEqual(head, plain * before + self.STAMPED if reached else plain)
+
+    def test_a_stamp_behind_a_large_record_is_still_found(self):
+        # A pasted prompt makes the first stamped record hundreds of KB.
+        big = record('{"type":"user","text":"%s","timestamp":"2026-10-01T10:00:00.000Z"}'
+                     % ("x" * 600000))
+        path = self.put(".claude/projects/-p/pasted.jsonl", self.LAST_PROMPT + big + self.STAMPED)
+        self.assertEqual(helper.stamped_head_chunk(path, os.stat(path).st_size),
+                         (0, (self.LAST_PROMPT + big).encode("utf-8")))
+
+    def test_a_head_without_a_newline_ships_as_read(self):
+        path = self.put(".claude/projects/-p/endless.jsonl", '{"a":"' + "x" * 100000)
+        self.assertEqual(helper.stamped_head_chunk(path, os.stat(path).st_size),
+                         (0, self.read(path)))
+
     def test_codex_head_stays_the_first_line(self):
         first = record('{"type":"session_meta","payload":{"cwd":"/home/u/demo"}}')
         path = self.put(".codex/sessions/2026/10/22/rollout-stamped.jsonl",
@@ -394,6 +595,13 @@ class ManifestTests(unittest.TestCase):
         snap = helper.snapshot()
         self.assertTrue(snap["ok"])
         # No line carries a timestamp, so the head is the first line alone.
+        self.assertEqual(decode_chunks(self.entry(snap, path))[0], (0, nested.encode("utf-8")))
+        # The same inside an object, which is one the decoder is given.
+        nested = '{"a":' + "[" * 100000 + "\n"
+        self.assertFalse(helper.has_timestamp(nested.encode("utf-8")))
+        path = self.put(".claude/projects/-home-u-demo/nested2.jsonl", nested + content)
+        snap = helper.snapshot()
+        self.assertTrue(snap["ok"])
         self.assertEqual(decode_chunks(self.entry(snap, path))[0], (0, nested.encode("utf-8")))
 
     def test_one_file_that_fails_is_omitted_and_the_rest_ship(self):
@@ -567,10 +775,10 @@ class ManifestTests(unittest.TestCase):
         helper.snapshot()
         appended = record('{"added":true}')
         self.put(self.EVENTS, appended, mode="ab")
-        with mock.patch.object(helper, "agent_processes",
-                               side_effect=RuntimeError("synthetic")):
-            with self.assertRaises(RuntimeError):
-                helper.snapshot()
+        for part, name in ((helper, "agent_processes"), (helper.platform, "node")):
+            with mock.patch.object(part, name, side_effect=RuntimeError("synthetic")):
+                with self.assertRaises(RuntimeError):
+                    helper.snapshot()
         # The growth the failed snapshot built is shipped again, not lost.
         item = self.entry(helper.snapshot(), path)
         self.assertEqual(decode_chunks(item), [(old_size, appended.encode("utf-8"))])
@@ -649,6 +857,7 @@ class SnapshotBudgetTests(unittest.TestCase):
     what did ship costs nothing to repeat."""
 
     def setUp(self):
+        stop_the_clock(self)
         self.base = os.path.realpath(tempfile.mkdtemp(prefix="swarmbar-budget-"))
         self.addCleanup(shutil.rmtree, self.base, True)
         self.a = os.path.join(self.base, "a")
@@ -659,8 +868,8 @@ class SnapshotBudgetTests(unittest.TestCase):
         ps = mock.patch.object(helper, "agent_processes", return_value=[])
         ps.start()
         self.addCleanup(ps.stop)
-        helper.SHIPPED.clear()
-        self.addCleanup(helper.SHIPPED.clear)
+        forget_snapshots()
+        self.addCleanup(forget_snapshots)
 
     def put(self, path, data):
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -713,6 +922,250 @@ class SnapshotBudgetTests(unittest.TestCase):
             snap = helper.snapshot()
         self.assertEqual(len(snap["files"]), 3)
         self.assertEqual(len([e for e in snap["omitted"] if "budget" in e["reason"]]), 2)
+
+    def recordless(self, home, count, size=helper.MAX_TAIL_BYTES + 4096):
+        """Transcripts with no line break in them, sparse, so they take no
+        disk however large they are."""
+        made = []
+        for index in range(count):
+            path = self.put(os.path.join(home, ".claude", "projects", "p", "s%03d.jsonl" % index),
+                            b'{"type":"user"')
+            os.truncate(path, size)
+            made.append(path)
+        return made
+
+    def counted(self):
+        reads = CountedReads()
+        with mock.patch("builtins.open", reads):
+            snap = helper.snapshot()
+        return snap, reads, dict((item["path"], item["reason"]) for item in snap["omitted"])
+
+    def test_what_is_read_for_nothing_counts_against_its_home(self):
+        # Only bytes shipped were counted, so files that end in an omission
+        # cost nothing, however many there were: 8 MB read for each of
+        # sixteen thousand, on every poll.
+        planted = self.recordless(self.a, 40)
+        other = self.put(os.path.join(self.b, ".grok", "active_sessions.json"), b"{}")
+        snap, reads, reasons = self.counted()
+        self.assertLessEqual(reads.total(self.a), helper.HOME_BYTES_BUDGET)
+        self.assertIn("complete record", reasons[planted[0]])
+        self.assertIn("ships later", reasons[planted[-1]])
+        self.assertEqual(set(planted), set(reasons))
+        self.assertEqual([item["path"] for item in snap["files"]], [other])
+
+    def test_what_is_read_past_what_ships_counts_too(self):
+        # A long partial record ahead of a short whole one: all of the
+        # window is read, and a few bytes of it ship.
+        rollouts = []
+        for index in range(12):
+            path = self.put(os.path.join(self.a, ".codex", "sessions", "2026", "12", "23",
+                                         "rollout-%02d.jsonl" % index), b'{"type":"session_meta"}\n')
+            os.truncate(path, 6 * 1024 * 1024)
+            with open(path, "ab") as handle:
+                handle.write(b'\n{"x":1}\n')
+            rollouts.append(path)
+        snap, reads, reasons = self.counted()
+        self.assertLessEqual(reads.total(self.a), helper.HOME_BYTES_BUDGET)
+        self.assertLess(self.shipped_bytes(snap, self.a), 1000)
+        shipped = [item["path"] for item in snap["files"]]
+        self.assertTrue(shipped)
+        self.assertEqual(sorted(shipped + list(reasons)), rollouts)
+        # They still all ship, a few each time.
+        for _ in range(4):
+            snap, _, reasons = self.counted()
+        self.assertEqual([item["path"] for item in snap["files"]], rollouts)
+
+    def test_growth_read_and_then_not_used_counts_too(self):
+        path = self.put(os.path.join(self.a, ".grok", "sessions", "w", "s", "events.jsonl"),
+                        b'{"x":1}\n' * 100000)
+        helper.snapshot()
+        # One record wider than the reader's window, so the growth cannot
+        # simply be appended and the whole tail is read again.
+        with open(path, "ab") as handle:
+            handle.write(b"y" * 1100000 + b"\n")
+        size, info = 1100001, os.stat(path)
+        spec = [spec for spec in helper.SPECS if spec.pattern.endswith("events.jsonl")][0]
+        meter = [0]
+        reset, _, _ = helper.file_chunks(spec, path, info.st_size, info.st_mtime,
+                                         helper.SHIPPED[path], None, meter)
+        self.assertTrue(reset)
+        self.assertGreater(meter[0], 2 * size)
+
+    def test_a_file_with_no_complete_record_is_not_read_again_until_it_changes(self):
+        planted = self.recordless(self.a, 3)
+        unfinished = self.put(os.path.join(self.a, ".grok", "sessions", "w", "s", "events.jsonl"),
+                              b'{"still being written')
+        _, reads, reasons = self.counted()
+        self.assertEqual(sorted(reasons), sorted(planted + [unfinished]))
+        self.assertGreater(reads.total(self.a), 3 * helper.MAX_TAIL_BYTES)
+        for _ in range(2):
+            _, reads, known = self.counted()
+            self.assertEqual(reads.total(self.a), 0)
+            # Omitted for the same reason each time, never silently.
+            self.assertEqual(known, reasons)
+        # A new time or a new size is a new file to read.
+        os.utime(planted[0], (time.time() - 5, time.time() - 5))
+        with open(unfinished, "ab") as handle:
+            handle.write(b'"}\n')
+        snap, reads, reasons = self.counted()
+        self.assertEqual(reads.total(planted[0]), helper.MAX_TAIL_BYTES)
+        self.assertEqual(reads.total(planted[1]), 0)
+        self.assertEqual(sorted(reasons), planted)
+        self.assertIn(unfinished, [item["path"] for item in snap["files"]])
+
+    def test_what_held_no_record_is_remembered_only_while_it_is_listed(self):
+        planted = self.recordless(self.a, 3)
+        with mock.patch.object(helper.platform, "node", side_effect=RuntimeError("synthetic")):
+            self.assertRaises(RuntimeError, helper.snapshot)
+        # A snapshot that never reached the Mac taught it nothing.
+        self.assertEqual(helper.BARREN, {})
+        helper.snapshot()
+        self.assertEqual(sorted(helper.BARREN), planted)
+        os.remove(planted[0])
+        old = time.time() - helper.DISCOVERY_WINDOW_SECONDS - 60
+        os.utime(planted[1], (old, old))
+        helper.snapshot()
+        self.assertEqual(sorted(helper.BARREN), planted[2:])
+
+    def test_an_error_while_reading_is_never_remembered(self):
+        path = self.put(os.path.join(self.a, ".grok", "sessions", "w", "s", "events.jsonl"),
+                        b'{"x":1}\n')
+        with mock.patch.object(helper, "tail_window", return_value=None):
+            self.assertIn(path, self.counted()[2])
+        self.assertEqual(helper.BARREN, {})
+        self.assertIn(path, [item["path"] for item in helper.snapshot()["files"]])
+
+    def test_files_that_end_in_an_omission_count_as_files(self):
+        planted = self.recordless(self.a, 6, size=100)
+        with mock.patch.object(helper, "MAX_FILES_PER_HOME", 4):
+            for _ in range(2):
+                reasons = self.counted()[2]
+                self.assertEqual(len([path for path in planted if "file budget" in reasons[path]]), 2)
+                self.assertEqual(len(helper.BARREN), 4)
+
+    def test_a_whole_file_too_large_says_so_and_costs_nothing(self):
+        path = os.path.join(self.a, ".local", "share", "opencode", "opencode.db")
+        self.put(path, b"x")
+        os.truncate(path, 1 << 40)
+        _, reads, reasons = self.counted()
+        self.assertEqual(reasons, {path: "too large"})
+        self.assertEqual(reads.total(self.a), 0)
+
+    def transcripts(self, home, count, size, tail=b'\n{"last":1}\n'):
+        """Large transcripts with a short first and last line, sparse in
+        between, as a hostile one is and as a long honest one mirrors."""
+        made = []
+        for index in range(count):
+            path = self.put(os.path.join(home, ".claude", "projects", "p", "t%03d.jsonl" % index),
+                            b'{"type":"user","timestamp":"2026-10-01T10:00:00.000Z"}\n')
+            os.truncate(path, size - len(tail))
+            with open(path, "ab") as handle:
+                handle.write(tail)
+            made.append(path)
+        return made
+
+    def fill(self, snap, home=""):
+        """What RemoteMirror.estimatedFill charges for a snapshot whose
+        fresh files the mirror holds nothing of: each gap before a chunk,
+        in offset order, up to the reach past which the Mac's file system
+        makes a hole of it instead."""
+        total = 0
+        for item in snap["files"]:
+            end = 0 if item["reset"] else item["size"]
+            if item["path"].startswith(home):
+                for offset, data in sorted(decode_chunks(item)):
+                    total += min(max(offset - end, 0), 16 * 1024 * 1024)
+                    end = max(end, offset + len(data))
+        return total
+
+    def listed_under(self, snap, home):
+        return [item["path"] for item in snap["files"] if item["path"].startswith(home + "/")]
+
+    def test_the_fill_estimate_is_the_macs(self):
+        mib = 1024 * 1024
+        for chunks, fill in (([], 0), ([(0, b"whole")], 0), ([(5 * mib, b"tail")], 5 * mib),
+                             ([(16 * mib, b"tail")], 16 * mib), ([(900 * mib, b"tail")], 16 * mib),
+                             ([(0, b"head"), (5 * mib, b"tail")], 5 * mib - 4),
+                             ([(5 * mib, b"tail"), (0, b"head")], 5 * mib - 4),
+                             ([(0, b"head and tail"), (4, b" and tail")], 0),
+                             ([(0, b"head"), (4, b"tail")], 0)):
+            self.assertEqual(helper.fill_estimate(chunks), fill, chunks)
+
+    def test_fill_budgets_fit_the_macs(self):
+        # RemoteMirror's names and numbers for the same three.
+        self.assertEqual(helper.ZERO_FILL_REACH, 16 * 1024 * 1024)
+        self.assertEqual(helper.HOME_FILL_BUDGET, 512 * 1024 * 1024)
+        self.assertEqual(helper.SNAPSHOT_FILL_BUDGET, 1536 * 1024 * 1024)
+
+    def test_one_homes_sparse_transcripts_never_cost_the_mac_more_than_its_share(self):
+        # A few hundred bytes ship of each, so every byte budget passed
+        # them, while the gap between head and tail made the Mac allocate
+        # and free 16 MB for each, and refuse the whole host's snapshot.
+        planted = self.transcripts(self.a, 130, 17 * 1024 * 1024)
+        other = self.transcripts(self.b, 1, 17 * 1024 * 1024)
+        snap, _, reasons = self.counted()
+        self.assertLessEqual(self.fill(snap, self.a), helper.HOME_FILL_BUDGET)
+        self.assertGreater(self.fill(snap, self.a), helper.HOME_FILL_BUDGET * 3 // 4)
+        self.assertEqual(self.listed_under(snap, self.b), other)
+        self.assertEqual(sorted(self.listed_under(snap, self.a) + list(reasons)), planted)
+        self.assertTrue(all("ships later" in reason for reason in reasons.values()), reasons)
+        # Left for later without being read first.
+        shipped = len(self.listed_under(snap, self.a))
+        _, reads, _ = self.counted()
+        self.assertLessEqual(len([path for path in reads.read if path.startswith(self.a)]), shipped)
+
+    def test_a_home_of_long_transcripts_all_ship_over_a_few_snapshots(self):
+        lines = b"\n" + b"".join(b'{"i":%d}\n' % index for index in range(2000))
+        planted = self.transcripts(self.a, 90, 20 * 1024 * 1024, tail=lines)
+        ships = collections.Counter()
+        for _ in range(4):
+            snap, _, reasons = self.counted()
+            self.assertLessEqual(self.fill(snap), helper.HOME_FILL_BUDGET)
+            ships.update(item["path"] for item in snap["files"] if item["chunks"])
+            self.assertEqual(sorted(self.listed_under(snap, self.a) + list(reasons)), planted)
+        self.assertEqual(reasons, {})
+        # Each once: what shipped is unchanged from then on, and costs nothing.
+        self.assertEqual(ships, collections.Counter(planted))
+        self.assertEqual(self.fill(snap), 0)
+
+    def test_fill_is_bounded_in_all_and_who_missed_it_goes_first(self):
+        homes = [os.path.join(self.base, name) for name in ("c", "d", "e", "f")]
+        for home in homes:
+            self.transcripts(home, 40, 17 * 1024 * 1024)
+        with mock.patch.dict(os.environ, {"SWARMBAR_HELPER_HOMES": ":".join(homes)}):
+            first, _, _ = self.counted()
+            self.assertLessEqual(self.fill(first), helper.SNAPSHOT_FILL_BUDGET)
+            self.assertEqual(self.listed_under(first, homes[-1]), [])
+            second, _, _ = self.counted()
+            self.assertTrue(self.listed_under(second, homes[-1])[0].startswith(homes[-1]))
+            self.assertLessEqual(self.fill(second), helper.SNAPSHOT_FILL_BUDGET)
+
+    def test_growth_costs_no_fill_unless_it_ships_fresh(self):
+        # "t000" has shipped, and everything after it takes all the fill
+        # there is. Appending to a mirror opens no gap, so it still ships.
+        grown, = self.transcripts(self.a, 1, 17 * 1024 * 1024)
+        helper.snapshot()
+        others = self.transcripts(self.a, 6, 17 * 1024 * 1024)[1:]
+        with open(grown, "ab") as handle:
+            handle.write(b'{"more":1}\n')
+        os.rename(grown, os.path.join(os.path.dirname(grown), "z.jsonl"))
+        helper.SHIPPED[os.path.join(os.path.dirname(grown), "z.jsonl")] = helper.SHIPPED.pop(grown)
+        grown = os.path.join(os.path.dirname(grown), "z.jsonl")
+        with mock.patch.object(helper, "HOME_FILL_BUDGET", 32 * 1024 * 1024):
+            snap, _, reasons = self.counted()
+            self.assertEqual(self.listed_under(snap, self.a), others[:2] + [grown])
+            self.assertEqual(sorted(reasons), others[2:])
+            item = [item for item in snap["files"] if item["path"] == grown][0]
+            self.assertFalse(item["reset"])
+            self.assertEqual(decode_chunks(item)[0][1], b'{"more":1}\n')
+            # A record too wide for what the mirror holds ships it all
+            # again, gap and all, and that does draw on the budget, which the
+            # next two of the others have used up by then.
+            with open(grown, "ab") as handle:
+                handle.write(b"y" * 1100000 + b"\n")
+            snap, _, reasons = self.counted()
+            self.assertLessEqual(self.fill(snap), 32 * 1024 * 1024)
+            self.assertIn("ships later", reasons[grown])
 
     def locks(self, home, count):
         presence = os.path.join(home, ".gemini", "antigravity-cli", "presence")
@@ -778,6 +1231,48 @@ class SnapshotBudgetTests(unittest.TestCase):
         note = [o for o in snap["omitted"] if o["path"] == presence]
         self.assertEqual(len(note), 1)
         self.assertIn("walk budget", note[0]["reason"])
+
+    def test_a_long_path_draws_more_on_the_walk_budget(self):
+        # Every name found is held as a whole path, and going by descriptor
+        # there is no limit to how long that is: a hundred thousand names
+        # twenty directories down were hundreds of megabytes.
+        sessions = os.path.join(self.a, ".codex", "sessions")
+        short, long = os.path.join(sessions, "s"), os.path.join(sessions, *["d" * 200] * 3)
+        for directory in (short, long):
+            for index in range(60):
+                self.put(os.path.join(directory, "rollout-%02d.jsonl" % index), b'{"x":1}\n')
+        sizes, real = [], helper.HomeWalk.list
+
+        def sized(walk, directory, directories=False):
+            names = real(walk, directory, directories)
+            sizes.append((directory, len(names)))
+            return names
+        with mock.patch.object(helper.HomeWalk, "list", sized), \
+                mock.patch.object(helper, "MAX_WALK_ENTRIES", 100):
+            for directory, whole in ((short, True), (long, False)):
+                walk = helper.HomeWalk(self.a)
+                found = helper.matching(directory, "rollout-*", walk)
+                self.assertEqual(len(found) == 60, whole)
+                self.assertLessEqual(sum(len(path) for path in found), 100 * 512)
+                self.assertEqual(directory in walk.unreadable, not whole)
+            snap = helper.snapshot()
+        # Read in part or not at all, and said to be.
+        self.assertTrue([item for item in snap["omitted"] if "walk budget" in item["reason"]])
+        # At the real budget nothing of either is missed.
+        self.assertEqual(len(helper.snapshot()["files"]), 60 + 60 * helper.mirrorable(
+            os.path.join(long, "rollout-00.jsonl")))
+
+    def test_what_a_walk_worked_out_goes_with_its_home(self):
+        self.put(os.path.join(self.a, ".claude", "projects", "p", "s.jsonl"), b'{"x":1}\n')
+        walks, real = [], helper.HomeWalk.turn
+
+        def turn(walk, *args):
+            walks.append(walk)
+            return real(walk, *args)
+        with mock.patch.object(helper, "cross_user", return_value=os.geteuid()), \
+                mock.patch.object(helper.HomeWalk, "turn", turn):
+            self.assertTrue(helper.snapshot()["files"])
+        self.assertEqual([len(walk.places) for walk in walks if walk.home == self.a], [1, 1])
 
     def mac_records(self, snap):
         """RemoteSnapshot.decode's count, which must stay within 200,000."""
@@ -1094,6 +1589,680 @@ class SnapshotBudgetTests(unittest.TestCase):
         self.assertIn(other, [item["path"] for item in snap["files"]])
 
 
+class RealPathTests(unittest.TestCase):
+    """real_path resolves a path anyone may have built, in a home root
+    looks into, so what it costs is bounded whatever the links say, and
+    the same on every python."""
+
+    def setUp(self):
+        self.base = os.path.realpath(tempfile.mkdtemp(prefix="swarmbar-real-"))
+        self.addCleanup(shutil.rmtree, self.base, True)
+
+    def chain(self, length, text="%s"):
+        """The first of `length` links, each to the next, the last to a
+        directory."""
+        links = tempfile.mkdtemp(prefix="chain-", dir=self.base)
+        os.mkdir(os.path.join(links, "l%d" % length))
+        for n in range(length):
+            os.symlink(text % ("l%d" % (n + 1)), os.path.join(links, "l%d" % n))
+        return os.path.join(links, "l0"), os.path.join(links, "l%d" % length)
+
+    def test_a_chain_past_the_kernels_limit_fails_at_the_limit(self):
+        head, end = self.chain(helper.LINK_HOPS_MAX)
+        self.assertEqual(helper.real_path(os.path.join(head, "x")), os.path.join(end, "x"))
+        for length in (helper.LINK_HOPS_MAX + 1, 1500):
+            head, _ = self.chain(length)
+            with Touched() as touched, self.assertRaises(OSError) as raised:
+                helper.real_path(os.path.join(head, "x"))
+            self.assertEqual(raised.exception.errno, errno.ELOOP)
+            self.assertLessEqual(touched.calls["readlink"], helper.LINK_HOPS_MAX + 1)
+            self.assertLessEqual(touched.calls["lstat"], 2 * helper.LINK_HOPS_MAX)
+
+    def test_a_link_that_leads_to_itself_fails(self):
+        loop = os.path.join(self.base, "loop")
+        os.symlink("loop", loop)
+        with self.assertRaises(OSError) as raised:
+            helper.real_path(loop)
+        self.assertEqual(raised.exception.errno, errno.ELOOP)
+
+    def test_the_names_links_add_are_bounded_too(self):
+        # Forty links, each naming hundreds of components, were forty times
+        # hundreds of looks for each name that led into them.
+        os.mkdir(os.path.join(self.base, "d"))
+        for filler in ("d/../", "./", "/"):
+            text = "./" + filler * (900 // len(filler)) + "%s"
+            head, _ = self.chain(helper.LINK_HOPS_MAX, text)
+            os.mkdir(os.path.join(os.path.dirname(head), "d"))
+            with Touched() as touched, self.assertRaises(OSError) as raised:
+                helper.real_path(head)
+            self.assertEqual(raised.exception.errno, errno.ELOOP)
+            self.assertLessEqual(sum(touched.calls.values()),
+                                 helper.MAX_RESOLVED_NAMES + 2 * helper.LINK_HOPS_MAX, filler)
+
+    def test_it_answers_as_os_path_realpath_does(self):
+        # Over trees of directories, files, links of every spelling (in,
+        # out, climbing, to nothing) and names that are not there.
+        rng = random.Random(20261223)
+        compared = 0
+        for tree in range(12):
+            root = os.path.join(self.base, "t%d" % tree)
+            os.mkdir(root)
+            directories, made = [root], []
+            for index in range(40):
+                parent = rng.choice(directories)
+                path = os.path.join(parent, "n%d" % index)
+                kind = rng.random()
+                if kind < 0.35:
+                    os.mkdir(path)
+                    directories.append(path)
+                elif kind < 0.5:
+                    open(path, "w").close()
+                else:
+                    # Only to what was made before, so nothing loops.
+                    aim = rng.choice(made + directories)
+                    text = rng.choice((
+                        aim, os.path.relpath(aim, os.path.realpath(parent)),
+                        os.path.join(aim, "..", os.path.basename(aim)), aim + "/",
+                        os.path.join(aim, "missing"), "//" + aim.lstrip("/")))
+                    os.symlink(text, path)
+                made.append(path)
+            for path in made + directories:
+                for asked in (path, os.path.join(path, "gone", "x"), os.path.join(path, "..", "y")):
+                    # A chain of links through links may pass the limit,
+                    # which os.path.realpath does not have.
+                    try:
+                        found = helper.real_path(asked)
+                    except OSError as error:
+                        self.assertEqual(error.errno, errno.ELOOP)
+                        continue
+                    self.assertEqual(found, os.path.realpath(asked), asked)
+                    compared += 1
+        self.assertGreater(compared, 1000)
+
+    def test_a_relative_path_and_a_null_byte(self):
+        self.assertEqual(helper.real_path("x"), os.path.join(os.path.realpath(os.getcwd()), "x"))
+        with self.assertRaises(OSError):
+            helper.real_path(self.base + "/a\x00b/c")
+
+
+class HeldRolloutTests(unittest.TestCase):
+    """Codex writes nothing more to a rollout while its prompt waits, so a
+    thread that has been asking since yesterday is one whose file is a day
+    old. What says it may still be asking is the process holding it open."""
+
+    def setUp(self):
+        stop_the_clock(self)
+        self.base = os.path.realpath(tempfile.mkdtemp(prefix="swarmbar-held-"))
+        self.addCleanup(shutil.rmtree, self.base, True)
+        os.mkdir(os.path.join(self.base, "data"))
+        os.symlink("data", os.path.join(self.base, "homes"))
+        self.home = os.path.join(self.base, "homes", "u")
+        self.real = os.path.join(self.base, "data", "u")
+        env = mock.patch.dict(os.environ, {"SWARMBAR_HELPER_HOMES": self.home})
+        env.start()
+        self.addCleanup(env.stop)
+        forget_snapshots()
+        self.addCleanup(forget_snapshots)
+        os.mkdir(self.real)
+        self.user = helper.home_owner(self.home)[0]
+
+    def rollout(self, day, age, sessions=".codex/sessions"):
+        """(the path the snapshot lists, the one the kernel names)"""
+        relative = "2026/12/%02d/rollout-%02d.jsonl" % (day, day)
+        real = os.path.join(self.real, sessions, relative)
+        os.makedirs(os.path.dirname(real), exist_ok=True)
+        with open(real, "w") as handle:
+            handle.write('{"type":"session_meta"}\n{"type":"response_item"}\n')
+        os.utime(real, (time.time() - age, time.time() - age))
+        return os.path.join(self.home, ".codex", "sessions", relative), real
+
+    OLD = helper.DISCOVERY_WINDOW_SECONDS + 3600
+
+    def snapshot(self, *processes):
+        """A snapshot of a host running these (user, comm, open files)."""
+        table = [{"pid": 100 + index, "ppid": 1, "user": user, "tty": "", "comm": comm,
+                  "args": comm, "cwd": "/", "pane": None, "open": list(paths)}
+                 for index, (user, comm, paths) in enumerate(processes)]
+        with mock.patch.object(helper, "agent_processes", return_value=table):
+            return helper.snapshot()
+
+    def files(self, snap):
+        return [item["path"] for item in snap["files"]]
+
+    def test_an_old_rollout_its_owners_codex_holds_open_is_listed(self):
+        fresh, fresh_real = self.rollout(23, 60)
+        asking, asking_real = self.rollout(21, self.OLD)
+        closed, _ = self.rollout(20, self.OLD)
+        for foreign in (None, os.geteuid()):
+            forget_snapshots()
+            with mock.patch.object(helper, "cross_user", return_value=foreign):
+                snap = self.snapshot((self.user, "codex", [fresh_real, asking_real]))
+                self.assertEqual(sorted(self.files(snap)), [asking, fresh])
+                item = [item for item in snap["files"] if item["path"] == asking][0]
+                self.assertTrue(decode_chunks(item)[0][1].startswith(b'{"type":"session_meta"}'))
+                self.assertEqual(item["mtime"], os.stat(asking).st_mtime)
+                self.assertEqual(snap["omitted"], [])
+                # Listed for as long as it is open, at no further cost.
+                again = self.snapshot((self.user, "codex", [asking_real]))
+                item = [item for item in again["files"] if item["path"] == asking][0]
+                self.assertEqual(item["chunks"], [])
+                self.assertEqual(self.files(self.snapshot((self.user, "codex", []))), [fresh])
+        self.assertNotIn(closed, self.files(snap))
+
+    def test_only_the_homes_own_codex_counts(self):
+        # Any account may hold a readable file open, or name a process codex.
+        _, real = self.rollout(21, self.OLD)
+        for holder in (("someone-else", "codex", [real]), (self.user, "agy", [real]),
+                       (self.user, "codex", [real + ".jsonl", "/x/" + os.path.basename(real)])):
+            self.assertEqual(self.files(self.snapshot(holder)), [], holder)
+
+    def test_a_codex_directory_linked_within_the_home_is_matched_where_it_is(self):
+        old, real = self.rollout(21, self.OLD, sessions="dotfiles/codex/sessions")
+        os.symlink("dotfiles/codex", os.path.join(self.real, ".codex"))
+        for foreign in (None, os.geteuid()):
+            forget_snapshots()
+            with mock.patch.object(helper, "cross_user", return_value=foreign):
+                self.assertEqual(self.files(self.snapshot((self.user, "codex", [real]))), [old])
+
+    def test_a_held_rollout_keeps_to_the_budgets_and_is_never_dropped_unsaid(self):
+        old, real = self.rollout(21, self.OLD)
+        for name, limit in (("HOME_BYTES_BUDGET", 1), ("MAX_FILES_PER_HOME", 0)):
+            forget_snapshots()
+            with mock.patch.object(helper, name, limit):
+                snap = self.snapshot((self.user, "codex", [real]))
+            self.assertEqual(self.files(snap), [])
+            self.assertEqual([item["path"] for item in snap["omitted"]], [old])
+
+    def test_the_newest_rollouts_come_first_when_not_all_fit(self):
+        # Sessions left open for days must not push the ones being worked
+        # in back to a later snapshot, whichever budget runs out.
+        fresh, _ = self.rollout(23, 60)
+        idle = [self.rollout(day, self.OLD) for day in range(1, 6)]
+        size = os.path.getsize(fresh)
+        # A walk lists each directory for its rollouts and then for its
+        # directories, and 24 entries reach into the newest day and no other.
+        for name, limit in (("HOME_BYTES_BUDGET", 3 * size), ("MAX_WALK_ENTRIES", 24)):
+            forget_snapshots()
+            with mock.patch.object(helper, name, limit):
+                snap = self.snapshot((self.user, "codex", [real for _, real in idle]))
+            self.assertEqual(self.files(snap)[0], fresh, name)
+            self.assertNotIn(idle[0][0], self.files(snap), name)
+            self.assertTrue(snap["omitted"], name)
+
+    def test_without_a_process_table_rollouts_are_listed_by_age(self):
+        fresh, _ = self.rollout(23, 60)
+        self.rollout(21, self.OLD)
+        with mock.patch.object(helper, "agent_processes", return_value=None):
+            snap = helper.snapshot()
+        self.assertEqual(self.files(snap), [fresh])
+        # The Mac offers no keys while this is so.
+        self.assertTrue(snap["processes_failed"])
+
+    def test_the_processes_are_read_before_the_files(self):
+        # Read the other way round, a rollout could go unlisted by a
+        # listing made before the table that says it is open.
+        made = []
+
+        def table(warnings, over=None, owners=None):
+            made.append(self.rollout(21, self.OLD))
+            return [{"pid": 100, "ppid": 1, "user": self.user, "tty": "", "comm": "codex",
+                     "args": "codex", "cwd": "/", "pane": None, "open": [made[0][1]]}]
+        with mock.patch.object(helper, "agent_processes", side_effect=table):
+            self.assertEqual(self.files(helper.snapshot()), [made[0][0]])
+
+    def test_a_user_whose_records_are_left_out_still_has_open_rollouts_listed(self):
+        old, real = self.rollout(21, self.OLD)
+        with mock.patch.object(helper, "MAX_PROCESS_BYTES_PER_USER", 10):
+            snap = self.snapshot((self.user, "codex", [real]))
+        self.assertEqual((snap["processes"], snap["processes_over"]), ([], [self.user]))
+        self.assertEqual(self.files(snap), [old])
+
+
+class SnapshotTimeTests(unittest.TestCase):
+    """Whatever one home's owner makes slow to look at, the snapshot ends
+    well inside the Mac's 30 seconds, and only that home is cut short."""
+
+    MAC_SECONDS = 30
+
+    def setUp(self):
+        self.base = os.path.realpath(tempfile.mkdtemp(prefix="swarmbar-time-"))
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.now = [1000.0]
+        for patch in (mock.patch.object(helper.time, "monotonic", lambda: self.now[0]),
+                      mock.patch.object(helper, "agent_processes", return_value=[])):
+            patch.start()
+            self.addCleanup(patch.stop)
+        forget_snapshots()
+        self.addCleanup(forget_snapshots)
+
+    def homes(self, *names):
+        """These homes, each holding a session of three tools, watched
+        together from here on."""
+        paths = [os.path.join(self.base, name) for name in names]
+        for home in paths:
+            for relative in (".claude/projects/p/s.jsonl", ".grok/active_sessions.json",
+                             ".codex/sessions/2026/12/23/rollout-x.jsonl"):
+                self.put(os.path.join(home, relative))
+        env = mock.patch.dict(os.environ, {"SWARMBAR_HELPER_HOMES": ":".join(paths)})
+        env.start()
+        self.addCleanup(env.stop)
+        return paths
+
+    def put(self, path, data=b'{"x":1}\n'):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as handle:
+            handle.write(data)
+        return path
+
+    def slowed(self, name, homes, seconds, owner=helper):
+        """`owner`'s function `name`, taking `seconds` of the clock for a
+        call about any of `homes` or anything in one."""
+        real = getattr(owner, name)
+
+        def slow(*args, **kwargs):
+            if any((str(arg) + "/").startswith(home + "/") for arg in args for home in homes):
+                self.now[0] += seconds
+            return real(*args, **kwargs)
+        return mock.patch.object(owner, name, slow)
+
+    def snapshot(self):
+        """(snapshot, seconds of the clock it took)"""
+        began = self.now[0]
+        snap = helper.snapshot()
+        return snap, self.now[0] - began
+
+    def listed(self, snap, home):
+        return [item["path"][len(home):] for key in ("files", "dirs", "omitted")
+                for item in snap[key] if item["path"] == home or item["path"].startswith(home + "/")]
+
+    def reason(self, snap, home):
+        return dict((item["path"], item["reason"]) for item in snap["omitted"]).get(home)
+
+    def test_a_slow_home_is_cut_short_and_every_other_home_is_whole(self):
+        slow, other = self.homes("a", "b")
+        for index in range(60):
+            self.put(os.path.join(slow, ".grok", "sessions", "w", "s%02d" % index, "events.jsonl"))
+        whole = self.listed(self.snapshot()[0], other)
+        self.assertEqual(len([path for path in whole if path.endswith((".jsonl", ".json"))]), 3)
+        helper.SHIPPED.clear()
+        with self.slowed("file_chunks", [slow], 0.5):
+            snap, took = self.snapshot()
+        # Its share and no more, though the total is far from used up: keys
+        # and replies for every other home wait while it is looked at.
+        self.assertLessEqual(took, helper.FILE_SECONDS_PER_HOME + 0.5)
+        self.assertLess(helper.FILE_BUDGET_SECONDS, self.MAC_SECONDS / 2)
+        self.assertIn("time", self.reason(snap, slow))
+        self.assertEqual(self.listed(snap, other), whole)
+        # What was reached is listed.
+        self.assertTrue([item for item in snap["files"] if item["path"].startswith(slow + "/")])
+
+    def test_a_tool_with_more_than_fits_never_keeps_the_others_out(self):
+        # The tools were looked through one after the other, always from the
+        # first. Whatever came after the one that used the home's time up
+        # was left out, and it was the same tools every time: a home with
+        # years of transcripts on a slow disk never listed its Codex or its
+        # Grok sessions at all.
+        for tool, step, crowd in (
+                ("claude", "stat_or_note", lambda home, index: self.put(
+                    os.path.join(home, ".claude", "projects", "p", "t%03d.jsonl" % index))),
+                # Directories with nothing in them, so no path to look at
+                # ever comes of the time they take.
+                ("codex", "matching", lambda home, index: os.makedirs(
+                    os.path.join(home, ".codex", "sessions", "2025", "%03d" % index))),
+                ("grok", "matching", lambda home, index: os.makedirs(
+                    os.path.join(home, ".grok", "sessions", "w", "s%03d" % index)))):
+            home, other = self.homes(tool, tool + "-other")
+            self.put(os.path.join(home, ".gemini", "antigravity-cli", "history.jsonl"))
+            for index in range(100):
+                crowd(home, index)
+            small = [".claude/projects/p/s.jsonl", ".codex/sessions/2026/12/23/rollout-x.jsonl",
+                     ".grok/active_sessions.json", ".gemini/antigravity-cli/history.jsonl"]
+            with self.slowed(step, [os.path.join(home, "." + tool)], 0.05):
+                for turn in range(3):
+                    snap, took = self.snapshot()
+                    self.assertIn("time", self.reason(snap, home))
+                    self.assertLessEqual(took, helper.FILE_SECONDS_PER_HOME + 0.1, tool)
+                    listed = [item["path"] for item in snap["files"]]
+                    for relative in small:
+                        self.assertIn(os.path.join(home, relative), listed, (tool, turn))
+
+    def test_a_database_and_its_wal_are_read_one_after_the_other(self):
+        # However long the database takes: what is written between the two
+        # reads is missing from the pair.
+        home, _ = self.homes("a", "b")
+        for name in ("opencode.db", "opencode.db-wal"):
+            self.put(os.path.join(home, ".local", "share", "opencode", name))
+        read, real = [], helper.file_chunks
+
+        def reading(spec, path, *rest):
+            read.append(os.path.basename(path))
+            # Well past the tool's part of the time, and well inside the
+            # home's.
+            self.now[0] += 1 if read[-1] == "opencode.db" else 0
+            return real(spec, path, *rest)
+        with mock.patch.object(helper, "file_chunks", reading):
+            snap, _ = self.snapshot()
+        self.assertIsNone(self.reason(snap, home))
+        self.assertEqual(read[read.index("opencode.db") + 1], "opencode.db-wal")
+
+    def test_a_home_slow_to_ship_is_whole_after_a_few_snapshots(self):
+        # Each file once: what one snapshot listed the next lists again. A
+        # file that goes unlisted is forgotten and ships whole again later,
+        # so a home whose snapshots each left out what the last one had
+        # reached would ship the same files over and over.
+        home, _ = self.homes("a", "b")
+        for index in range(20):
+            for relative in (".claude/projects/p/t%02d.jsonl", ".grok/sessions/w/s%02d/events.jsonl",
+                             ".codex/sessions/2026/12/22/rollout-%02d.jsonl"):
+                self.put(os.path.join(home, relative % index))
+        ships, snapshots = collections.Counter(), 0
+        with self.slowed("tail_window", [home], 0.2):
+            while snapshots == 0 or self.reason(snap, home):
+                snap, _ = self.snapshot()
+                snapshots += 1
+                self.assertLess(snapshots, 10)
+                ships.update(item["path"] for item in snap["files"]
+                             if item["chunks"] and item["path"].startswith(home + "/"))
+        # 63 files at a fifth of a second each, two and a half seconds of
+        # them a snapshot.
+        self.assertLessEqual(snapshots, 7)
+        self.assertEqual(len(ships), 63)
+        self.assertEqual(set(ships.values()), {1})
+
+    def test_every_kind_of_look_draws_on_the_share(self):
+        slow, other = self.homes("a", "b")
+        for index in range(300):
+            os.makedirs(os.path.join(slow, ".codex", "sessions", "2025", "%03d" % index))
+            os.makedirs(os.path.join(slow, ".claude-%03d" % index, "projects"))
+        whole = None
+        for name, owner, beneath in (
+                (None, None, ""), ("lstat", os, ""), ("scandir", os, ""), ("isdir", os.path, ""),
+                ("stat", os, ""), ("matching", helper, ""), ("matching", helper, "/.codex"),
+                ("claude_root", helper, ""), ("mirrorable", helper, "")):
+            forget_snapshots()
+            with self.slowed(name, [slow + beneath], 0.25, owner) if name \
+                    else contextlib.nullcontext():
+                snap, took = self.snapshot()
+            whole = whole or self.listed(snap, other)
+            self.assertLess(took, self.MAC_SECONDS / 2, (name, beneath))
+            self.assertEqual(self.listed(snap, other), whole, (name, beneath))
+
+    def test_a_listing_that_never_seems_to_end_is_cut_at_the_share(self):
+        slow, other = self.homes("a", "b")
+        real, read = os.scandir, []
+        directory = os.path.join(slow, ".codex", "sessions")
+
+        def scandir(path="."):
+            iterator = real(path)
+            if path != directory:
+                return iterator
+
+            class Slow(object):
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *info):
+                    iterator.close()
+
+                def __iter__(inner):
+                    entry = next(iterator)
+                    while True:
+                        self.now[0] += 0.001
+                        read.append(entry.name)
+                        yield entry
+            return Slow()
+        with mock.patch.object(helper.os, "scandir", scandir):
+            snap, took = self.snapshot()
+        self.assertLess(len(read), helper.MAX_WALK_ENTRIES / 2)
+        self.assertLessEqual(took, helper.FILE_BUDGET_SECONDS + 2)
+        self.assertIn("time", self.reason(snap, slow))
+        self.assertIn("/.grok/active_sessions.json", self.listed(snap, other))
+        self.assertEqual(len(snap["warnings"]), 1)
+        self.assertIn("out of time", snap["warnings"][0])
+        # Cut by the time for all of the homes, it is no doing of its own.
+        forget_snapshots()
+        with mock.patch.object(helper.os, "scandir", scandir), \
+                mock.patch.object(helper, "FILE_BUDGET_SECONDS", 1):
+            snap, _ = self.snapshot()
+        self.assertIn("time", self.reason(snap, slow))
+        self.assertEqual(len(snap["warnings"]), 1)
+        self.assertIn("take turns", snap["warnings"][0])
+
+    def turns(self, homes, slow, snapshots, name, seconds):
+        """For each home, which of so many snapshots listed any of it, with
+        `name` taking `seconds` for a look at any of the `slow` ones."""
+        listed = dict((home, []) for home in homes)
+        with self.slowed(name, slow, seconds):
+            for turn in range(snapshots):
+                snap, took = self.snapshot()
+                self.assertLessEqual(took, helper.FILE_BUDGET_SECONDS + seconds)
+                for home in homes:
+                    if [path for path in self.listed(snap, home) if path]:
+                        listed[home].append(turn)
+                    else:
+                        # Not reached is not the same as nothing there.
+                        self.assertIn("time", self.reason(snap, home))
+        return listed
+
+    def test_homes_that_use_up_the_time_never_keep_another_from_its_turn(self):
+        # The total is what keeps a snapshot inside the Mac's timeout, so
+        # homes enough can use it up. Taken in the same order each time,
+        # whichever came after them would never be looked at again.
+        homes = self.homes(*["s%02d" % index for index in range(12)] + ["z"])
+        slow, last = homes[:-1], homes[-1]
+        for home in slow:
+            for index in range(20):
+                self.put(os.path.join(home, ".grok", "sessions", "w", "s%02d" % index, "events.jsonl"))
+        # The time goes the same way whichever step of a look is the slow one.
+        for name, seconds in (("file_chunks", 1), ("claude_root", 0.6)):
+            forget_snapshots()
+            listed = self.turns(homes, slow, 24, name, seconds)
+            self.assertNotIn(0, listed[last])
+            # The one home that takes next to nothing misses a turn at most
+            # now and then, and those that take all they can have theirs.
+            self.assertGreaterEqual(len(listed[last]), 18, name)
+            self.assertTrue(all(later - turn <= 3 for turn, later in
+                                zip(listed[last], listed[last][1:])), name)
+            for home in slow:
+                self.assertGreaterEqual(len(listed[home]), 3, (name, listed))
+
+    def test_homes_that_are_only_slow_all_have_their_turn(self):
+        # None takes much of its share, and there are more than fit.
+        homes = self.homes(*["h%02d" % index for index in range(30)])
+        for name, seconds in (("file_chunks", 0.3), ("claude_root", 0.25)):
+            forget_snapshots()
+            listed = self.turns(homes, homes, 9, name, seconds)
+            for home in homes:
+                self.assertGreaterEqual(len(listed[home]), 2, (name, listed))
+
+    def test_homes_that_are_slow_to_list_take_turns_within_the_total(self):
+        # Every home's top level is listed to find its Claude roots, and
+        # once the time for that was over each home left was listed all the
+        # same. With homes enough that used up the files' time as well, so
+        # none of them was looked at any further, on any snapshot.
+        homes = self.homes(*["h%02d" % index for index in range(60)])
+        with self.slowed("top_level", homes, 0.25):
+            _, took = self.snapshot()
+        self.assertLessEqual(took, helper.ROOT_BUDGET_SECONDS + 0.25)
+        forget_snapshots()
+        listed = self.turns(homes, homes, 7, "top_level", 0.25)
+        for home in homes:
+            self.assertTrue(listed[home], listed)
+
+    def test_a_byte_total_used_up_moves_whoever_missed_it_forward(self):
+        homes = self.homes("a", "b", "c", "z")
+        sessions = ".grok/sessions/w/s%d/summary.json"
+        with mock.patch.object(helper, "HOME_BYTES_BUDGET", 3000), \
+                mock.patch.object(helper, "SNAPSHOT_BYTES_BUDGET", 6000):
+            missed = 0
+            for turn in range(8):
+                for home in homes[:-1]:
+                    # Rewritten every time, so never unchanged.
+                    for index in range(4):
+                        path = self.put(os.path.join(home, sessions % index), b"{" + b" " * 900 + b"}")
+                        os.utime(path, (time.time() - 60, time.time() - 60 + turn))
+                path = self.put(os.path.join(homes[-1], sessions % 0), b"{}")
+                os.utime(path, (time.time() - 60, time.time() - 60 + turn))
+                snap, _ = self.snapshot()
+                missed += path not in [item["path"] for item in snap["files"]]
+        self.assertLessEqual(missed, 1)
+
+    def test_a_slow_process_table_leaves_the_files_less_time(self):
+        # Each half has limits of its own, and it is the two together that
+        # the Mac waits for.
+        home, = self.homes("a")
+        for index in range(60):
+            self.put(os.path.join(home, ".grok", "sessions", "w", "s%02d" % index, "events.jsonl"))
+
+        def table(warnings, over=None, owners=None):
+            self.now[0] += 18
+            return []
+        with self.slowed("file_chunks", [home], 0.5), \
+                mock.patch.object(helper, "agent_processes", side_effect=table):
+            snap, took = self.snapshot()
+        self.assertLessEqual(took, helper.SNAPSHOT_SECONDS + 1)
+        self.assertLess(took, self.MAC_SECONDS - 5)
+        self.assertIn("time", self.reason(snap, home))
+        self.assertTrue(snap["files"])
+        # With none left over, not even a home's names are looked at.
+        with mock.patch.object(helper, "SNAPSHOT_SECONDS", 18), \
+                mock.patch.object(helper, "agent_processes", side_effect=table), \
+                self.slowed("top_level", [home], 1):
+            snap, took = self.snapshot()
+        self.assertEqual(took, 18)
+        self.assertIn("time", self.reason(snap, home))
+
+    def test_a_home_alone_may_use_the_whole_time(self):
+        # A share protects the other homes. With none to protect, a home
+        # that is honestly large and slow gets all there is, whether it is
+        # its files or its Claude profiles that take the time.
+        home, = self.homes("a")
+        for index in range(60):
+            self.put(os.path.join(home, ".grok", "sessions", "w", "s%02d" % index, "events.jsonl"))
+        for index in range(7):
+            self.put(os.path.join(home, ".claude-%d" % index, "projects", "p", "s.jsonl"))
+        for name, seconds in (("file_chunks", 0.125), ("claude_root", 1)):
+            forget_snapshots()
+            with self.slowed(name, [home], seconds):
+                snap, took = self.snapshot()
+            self.assertGreater(took, helper.FILE_SECONDS_PER_HOME * 2)
+            self.assertLessEqual(took, helper.FILE_BUDGET_SECONDS, name)
+            self.assertIsNone(self.reason(snap, home), name)
+            listed = self.listed(snap, home)
+            self.assertEqual(len([path for path in listed if "events" in path]), 60, name)
+            self.assertEqual(len([path for path in listed if path.endswith("/p/s.jsonl")]), 8, name)
+        # All there is, for both together, and past that it is the home that
+        # is named: there is no other to take turns with.
+        for seconds, each in ((4, 0), (0.25, 0.5)):
+            forget_snapshots()
+            with self.slowed("claude_root", [home], seconds), self.slowed("file_chunks", [home], each):
+                snap, took = self.snapshot()
+            self.assertLessEqual(took, helper.FILE_BUDGET_SECONDS + max(seconds, each))
+            self.assertIn("time", self.reason(snap, home))
+            self.assertEqual(len(snap["warnings"]), 1)
+            self.assertIn(home + " ", snap["warnings"][0])
+
+    def test_a_home_cut_short_is_named_in_a_warning(self):
+        # The Mac keeps what it has wherever the helper could not look, and
+        # says nothing of it: rows went stale, or never came, without a
+        # word anywhere. The warnings are what it logs.
+        slow, other = self.homes("a", "b")
+        for index in range(20):
+            self.put(os.path.join(slow, ".grok", "sessions", "w", "s%02d" % index, "events.jsonl"))
+        self.put(os.path.join(slow, ".claude-work", "projects", "p", "s.jsonl"))
+        self.assertEqual(self.snapshot()[0]["warnings"], [])
+        for cut in (self.slowed("file_chunks", [slow], 0.5), self.slowed("claude_root", [slow], 0.6),
+                    mock.patch.object(helper, "MAX_RECORDS_PER_HOME", 30),
+                    mock.patch.object(helper, "MAX_TEXT_BYTES_PER_HOME", 9000)):
+            forget_snapshots()
+            with cut:
+                # Alike every time, since the Mac logs whatever is new.
+                said = [self.snapshot()[0] for _ in range(3)]
+            reason = self.reason(said[0], slow)
+            self.assertTrue(reason)
+            for snap in said:
+                self.assertEqual(len(snap["warnings"]), 1, snap["warnings"])
+                self.assertIn(slow + " ", snap["warnings"][0])
+                self.assertIn(reason, snap["warnings"][0])
+        # What is past these is omitted by its own path, every time.
+        for limit, count, words in (("MAX_WALK_ENTRIES", 40, "walk budget"),
+                                    ("MAX_FILES_PER_HOME", 8, "file budget")):
+            forget_snapshots()
+            with mock.patch.object(helper, limit, count):
+                said = [self.snapshot()[0] for _ in range(3)]
+            for snap in said:
+                self.assertIsNone(self.reason(snap, slow))
+                self.assertTrue([item for item in snap["omitted"] if words in item["reason"]])
+                self.assertEqual(len(snap["warnings"]), 1, snap["warnings"])
+                self.assertIn(slow + " ", snap["warnings"][0])
+                self.assertIn(words, snap["warnings"][0])
+        # What only ships later is no news.
+        forget_snapshots()
+        with mock.patch.object(helper, "HOME_BYTES_BUDGET", 50):
+            snap, _ = self.snapshot()
+        self.assertTrue([item for item in snap["omitted"] if "ships later" in item["reason"]])
+        self.assertEqual(snap["warnings"], [])
+
+    def test_homes_a_total_leaves_out_are_said_once_to_take_turns(self):
+        # Others miss out every time, so naming them would be news to log
+        # on every poll of a host with many slow homes.
+        homes = self.homes(*["h%02d" % index for index in range(30)])
+        with self.slowed("claude_root", homes, 0.25):
+            snaps = [self.snapshot()[0] for _ in range(4)]
+        missed = [set(home for home in homes if self.reason(snap, home)) for snap in snaps]
+        self.assertGreater(len(set.union(*missed)), len(missed[0]))
+        for snap in snaps:
+            self.assertEqual(snap["warnings"], snaps[0]["warnings"])
+            self.assertEqual(len(snap["warnings"]), 1)
+            self.assertIn("take turns", snap["warnings"][0])
+
+    def test_a_home_of_unresolvable_names_costs_a_fixed_number_of_looks(self):
+        # As many names as a walk will list, each as dear to resolve as a
+        # full chain of links. Only once the loop was over were they
+        # counted, so all of them were tried, on every poll.
+        hostile, other = self.homes("a", "b")
+        whole = self.listed(self.snapshot()[0], other)
+        presence = os.path.join(hostile, ".gemini", "antigravity-cli", "presence")
+        os.makedirs(presence)
+        names = ["c%06d.lock" % index for index in range(helper.MAX_WALK_ENTRIES)]
+        real_names, real_stat, tried = helper.HomeWalk.read_names, os.stat, []
+
+        def read_names(walk, directory, directories, limit):
+            found = real_names(walk, directory, directories, limit)
+            return found if directory != presence and found[0] != ["planted"] else (names, len(names), False)
+
+        def stat(path, *args, **kwargs):
+            if str(path).endswith(".lock"):
+                tried.append(path)
+                self.now[0] += 0.002
+                raise OSError(errno.ELOOP, os.strerror(errno.ELOOP))
+            return real_stat(path, *args, **kwargs)
+        self.put(os.path.join(presence, "planted"))
+        for foreign in (None, os.geteuid()):
+            del tried[:]
+            helper.SHIPPED.clear()
+            with mock.patch.object(helper, "cross_user", return_value=foreign), \
+                    mock.patch.object(helper.HomeWalk, "read_names", read_names), \
+                    mock.patch.object(helper.os, "stat", stat):
+                snap, took = self.snapshot()
+            # The listing cut short is a failed look of its own.
+            self.assertEqual(len(tried), helper.MAX_FAILED_LOOKS_PER_HOME - 1)
+            self.assertLess(took, self.MAC_SECONDS / 2)
+            self.assertIn("could not be looked at", self.reason(snap, hostile))
+            self.assertEqual(self.listed(snap, other), whole)
+
+    def test_a_few_unreadable_paths_still_name_themselves(self):
+        home, = self.homes("a")
+        locks = [os.path.join(home, ".gemini", "antigravity-cli", "presence", "c%03d.lock" % index)
+                 for index in range(200)]
+        os.makedirs(os.path.dirname(locks[0]))
+        for lock in locks:
+            os.symlink(os.path.basename(lock), lock)
+        snap, _ = self.snapshot()
+        self.assertIsNone(self.reason(snap, home))
+        self.assertEqual([item["path"] for item in snap["omitted"]], locks)
+
+
 class CrossUserReadTests(unittest.TestCase):
     """Root reading another user's home: that user chooses every name in
     it, so a link must not steer root's reads, or hide another user's
@@ -1102,6 +2271,7 @@ class CrossUserReadTests(unittest.TestCase):
     owner being this process's own uid."""
 
     def setUp(self):
+        stop_the_clock(self)
         self.base = os.path.realpath(tempfile.mkdtemp(prefix="swarmbar-cross-"))
         self.addCleanup(shutil.rmtree, self.base, True)
         self.a = os.path.join(self.base, "a")
@@ -1115,8 +2285,8 @@ class CrossUserReadTests(unittest.TestCase):
         ps = mock.patch.object(helper, "agent_processes", return_value=[])
         ps.start()
         self.addCleanup(ps.stop)
-        helper.SHIPPED.clear()
-        self.addCleanup(helper.SHIPPED.clear)
+        forget_snapshots()
+        self.addCleanup(forget_snapshots)
         self.owner = os.geteuid()
 
     def foreign(self, owner=None):
@@ -1204,6 +2374,282 @@ class CrossUserReadTests(unittest.TestCase):
         with self.foreign(), mock.patch.object(helper, "has_bridge_marker", marker):
             self.assertEqual(helper.hook_homes(), [self.b])
 
+    def agy(self, home, name):
+        return os.path.join(home, ".gemini", "antigravity-cli", name)
+
+    def test_names_that_lead_into_a_long_chain_cost_the_limit_each(self):
+        # Each of these cost the whole chain again on every snapshot: a
+        # thousand links before Python 3.13 gave up, all of them after.
+        presence = self.agy(self.a, "presence")
+        self.chain(os.path.join(self.a, "head"))
+        os.makedirs(presence)
+        for index in range(50):
+            os.symlink(os.path.join(self.a, "head"), os.path.join(presence, "c%02d.lock" % index))
+        theirs = self.put(os.path.join(self.b, ".grok", "active_sessions.json"), b"{}")
+        with self.foreign(), Touched() as touched:
+            snap = helper.snapshot()
+        self.assertLessEqual(touched.calls["readlink"], 50 * (helper.LINK_HOPS_MAX + 1))
+        self.assertLessEqual(sum(touched.calls.values()), 50 * 3 * helper.LINK_HOPS_MAX)
+        reasons = dict((item["path"], item["reason"]) for item in snap["omitted"])
+        for index in range(50):
+            self.assertIn("symbolic links", reasons[os.path.join(presence, "c%02d.lock" % index)])
+        self.assertIn(theirs, self.paths(snap))
+
+    def test_a_directory_is_resolved_once_however_many_names_it_holds(self):
+        presence = self.agy(self.a, "presence")
+        self.chain(presence, length=30)
+        locks = [self.put(os.path.join(presence, "c%03d.lock" % index), b"") for index in range(200)]
+        with self.foreign(), Touched() as touched:
+            snap = helper.snapshot()
+        self.assertEqual([path for path in self.paths(snap) if path in locks], locks)
+        self.assertLessEqual(touched.calls["readlink"], 35)
+
+    def test_every_spelling_of_a_link_within_a_home_resolves(self):
+        # The home itself is reached through a link, as /home may be one.
+        data = os.path.join(self.base, "data")
+        os.mkdir(data)
+        os.symlink("data", os.path.join(self.base, "homes"))
+        home, real = os.path.join(self.base, "homes", "u"), os.path.join(data, "u")
+        self.put(os.path.join(real, "dotfiles", "grok", "active_sessions.json"), b"{}")
+        os.symlink("dotfiles", os.path.join(real, "alias"))
+        self.put(os.path.join(real, ".claude", "projects", "p", "s.jsonl"))
+        os.symlink(".claude", os.path.join(real, ".claude-work"))
+        link = os.path.join(real, ".grok")
+        with self.foreign(), mock.patch.dict(os.environ, {"SWARMBAR_HELPER_HOMES": home}):
+            for text in ("dotfiles/grok", "./dotfiles//grok/", "alias/grok",
+                         home + "/dotfiles/grok", real + "/dotfiles/grok",
+                         home + "//./alias/grok", "../u/dotfiles/grok",
+                         "../../data/u/alias/grok", "dotfiles/../alias/grok"):
+                os.symlink(text, link)
+                helper.SHIPPED.clear()
+                snap = helper.snapshot()
+                self.assertIn(os.path.join(home, ".grok", "active_sessions.json"),
+                              self.paths(snap), text)
+                # One profile linked to another is that profile, once.
+                self.assertEqual([path for path in self.paths(snap) if path.endswith("s.jsonl")],
+                                 [os.path.join(home, ".claude", "projects", "p", "s.jsonl")])
+                self.assertEqual(snap["omitted"], [], text)
+                os.remove(link)
+
+    def test_nothing_a_link_out_of_a_home_names_is_touched(self):
+        # Even a stat mounts what an automounter keeps at that path, or
+        # waits on a mount that has stalled, and every user waits with it.
+        self.put(os.path.join(self.outside, "projects", "p", "s.jsonl"))
+        self.put(os.path.join(self.outside, "sessions", "w", "s", "summary.json"), b"{}")
+        self.put(os.path.join(self.outside, "active_sessions.json"), b"{}")
+        self.put(os.path.join(self.a, "in", "f"))
+        links = {
+            ".grok": self.outside,
+            ".codex/sessions": "../../outside/sessions",
+            ".claude-x": self.outside,
+            ".claude-y/projects": os.path.join(self.outside, "projects"),
+            ".kimi-code/session_index.jsonl": os.path.join(self.outside, "active_sessions.json"),
+            ".bearcode": self.a + "/../outside",
+            ".gemini/antigravity-cli/presence": "/net/nowhere/presence",
+            ".gemini/antigravity-cli/conversations": self.a + "/hop",
+            "hop": self.b + "/x",
+        }
+        for relative, text in links.items():
+            path = os.path.join(self.a, relative)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            os.symlink(text, path)
+        theirs = self.put(os.path.join(self.b, ".grok", "active_sessions.json"), b"{}")
+        with self.foreign(), Touched() as touched:
+            snap = helper.snapshot()
+        self.assertEqual(touched.under(self.outside), [])
+        self.assertEqual(touched.under("/net"), [])
+        self.assertEqual(touched.under(os.path.join(self.b, "x")), [])
+        self.assertEqual(self.paths(snap), [theirs])
+        reasons = dict((item["path"], item["reason"]) for item in snap["omitted"])
+        for path in (".grok/active_sessions.json", ".codex/sessions", ".bearcode/session_index.jsonl",
+                     ".gemini/antigravity-cli/presence", ".gemini/antigravity-cli/conversations"):
+            self.assertEqual(reasons[os.path.join(self.a, path)], "leads outside its home", path)
+        self.assertEqual(len([w for w in snap["warnings"] if "outside its user's own" in w]), 2)
+
+    def test_it_finds_what_the_kernel_finds_and_touches_nothing_else(self):
+        # Random homes of directories, files and links of every spelling,
+        # in, out, climbing, circling and to nothing.
+        rng = random.Random(20261224)
+        answers = collections.Counter()
+        for tree in range(25):
+            home = os.path.join(self.base, "t%d" % tree)
+            os.mkdir(home)
+            outside = os.path.join(self.outside, "t%d" % tree)
+            self.put(os.path.join(outside, "d", "f"))
+            directories, made = [home], []
+            for index in range(30):
+                path = os.path.join(rng.choice(directories), "n%d" % index)
+                kind = rng.random()
+                if kind < 0.35:
+                    os.mkdir(path)
+                    directories.append(path)
+                elif kind < 0.5:
+                    open(path, "w").close()
+                else:
+                    aim = rng.choice(made + directories + [path, outside, os.path.join(outside, "d")])
+                    text = rng.choice((
+                        aim, os.path.relpath(aim, os.path.dirname(path)), aim + "/",
+                        os.path.join(aim, "..", os.path.basename(aim)), aim + "/missing/x",
+                        os.path.join(aim, "d", "f"), "../" * rng.randrange(1, 9) + aim.lstrip("/")))
+                    os.symlink(text, path)
+                made.append(path)
+            with self.foreign():
+                walk = helper.HomeWalk(home)
+            self.addCleanup(walk.close)
+            for path in made + [os.path.join(path, name) for path in made
+                                for name in ("d", "n1", "f")]:
+                with Touched() as touched:
+                    try:
+                        at, info = walk.find(path)
+                    except OSError as error:
+                        at, code = None, type(error).__name__ if isinstance(error, helper.LeadsOutside) \
+                            else error.errno
+                self.assertEqual(touched.under(self.outside), [], path)
+                if at is not None:
+                    self.assertEqual(os.path.join(home, *at), os.path.realpath(path))
+                    self.assertTrue(os.path.samestat(info, os.stat(path)))
+                    code = "found"
+                elif code in (errno.ENOENT, errno.ENOTDIR):
+                    self.assertFalse(os.path.exists(path), path)
+                elif code == errno.ELOOP:
+                    self.assertRaises(OSError, os.stat, path)
+                else:
+                    self.assertEqual(code, "LeadsOutside", path)
+                answers[code] += 1
+        # Every kind of answer came up, often enough to mean something.
+        for kind in ("found", "LeadsOutside", errno.ENOENT, errno.ELOOP):
+            self.assertGreater(answers[kind], 50, answers)
+
+    def test_a_walk_holds_few_directories_open_and_a_snapshot_none(self):
+        # Descriptors are the whole process's: a deep tree must not take
+        # the ones every home's hooks need, nor a failed snapshot leak any.
+        deep = os.path.join(self.a, ".codex", "sessions", *["d"] * 30)
+        self.put(os.path.join(deep, "rollout-deep.jsonl"))
+        self.put(os.path.join(self.a, ".claude", "projects", "p", "s.jsonl"))
+        held, real = [], helper.HomeWalk.directory
+
+        def counting(walk, at):
+            fd = real(walk, at)
+            held.append(len(walk.held))
+            return fd
+
+        def descriptors():
+            return len(os.listdir("/dev/fd"))
+        before = descriptors()
+        with self.foreign(), mock.patch.object(helper.HomeWalk, "directory", counting):
+            snap = helper.snapshot()
+            self.assertIn(os.path.join(deep, "rollout-deep.jsonl"), self.paths(snap))
+            self.assertEqual(max(held), helper.MAX_HELD_DIRECTORIES)
+            self.assertEqual(descriptors(), before)
+            with mock.patch.object(helper, "mirrorable", side_effect=RuntimeError("synthetic")):
+                self.assertRaises(RuntimeError, helper.snapshot)
+            self.assertEqual(descriptors(), before)
+
+    def test_only_a_directory_is_ever_opened_as_one(self):
+        # A name where a directory belongs may be anything its owner made,
+        # and opening some of them waits, or does something.
+        os.makedirs(os.path.join(self.a, ".gemini", "antigravity-cli"))
+        for relative in (".grok", ".claude", ".kimi-code", ".gemini/antigravity-cli/presence"):
+            os.mkfifo(os.path.join(self.a, relative))
+        self.put(os.path.join(self.a, ".bearcode"), b"a file")
+        os.symlink(".grok", os.path.join(self.a, ".codex"))
+        opened, real = [], os.open
+
+        def watching(path, flags, *args, **kwargs):
+            opened.append(path)
+            return real(path, flags, *args, **kwargs)
+        with self.foreign(), mock.patch.object(helper.os, "open", watching):
+            snap = helper.snapshot()
+        self.assertEqual((snap["files"], snap["omitted"]), ([], []))
+        self.assertEqual(set(opened) & {".grok", ".claude", ".kimi-code", "presence", ".bearcode"},
+                         set())
+
+    def unplaceable(self):
+        """Fills a home with everything that may stand where a tool's
+        directory is looked for, and says how looking in it fails: (name,
+        the error's kind, its errno)."""
+        self.put(os.path.join(self.a, ".kimi-code"), b"")
+        self.chain(os.path.join(self.a, ".gemini"))
+        os.symlink(".bearcode", os.path.join(self.a, ".bearcode"))
+        os.symlink(self.outside, os.path.join(self.a, ".local"))
+        os.symlink("nothing", os.path.join(self.a, ".claude"))
+        return ((".codex", FileNotFoundError, errno.ENOENT), (".claude", FileNotFoundError, errno.ENOENT),
+                (".kimi-code", NotADirectoryError, errno.ENOTDIR), (".bearcode", OSError, errno.ELOOP),
+                (".gemini", OSError, errno.ELOOP), (".local", helper.LeadsOutside, errno.EPERM))
+
+    def test_a_directory_that_cannot_be_looked_in_fails_alike_every_time(self):
+        with self.foreign():
+            walk = helper.HomeWalk(self.a)
+        self.addCleanup(walk.close)
+        for name, kind, code in self.unplaceable():
+            raised = []
+            for path in (os.path.join(self.a, name, "x"), os.path.join(self.a, name, "y"),
+                         os.path.join(self.a, name, "deeper", "z")):
+                with Touched() as touched, self.assertRaises(OSError) as failed:
+                    walk.stat(path)
+                raised.append((type(failed.exception), failed.exception.errno,
+                               failed.exception.strerror))
+                # Worked out for the first of them only.
+                self.assertEqual(sum(touched.calls.values()) > 0, len(raised) == 1, name)
+            self.assertEqual(len(set(raised)), 1, raised)
+            self.assertEqual(raised[0][:2], (kind, code), name)
+
+    def test_nothing_of_a_snapshot_outlives_it(self):
+        # What a walk remembered of a directory it could not look in was the
+        # error, and an error holds every frame it passed through, those of
+        # the snapshot with all they had built among them. Only a full
+        # collection freed a circle like that, so replies of tens of
+        # megabytes stayed in memory after they were sent, several at a time.
+        self.unplaceable()
+        self.put(os.path.join(self.a, ".codex", "sessions", "2026", "12", "23", "rollout-x.jsonl"))
+        self.put(os.path.join(self.a, ".grok", "sessions", "w", "a-file"))
+        walks, real = weakref.WeakSet(), helper.HomeWalk.__init__
+
+        def tracked(walk, home):
+            real(walk, home)
+            walks.add(walk)
+        self.addCleanup(gc.enable)
+        gc.disable()
+        for foreign in (self.owner, None):
+            for limit in (helper.MAX_FAILED_LOOKS_PER_HOME, 1):
+                with mock.patch.object(helper, "cross_user", return_value=foreign), \
+                        mock.patch.object(helper, "MAX_FAILED_LOOKS_PER_HOME", limit), \
+                        mock.patch.object(helper.HomeWalk, "__init__", tracked):
+                    snap = helper.snapshot()
+                    self.assertTrue(snap["omitted"])
+                    self.assertEqual(helper.whole_chunk(os.path.join(self.a, ".local", "x"), 1,
+                                                        helper.shipped_opener(self.a)), None)
+                del snap
+                # A walk is held by the frames that made it, so while one
+                # of those is held it is still here.
+                self.assertEqual(len(walks), 0, (foreign, limit))
+
+    def test_files_where_directories_belong_cost_little_to_remember(self):
+        # Each took over three thousand bytes, nearly all of it frames, and
+        # one home may hold a hundred thousand.
+        count = 1000
+        sessions = os.path.join(self.a, ".grok", "sessions", "w")
+        os.makedirs(sessions)
+        for index in range(count):
+            open(os.path.join(sessions, "s%05d" % index), "w").close()
+        with self.foreign():
+            helper.snapshot()
+            tracemalloc.start()
+            self.addCleanup(tracemalloc.stop)
+            snap = helper.snapshot()
+            peak = tracemalloc.get_traced_memory()[1]
+        self.assertEqual(snap["omitted"], [])
+        self.assertLess(peak / count, 1500)
+
+    def test_a_claude_root_that_cannot_be_resolved_is_not_read_as_gone(self):
+        self.chain(os.path.join(self.a, ".claude-x", "projects"))
+        os.symlink("nowhere", os.path.join(self.a, ".claude-y"))
+        with self.foreign():
+            snap = helper.snapshot()
+        reasons = dict((item["path"], item["reason"]) for item in snap["omitted"])
+        self.assertEqual(list(reasons), [os.path.join(self.a, ".claude-x", "projects")])
+        self.assertIn("cannot", reasons[os.path.join(self.a, ".claude-x", "projects")])
+
     def test_own_home_still_follows_its_links(self):
         # This process's own home is read as before: nothing it could be
         # shown through a link is more than it can read itself.
@@ -1227,15 +2673,43 @@ class CrossUserReadTests(unittest.TestCase):
         self.assertNotIn(path, self.paths(snap))
 
     def test_walk_never_follows_a_link_that_appears_after_resolving(self):
-        # The path is resolved, then a directory on it becomes a link out.
+        # The directory is worked out, then becomes a link out. The kernel
+        # would follow it for any call given the whole path, a stat too,
+        # and the user can swap the two as fast as they like.
         real = self.put(os.path.join(self.a, "d", "f"), b"mine")
         self.put(os.path.join(self.outside, "f"), b"secret")
         with self.foreign():
-            opener = helper.shipped_opener(self.a)
+            walk = helper.HomeWalk(self.a)
+            self.addCleanup(walk.close)
+            self.assertEqual(walk.stat(real).st_size, 4)
+            self.assertEqual(helper.whole_chunk(real, 6, walk.opener), (0, b"mine"))
             shutil.rmtree(os.path.join(self.a, "d"))
             os.symlink(self.outside, os.path.join(self.a, "d"))
-            with mock.patch.object(helper.os.path, "realpath", lambda p: p):
-                self.assertIsNone(helper.whole_chunk(real, 6, opener))
+            for kept in (True, False):
+                if not kept:
+                    walk.close()
+                with Touched() as touched:
+                    self.assertRaises(OSError, walk.stat, real)
+                    self.assertFalse(walk.holds(real))
+                    self.assertEqual(walk.list(os.path.join(self.a, "d")), [])
+                    self.assertIsNone(helper.whole_chunk(real, 6, walk.opener))
+                self.assertEqual(touched.under(self.outside), [])
+
+    def test_a_file_swapped_for_a_link_after_the_look_is_not_followed(self):
+        # The same swap one level down, between the look at a file and its
+        # opening. The link leads to a file of the same user's, so only the
+        # open itself can tell.
+        real = self.put(os.path.join(self.a, "d", "f"), b"mine")
+        secret = self.put(os.path.join(self.outside, "f"), b"secret")
+        found = helper.HomeWalk.find
+
+        def swapping(walk, path):
+            answer = found(walk, path)
+            os.remove(real)
+            os.symlink(secret, real)
+            return answer
+        with self.foreign(), mock.patch.object(helper.HomeWalk, "find", swapping):
+            self.assertIsNone(helper.whole_chunk(real, 6, helper.shipped_opener(self.a)))
 
     def test_fifo_swapped_in_after_the_stat_does_not_hang(self):
         fifo = os.path.join(self.a, "events.jsonl")
@@ -1536,6 +3010,7 @@ class MirrorEquivalenceTests(unittest.TestCase):
     CODEX = ".codex/sessions/2026/10/22/rollout-demo.jsonl"
 
     def setUp(self):
+        stop_the_clock(self)
         self.home = os.path.realpath(tempfile.mkdtemp(prefix="swarmbar-mirror-"))
         self.env = mock.patch.dict(os.environ, {"SWARMBAR_HELPER_HOMES": self.home})
         self.env.start()
