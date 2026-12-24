@@ -1131,7 +1131,8 @@ struct RemoteHookRelayTests {
         #expect(flood.terminationStatus == 0)
         let (ask, answer) = try post("OpenCodePermission", to: homes[1], body: [
             "id": "per_1", "sessionID": "ses_b", "permission": "bash", "patterns": ["ls -la"],
-            "directory": "/home/b/web", "call": ["tool": "bash", "input": ["command": "ls -la"]],
+            "directory": "/home/b/web",
+            "call": ["sessionID": "ses_b", "tool": "bash", "input": ["command": "ls -la"]],
         ])
         defer { if ask.isRunning { ask.terminate() } }
 
