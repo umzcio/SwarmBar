@@ -5584,9 +5584,13 @@ def read_lines(sock, stopping):
         if not chunk:
             return
         buffered += chunk
-        while b"\n" in buffered:
-            line, buffered = buffered.split(b"\n", 1)
-            yield line
+        if b"\n" in chunk:
+            # All at once: taking them one by one copied the rest of the
+            # read for each, and the other end chooses how short they are.
+            lines = buffered.split(b"\n")
+            buffered = lines.pop()
+            for line in lines:
+                yield line
         if len(buffered) > MAX_BROKER_LINE:
             return
 

@@ -5176,6 +5176,34 @@ class FollowerRelayTests(unittest.TestCase):
         self.assertEqual([(e["event"], e["rid"]) for e in everything_written(relay, sink)],
                          [("hook", "real"), ("hook_resolved", "real")])
 
+    def lines_from(self, chunks):
+        """What read_lines makes of these reads, then EOF."""
+        reads = list(chunks) + [b""]
+        sock = mock.Mock()
+        sock.recv.side_effect = lambda size: reads.pop(0)
+        return list(helper.read_lines(sock, lambda: False))
+
+    def test_lines_are_split_wherever_the_reads_fall(self):
+        whole = b'{"a": 1}\n\n{"b": 2}\n{"c"'
+        expected = [b'{"a": 1}', b"", b'{"b": 2}']
+        self.assertEqual(self.lines_from([whole]), expected)
+        self.assertEqual(self.lines_from(whole[i:i + 1] for i in range(len(whole))), expected)
+        self.assertEqual(self.lines_from([whole[:9], whole[9:]]), expected)
+
+    def test_short_lines_cost_a_broker_no_more_than_long_ones(self):
+        # Whoever holds a home's lock is its broker, and copying the rest of
+        # a read for every line in it let blank ones keep a thread of the
+        # helper every home shares busy for as long as they came. This much
+        # at once cost over ten seconds that way, and costs a fraction of one.
+        blank = b"\n" * (1024 * 1024)
+        began = time.monotonic()
+        self.assertEqual(len(self.lines_from([blank])), len(blank))
+        self.assertLess(time.monotonic() - began, 4)
+
+    def test_a_line_that_never_ends_stops_the_reading(self):
+        with mock.patch.object(helper, "MAX_BROKER_LINE", 100):
+            self.assertEqual(self.lines_from([b"a\n" + b"x" * 60, b"x" * 60, b"\nlate\n"]), [b"a"])
+
     def test_a_request_id_that_is_no_string_ends_nothing(self):
         for rid in ([], {}, None, 7):
             self.hub.relay_message(self.hook(rid=rid))
