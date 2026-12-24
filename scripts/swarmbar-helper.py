@@ -4522,6 +4522,13 @@ MAX_HOOK_BODY = 256 * 1024
 # An oversized body up to this is read and discarded, so its client gets the
 # {} rather than a broken pipe mid-send. Past it the connection just closes.
 MAX_HOOK_DRAIN = 4 * 1024 * 1024
+# A body may come in chunks, and each is a few lines of python to take
+# whatever is in it: 256 KB a byte at a time, from as many connections as one
+# home may have, kept every thread here waiting for minutes. A client sends
+# one chunk for each write it makes, and what follows the last is a handful
+# of header lines that are read and forgotten.
+MAX_HOOK_CHUNKS = 1024
+MAX_HOOK_TRAILERS = 16
 # A held request gives up just inside the bridge's own curl -m 350, so the
 # agent hears {} rather than a dropped connection.
 HOLD_SECONDS = 345
@@ -4575,6 +4582,10 @@ MAX_BROKER_LINE = 8 * 1024 * 1024
 RELAYED_RID = re.compile(r"^[0-9A-Za-z_-]{1,64}$")
 HOOK_HEADER_MAX = 65536
 MAX_RELAYED_EVENT = 2 * 1024 * 1024
+# The request line and headers of one hook request together. http.server
+# takes a hundred header lines of 64 KB, and joins folded ones into a single
+# header as long as all of them.
+HOOK_HEAD_MAX = 2 * HOOK_HEADER_MAX
 # What the Mac's JSON readers take of a hook's body. python reads and writes
 # more: NaN and the infinities, integers of any length, nesting past 512. A
 # line holding one is refused whole over there, so the request in it would
@@ -4606,19 +4617,21 @@ EMIT_HOME_BYTES = 4 * 1024 * 1024
 # it is written to keeps nothing waiting, so a home posting events in a loop
 # reached the Mac at full speed, where one budget serves the whole host, and
 # took every other home's held requests down with the connection. Each home
-# draws on a bucket of events and one of bytes, counted as they arrive, that
-# fill at a steady rate up to a burst.
+# draws on a bucket of events and one of bytes that fill at a steady rate up
+# to a burst. Bytes are counted as they come, headers and all, and again as
+# they go, since the line to the Mac can be six times as long.
 #
 # The numbers sit past anything honest. Kimi Code and BearCode fire most
 # often, once for a tool call and three times for one that asks first:
 # twenty agents in one home, each starting eight that ask in the same
 # instant, are 480 events, and each finishing three a second without a pause
 # is 60 a second. A body is text a model wrote, a few hundred bytes a second
-# from each agent, and the byte burst holds sixteen at MAX_HOOK_BODY.
+# from each agent, and the byte burst takes fifteen at MAX_HOOK_BODY, in and
+# out.
 HOME_EVENT_BURST = 512
 HOME_EVENTS_PER_SECOND = 64
-HOME_BYTE_BURST = 4 * 1024 * 1024
-HOME_BYTES_PER_SECOND = 512 * 1024
+HOME_BYTE_BURST = 8 * 1024 * 1024
+HOME_BYTES_PER_SECOND = 1024 * 1024
 # Decisions to hold (permission_check) running at once for one home. A
 # decision answered {} at DECIDE_SECONDS cannot be stopped, so its thread
 # runs on, and it counts here until it really ends: past this share a
@@ -5694,27 +5707,31 @@ def drop_connection(sock):
 
 def read_hook_body(handler):
     """The request body, or None when it is too large or malformed."""
+    handler.rfile.limit = None
     if "chunked" in handler.headers.get("Transfer-Encoding", "").lower():
         # node's http.request sends chunked unless told a length, and the
         # OpenCode plugin posts through it.
-        data = b""
-        while True:
+        chunks, held = [], 0
+        for _ in range(MAX_HOOK_CHUNKS + 1):
             line = handler.rfile.readline(1024)
             try:
                 size = int(line.split(b";", 1)[0].strip(), 16)
             except ValueError:
                 return None
             if size == 0:
-                while handler.rfile.readline(1024).strip():
-                    pass
-                return data
-            if size < 0 or len(data) + size > MAX_HOOK_BODY:
+                for _ in range(MAX_HOOK_TRAILERS):
+                    if not handler.rfile.readline(1024).strip():
+                        break
+                return b"".join(chunks)
+            held += size
+            if size < 0 or held > MAX_HOOK_BODY:
                 return None
             chunk = handler.rfile.read(size)
             if len(chunk) != size:
                 return None
-            data += chunk
+            chunks.append(chunk)
             handler.rfile.readline(1024)
+        return None
     try:
         length = int(handler.headers.get("Content-Length", "0"))
     except ValueError:
@@ -5730,6 +5747,33 @@ def read_hook_body(handler):
         return None
     data = handler.rfile.read(length) if length else b""
     return data if len(data) == length else None
+
+
+class CountedReader(object):
+    """A connection as http.server reads a request from it. All that comes is
+    counted, since its home pays for the whole of it, and a head that goes on
+    past HOOK_HEAD_MAX is refused the way one of too many lines is."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.taken = 0
+        # Until the head is in. A body has limits of its own.
+        self.limit = HOOK_HEAD_MAX
+
+    def counted(self, data):
+        self.taken += len(data)
+        if self.limit is not None and self.taken > self.limit:
+            raise http.client.HTTPException("more than %d bytes" % self.limit)
+        return data
+
+    def readline(self, size=-1):
+        return self.counted(self.stream.readline(size))
+
+    def read(self, size=-1):
+        return self.counted(self.stream.read(size))
+
+    def close(self):
+        self.stream.close()
 
 
 class _QuietServer(socketserver.ThreadingUnixStreamServer):
@@ -5789,6 +5833,7 @@ class HookHandler(http.server.BaseHTTPRequestHandler):
         # connection is dropped unanswered. A held request is read long
         # before its wait begins, so holding is untouched.
         http.server.BaseHTTPRequestHandler.setup(self)
+        self.rfile = CountedReader(self.rfile)
         self.reaper = threading.Timer(HOOK_REQUEST_SECONDS, self.reap)
         self.reaper.daemon = True
         self.reaper.start()
@@ -6248,14 +6293,17 @@ class HookHome(object):
         except OSError:
             body = None
         handler.request_read = True
+        account = handler.headers.get("X-Claude-Account", "").strip() or None
         # Over its home's rate, a request is answered like any that is not
         # forwarded, before it is parsed or anything is looked up for it: no
         # Mac hears of it, so nothing could answer it, and its agent shows
         # its own prompt.
         payload = None
-        if body is not None and self.relay.admit(self.home, len(body)):
+        if body is not None and self.relay.admit(self.home, handler.rfile.taken):
             payload = parse_line(body)
-        if match is None or payload is None or not mac_can_read(payload) or self.closing:
+        # A follower takes no longer account either (followed_hook).
+        if match is None or payload is None or not mac_can_read(payload) or self.closing \
+                or (account is not None and len(account) > HOOK_HEADER_MAX):
             handler.answer({})
             return
         event = match.group(1)
@@ -6264,7 +6312,6 @@ class HookHome(object):
         peer, holdable, agent = [], event == "OpenCodePermission", None
         if event == "PermissionRequest":
             peer, holdable, agent = self.decide(handler.connection, payload)
-        account = handler.headers.get("X-Claude-Account", "").strip() or None
         message = {
             "event": "hook",
             "rid": uuid.uuid4().hex,
@@ -6517,6 +6564,7 @@ class HookRelay(object):
                 self.turns.append(share)
             share.lines.append(line)
             share.lines_bytes += size
+            share.bytes -= size
             self.waiting += 1
             self.waiting_bytes += size
             self.ready.notify()

@@ -4913,21 +4913,123 @@ class HookBudgetTests(unittest.TestCase):
             everything_written(self.relay, self.sink)
             self.assertEqual(len(self.from_home(self.a)), 25)
 
+    def send(self, home, request):
+        """One whole request as given, and what came back: the body of the
+        answer, or None for a connection closed without one."""
+        client = self.connect(home)
+        try:
+            client.sendall(request)
+        except OSError:
+            # Closed on it before all of it was read.
+            pass
+        try:
+            answer = read_response(client)
+        except OSError:
+            return None
+        return answer and answer[2]
+
+    def events_after(self, home, requests):
+        """How many of `requests`, sent one after another, reach the Mac."""
+        before = len(self.from_home(home))
+        for request in requests:
+            self.send(home, request)
+            everything_written(self.relay, self.sink)
+        return len(self.from_home(home)) - before
+
+    def request(self, body=b"{}", head=b"", event=b"Stop"):
+        return (b"POST /hook/%s HTTP/1.1\r\nHost: s\r\n%sContent-Length: %d\r\n\r\n%s"
+                % (event, head, len(body), body))
+
     def test_a_home_is_held_to_its_bytes_over_time(self):
-        body = {"session_id": "s1", "pad": "x" * 40000}
-        with mock.patch.object(helper, "HOME_BYTE_BURST", 100000), \
+        # 40 KB as it comes, and 40 KB again on its way to the Mac.
+        body = self.request(json.dumps({"session_id": "s1", "pad": "x" * 40000}).encode())
+        with mock.patch.object(helper, "HOME_BYTE_BURST", 200000), \
                 mock.patch.object(helper, "HOME_BYTES_PER_SECOND", 50000):
-            for _ in range(5):
-                self.assertEqual(read_response(self.ask(self.a, "Stop", body))[2], {})
-            read_response(self.ask(self.b, "Stop", body))
-            everything_written(self.relay, self.sink)
-            self.assertEqual(len(self.from_home(self.a)), 2)
-            self.assertEqual(len(self.from_home(self.b)), 1)
+            self.assertEqual(self.events_after(self.a, [body] * 5), 2)
+            self.assertEqual(self.events_after(self.b, [body]), 1)
             self.clock.advance(1)
-            read_response(self.ask(self.a, "Stop", body))
-            read_response(self.ask(self.a, "Stop", body))
-            everything_written(self.relay, self.sink)
-            self.assertEqual(len(self.from_home(self.a)), 3)
+            self.assertEqual(self.events_after(self.a, [body] * 2), 1)
+
+    def test_everything_a_request_carries_is_counted(self):
+        # The body was all that counted. A header, or an event's name, went
+        # to the Mac with it for nothing, 64 times a second.
+        with mock.patch.object(helper, "HOME_BYTE_BURST", 200000), \
+                mock.patch.object(helper, "HOME_BYTES_PER_SECOND", 1):
+            for request in (self.request(head=b"X-Claude-Account: " + b"a" * 45000 + b"\r\n"),
+                            self.request(event=b"S" * 45000),
+                            self.request(head=b"X-Other: " + b"a" * 60000 + b"\r\n")):
+                self.relay.shares.clear()
+                self.assertLessEqual(self.events_after(self.a, [request] * 5), 3, request[:40])
+                self.relay.shares.clear()
+
+    def test_what_an_event_grows_to_on_its_way_is_counted(self):
+        # python writes a byte outside ASCII as six, so what is cheap to
+        # send need not be cheap to pass on.
+        plain = self.request(b'{"pad": "' + b"x" * 10000 + b'"}')
+        grown = self.request(b'{"pad": "' + b"\x7f" * 10000 + b'"}')
+        with mock.patch.object(helper, "HOME_BYTE_BURST", 100000), \
+                mock.patch.object(helper, "HOME_BYTES_PER_SECOND", 1):
+            self.assertEqual(self.events_after(self.a, [plain] * 8), 5)
+            self.assertEqual(self.events_after(self.b, [grown] * 8), 2)
+
+    def test_an_account_longer_than_a_follower_takes_is_not_passed_on(self):
+        # http.server joins the lines of a folded header, so one could be as
+        # long as a hundred of them.
+        line = b"a" * 40000
+        folded = b"X-Claude-Account: " + line + b"\r\n " + line + b"\r\n"
+        self.assertEqual(self.send(self.a, self.request(head=folded)), {})
+        self.assertEqual(everything_written(self.relay, self.sink), [])
+        self.assertEqual(self.send(self.a, self.request(
+            head=b"X-Claude-Account: " + line + b"\r\n")), {})
+        self.assertEqual([e["account"] for e in everything_written(self.relay, self.sink)],
+                         [line.decode()])
+
+    def test_a_head_of_more_than_its_share_is_cut_off(self):
+        # A hundred lines of 64 KB are what http.server takes by itself, from
+        # each of 64 connections.
+        lines = b"".join(b"X-%d: %s\r\n" % (n, b"y" * 60000) for n in range(20))
+        client = self.connect(self.a)
+        try:
+            client.sendall(self.request(head=lines))
+        except OSError:
+            pass
+        self.assertTrue(wait_until(lambda: not self.relay.hubs[self.a].servers[0].active))
+        self.assertEqual(everything_written(self.relay, self.sink), [])
+        # As many lines as a client sends, or twice that, are no trouble.
+        lines = b"".join(b"X-%d: y\r\n" % n for n in range(60))
+        self.assertEqual(self.send(self.a, self.request(head=lines)), {})
+        self.assertEqual(len(everything_written(self.relay, self.sink)), 1)
+
+    def chunked(self, chunks, trailers=b""):
+        return (b"POST /hook/Stop HTTP/1.1\r\nHost: s\r\nTransfer-Encoding: chunked\r\n\r\n"
+                + b"".join(b"%x\r\n%s\r\n" % (len(chunk), chunk) for chunk in chunks)
+                + b"0\r\n" + trailers + b"\r\n")
+
+    def test_a_body_in_more_chunks_than_a_client_sends_is_not_read(self):
+        # Each is a few lines of python however little it holds. 256 KB a
+        # byte at a time, from every connection a home may have, stopped the
+        # helper for every other home until the Mac ended it.
+        body = b'{"session_id": "s1", "pad": "%s"}' % (b"x" * 5000)
+        by = lambda size: [body[i:i + size] for i in range(0, len(body), size)]
+        self.assertEqual(self.send(self.a, self.chunked(by(64), b"X-After: 1\r\n")), {})
+        self.assertEqual([e["body"] for e in everything_written(self.relay, self.sink)],
+                         [json.loads(body)])
+        reads = []
+        real = helper.CountedReader.read
+        with mock.patch.object(helper.CountedReader, "read",
+                               lambda reader, size=-1: (reads.append(size), real(reader, size))[1]):
+            self.send(self.a, self.chunked(by(1)))
+            self.assertTrue(wait_until(lambda: not self.relay.hubs[self.a].servers[0].active))
+        self.assertLessEqual(len(reads), helper.MAX_HOOK_CHUNKS + 1)
+        self.assertEqual(len(everything_written(self.relay, self.sink)), 1)
+
+    def test_what_follows_the_last_chunk_is_read_a_few_lines_of(self):
+        lines = []
+        real = helper.CountedReader.readline
+        with mock.patch.object(helper.CountedReader, "readline",
+                               lambda reader, size=-1: (lines.append(size), real(reader, size))[1]):
+            self.assertIn(self.send(self.a, self.chunked([b"{}"], b"a: b\r\n" * 5000)), ({}, None))
+        self.assertLessEqual(len(lines), 10 + helper.MAX_HOOK_TRAILERS)
 
     def test_a_request_over_its_homes_rate_is_answered_at_once(self):
         # Dropped with nobody told, so its agent must not wait for an answer
@@ -4964,9 +5066,13 @@ class HookBudgetTests(unittest.TestCase):
             for n in range(60):
                 self.assertTrue(self.relay.admit(self.a, size), (second, n))
         self.assertEqual([w for w in self.relay.refresh() if "dropped" in w], [])
-        # And the largest body the socket takes, sixteen times over.
-        for n in range(16):
-            self.assertTrue(self.relay.admit(self.b, helper.MAX_HOOK_BODY), n)
+        # And the largest body the socket takes, fifteen times over, each
+        # passed on before the next.
+        largest = {"event": "hook", "home": self.b, "body": {"pad": "x" * (helper.MAX_HOOK_BODY - 11)}}
+        for n in range(15):
+            self.assertTrue(self.relay.admit(self.b, helper.MAX_HOOK_BODY + 400), n)
+            self.assertTrue(self.relay.emit(largest), n)
+            self.assertTrue(wait_until(lambda: self.relay.waiting == 0))
 
     def test_the_end_of_a_hold_is_never_dropped(self):
         # A lost one leaves a row offering Approve for a request that is
