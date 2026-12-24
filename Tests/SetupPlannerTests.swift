@@ -718,6 +718,144 @@ import Testing
         #expect(Self.change(plan, at: "/root/.config/opencode/plugins/swarmbar-remote.js") == nil)
     }
 
+    // MARK: OpenCode's rule order
+
+    private static let openCodePath = "/root/.config/opencode/opencode.json"
+    private static let openCodeSpec = "file:///root/.config/opencode/plugins/swarmbar-remote.js"
+
+    /// A host with one OpenCode config, as it is now and as its backup has it.
+    private static func openCodeProbe(
+        _ text: String, backup: String?, path: String = openCodePath, plugin: String? = nil
+    ) -> ProbeResult {
+        Self.probe(
+            tools: ["/root": ["opencode"]], installed: ["/root": ["opencode"]],
+            configs: ["/root": [Self.config("opencode", path, text, backup: backup)]],
+            bridges: ["/root": [.init(path: "/root/.config/opencode/plugins/swarmbar-remote.js",
+                                      sha256: Self.sha(plugin ?? Self.bridges.openCodePlugin))]])
+    }
+
+    /// Two configs with the same rules in another order are not the same
+    /// config: OpenCode follows the last rule that matches. Undo once took
+    /// the backup for its own result by a comparison that ignores order.
+    @Test func undoTakesTheBackupOnlyWhenItsOrderIsTheSame() throws {
+        let sorted = try ReorderedOpenCodeConfig.rewritten(plugins: [Self.openCodeSpec])
+        let undone = try OpenCodeConfigTransform.uninstall(sorted, family: .remote)
+        let reordered = Self.openCodeProbe(sorted, backup: ReorderedOpenCodeConfig.original)
+        let plan = try SetupPlanner.undoPlan(probe: reordered, watchAs: .everyUser)
+        #expect(Self.text(plan, at: Self.openCodePath) == undone)
+
+        // In the same order it is the person's own file, spacing, escapes
+        // and numbers as they wrote them, which an older version lost.
+        let original = "{ \"agent\": {\"z\": 1.0},\n  \"temperature\" : 0.7,   \"theme\": \"a\\/\\u00e9\" }"
+        let spaced = Self.openCodeProbe(
+            try ReorderedOpenCodeConfig.rewritten(original, plugins: [Self.openCodeSpec]), backup: original)
+        #expect(Self.text(try SetupPlanner.undoPlan(probe: spaced, watchAs: .everyUser), at: Self.openCodePath)
+            == original)
+    }
+
+    /// Setting a host up and undoing it changes the plugin list and no
+    /// other byte, also when the person laid the file out afresh in
+    /// between: the backup stands in only for a file SwarmBar once wrote
+    /// back whole.
+    @Test func settingUpAndUndoingTouchesOnlyThePluginList() throws {
+        let original = ReorderedOpenCodeConfig.original
+        let setUp = try Self.plan(Self.openCodeProbe(original, backup: nil))
+        let installed = try #require(Self.text(setUp, at: Self.openCodePath))
+        let added = ",\n  \"plugin\": [\n    \"\(Self.openCodeSpec)\"\n  ]"
+        #expect(installed.replacingOccurrences(of: added, with: "") == original)
+
+        for spacing in ["  ", "    ", "\t"] {
+            func laidOut(_ text: String) -> String { text.replacingOccurrences(of: "\n  ", with: "\n" + spacing) }
+            let undo = try SetupPlanner.undoPlan(
+                probe: Self.openCodeProbe(laidOut(installed), backup: original), watchAs: .everyUser)
+            #expect(Self.text(undo, at: Self.openCodePath) == laidOut(original))
+        }
+    }
+
+    /// A plan says when a config's rules are in another order than its
+    /// backup's, and changes nothing about it: the person may have moved
+    /// them since. Asked to, it puts them back in one guarded write.
+    @Test func aReorderedConfigIsToldAndPutBackOnlyWhenAsked() throws {
+        let sorted = try ReorderedOpenCodeConfig.rewritten(plugins: [Self.openCodeSpec])
+        let probe = Self.openCodeProbe(sorted, backup: ReorderedOpenCodeConfig.original)
+        let plan = try Self.plan(probe)
+        #expect(plan.changes.isEmpty)
+        #expect(plan.orderRestores.map(\.path) == [Self.openCodePath])
+
+        let asked = plan.restoringOrder()
+        #expect(asked.orderRestores.isEmpty)
+        let change = try #require(asked.changes.first)
+        #expect(asked.changes.count == 1)
+        #expect(Self.newText(change)
+            == OpenCodeConfigTransform.restoringRuleOrder(sorted, from: ReorderedOpenCodeConfig.original))
+        #expect(change.expectSHA256 == Self.sha(sorted))
+        #expect(change.tool == .openCode)
+        #expect(change.home == RemoteHome(path: "/root", user: "root"))
+        #expect(change.description == "Put the permission rules in \(Self.openCodePath) back in the order "
+            + "they had before SwarmBar")
+
+        // Nothing to say: the order is right, or there is no backup.
+        for (text, backup) in [(ReorderedOpenCodeConfig.original, ReorderedOpenCodeConfig.original), (sorted, nil)] {
+            #expect(try Self.plan(Self.openCodeProbe(text, backup: backup)).orderRestores.isEmpty)
+        }
+    }
+
+    /// A config the plan writes anyway is still written once, against one
+    /// hash, with both changes in it and what waits on it unmoved.
+    @Test func theOrderGoesInWithTheChangeAlreadyPlanned() throws {
+        let sorted = try ReorderedOpenCodeConfig.rewritten(plugins: nil)
+        let setUp = try Self.plan(Self.openCodeProbe(
+            sorted, backup: ReorderedOpenCodeConfig.original, plugin: "// an older plugin\n"))
+        let both = setUp.restoringOrder()
+        #expect(both.changes.map(\.path) == setUp.changes.map(\.path))
+        #expect(both.changes.map(\.dependsOn) == setUp.changes.map(\.dependsOn))
+        let change = try #require(Self.change(both, at: Self.openCodePath))
+        #expect(change.dependsOn == [try #require(Self.index(both, at: "/root/.config/opencode/plugins/swarmbar-remote.js"))])
+        let text = try #require(Self.newText(change))
+        #expect(OpenCodeConfigTransform.isInstalled(text, family: .remote))
+        #expect(OpenCodeConfigTransform.restoringRuleOrder(text, from: ReorderedOpenCodeConfig.original) == nil)
+        #expect(change.description == "Add the SwarmBar plugin to \(Self.openCodePath), and put its permission rules "
+            + "back in the order they had before SwarmBar")
+
+        let undo = try SetupPlanner.undoPlan(
+            probe: Self.openCodeProbe(try ReorderedOpenCodeConfig.rewritten(plugins: [Self.openCodeSpec]),
+                                      backup: ReorderedOpenCodeConfig.original), watchAs: .everyUser)
+        let undone = undo.restoringOrder()
+        #expect(undone.changes.map(\.path) == undo.changes.map(\.path))
+        #expect(undone.changes.last?.dependsOn == [0])
+        let left = try #require(Self.text(undone, at: Self.openCodePath))
+        #expect(!OpenCodeConfigTransform.isInstalled(left, family: .remote))
+        #expect(OpenCodeConfigTransform.restoringRuleOrder(left, from: ReorderedOpenCodeConfig.original) == nil)
+    }
+
+    /// The order is a home's own to have back: never through a config that
+    /// leads out of it, in a place the helper does not write, or shared
+    /// with another home that owns it. And a hand edit to the list is no
+    /// obstacle to it.
+    @Test func onlyAHomesOwnConfigsAreOffered() throws {
+        let sorted = try ReorderedOpenCodeConfig.rewritten(plugins: [Self.openCodeSpec])
+        for path in ["/home/other/.config/opencode/opencode.json", "/root/.config/nested/opencode.json"] {
+            let probe = Self.openCodeProbe(sorted, backup: ReorderedOpenCodeConfig.original, path: path)
+            #expect(try Self.plan(probe).orderRestores.isEmpty, "\(path)")
+            #expect(try SetupPlanner.undoPlan(probe: probe, watchAs: .everyUser).orderRestores.isEmpty, "\(path)")
+        }
+        let shared = { (home: String, readable: Bool) in
+            ProbeResult.ConfigFile(
+                tool: "opencode", path: "\(home)/.config/opencode/opencode.json",
+                sha256: readable ? Self.sha(sorted) : nil, text: readable ? sorted : nil, dev: 7, ino: 9,
+                backupText: readable ? ReorderedOpenCodeConfig.original : nil)
+        }
+        let two = Self.probe(
+            homes: ["/root": "root", "/home/u": "u"], tools: ["/root": ["opencode"], "/home/u": ["opencode"]],
+            configs: ["/home/u": [shared("/home/u", false)], "/root": [shared("/root", true)]])
+        #expect(try Self.plan(two).orderRestores.map(\.path) == [Self.openCodePath])
+
+        let pair = sorted.replacingOccurrences(of: "\"\(Self.openCodeSpec)\"", with: "[\"other\", {}]")
+        let byHand = try Self.plan(Self.openCodeProbe(pair, backup: ReorderedOpenCodeConfig.original)).restoringOrder()
+        #expect(byHand.changes.map(\.isSent) == [false, true])
+        #expect(byHand.changes.map(\.path) == [Self.openCodePath, Self.openCodePath])
+    }
+
     // MARK: The command
 
     /// The scripts a prompt asks the agent to save and run, each without

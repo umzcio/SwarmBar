@@ -31,6 +31,16 @@ final class IntegrationManager {
 
     private(set) var states: [AgentTool: InstallState] = [:]
 
+    /// An OpenCode config here has its permission rules in another order
+    /// than its backup. OpenCode follows the last rule that matches, and
+    /// earlier versions of SwarmBar wrote the file back sorted.
+    private(set) var openCodeRulesMoved = false
+
+    /// What Settings says about it, beside "Restore order". It doesn't say
+    /// whose doing it was: the person may have moved them since.
+    static let openCodeOrderNotice = "Your OpenCode permission rules are in a different order than before "
+        + "SwarmBar, and OpenCode follows the last one that matches."
+
     /// Marks a bridge script that posts to SwarmBar's owner-only Unix
     /// socket. An installed copy in Application Support without this
     /// marker predates the socket and posts to the loopback port, which
@@ -67,6 +77,7 @@ final class IntegrationManager {
         states[.kimiCode] = detectTomlTool(configDir: ".kimi-code")
         states[.bearCode] = detectTomlTool(configDir: ".bearcode")
         states[.openCode] = detectOpenCode()
+        openCodeRulesMoved = openCodeConfigs.contains { (try? orderRestored($0)) != nil }
     }
 
     private func detectClaude() -> InstallState {
@@ -180,13 +191,35 @@ final class IntegrationManager {
         }
     }
 
-    private func openCodeConfigURL() -> URL? {
-        let dir = home.appendingPathComponent(".config/opencode")
-        for name in ["opencode.jsonc", "opencode.json"] {
-            let url = dir.appendingPathComponent(name)
-            if fm.fileExists(atPath: url.path) { return url }
+    private func openCodeConfigURL() -> URL? { openCodeConfigs.first }
+
+    /// The configs that are there, the one the switch edits first.
+    private var openCodeConfigs: [URL] {
+        ["opencode.jsonc", "opencode.json"]
+            .map { home.appendingPathComponent(".config/opencode").appendingPathComponent($0) }
+            .filter { fm.fileExists(atPath: $0.path) }
+    }
+
+    /// Puts the permission rules back in the order the backup has them,
+    /// and changes nothing else.
+    func restoreOpenCodeOrder() {
+        do {
+            for config in openCodeConfigs {
+                if let restored = try orderRestored(config) { try writeBackedUp(restored, to: config) }
+            }
+            refresh()
+        } catch {
+            states[.openCode] = .failed(error.localizedDescription)
         }
-        return nil
+    }
+
+    /// The config with its rules in its backup's order, or nil when they
+    /// are already, or there is no backup to go by.
+    private func orderRestored(_ config: URL) throws -> String? {
+        let backup = backupURL(for: config)
+        guard fm.fileExists(atPath: backup.path) else { return nil }
+        return OpenCodeConfigTransform.restoringRuleOrder(
+            try readOrEmpty(config, fallback: ""), from: try readOrEmpty(backup, fallback: ""))
     }
 
     // MARK: - File plumbing
@@ -299,11 +332,16 @@ final class IntegrationManager {
     /// symlink so shared dotfiles stay shared.
     private func writeBackedUp(_ text: String, to url: URL) throws {
         let resolved = url.resolvingSymlinksInPath()
-        let backup = resolved.appendingPathExtension("backup-swarmbar")
+        let backup = backupURL(for: url)
         if fm.fileExists(atPath: resolved.path), !fm.fileExists(atPath: backup.path) {
             try fm.copyItem(at: resolved, to: backup)
         }
         try Self.writePreservingLinks(text, to: resolved)
+    }
+
+    /// Beside the file itself, wherever a link to it is.
+    private func backupURL(for url: URL) -> URL {
+        url.resolvingSymlinksInPath().appendingPathExtension("backup-swarmbar")
     }
 
     /// Writes `text` to `url` so that every hardlink to it sees the new

@@ -511,6 +511,177 @@ struct OpenCodeToggleTests {
         #expect(!exists(backup))
         #expect(try FileManager.default.attributesOfItem(atPath: config.path)[.systemFileNumber] as? Int == before)
     }
+
+    /// A config an earlier version sorted. Saying so writes nothing, and
+    /// putting the rules back leaves the plugin, and the backup, alone.
+    @Test func reorderedRulesAreToldAndPutBackWhenAsked() throws {
+        let sorted = try ReorderedOpenCodeConfig.rewritten()
+        try Data(sorted.utf8).write(to: config)
+        let manager = IntegrationManager(home: home)
+        manager.refresh()
+        #expect(!manager.openCodeRulesMoved, "there is no backup to go by")
+
+        try Data(ReorderedOpenCodeConfig.original.utf8).write(to: backup)
+        manager.refresh()
+        #expect(manager.openCodeRulesMoved)
+        #expect(try data(config) == Data(sorted.utf8))
+
+        manager.restoreOpenCodeOrder()
+        #expect(!manager.openCodeRulesMoved)
+        #expect(manager.states[.openCode] == .installed)
+        let restored = OpenCodeConfigTransform.restoringRuleOrder(sorted, from: ReorderedOpenCodeConfig.original)
+        #expect(try data(config) == Data(try #require(restored).utf8))
+        #expect(try data(backup) == Data(ReorderedOpenCodeConfig.original.utf8))
+    }
+
+    /// The backup sits beside the file a link leads to, which is the one
+    /// written. A second config OpenCode also reads is looked at too.
+    @Test func theOrderIsPutBackThroughALinkAndInEitherConfig() throws {
+        let shared = home.appendingPathComponent("dotfiles.json")
+        let sorted = try ReorderedOpenCodeConfig.rewritten()
+        try Data(sorted.utf8).write(to: shared)
+        try Data(ReorderedOpenCodeConfig.original.utf8)
+            .write(to: shared.appendingPathExtension("backup-swarmbar"))
+        try FileManager.default.createSymbolicLink(at: config, withDestinationURL: shared)
+        try Data("{}\n".utf8).write(to: config.deletingPathExtension().appendingPathExtension("jsonc"))
+
+        let manager = IntegrationManager(home: home)
+        manager.refresh()
+        #expect(manager.openCodeRulesMoved)
+        manager.restoreOpenCodeOrder()
+        #expect(!manager.openCodeRulesMoved)
+        #expect(try data(shared) != Data(sorted.utf8))
+        let type = try FileManager.default.attributesOfItem(atPath: config.path)[.type] as? FileAttributeType
+        #expect(type == .typeSymbolicLink)
+    }
+}
+
+/// An OpenCode config whose permission rules depend on their order, and
+/// what turning the bridge on in an earlier version made of it.
+enum ReorderedOpenCodeConfig {
+    static let original = """
+    {
+      "$schema": "https://opencode.ai/config.json",
+      "permission": {
+        "webfetch": "ask",
+        "mcp_*": "allow",
+        "bash": { "git *": "allow", "* --force*": "deny" },
+        "*_delete": "deny"
+      },
+      "agent": {
+        "review": { "permission": { "npm *": "allow", "* publish*": "deny" }, "tools": { "forge_*": true, "*_push": false } }
+      },
+      "mode": { "plan": { "permission": { "edit": "allow", "*": "ask" } } },
+      "tools": { "web_*": true, "*_post": false },
+      "provider": { "z": { "temperature": 0.7 }, "a": {} }
+    }
+
+    """
+
+    /// The whole file through a dictionary and back with sorted keys, as
+    /// versions before the list was edited in place wrote it.
+    static func rewritten(_ text: String = original, plugins: [String]? = ["file:///x/plugins/swarmbar.js"]) throws -> String {
+        var root = try #require(try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
+        root["plugin"] = plugins
+        let data = try JSONSerialization.data(
+            withJSONObject: root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+        return String(decoding: data, as: UTF8.self) + "\n"
+    }
+
+    /// The keys of the object a path of keys leads to, in order.
+    static func keys(_ text: String, _ path: String...) throws -> [String] {
+        var node = try #require(JSONText(text)).root
+        for key in path {
+            guard case .object(let members) = node.kind else { return [] }
+            node = try #require(members.first { $0.key == Array(key.utf8) }).value
+        }
+        guard case .object(let members) = node.kind else { return [] }
+        return members.map { String(decoding: $0.key, as: UTF8.self) }
+    }
+}
+
+/// OpenCode follows the last rule that matches, so a config an earlier
+/// version sorted can allow what its owner denied. The backup taken before
+/// that still has the order they wrote.
+struct OpenCodeRuleOrderTests {
+    private typealias Config = ReorderedOpenCodeConfig
+
+    /// Every place OpenCode reads permission rules gets its order back:
+    /// `permission` and the older `tools`, for the whole config and in each
+    /// agent and mode. Nothing else moves, and no byte outside them changes.
+    @Test func theOriginalOrderIsPutBack() throws {
+        let sorted = try Config.rewritten()
+        #expect(try Config.keys(sorted, "permission", "bash") == ["* --force*", "git *"])
+        let restored = try #require(OpenCodeConfigTransform.restoringRuleOrder(sorted, from: Config.original))
+        for path in [["permission"], ["permission", "bash"], ["tools"], ["agent", "review", "permission"],
+                     ["agent", "review", "tools"], ["mode", "plan", "permission"]] {
+            func keys(_ text: String) throws -> [String] {
+                switch path.count {
+                case 1: try Config.keys(text, path[0])
+                case 2: try Config.keys(text, path[0], path[1])
+                default: try Config.keys(text, path[0], path[1], path[2])
+                }
+            }
+            #expect(try keys(restored) == keys(Config.original), "\(path)")
+            #expect(try keys(restored) != keys(sorted), "\(path)")
+        }
+        #expect(try Config.keys(restored) == Config.keys(sorted))
+        #expect(try Config.keys(restored, "provider") == ["a", "z"])
+        // Only moved: the same lines but for the commas that end them, and
+        // the same config, plugin and all.
+        func lines(_ text: String) -> [String] {
+            text.components(separatedBy: "\n").map { $0.hasSuffix(",") ? String($0.dropLast()) : $0 }.sorted()
+        }
+        #expect(lines(restored) == lines(sorted))
+        #expect(restored.utf8.count == sorted.utf8.count)
+        #expect(OpenCodeConfigTransform.isInstalled(restored))
+        #expect(OpenCodeConfigTransform.restoringRuleOrder(restored, from: Config.original) == nil)
+    }
+
+    /// Rules edited since stay edited. One that is new keeps its place
+    /// among the rest, one that changed keeps what it says, and one that
+    /// was taken out does not come back.
+    @Test func laterEditsAreKept() throws {
+        let original = #"{"permission": {"bash": {"git *": "allow", "* --force*": "deny", "npm *": "ask", "* rm*": "deny"}}}"#
+        let now = #"{"permission": {"edit": "ask", "bash": {"* --force*": "ask", "* rm*": "deny", "ls": "allow", "git *": "allow"}}}"#
+        #expect(OpenCodeConfigTransform.restoringRuleOrder(now, from: original)
+            == #"{"permission": {"edit": "ask", "bash": {"git *": "allow", "* --force*": "ask", "ls": "allow", "* rm*": "deny"}}}"#)
+    }
+
+    /// Nothing to say when the order is the same, when no rule is shared,
+    /// or when only something that is not a rule was moved.
+    @Test func anOrderThatAgreesIsLeftAlone() throws {
+        let rules = #"{"permission": {"bash": {"b": "allow", "a": "deny"}}, "model": "m"}"#
+        for (now, before) in [
+            (rules, rules),
+            ("{\n  \"model\": \"m\",\n  \"permission\": { \"bash\": {\n\"b\": \"allow\", \"new\": \"ask\", \"a\": \"deny\" } }\n}", rules),
+            (rules, #"{"permission": "allow"}"#), (#"{"permission": "allow"}"#, rules),
+            (rules, #"{"permission": {"bash": {"c": "allow", "d": "deny"}}}"#), (rules, "{}"), ("{}", rules), ("", rules),
+            (#"{"provider": {"a": 1, "b": 2}}"#, #"{"provider": {"b": 2, "a": 1}}"#),
+            // Neither of these says one order.
+            (rules, "// mine\n" + #"{"permission": {"bash": {"a": "deny", "b": "allow"}}}"#), (rules, "not json"),
+            (rules, #"{"permission": {"bash": {"a": "deny", "b": "allow", "a": "ask"}}}"#),
+        ] {
+            #expect(OpenCodeConfigTransform.restoringRuleOrder(now, from: before) == nil, "\(now) after \(before)")
+        }
+    }
+
+    /// Any shuffle of any rules comes back, whatever is nested or spaced
+    /// how, and only the rules move.
+    @Test func anyShuffleComesBack() throws {
+        var random = SeededRandom(state: 7)
+        for _ in 0..<200 {
+            let patterns = (0..<Int.random(in: 2...6, using: &random)).map { "\"p\($0) \u{E9}*\\\"\"" }
+            func rules(_ order: [String], _ gap: String) -> String {
+                "{\"x\": [1, {}],\(gap)\"permission\": {" + order.map { "\(gap)\($0):\(gap)\"\($0.count)\"" }
+                    .joined(separator: ",") + "\(gap)}}\n"
+            }
+            let before = rules(patterns, " ")
+            let shuffled = patterns.shuffled(using: &random)
+            let restored = OpenCodeConfigTransform.restoringRuleOrder(rules(shuffled, "\n\t"), from: before)
+            #expect(restored == (shuffled == patterns ? nil : rules(patterns, "\n\t")))
+        }
+    }
 }
 
 struct BridgeFamilyTransformTests {

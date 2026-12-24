@@ -216,18 +216,33 @@ private struct IntegrationRow: View {
 
     var body: some View {
         let state = manager.states[tool] ?? .toolMissing
-        HStack(spacing: 11) {
-            ToolChip(tool: tool, size: 28)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(tool.label)
-                    .font(.system(size: 13, weight: .semibold))
-                Text(detail(state))
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(detailStyle(state))
-                    .lineLimit(2)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 11) {
+                ToolChip(tool: tool, size: 28)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(tool.label)
+                        .font(.system(size: 13, weight: .semibold))
+                    Text(detail(state))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(detailStyle(state))
+                        .lineLimit(2)
+                }
+                Spacer(minLength: 12)
+                control(state)
             }
-            Spacer(minLength: 12)
-            control(state)
+            if tool == .openCode, manager.openCodeRulesMoved {
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    Text(IntegrationManager.openCodeOrderNotice)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Button("Restore order") { manager.restoreOpenCodeOrder() }
+                        .controlSize(.small)
+                }
+                // Under the tool's name: the chip's width and its spacing.
+                .padding(.leading, 39)
+            }
         }
         .padding(.horizontal, 13)
         .padding(.vertical, 11)

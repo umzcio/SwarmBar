@@ -65,6 +65,30 @@ struct SetupPlan: Equatable, Sendable {
     var isPartial: Bool = false
     /// The account that pastes the setup command or the prompt.
     var loginUser: String? = nil
+    /// For each OpenCode config whose permission rules are in another order
+    /// than in its backup, the change that puts them back. OpenCode follows
+    /// the last rule that matches, and earlier versions of SwarmBar sorted
+    /// them. Kept out of `changes`, since the person may have moved them
+    /// themselves: they are told, and `restoringOrder` is their say-so.
+    var orderRestores: [PlannedChange] = []
+
+    /// This plan with the order put back too. A config it already writes is
+    /// still written once, against one hash, with both in it.
+    func restoringOrder() -> SetupPlan {
+        var plan = self
+        plan.orderRestores = []
+        var sentAt: [String: Int] = [:]
+        for (index, change) in changes.enumerated() where change.isSent { sentAt[change.path] = index }
+        for restore in orderRestores {
+            if let index = sentAt[restore.path] {
+                plan.changes[index].action = restore.action
+                plan.changes[index].description = restore.description
+            } else {
+                plan.changes.append(restore)
+            }
+        }
+        return plan
+    }
 }
 
 /// The three remote bridge files, as this build bundles them.
@@ -304,8 +328,9 @@ enum SetupPlanner {
         let rootLogin = (loginEUID ?? probe.euid) == 0
         // Root's view names root, never the login user.
         let login = loginUser ?? (loginEUID == nil ? probe.user : nil)
+        let changes = linked(all)
         return SetupPlan(
-            changes: linked(all),
+            changes: changes,
             installHelper: narrow,
             // A root login has no use for a rule that lets it run its own
             // helper, and needs no sudo to run apply.
@@ -315,7 +340,8 @@ enum SetupPlanner {
             system: probe.system,
             useSudo: watchAs == .everyUser && !rootLogin,
             isPartial: narrow && !rootLogin,
-            loginUser: login)
+            loginUser: login,
+            orderRestores: orderRestores(probe, homes, owners, changes))
     }
 
     /// The `.remote` uninstall for every config that names a remote bridge,
@@ -382,6 +408,9 @@ enum SetupPlanner {
                     case .openCode: try OpenCodeConfigTransform.uninstall(text, family: .remote)
                     default: TomlHooksTransform.uninstall(text, family: .remote)
                     }
+                    // Any config but one an older version wrote back whole is
+                    // its owner's to the byte once the entry is out.
+                    if tool == .openCode, !OpenCodeConfigTransform.wasRewritten(text) { return undone }
                     return restoringBackup(undone, backup: file.backupText, tool: tool)
                 }
                 guard var change else { continue }
@@ -424,12 +453,14 @@ enum SetupPlanner {
         }
         markUnwritablePaths(&kept)
         let rootLogin = (loginEUID ?? probe.euid) == 0
+        let changes = linked(configs + kept)
         return SetupPlan(
-            changes: linked(configs + kept), installHelper: false, sudoersUser: nil, watchAs: watchAs,
+            changes: changes, installHelper: false, sudoersUser: nil, watchAs: watchAs,
             helperDestination: helperDestination(homes: homes, watchAs: watchAs), system: probe.system,
             useSudo: watchAs == .everyUser && !rootLogin,
             isPartial: watchAs == .everyUser && !probe.sudoOK && !rootLogin && !isOthersView(probe, loginEUID),
-            loginUser: loginUser ?? (loginEUID == nil ? probe.user : nil))
+            loginUser: loginUser ?? (loginEUID == nil ? probe.user : nil),
+            orderRestores: orderRestores(probe, homes, owners, changes))
     }
 
     /// Whether `probe` is another account's view than the login user's:
@@ -712,15 +743,58 @@ enum SetupPlanner {
                              action: .write(newText: text, mode: configMode), description: description)
     }
 
+    /// The change that puts the permission rules of each OpenCode config
+    /// back in its backup's order, for those that are in another. The same
+    /// files `configChange` may write and no others. One the plan already
+    /// writes carries that text on, and one it leaves to the person for its
+    /// plugin list can still have its rules put back.
+    private static func orderRestores(
+        _ probe: ProbeResult, _ homes: [RemoteHome], _ owners: [String: String], _ changes: [PlannedChange]
+    ) -> [PlannedChange] {
+        var planned: [String: PlannedChange] = [:]
+        for change in changes where change.isSent { planned[change.path] = change }
+        var restores: [PlannedChange] = []
+        var seen = Seen()
+        for home in homes {
+            let spellings = homeSpellings(home, probe)
+            for file in probe.configs[home.path] ?? [] where file.tool == "opencode" {
+                if let key = Seen.key(file), owners[key] != home.path { continue }
+                guard let sha = file.sha256, let current = file.text, let backup = file.backupText,
+                      let relative = relative(file.path, under: spellings),
+                      isConfigShape(relative, tool: .openCode), isShellSafe(file.path),
+                      changes.count + restores.count < maxChanges, seen.first(file.path, file)
+                else { continue }
+                var text = current
+                var description = "Put the permission rules in \(file.path) back in the order they had before SwarmBar"
+                if let change = planned[file.path], case .write(let newText, _) = change.action {
+                    text = newText
+                    description = "\(change.description), and put its permission rules back in the order "
+                        + "they had before SwarmBar"
+                }
+                guard let restored = OpenCodeConfigTransform.restoringRuleOrder(text, from: backup) else { continue }
+                restores.append(PlannedChange(
+                    tool: .openCode, path: file.path, expectSHA256: sha,
+                    action: .write(newText: restored, mode: configMode), description: description, home: home))
+            }
+        }
+        return restores
+    }
+
     /// The backup's own bytes when they mean exactly what Undo made, which
     /// is the usual case: nothing else in the file changed since setup. The
     /// user then gets their file back as they wrote it, rather than a copy
     /// re-serialized with sorted keys. If anything else changed, the backup
     /// would undo that too, so Undo's own result stands.
+    ///
+    /// The order an OpenCode config is written in is part of what it means,
+    /// so one whose rules moved is not the same, and going back to the
+    /// backup's order is the person's to ask for (`orderRestores`).
     static func restoringBackup(_ undone: String, backup: String?, tool: AgentTool) -> String {
         guard let backup else { return undone }
         switch tool {
-        case .claudeCode, .openCode:
+        case .openCode:
+            guard OpenCodeConfigTransform.meansTheSame(undone, backup) else { return undone }
+        case .claudeCode:
             guard let mine = jsonObject(undone), let theirs = jsonObject(backup), mine.isEqual(theirs)
             else { return undone }
         default:
