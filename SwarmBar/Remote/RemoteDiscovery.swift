@@ -227,6 +227,7 @@ enum RemoteDiscovery {
                     return URL(fileURLWithPath: "/dev/null")
                 },
                 screen: { facts.screen(pid: $0) },
+                rolloutsLeftOut: RemoteStateVouch.rolloutsLeftOut(read, home: home.path).compactMap(mirror.local),
                 resolvesPids: true)
             for (tool, all) in discoverAll(now: now, context: context) where !unread.contains(tool) {
                 let sessions = capped(all)
@@ -234,16 +235,16 @@ enum RemoteDiscovery {
                     warnings.append("kept the newest \(sessions.count) of \(all.count) "
                         + "\(tool.rawValue) sessions in \(home.path)")
                 }
+                // What stands behind these rows, where it matters.
+                let state = RemoteMonitorSupervisor.needsStateAfterClick(tool) && !sessions.isEmpty
+                    ? RemoteStateVouch.state(read, home: home.path, tool: tool, sessionOfRollout: { path in
+                        mirror.local(path).flatMap(CodexMonitor.knownSession(ofRollout:))
+                    }) : nil
                 // Rekeyed per home, because the same local id can sit in
                 // two homes and must still give two rows.
                 let rekeyed = sessions.map {
                     let id = RemoteIdentity.sessionID(hostID: hostID, home: home.path, localID: $0.id)
-                    if RemoteMonitorSupervisor.needsStateAfterClick(tool),
-                       RemoteStateVouch.vouches(
-                           read, home: home.path, tool: tool, localID: $0.id,
-                           sessionOfRollout: { path in
-                               mirror.local(path).flatMap(CodexMonitor.sessionID(ofRollout:))
-                           }) {
+                    if state?.vouches($0.id) == true {
                         vouched.insert(id)
                     }
                     owners[id] = home.user

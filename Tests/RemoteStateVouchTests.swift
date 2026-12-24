@@ -111,6 +111,65 @@ struct RemoteStateVouchTests {
         #expect(pass(omitted: [stranger]).vouched == [id])
     }
 
+    private static func rollout(_ id: UUID) -> String {
+        "/home/u/.codex/sessions/2026/08/01/rollout-2026-08-01T10-00-00-\(id.uuidString.lowercased()).jsonl"
+    }
+
+    /// Whoever owns a home decides how many rows it has and how many
+    /// rollouts are left out of a snapshot. Every row asked of every one of
+    /// those whose session it is, so the two multiplied.
+    @Test func aRolloutLeftOutIsAskedAboutOnce() {
+        let rows = (0..<50).map { _ in UUID() }, left = (0..<40).map { _ in Self.rollout(UUID()) }
+        let read = index(files: rows.map { file(Self.rollout($0)) }, omitted: left)
+        var asked: [String: Int] = [:]
+        func state(_ session: @escaping (String) -> String?) -> RemoteStateVouch.HomeState {
+            RemoteStateVouch.state(read, home: "/home/u", tool: .codex, sessionOfRollout: {
+                asked[$0, default: 0] += 1
+                return session($0)
+            })
+        }
+        let apart = state { _ in Self.codexLocal.uuidString }
+        #expect(rows.allSatisfy(apart.vouches))
+        #expect(!apart.vouches(Self.codexLocal), "it has no rollout here")
+        #expect(asked == Dictionary(uniqueKeysWithValues: left.map { ($0, 1) }))
+        let first = state { $0 == left[0] ? rows[0].uuidString : Self.codexLocal.uuidString }
+        #expect(rows.map(first.vouches) == [false] + Array(repeating: true, count: 49))
+        let unknown = state { $0 == left[39] ? nil : Self.codexLocal.uuidString }
+        #expect(!rows.contains(where: unknown.vouches))
+    }
+
+    /// The same through a pass, as time. Five hundred rows beside two
+    /// thousand rollouts left out held a host's poll for half a minute, and
+    /// again at the next, with nothing on the host changed.
+    @Test func rowsBesideManyRolloutsLeftOutAreVouchedForAtOnce() throws {
+        let mirror = RemoteMirror(root: FileManager.default.temporaryDirectory
+            .appendingPathComponent("remote-vouch-\(UUID().uuidString)"))
+        defer { try? FileManager.default.removeItem(at: mirror.root) }
+        let rows = (0..<200).map { StableID.uuid(for: "row-\($0)") }
+        let left = (0..<1000).map { StableID.uuid(for: "left-\($0)") }
+        let day = try #require(mirror.local(Self.rollout(rows[0]))).deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: day, withIntermediateDirectories: true)
+        for id in rows + left {
+            let url = try #require(mirror.local(Self.rollout(id)))
+            try Data((CodexLines.meta(id: id.uuidString.lowercased(), session: id.uuidString.lowercased()) + "\n"
+                + CodexLines.ended + "\n").utf8).write(to: url)
+        }
+        // Copies kept from long ago, as an omission keeps them.
+        let old = Date.now.addingTimeInterval(-CodexMonitor.discoveryWindow - 60)
+        for id in left {
+            try FileManager.default.setAttributes(
+                [.modificationDate: old], ofItemAtPath: try #require(mirror.local(Self.rollout(id))).path)
+        }
+        var vouched = 0
+        let took = processorSeconds {
+            vouched = RemoteDiscovery.discover(
+                snapshot: snapshot(files: rows.map { file(Self.rollout($0)) }, omitted: left.map(Self.rollout)),
+                mirror: mirror, hostID: hostID, hostName: "devbox", now: .now).vouched.count
+        }
+        #expect(vouched == rows.count)
+        #expect(took < 4, "\(took) s")
+    }
+
     @Test func aRolloutOmittedRefusedOrMissingDoesNot() {
         #expect(!codex(index(files: [], omitted: [Self.rollout])))
         #expect(!codex(index(files: [])))

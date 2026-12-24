@@ -55,7 +55,7 @@ struct CodexPassBudgetTests {
     /// One pass over `home`. `meanwhile` happens while the look for open
     /// files does.
     private func pass(
-        _ home: URL, _ budget: Budget, open: [String]? = [], now: Date = CodexPassBudgetTests.now,
+        _ home: URL, _ budget: Budget, open: [String]? = [], leftOut: [URL] = [], now: Date = CodexPassBudgetTests.now,
         meanwhile: @escaping @Sendable () -> Void = {}
     ) -> [UUID: AgentSession] {
         let rows = CodexMonitor.discover(
@@ -64,7 +64,7 @@ struct CodexPassBudgetTests {
                 home: home,
                 processes: CodexHoldersAsked(
                     answer: CodexHolders(open?.map(CodexOpenRolloutTests.name)), meanwhile: meanwhile),
-                locate: { URL(fileURLWithPath: $0) }, screen: { _ in nil }),
+                locate: { URL(fileURLWithPath: $0) }, screen: { _ in nil }, rolloutsLeftOut: leftOut),
             budget: budget)
         return Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     }
@@ -503,6 +503,37 @@ struct CodexPassBudgetTests {
             let late = pass(home, Budget(seconds: 0, uptime: Self.still))
             #expect(Set(late.keys) == [Self.sessionID])
             #expect(late[Self.sessionID]?.projectName == "demo")
+        }
+    }
+
+    /// A rollout a host's snapshot left out decides, by the session it names,
+    /// which rows may be answered. Its head is read in the pass, out of the
+    /// same budget, and kept for as long as it is left out, though no row and
+    /// no process holds on to it.
+    @Test func aRolloutLeftOutIsNamedByThePass() throws {
+        let long = CodexLines.line("session_meta", #"{"id":"\#(Self.other)","session_id":"\#(Self.other)","base_instructions":""#
+            + String(repeating: "x", count: 100_000) + #""}"#)
+        try inHome({ dir in
+            try rollout(dir, Self.session, [CodexLines.meta(id: Self.session, session: Self.session), CodexLines.ended])
+            try rollout(dir, Self.other, [long, CodexLines.ended], age: CodexMonitor.discoveryWindow + 60)
+        }) { home in
+            let file = home.appendingPathComponent(".codex/sessions/2026/08/01/" + CodexOpenRolloutTests.name(Self.other))
+            let gone = file.appendingPathExtension("gone")
+            #expect(CodexMonitor.knownSession(ofRollout: file) == nil)
+            for spent in [Budget(seconds: 0, uptime: Self.still), bytes(1000)] {
+                _ = pass(home, spent, leftOut: [file, gone])
+                #expect(CodexMonitor.knownSession(ofRollout: file) == nil, "there was nothing to read it with")
+            }
+            let first = Budget(uptime: Self.still), second = Budget(uptime: Self.still)
+            #expect(Set(pass(home, first, leftOut: [file, gone]).keys) == [Self.sessionID], "it makes no row")
+            #expect(CodexMonitor.knownSession(ofRollout: file) == Self.other)
+            #expect(CodexMonitor.knownSession(ofRollout: gone) == nil)
+            #expect(first.spent > 100_000)
+            _ = pass(home, second, leftOut: [file, gone])
+            #expect(CodexMonitor.knownSession(ofRollout: file) == Self.other)
+            #expect(second.spent == 0)
+            _ = pass(home, Budget(uptime: Self.still))
+            #expect(CodexMonitor.knownSession(ofRollout: file) == nil, "nobody asks for it any more")
         }
     }
 

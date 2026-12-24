@@ -518,6 +518,7 @@ struct CodexMonitor: SessionMonitor {
             if meta?.isSubagent != true { rows.append((rollout, meta)) }
         }
         for rollout in older { _ = readHead(of: rollout) }
+        for file in context.rolloutsLeftOut where budget.hasTime { _ = sessionID(ofRollout: file, budget: budget) }
 
         let found = rows.compactMap { rollout, meta in
             status(of: rollout, now: now, budget: budget).map { (rollout: rollout, meta: meta, parsed: $0) }
@@ -571,7 +572,7 @@ struct CodexMonitor: SessionMonitor {
         // again, back to the spelling that does not match.
         let scanned = [root.path, realPath(root.path) ?? root.path]
         tailCache.retain(paths: seenPaths, under: scanned)
-        headCache.retain(paths: seenPaths, under: scanned)
+        headCache.retain(paths: seenPaths.union(context.rolloutsLeftOut.map(\.path)), under: scanned)
         reviewerCache.retain(paths: seenPaths, under: scanned)
         CodexCellLedger.retain(paths: seenPaths, under: scanned)
         readings.withLock { kept in
@@ -622,16 +623,18 @@ struct CodexMonitor: SessionMonitor {
 
     /// The session a rollout's session_meta names: its own id for a thread
     /// a person started, and the root session's for every subagent under
-    /// it, however deeply nested. Nil when the head cannot be read.
-    nonisolated static func sessionID(ofRollout file: URL) -> String? {
-        sessionID(ofRollout: file, budget: CodexCellLedger.Budget())
-    }
-
+    /// it, however deeply nested. Nil when the head was not read.
     fileprivate nonisolated static func sessionID(ofRollout file: URL, budget: CodexCellLedger.Budget) -> String? {
         let values = try? file.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
         return cachedMeta(
             of: file, size: values?.fileSize ?? 0,
             modified: values?.contentModificationDate ?? .distantPast, budget: budget)?.sessionId
+    }
+
+    /// The same for one of the context's `rolloutsLeftOut`, as the last pass
+    /// over its home read it. Nil when that did not get to it. Reads nothing.
+    nonisolated static func knownSession(ofRollout file: URL) -> String? {
+        headCache.last(for: file)?.sessionId
     }
 
     /// One rollout that may be another thread of a session.
@@ -815,17 +818,17 @@ struct CodexMonitor: SessionMonitor {
     /// ends it like a newline: it is a hole in a remote mirror, and no
     /// record runs through one.
     private nonisolated static func headText(of file: URL, paying: (Int) throws -> Void) throws -> String {
+        var window = headBytes
+        try paying(window)
         let handle = try FileHandle(forReadingFrom: file)
         defer { try? handle.close() }
         var data = Data()
-        var window = headBytes
-        while data.count < maxHeadBytes {
-            try paying(window)
-            guard let chunk = try handle.read(upToCount: window), !chunk.isEmpty else { break }
+        while let chunk = try handle.read(upToCount: window), !chunk.isEmpty {
             data.append(chunk)
             if chunk.contains(UInt8(ascii: "\n")) || chunk.contains(0) { break }
             window = min(window * 2, maxHeadBytes - data.count)
-            if window <= 0 { break }
+            guard window > 0 else { break }
+            try paying(window)
         }
         return String(decoding: data, as: UTF8.self)
     }

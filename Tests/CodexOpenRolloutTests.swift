@@ -396,11 +396,11 @@ struct RemoteCodexRolloutTests {
     }
 
     private func snapshot(
-        listed: [String], omitted: [String] = [], processes: [RemoteProcessRecord]
+        listed: [String], omitted: [String] = [], processes: [RemoteProcessRecord], owner: String = "a"
     ) -> RemoteSnapshot {
         RemoteSnapshot(
             ok: true, protocolVersion: 3, stream: "s", hostname: "example-host", system: "Linux", now: 0,
-            homes: [RemoteHome(path: Self.home, user: "a"), RemoteHome(path: "/home/b", user: "b")],
+            homes: [RemoteHome(path: Self.home, user: owner), RemoteHome(path: "/home/b", user: "b")],
             files: listed.map { RemoteFileRecord(path: $0, size: 10, mtime: 0, created: nil, reset: false, chunks: []) },
             dirs: [], omitted: omitted.map { RemoteOmission(path: $0, reason: "ships later") },
             warnings: [], processes: processes, processesFailed: false)
@@ -450,6 +450,11 @@ struct RemoteCodexRolloutTests {
         ] {
             #expect(try vouches(snapshot(listed: [Self.parentPath], processes: [own, other])), "\(other.open)")
         }
+        // Two accounts whose names differ in how an accent is composed are
+        // one text to Swift and two to the host.
+        let twin = Self.codex(41, user: "e\u{301}", open: [Self.childPath])
+        #expect(try vouches(snapshot(listed: [Self.parentPath], processes: [twin], owner: "\u{e9}")))
+        #expect(try !vouches(snapshot(listed: [Self.parentPath], processes: [twin], owner: "e\u{301}")))
     }
 
     /// A whole pass: a subagent waiting since before the window, whose

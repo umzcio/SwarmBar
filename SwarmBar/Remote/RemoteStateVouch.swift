@@ -68,9 +68,10 @@ enum RemoteStateVouch {
         var open = Set<String>()
         for process in snapshot.processes where process.comm == "codex" {
             for path in process.open {
+                // The owner by bytes, as the host tells accounts apart.
                 guard let below = path.range(of: "/.codex/sessions/", options: .literal),
-                      owners[String(path[..<below.upperBound])] == process.user,
-                      isRollout(path.split(separator: "/").last.map(String.init) ?? "")
+                      let owner = owners[String(path[..<below.upperBound])],
+                      owner.utf8.elementsEqual(process.user.utf8), isRollout(name(of: path))
                 else { continue }
                 open.insert(path)
             }
@@ -82,92 +83,141 @@ enum RemoteStateVouch {
         name.hasPrefix("rollout-") && name.hasSuffix(".jsonl")
     }
 
+    private nonisolated static func name(of path: String) -> String {
+        path.lastIndex(of: "/").map { String(path[path.index(after: $0)...]) } ?? path
+    }
+
+    /// The Codex rollouts of `home` that the snapshot left out, by remote
+    /// path. Which session each belongs to is what `state` needs to be told,
+    /// so a pass reads their heads (DiscoveryContext.rolloutsLeftOut).
+    nonisolated static func rolloutsLeftOut(_ index: Index, home: String) -> [String] {
+        let root = directory(home, ".codex/sessions")
+        return index.omitted.filter { $0.hasPrefix(root) && isRollout(name(of: $0)) }
+    }
+
     /// Whether the row discovery built for `localID` in `home` came from
-    /// state files this snapshot read. Always true for a tool whose answer
-    /// is bound to its request some other way.
-    ///
-    /// A Codex row's Approve also rests on the session's other threads,
-    /// the subagents that write their own rollouts and prompt in the same
-    /// pane (CodexMonitor.otherThreadMayBeAsking). An old mirror copy of one
-    /// may say it is quiet while it asks, so a rollout of this session that
-    /// the snapshot did not read leaves the row unvouched. Which session an
-    /// omitted rollout belongs to is read from its mirror copy's head by
-    /// `sessionOfRollout` (remote path in, session_meta's session_id out);
-    /// one it cannot name may be this session's, and counts.
+    /// state files this snapshot read. `state` answers it for every row of a
+    /// home at the cost of one.
     nonisolated static func vouches(
         _ index: Index, home: String, tool: AgentTool, localID: UUID,
         sessionOfRollout: (String) -> String? = { _ in nil }
     ) -> Bool {
+        state(index, home: home, tool: tool, sessionOfRollout: sessionOfRollout).vouches(localID)
+    }
+
+    /// One tool's state files in one home, as a snapshot read them.
+    ///
+    /// A Codex row's Approve also rests on the session's other threads,
+    /// the subagents that write their own rollouts and prompt in the same
+    /// pane (CodexMonitor.otherThreadMayBeAsking). An old mirror copy of one
+    /// may say it is quiet while it asks, so a rollout of a session that
+    /// the snapshot did not read leaves its row unvouched. Which session an
+    /// omitted rollout belongs to is read from its mirror copy's head by
+    /// `sessionOfRollout` (remote path in, session_meta's session_id out);
+    /// one it cannot name may be any row's, and counts for all of them.
+    ///
+    /// All of it is gone through once, for every row of the home. Each row
+    /// used to go through every file of the host for itself, and to have the
+    /// head of every rollout left out read for it. Whoever owns a home
+    /// decides how many it has of both, and five hundred rows beside two
+    /// thousand such rollouts kept a host's poll for half a minute.
+    nonisolated static func state(
+        _ index: Index, home: String, tool: AgentTool, sessionOfRollout: (String) -> String? = { _ in nil }
+    ) -> HomeState {
         switch tool {
         case .codex:
-            let root = directory(home, ".codex/sessions")
-            let suffix = "\(localID.uuidString.lowercased()).jsonl"
-            guard vouches(index, root: root, role: { name in
+            var state = HomeState(index, root: directory(home, ".codex/sessions")) { name in
                 guard isRollout(name) else { return nil }
-                return name.lowercased().hasSuffix(suffix) ? .state(primary: true) : .other
-            }) else { return false }
-            return index.omitted.allSatisfy { path in
-                let name = path.split(separator: "/").last.map(String.init) ?? ""
-                guard path.hasPrefix(root), isRollout(name), !name.lowercased().hasSuffix(suffix)
-                else { return true }
-                guard let session = sessionOfRollout(path).flatMap(UUID.init(uuidString:)) else { return false }
-                return session != localID
+                return UUID(uuidString: String(name.dropLast(6).suffix(36))).map { .state(of: $0, primary: true) } ?? .other
             }
-        case .antigravity:
-            let root = directory(home, ".gemini/antigravity-cli/conversations")
-            return vouches(index, root: root) { name in
-                let conversation: Substring, primary: Bool
-                if name.hasSuffix(".db") {
-                    (conversation, primary) = (name.dropLast(3), true)
-                } else if name.hasSuffix(".db-wal") {
-                    (conversation, primary) = (name.dropLast(7), false)
+            for path in rolloutsLeftOut(index, home: home) where !state.unattributed {
+                if let session = sessionOfRollout(path).flatMap(UUID.init(uuidString:)) {
+                    state.sessionsLeftOut.insert(session)
                 } else {
-                    return nil
+                    state.unattributed = true
                 }
-                return StableID.uuid(for: String(conversation)) == localID
-                    ? .state(primary: primary) : .other
+            }
+            return state
+        case .antigravity:
+            return HomeState(index, root: directory(home, ".gemini/antigravity-cli/conversations")) { name in
+                for (suffix, primary) in [(".db", true), (".db-wal", false)] where name.hasSuffix(suffix) {
+                    return .state(of: StableID.uuid(for: String(name.dropLast(suffix.count))), primary: primary)
+                }
+                return nil
             }
         case .claudeCode, .kimiCode, .bearCode, .openCode, .grokBuild:
-            return true
+            // Its answer is bound to its request some other way.
+            return HomeState()
         }
     }
 
-    /// What a file name under a tool's state directory is to one session.
-    private enum Role {
-        /// One of its state files; `primary` is the one that must exist.
-        case state(primary: Bool)
-        /// Another session's state file.
-        case other
-    }
-
-    /// `root` ends in "/". `role` reads the last component of a path
-    /// beneath it, and is nil for anything it cannot attribute.
-    private nonisolated static func vouches(
-        _ index: Index, root: String, role: (String) -> Role?
-    ) -> Bool {
-        var primary: [String] = [], state: [String] = []
-        for path in index.listed.union(index.omitted) where path.hasPrefix(root) {
-            let name = path.split(separator: "/").last.map(String.init) ?? ""
-            switch role(name) {
-            case .state(let isPrimary):
-                state.append(path)
-                if isPrimary { primary.append(path) }
-            case .other:
-                continue
-            case nil:
-                // An omitted directory beneath the root keeps a subtree
-                // nobody can attribute, which may hold an old copy of this
-                // very session's file.
-                if index.omitted.contains(path) { return false }
-            }
+    struct HomeState {
+        /// What a file name under the tool's state directory is.
+        fileprivate enum Role {
+            /// One of a session's state files, by the local id of its row;
+            /// `primary` is the one that must exist.
+            case state(of: UUID, primary: Bool)
+            /// A state file of no row there can be.
+            case other
         }
-        // Exactly one, as CodexAnswerCheck.livePending requires: two files
-        // claiming one session cannot say which is asking.
-        guard primary.count == 1 else { return false }
-        return state.allSatisfy { path in
-            index.listed.contains(path) && !index.omitted.contains { kept in
-                path == kept || path.hasPrefix(kept.hasSuffix("/") ? kept : kept + "/")
+
+        private let index: Index?
+        private var files: [UUID: [(path: String, primary: Bool)]] = [:]
+        /// The sessions that have a rollout left out.
+        fileprivate var sessionsLeftOut = Set<UUID>()
+        /// Something was left out that may be any row's.
+        fileprivate var unattributed = false
+
+        /// For a tool whose rows need no vouching.
+        fileprivate nonisolated init() {
+            index = nil
+        }
+
+        /// `root` ends in "/". `role` reads the last component of a path
+        /// beneath it, and is nil for anything it cannot attribute.
+        fileprivate nonisolated init(_ index: Index, root: String, role: (String) -> Role?) {
+            self.index = index
+            func add(_ path: String) {
+                switch role(name(of: path)) {
+                case .state(let id, let primary):
+                    files[id, default: []].append((path, primary))
+                case .other:
+                    break
+                case nil:
+                    // An omitted directory beneath the root keeps a subtree
+                    // nobody can attribute, which may hold an old copy of
+                    // any session's file.
+                    if index.omitted.contains(path) { unattributed = true }
+                }
             }
+            for path in index.listed where path.hasPrefix(root) { add(path) }
+            for path in index.omitted where path.hasPrefix(root) && !index.listed.contains(path) { add(path) }
+        }
+
+        /// Whether the row of `localID` came from state files the snapshot
+        /// read.
+        nonisolated func vouches(_ localID: UUID) -> Bool {
+            guard let index else { return true }
+            // Exactly one, as CodexAnswerCheck.livePending requires: two
+            // files claiming one session cannot say which is asking.
+            guard !unattributed, !sessionsLeftOut.contains(localID),
+                  let own = files[localID], own.count(where: \.primary) == 1
+            else { return false }
+            return own.allSatisfy { index.listed.contains($0.path) && !Self.isLeftOut($0.path, of: index) }
+        }
+
+        /// Whether `path`, or a directory it lies in, was left out.
+        private nonisolated static func isLeftOut(_ path: String, of index: Index) -> Bool {
+            if index.omitted.contains(path) { return true }
+            var end = path.endIndex
+            while let slash = path[..<end].lastIndex(of: "/") {
+                // A directory may be named with a slash after it.
+                if index.omitted.contains(String(path[..<slash])) || index.omitted.contains(String(path[...slash])) {
+                    return true
+                }
+                end = slash
+            }
+            return false
         }
     }
 
