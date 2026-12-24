@@ -408,6 +408,36 @@ struct RemoteAnswerTests {
         }
     }
 
+    /// What a row says of one answer is no word on the next request. Kimi's
+    /// come by its hooks, between two polls, and the Approve of the next one
+    /// did nothing until the poll that cleared what was said of the last.
+    @Test func whatIsSaidOfOneAnswerDoesNotHoldBackTheNextRequest() async throws {
+        for (keys, said) in [
+            (#"{"sent":false,"reason":"changed"}"#, RemoteAnswerMessage.changed),
+            (#"{"sent":true}"#, SessionStore.keysSentReason(allow: true, tool: .kimiCode)),
+        ] {
+            let rig = Rig(replies: ["capture": Self.kimiCapture, "keys": keys])
+            rig.land(try Self.snapshot(pid: 4242, pane: Self.pane))
+            let session = rig.ask(rig.bind(kimi()))
+            defer { KimiRequests.forget(session.id) }
+            func ask(_ command: String) throws -> AgentSession {
+                rig.store.applyHookEvent(
+                    sessionID: session.id, tool: .kimiCode, status: .waitingApproval(command: ApprovalPrompt(command)),
+                    sticky: true, cwd: nil, accountLabel: nil, host: "devbox")
+                return try #require(rig.store.sessions.first)
+            }
+            rig.store.upsert(session)
+            let first = try ask("rm -rf build")
+            await rig.supervisor.performAnswer(first, allow: true)
+            #expect(rig.store.sessions.first?.status == .waitingApproval(command: .unreadable(said)))
+            #expect(!rig.store.isStillAsking(first))
+            // Another, or the same words asked again.
+            for command in ["ls", "rm -rf build"] {
+                #expect(rig.store.isStillAsking(try ask(command)), "\(command)")
+            }
+        }
+    }
+
     /// A row whose session's hooks did not leave exactly one request
     /// waiting cannot name the prompt on screen, so nothing is pressed even
     /// where the pane draws the row's command.
