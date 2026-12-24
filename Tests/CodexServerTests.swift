@@ -1014,12 +1014,13 @@ struct CodexServerTests {
         Case("the command fails", .answered) {
             $0.answered = { try $0.send(Said.resolved(), Said.ended("failed", exit: 1)) }
         },
-        // Approved, and then stopped by the person's ESC before it started.
-        // Another client's reply that Codex cannot read ends the same way.
-        Case("the command never starts", .unconfirmed(Reason.neverRan)) {
+        // Approved, and stopped by the person's ESC at the same moment. The
+        // real server says the same whether the command had started or not.
+        // Another client's reply that Codex cannot read ends this way too.
+        Case("the command is stopped", .unconfirmed(Reason.stopped)) {
             $0.answered = { try $0.send(Said.resolved(), Said.ended("failed", exit: nil)) }
         },
-        Case("we say no, and the command was never started", allow: false, .unconfirmed(Reason.unconfirmed)) {
+        Case("we say no, and the command is stopped", allow: false, .unconfirmed(Reason.unconfirmed)) {
             $0.answered = { try $0.send(Said.resolved(), Said.ended("failed", exit: nil)) }
         },
         Case("the command is still running", limits: .running, .answered) {
@@ -1056,7 +1057,10 @@ struct CodexServerTests {
         Case("we say no to an older server", allow: false, .answered) {
             $0.answered = { try $0.send(Said.resolved(), Said.turnEnded("interrupted")) }
         },
-        Case("we say yes, an older server had heard no", .unconfirmed(Reason.overtaken)) {
+        // All an older server says when somebody else had said no. But an ESC
+        // right after our yes looks the same on every one, and there the
+        // command goes on running.
+        Case("we say yes, and only the turn is said to be cut short", .unconfirmed(Reason.unconfirmed)) {
             $0.answered = { try $0.send(Said.resolved(), Said.turnEnded("interrupted")) }
         },
         Case("the turn ends without a word about the command", .unconfirmed(Reason.unconfirmed)) {
@@ -1087,6 +1091,7 @@ struct CodexServerTests {
         switch outcome {
         case .answered, .unconfirmed:
             #expect(visit.answers == ["{\"id\":7,\"result\":{\"decision\":\"\(one.allow ? "accept" : "cancel")\"}}"])
+            if case .unconfirmed(let why) = outcome { #expect(why.hasSuffix("Check the session in the terminal.")) }
         case .refused(let why):
             #expect(visit.answers.isEmpty)
             // Codex may be left waiting, so it says where to answer, unless

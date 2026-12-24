@@ -138,7 +138,7 @@ enum CodexServer {
         static let notOffered = "Codex does not offer that answer here. Answer it in the terminal."
         static let unconfirmed = "The answer was sent, but Codex did not confirm it. Check the session in the terminal."
         static let overtaken = "Codex had already been given another answer. Check the session in the terminal."
-        static let neverRan = "The answer was sent, but the command did not run. Check the session in the terminal."
+        static let stopped = "The answer was sent, but the command was stopped, perhaps after it had started. Check the session in the terminal."
 
         static func other(_ what: String) -> String { "Codex is asking for \(what). Answer it in the terminal." }
         static let anything = "something other than this command"
@@ -245,7 +245,8 @@ enum CodexServer {
         switch link.heard.fate(of: asked) {
         case .ran: return allow ? .answered : .unconfirmed(Reason.overtaken)
         case .refused: return allow ? .unconfirmed(Reason.overtaken) : .answered
-        case .neverRan: return .unconfirmed(allow ? Reason.neverRan : Reason.unconfirmed)
+        case .stopped: return .unconfirmed(allow ? Reason.stopped : Reason.unconfirmed)
+        case .cutShort: return allow ? .unconfirmed(Reason.unconfirmed) : .answered
         case .unclear: return .unconfirmed(Reason.unconfirmed)
         case nil: return allow ? .answered : .unconfirmed(Reason.unconfirmed)
         }
@@ -335,10 +336,14 @@ enum CodexServer {
     /// What became of a command that was asked about.
     enum Fate {
         case ran, refused
-        /// It was stopped before it started, by an ESC right after its
-        /// approval, say, or by another client's reply that Codex could not
-        /// read.
-        case neverRan
+        /// It was stopped, by an ESC at the moment of its approval, say, or by
+        /// another client's reply that Codex could not read. Codex does not
+        /// say how far it got, and after such an ESC it had often started.
+        case stopped
+        /// Its turn was cut short, and nothing was said of it. A no does that,
+        /// and so does an ESC after a yes, with the command running on. After
+        /// our no it has to do, because servers before 0.179 say no more.
+        case cutShort
         case unclear
     }
 
@@ -382,13 +387,13 @@ enum CodexServer {
                 guard let item = params["item"] as? [String: Any], let id = item["id"] as? String else { return }
                 items[Array(id.utf8)] = switch item["status"] as? String {
                 case "completed": .ran
-                case "failed": given(item["exitCode"]) ? .ran : .neverRan
+                case "failed": given(item["exitCode"]) ? .ran : .stopped
                 case "declined": .refused
                 default: .unclear
                 }
             case "turn/completed" where mine:
                 guard let turn = params["turn"] as? [String: Any], let id = turn["id"] as? String else { return }
-                turns[Array(id.utf8)] = same(turn["status"], "interrupted") ? .refused : .unclear
+                turns[Array(id.utf8)] = same(turn["status"], "interrupted") ? .cutShort : .unclear
             default:
                 break
             }
