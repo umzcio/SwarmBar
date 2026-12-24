@@ -5012,6 +5012,9 @@ def probe_main():
 
 PANE_ID = re.compile(r"^%[0-9]+$")
 KEY_GAP_DEFAULT = 0.08
+# For all the keys of one request. This process answers one request at a
+# time, and whoever runs the tmux server decides how long each key takes.
+KEYS_SECONDS = 10
 KEY_GAP_MAX = 0.5
 # ESC[200~ and ESC[201~ as send-keys -H hex, the bracketed paste markers.
 PASTE_START = ["1b", "5b", "32", "30", "30", "7e"]
@@ -6125,9 +6128,12 @@ def handle_tmux(request):
         if not all(records[name](entry[name], pane["uid"]) for entry in expect if isinstance(entry, dict)
                    for name in records if name in entry):
             return {"sent": False, "reason": "changed"}
+    until = time.monotonic() + KEYS_SECONDS
     for index, key in enumerate(keys):
         if index:
             time.sleep(gap)
+            if time.monotonic() > until:
+                return {"sent": False, "reason": "too slow", "sent_count": index}
         done = tmux_run(pane, ["send-keys", "-t", pane["id"]] + tmux_key_args(key))
         if done is None or done.returncode != 0:
             return {"sent": False, "reason": "send failed", "sent_count": index}

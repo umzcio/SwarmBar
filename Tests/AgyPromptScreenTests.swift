@@ -641,6 +641,19 @@ struct AgyPromptScreenTests {
         for request in never { #expect(!AgyPromptScreen.drawsWhole(request), "\(request)") }
     }
 
+    /// Each step to an option is a key of its own, and the helper on a host
+    /// does nothing else meanwhile. Whoever owns a home there writes both the
+    /// question and the screen.
+    @Test func aQuestionWithNoEndOfOptionsIsNotWalked() {
+        for (count, answered) in [(AgyPromptScreen.maxOptions, true), (AgyPromptScreen.maxOptions + 1, false)] {
+            let options = ["Approve"] + (3...count).map { "Later \($0)" } + ["Deny"]
+            let request = Request.question(text: "Go on?", options: options)
+            #expect(AgyPromptScreen.drawsWhole(request) == answered, "\(count)")
+            let screen = AgyScreen.question(["Go on?"], options + ["Write-in..."])
+            #expect(keys(false, request, screen)?.count == (answered ? count : nil), "\(count)")
+        }
+    }
+
     /// Only the plain pair, where agy puts it: an option that is worded any
     /// other way may do more than settle this one call.
     @Test func optionsWordedAnyOtherWayAreRefused() {

@@ -5557,6 +5557,18 @@ class TmuxCommandTests(unittest.TestCase):
         self.assertEqual(out, {"sent": False, "reason": "send failed", "sent_count": 1})
         self.assertEqual(len(rec.sent()), 2)
 
+    def test_many_keys_never_hold_the_helper(self):
+        # It answers one request at a time, for everybody on the host.
+        rec, looks = TmuxRecorder(), []
+
+        def clock():
+            looks.append(1)
+            return 100 + len(looks) / 2
+        with mock.patch.object(helper.time, "monotonic", clock):
+            out = self.call({"cmd": "keys", "pane": self.pane, "keys": ["DOWN"] * 1000, "expect": []}, rec)
+        self.assertEqual(out, {"sent": False, "reason": "too slow", "sent_count": 21})
+        self.assertEqual(len(rec.sent()), 21)
+
     def target_recorder(self, ps=None, pane_line="%3 610\n"):
         # The socket is this test's own, so the agent is too.
         if ps is None:

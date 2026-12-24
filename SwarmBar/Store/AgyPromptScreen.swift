@@ -106,7 +106,8 @@ enum AgyPromptScreen {
                 _ = (try whole(path), try lines(of: content, upTo: maxRows))
             case .question(let text, let options):
                 _ = try whole(text)
-                return ["approve", "deny"].allSatisfy { word in options.count { $0.lowercased() == word } == 1 }
+                return options.count <= maxOptions
+                    && ["approve", "deny"].allSatisfy { word in options.count { $0.lowercased() == word } == 1 }
             case .other:
                 return false
             }
@@ -115,6 +116,12 @@ enum AgyPromptScreen {
             return false
         }
     }
+
+    /// The most options a question may be answered among. Each step to one is
+    /// a key of its own, and the helper on a host does nothing else while it
+    /// presses them: a question with a thousand, which whoever owns a home
+    /// there can write, held up everybody on the host. A real one has a few.
+    nonisolated static let maxOptions = 16
 
     /// More than any terminal has, and as many as a press on a host is held to.
     private nonisolated static let maxRows = 1024
@@ -224,6 +231,7 @@ enum AgyPromptScreen {
     private nonisolated static func option(
         reading word: String, of options: [String], asked text: String, on gate: Gate
     ) throws(Refusal) -> Int {
+        guard options.count <= maxOptions else { throw Refusal("the question has too many options") }
         guard gate.title == nil, gate.body.count == 1, let row = gate.body.first,
               same(row, "Question 1/1: " + (try whole(text))), clearsEdge(row, of: gate)
         else { throw Refusal("the question on screen is not this one alone, drawn whole") }
