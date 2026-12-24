@@ -1201,6 +1201,44 @@ struct RemoteMirrorTests {
         #expect(mirror.usage().entries == (together ? 1 : 6))
     }
 
+    /// A gone home's directory goes whole where another takes its name, and
+    /// a home that lay inside it goes with it. What the host says is
+    /// unchanged there is not here any more.
+    @Test("a home inside one that is gone is waited for, not made again as zeros")
+    func homeInsideAGoneOneIsWaitedFor() throws {
+        let mirror = makeMirror()
+        defer { try? mirror.reset() }
+        let inner = "/home/ann/b", path = transcript(inner)
+        let unchanged = file(path, size: 4, reset: false, chunks: [])
+        try mirror.apply(snapshot(homes: ["/home/ann", inner], files: [file(path, size: 4, chunks: [(0, "one\n")])]))
+        try mirror.apply(snapshot(homes: ["/home/Ann", inner], files: [unchanged]))
+        let alone = snapshot(homes: [inner], files: [unchanged])
+        try mirror.apply(alone)
+        #expect(mirror.home(inner) != nil)
+        #expect(!exists(try #require(mirror.local(path))))
+        #expect(RemoteStateVouch.index(alone, mirror: mirror).omitted == [path])
+    }
+
+    /// The helper reads the homes and their files one after the other, so a
+    /// home can be missing from the first while its files are listed. They
+    /// are still that home's, however like another's name its own is.
+    @Test("files of a home not listed are never taken for those of its twin", arguments: [
+        ("/home/ann", "/home/Ann"), ("/home/caf\u{E9}", "/home/cafe\u{301}"),
+    ])
+    func filesOfAnUnlistedHomeAreNotItsTwins(listed: String, missing: String) throws {
+        let mirror = makeMirror()
+        defer { try? mirror.reset() }
+        let next = snapshot(
+            homes: [listed],
+            files: [file(transcript(missing), size: 8, chunks: [(0, "missing\n")])],
+            dirs: [RemoteDirRecord(path: missing + "/.codex", mtime: 1_792_000_000, created: nil)],
+            omitted: [RemoteOmission(path: missing + "/.grok", reason: "synthetic")])
+        let warnings = try mirror.apply(next)
+        #expect(warnings.count == 1 && warnings[0].contains("not in any home"))
+        #expect(mirror.usage().entries == 0)
+        #expect(mirror.behind == [transcript(missing)])
+    }
+
     /// Directories fold together too, inside one home (two projects named
     /// alike) or above two (/Srv/a and /srv/b), and hold files that do not.
     /// Swept by spelling, whichever file was listed under the other one's
@@ -1744,6 +1782,38 @@ struct RemoteMirrorTests {
         try mirror.apply(snapshot(homes: ["/home/a", "/home/b", "/home/c", "/home/d"], files: same(a + b + c + d)))
         #expect(mirror.usage() == before)
         #expect(RemoteStateVouch.index(two, mirror: mirror).listed == listed)
+    }
+
+    /// A home under the level is not planned again when others are cut to
+    /// it. Held to the level like them, it could be refused the file that
+    /// it took first, and take more in its place than the level was worked
+    /// out from, and the mirror passed its total.
+    @Test("a home that does not have to give way takes what it would have alone")
+    func homeUnderTheLevelIsNotPlannedAgain() throws {
+        let unit = 16 * 1024
+        let budget = RemoteMirror.Budget(
+            allocatedBytes: 495 * unit, entries: 1000, homeBytes: 300 * unit, homeEntries: 1000)
+        let mirror = mirror(budget)
+        defer { try? mirror.reset() }
+        func whole(_ home: String, _ name: String, _ units: Int) -> RemoteFileRecord {
+            let data = Data(repeating: UInt8(ascii: "x"), count: units * unit)
+            return RemoteFileRecord(
+                path: "\(home)/.claude/sessions/\(name).json", size: data.count, mtime: 1_792_000_000,
+                created: nil, reset: true, chunks: [RemoteChunk(offset: 0, data: data)])
+        }
+        let homes = ["/home/a", "/home/b"]
+        try mirror.apply(snapshot(homes: homes, files: [whole("/home/b", "2", 100)]))
+        // b takes its first file, rewrites the one it has far smaller, and
+        // has no room for the other two. a is over what is left for it.
+        let next = snapshot(homes: homes, files: [
+            whole("/home/a", "1", 290), whole("/home/a", "2", 255),
+            whole("/home/b", "1", 192), whole("/home/b", "2", 40), whole("/home/b", "3", 100), whole("/home/b", "4", 113),
+        ])
+        try mirror.apply(next)
+        #expect(mirror.usage().bytes <= budget.allocatedBytes)
+        #expect(RemoteStateVouch.index(next, mirror: mirror).listed == [
+            "/home/a/.claude/sessions/2.json", "/home/b/.claude/sessions/1.json", "/home/b/.claude/sessions/2.json",
+        ])
     }
 
     @Test("a level lets everyone under it keep what they want")
