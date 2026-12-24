@@ -5280,6 +5280,16 @@ class HookBudgetTests(unittest.TestCase):
             self.assertEqual(read_response(held)[2], {"x": 1})
             self.assertIsNotNone(self.sink.wait_for(is_resolved(asked["rid"])))
 
+    def test_a_request_that_comes_to_nothing_is_paid_for(self):
+        # Its chunks are none, so it never counts as an event, but it had to
+        # be read to find that out.
+        self.costly(helper.HOME_WORK_BURST + 1, "read_hook_body")
+        broken = self.request(b"zz\r\n").replace(b"Content-Length: 4", b"Transfer-Encoding: chunked")
+        self.assertEqual(self.send(self.a, broken), {})
+        self.assertTrue(wait_until(lambda: self.relay.shares[self.a].work == -1))
+        self.assertIsNone(self.send(self.a, self.request()))
+        self.assertEqual(self.send(self.b, self.request()), {})
+
     def test_a_decision_is_paid_for_by_its_home(self):
         # It runs on a thread of its own, and how long it takes is up to what
         # the home keeps in its Grok state.
