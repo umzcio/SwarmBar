@@ -4526,28 +4526,28 @@ SERVER_WORDS = {
     "agy": ("acp", "server", "-p", "--print", "--prompt", "--input-format"),
 }
 # The options of each that take the next word as their value, from the same
-# help. Not those that take a sentence: where it ends cannot be told, since
-# arguments are shown with only spaces between them. An option that is not
-# here leaves its value to be read as the start of a prompt, so as no server.
+# help. Not one whose value may hold spaces, as a prompt does or a pattern
+# like Bash(mkdir -p *): where it ends cannot be told, since arguments are
+# shown with only spaces between them. An option that is not here leaves its
+# value to be read as the start of a prompt, so as no server.
 KIMI_VALUE_OPTIONS = ("-S --session -r --resume -m --model --output-format --skills-dir --agent "
                       "--agent-file --add-dir --environment --environment-cwd --worktree-base")
 VALUE_OPTIONS = {
     "codex": "-c --config --enable --disable --remote --remote-auth-token-env --env -i --image -m --model "
              "--local-provider -p --profile -s --sandbox -C --cd --add-dir -a --ask-for-approval",
-    "claude": "--add-dir --agent --agents --allowedTools --allowed-tools --append-system-prompt-file "
-              "--betas --debug-file --disallowedTools --disallowed-tools --effort --fallback-model --file "
-              "--json-schema --max-budget-usd --max-turns --mcp-config --model --output-format "
-              "--permission-mode --permission-prompt-tool --plugin-dir -r --resume --session-id "
-              "--setting-sources --settings --system-prompt-file --tools",
+    "claude": "--add-dir --agent --append-system-prompt-file --betas --debug-file --effort --fallback-model "
+              "--file --max-budget-usd --max-turns --mcp-config --model --output-format --permission-mode "
+              "--permission-prompt-tool --plugin-dir -r --resume --session-id --setting-sources --settings "
+              "--system-prompt-file --tools",
     "kimi": KIMI_VALUE_OPTIONS,
     "kimi-code": KIMI_VALUE_OPTIONS,
     "bearcode": KIMI_VALUE_OPTIONS,
     "opencode": "--server --port --hostname -s --session -m --model --agent --log-level",
-    "grok": "--add-dir --agent --agents --allow --cwd --debug-file --deny --disallowed-tools --json-schema "
-            "--leader-socket -m --model --max-turns --output-format --permission-mode -r --resume "
-            "--reasoning-effort --effort -s --session-id --sandbox --system-prompt-file --tools --worktree-ref",
-    "agy": "--add-dir --agent --conversation --effort --hub-port --json-schema --log-file --mode --model "
-           "--output-format --print-timeout --project -r --resume --settings",
+    "grok": "--add-dir --agent --cwd --debug-file --leader-socket -m --model --max-turns --output-format "
+            "--permission-mode -r --resume --reasoning-effort --effort -s --session-id --sandbox "
+            "--system-prompt-file --tools --worktree-ref",
+    "agy": "--add-dir --agent --conversation --effort --hub-port --log-file --mode --model --output-format "
+           "--print-timeout --project -r --resume --settings",
 }
 
 

@@ -4064,7 +4064,9 @@ class PaneInputTests(unittest.TestCase):
                  ("codex", "codex -- exec"), ("codex", "codex --unheard-of x mcp-server"),
                  ("claude", "claude --model opus run mkdir -p x"), ("claude", "claude --continue"),
                  ("claude", "claude --resume x1"), ("claude", "claude --model -"),
-                 ("grok", "grok --agent agent"), ("opencode", "opencode --model serve"),
+                 ("claude", "claude --allowedTools Bash(mkdir -p *) Edit"),
+                 ("grok", "grok --agent agent"), ("grok", "grok --allow Bash(mkdir -p *)"),
+                 ("opencode", "opencode --model serve"),
                  ("agy", "agy -i explain --print"))
 
     def test_a_server_child_does_not_take_the_keys_away(self):
