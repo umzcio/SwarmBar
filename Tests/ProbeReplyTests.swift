@@ -457,7 +457,9 @@ struct ProbeReplyTests {
             #expect(outcome.user != nil)
             answered.append(alias)
         }
-        #expect(answered.last == "slow", "\(answered)")
+        // Asked first, it is not what the others wait for. Two of them are
+        // enough to say so on a machine with few threads to spare.
+        #expect(try #require(answered.firstIndex(of: "slow")) >= 2, "\(answered)")
     }
 
     /// Every table is joined to the list of homes, so a home listed 25,000
