@@ -30,7 +30,8 @@ final class TailCache<Value>: @unchecked Sendable {
 
     /// Returns the cached value for this file version, or computes and
     /// stores it. It takes the place of any other version's, so the cache
-    /// does not grow with edits.
+    /// does not grow with edits. Nothing is stored when `compute` gives nil,
+    /// and the next call tries again.
     func value(
         for file: URL, size: Int, modified: Date, compute: () -> Value?
     ) -> Value? {
@@ -46,6 +47,14 @@ final class TailCache<Value>: @unchecked Sendable {
         storage[path] = Entry(size: size, modified: modified, value: fresh)
         lock.unlock()
         return fresh
+    }
+
+    /// The value last kept for `file`, whatever version of it that was.
+    /// Only for what no later version changes.
+    func last(for file: URL) -> Value? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage[file.path]?.value
     }
 
     /// Drops entries for files no longer in the discovery window, but only

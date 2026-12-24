@@ -17,6 +17,15 @@ struct CodexMonitor: SessionMonitor {
         let isSubagent: Bool
     }
 
+    /// A rollout as the walk of a pass found it. Size and date are the
+    /// version the caches keep it by.
+    private struct Rollout {
+        let file: URL
+        let size: Int
+        let modified: Date
+        let created: Date?
+    }
+
     /// Caches only the raw tail text, never the parsed SessionStatus:
     /// CodexSessionParser.parse takes `now` and downgrades to idle once a
     /// line goes stale (staleAfter), so a cached parse would freeze that
@@ -178,10 +187,9 @@ struct CodexMonitor: SessionMonitor {
     /// tell the person so for a session Codex's own reviewer answers. Nor is
     /// it left out, which would delete the row and what the store remembers
     /// of its alerts, and of an answer already sent. A later pass reads it.
-    private nonisolated static func unread(_ file: URL, now: Date) -> ParsedStatus {
-        let last = lastRead.withLock { $0[file.path] }
-        let written = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
-        let stale = written.map { now.timeIntervalSince($0) > CodexSessionParser.staleAfter } ?? false
+    private nonisolated static func unread(_ rollout: Rollout, now: Date) -> ParsedStatus {
+        let last = lastRead.withLock { $0[rollout.file.path] }
+        let stale = now.timeIntervalSince(rollout.modified) > CodexSessionParser.staleAfter
         switch last?.status {
         case .waitingApproval(let prompt) where prompt.offersApprove:
             return ParsedStatus(
@@ -367,89 +375,97 @@ struct CodexMonitor: SessionMonitor {
             includingPropertiesForKeys: [.contentModificationDateKey, .creationDateKey, .fileSizeKey]
         ) else { return [] }
 
-        var sessions: [AgentSession] = []
-        var seenPaths = Set<String>()
         let holders = context.processes.codexPidsBySessionSuffix(sessionsRoot: root.path)
+        var recent: [Rollout] = []
+        // Too old for a row, or undated, and weighed as threads all the same
+        // since a process has them open (isHeldOpen).
+        var older: [Rollout] = []
         // An old rollout is there and which processes have it open is not
         // known, so neither is whether it is asking.
         var olderUnknown = false
-        var recent: [(file: URL, values: URLResourceValues, mtime: Date)] = []
-        var threads: [ThreadRollout] = []
         for case let file as URL in enumerator {
             guard file.pathExtension == "jsonl",
                   file.lastPathComponent.hasPrefix("rollout-")
             else { continue }
             let values = try? file.resourceValues(
                 forKeys: [.contentModificationDateKey, .creationDateKey, .fileSizeKey])
-            if let values, let mtime = values.contentModificationDate,
-               now.timeIntervalSince(mtime) < discoveryWindow {
-                recent.append((file, values, mtime))
-                continue
-            }
-            // Too old for a row, or undated. It is still weighed as a
-            // thread while a process has it open (isHeldOpen).
-            guard let holders else {
+            let rollout = Rollout(
+                file: file, size: values?.fileSize ?? 0,
+                modified: values?.contentModificationDate ?? .distantPast, created: values?.creationDate)
+            if now.timeIntervalSince(rollout.modified) < discoveryWindow {
+                recent.append(rollout)
+            } else if let holders {
+                if isHeldOpen(file, by: holders) { older.append(rollout) }
+            } else {
                 olderUnknown = true
-                continue
             }
-            guard isHeldOpen(file, by: holders) else { continue }
-            let size = values?.fileSize ?? 0, modified = values?.contentModificationDate ?? .distantPast
-            seenPaths.insert(file.path)
-            let meta = cachedMeta(of: file, size: size, modified: modified, budget: budget)
-            threads.append(ThreadRollout(file: file, sessionId: meta.sessionId, tail: {
-                tailCache.value(
-                    for: file, size: size, modified: modified, compute: { tail(of: file, budget: budget) }) ?? nil
-            }))
         }
+        let seenPaths = Set((recent + older).map(\.file.path))
 
         // The budget goes to the sessions written last first, and to what
         // the rows say before the ledger's long reads. A rollout of a
         // gigabyte being read for the first time takes several passes, and
-        // must not cost the others their state meanwhile.
-        recent.sort { $0.mtime > $1.mtime }
-        var found: [(file: URL, values: URLResourceValues, mtime: Date, meta: CachedMeta, parsed: ParsedStatus)] = []
-        for (file, values, mtime) in recent {
-            let size = values.fileSize ?? 0
-            seenPaths.insert(file.path)
-            let cachedTail = tailCache.value(
-                for: file, size: size, modified: mtime, compute: { tail(of: file, budget: budget) })
-            let meta = cachedMeta(of: file, size: size, modified: mtime, budget: budget)
-            threads.append(ThreadRollout(file: file, sessionId: meta.sessionId, tail: { cachedTail ?? nil }))
+        // must not cost the others their state meanwhile. Before either go
+        // the heads, which cost little and say whose each rollout is.
+        recent.sort { $0.modified > $1.modified }
+        var threads: [ThreadRollout] = []
+        var rows: [(rollout: Rollout, meta: CachedMeta?)] = []
+        func readHead(of rollout: Rollout) -> CachedMeta? {
+            let read = cachedMeta(of: rollout.file, size: rollout.size, modified: rollout.modified, budget: budget)
+            threads.append(ThreadRollout(file: rollout.file, sessionId: read?.sessionId, tail: {
+                cachedTail(of: rollout, budget: budget) ?? nil
+            }))
+            return read
+        }
+        for rollout in recent {
+            // A head never changes once it is written, so what an earlier
+            // pass read of one still holds for the row when this pass could
+            // not read it. As a thread it counts as anybody's.
+            let meta = readHead(of: rollout) ?? headCache.last(for: rollout.file)
             // A spawned subagent gets its own rollout beside its parent's,
             // so one Codex run would otherwise fill the popover with rows
             // that share the project's name. Its prompts are answered in
             // the parent's terminal, which is why the parent's Approve
             // counts them (otherThreadMayBeAsking).
-            guard !meta.isSubagent else { continue }
+            if meta?.isSubagent != true { rows.append((rollout, meta)) }
+        }
+        for rollout in older { _ = readHead(of: rollout) }
+
+        var found: [(rollout: Rollout, meta: CachedMeta?, parsed: ParsedStatus)] = []
+        for (rollout, meta) in rows {
             let parsed: ParsedStatus?
             do {
-                guard let tail = cachedTail else { throw NotRead() }
+                guard let tail = cachedTail(of: rollout, budget: budget) else { throw NotRead() }
                 parsed = try autoreleasepool {
-                    try tail.flatMap { try textStatus(of: file, tail: $0, fromStart: false, now: now, budget: budget) }
+                    try tail.flatMap {
+                        try textStatus(of: rollout.file, tail: $0, fromStart: false, now: now, budget: budget)
+                    }
                 }
-                lastRead.withLock { $0[file.path] = parsed }
+                lastRead.withLock { $0[rollout.file.path] = parsed }
             } catch {
-                parsed = unread(file, now: now)
+                parsed = unread(rollout, now: now)
             }
-            if let parsed { found.append((file, values, mtime, meta, parsed)) }
+            if let parsed { found.append((rollout, meta, parsed)) }
         }
         let others = ThreadSet(threads, budget: budget)
-        for (file, values, mtime, meta, read) in found {
+        var sessions: [AgentSession] = []
+        for (rollout, meta, read) in found {
+            let file = rollout.file
             var parsed = weighingCells(read, of: file, budget: budget)
             if case .waitingApproval(let prompt) = parsed.status, prompt.offersApprove,
-               olderUnknown || otherThreadMayBeAsking(file: file, sessionId: meta.sessionId, among: others) {
+               olderUnknown || otherThreadMayBeAsking(file: file, sessionId: meta?.sessionId, among: others) {
                 parsed = ParsedStatus(
                     status: .waitingApproval(command: .unreadable(
                         olderUnknown ? holdersUnknownReason : otherThreadReason)),
                     cwd: parsed.cwd, attentionEventID: parsed.attentionEventID)
             }
-            let id = meta.sessionId.flatMap(UUID.init(uuidString:))
+            let id = meta?.sessionId.flatMap(UUID.init(uuidString:))
                 ?? fallbackId(for: file.lastPathComponent)
             // Said to be a directory rather than looked up. A remote row's
             // is on its host, and on a Mac /home is an automount point that
             // takes some 23 ms to find nothing in: twelve seconds a pass
             // for a home of five hundred sessions.
-            let projectPath = meta.cwd.map { URL(fileURLWithPath: $0, isDirectory: true) }
+            let projectPath = meta?.cwd.map { URL(fileURLWithPath: $0, isDirectory: true) }
             let pid = holders?["\(id.uuidString.lowercased()).jsonl"]
             sessions.append(AgentSession(
                 id: id,
@@ -457,8 +473,8 @@ struct CodexMonitor: SessionMonitor {
                 projectName: projectPath?.lastPathComponent ?? "codex session",
                 projectPath: projectPath,
                 status: parsed.status,
-                startedAt: values.creationDate ?? mtime,
-                lastActivityAt: mtime,
+                startedAt: rollout.created ?? rollout.modified,
+                lastActivityAt: rollout.modified,
                 pid: pid.flatMap { pid_t(processID: $0) },
                 processAlive: pid != nil,
                 attentionEventID: parsed.attentionEventID
@@ -468,7 +484,7 @@ struct CodexMonitor: SessionMonitor {
         // with a prompt: a remote mirror trims a long rollout's middle away,
         // and a ledger that kept pace with its growth has already read what
         // the trim removes.
-        for (file, _, _) in recent { _ = CodexCellLedger.mayHaveRunningCell(file, budget: budget) }
+        for rollout in recent { _ = CodexCellLedger.mayHaveRunningCell(rollout.file, budget: budget) }
         // The enumerator hands back real paths (/private/var for /var), so
         // the root is offered in both spellings or a root under a symlinked
         // directory would never match its own entries. Foundation's
@@ -494,24 +510,34 @@ struct CodexMonitor: SessionMonitor {
     private nonisolated static let maxDirectoryBytes = 4096
     private nonisolated static let maxSessionIDBytes = 128
 
-    /// A rollout's session_meta, read once per file version, or an empty one
-    /// when the pass's budget ran out first, which is not remembered.
+    /// A rollout's session_meta, read once per file version, or nil when the
+    /// pass had nothing left to read it with. That says nothing of the
+    /// rollout and is not remembered.
     private nonisolated static func cachedMeta(
         of file: URL, size: Int, modified: Date, budget: CodexCellLedger.Budget
-    ) -> CachedMeta {
+    ) -> CachedMeta? {
         headCache.value(
             for: file, size: size, modified: modified,
             compute: {
                 autoreleasepool {
-                    guard let head = headText(of: file, paying: budget.take) else { return nil }
+                    guard let head = headText(of: file, paying: { bytes in
+                        bytes <= headBytes ? budget.hasTime : budget.take(bytes)
+                    }) else { return nil }
                     let raw = CodexSessionParser.meta(head: head)
                     return CachedMeta(
                         cwd: raw.cwd.flatMap { $0.utf8.count <= maxDirectoryBytes ? $0 : nil },
                         sessionId: raw.sessionId.flatMap { $0.utf8.count <= maxSessionIDBytes ? $0 : nil },
-                        isSubagent: CodexSessionParser.isSubagent(head: head))
+                        isSubagent: raw.isSubagent)
                 }
             }
-        ) ?? CachedMeta(cwd: nil, sessionId: nil, isSubagent: false)
+        )
+    }
+
+    /// The usual tail, read once per file version (see `tail(of:budget:)`).
+    private nonisolated static func cachedTail(of rollout: Rollout, budget: CodexCellLedger.Budget) -> String?? {
+        tailCache.value(
+            for: rollout.file, size: rollout.size, modified: rollout.modified,
+            compute: { tail(of: rollout.file, budget: budget) })
     }
 
     /// The session a rollout's session_meta names: its own id for a thread
@@ -525,7 +551,7 @@ struct CodexMonitor: SessionMonitor {
         let values = try? file.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
         return cachedMeta(
             of: file, size: values?.fileSize ?? 0,
-            modified: values?.contentModificationDate ?? .distantPast, budget: budget).sessionId
+            modified: values?.contentModificationDate ?? .distantPast, budget: budget)?.sessionId
     }
 
     /// One rollout that may be another thread of a session.
@@ -690,21 +716,23 @@ struct CodexMonitor: SessionMonitor {
     /// guessing a size that a tool is free to outgrow again. The cap stops
     /// a rollout with no newline at all from being read into memory whole.
     nonisolated static let maxHeadBytes = 1 << 20
+    /// The first window, which a real session_meta fits in.
+    private nonisolated static let headBytes = 32 << 10
 
     nonisolated static func headText(of file: URL) -> String {
         headText(of: file, paying: { _ in true }) ?? ""
     }
 
-    /// `paying` is asked for each read past the first, with its size, and a
+    /// `paying` is asked before each window is read, with its size, and a
     /// no gives nil. A NUL ends the look like a newline: it is a hole in a
     /// remote mirror, and no record runs through one.
     private nonisolated static func headText(of file: URL, paying: (Int) -> Bool) -> String? {
         guard let handle = try? FileHandle(forReadingFrom: file) else { return "" }
         defer { try? handle.close() }
         var data = Data()
-        var window = 32 * 1024
+        var window = headBytes
         while data.count < maxHeadBytes {
-            guard data.isEmpty || paying(window) else { return nil }
+            guard paying(window) else { return nil }
             guard let chunk = try? handle.read(upToCount: window), !chunk.isEmpty else { break }
             data.append(chunk)
             if chunk.contains(UInt8(ascii: "\n")) || chunk.contains(0) { break }

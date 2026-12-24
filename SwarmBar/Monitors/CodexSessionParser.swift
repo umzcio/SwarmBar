@@ -667,10 +667,26 @@ enum CodexSessionParser {
         return true
     }
 
-    /// The first line of a rollout file is session_meta with cwd and id.
-    static func meta(head: String) -> (cwd: String?, sessionId: String?) {
-        let payload = metaPayload(head: head)
-        return (payload?["cwd"] as? String, payload?["session_id"] as? String)
+    /// The first line of a rollout file is session_meta with cwd and id,
+    /// and what `isSubagent` reads.
+    ///
+    /// Only that line is read. A session_meta further on is another
+    /// thread's, copied in with the history a fork starts from. And looking
+    /// for one in every line of a head left what a head costs to whoever
+    /// wrote it: one of two-byte lines took two hundred times what a real
+    /// one does, for each such rollout at every poll it grew in.
+    ///
+    /// Split as bytes. The line runs to some 25 KB and is read for every
+    /// rollout that changed, and as text finding its end took longer than
+    /// everything else a head takes together.
+    static func meta(head: String) -> (cwd: String?, sessionId: String?, isSubagent: Bool) {
+        guard let first = head.utf8.split(separator: UInt8(ascii: "\n"), maxSplits: 1).first,
+              let line = (try? JSONSerialization.jsonObject(with: Data(first))) as? [String: Any],
+              line["type"] as? String == "session_meta",
+              let payload = line["payload"] as? [String: Any]
+        else { return (nil, nil, false) }
+        return (payload["cwd"] as? String, payload["session_id"] as? String,
+                payload["thread_source"] as? String == "subagent")
     }
 
     /// Whether this rollout belongs to a subagent rather than to the
@@ -686,20 +702,6 @@ enum CodexSessionParser {
     /// absent field means "not known to be a subagent", and treating it as
     /// one would silently hide genuine sessions.
     static func isSubagent(head: String) -> Bool {
-        metaPayload(head: head)?["thread_source"] as? String == "subagent"
-    }
-
-    /// Split as bytes. The line runs to some 25 KB and is read for every
-    /// rollout that changed, and as text finding its end took longer than
-    /// everything else a head takes together.
-    private static func metaPayload(head: String) -> [String: Any]? {
-        for raw in head.utf8.split(separator: UInt8(ascii: "\n")) {
-            guard let line = (try? JSONSerialization.jsonObject(with: Data(raw))) as? [String: Any],
-                  line["type"] as? String == "session_meta",
-                  let payload = line["payload"] as? [String: Any]
-            else { continue }
-            return payload
-        }
-        return nil
+        meta(head: head).isSubagent
     }
 }

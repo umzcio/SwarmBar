@@ -2036,6 +2036,24 @@ struct CodexHeadWindowTests {
         #expect(CodexSessionParser.meta(head: head).cwd == "/tmp/proj")
     }
 
+    /// Codex writes a rollout's own session_meta first, and a fork's
+    /// rollout goes on with a copy of its parent's. Taking the first one
+    /// found anywhere named a thread whose own line could not be read as one
+    /// of the parent's session, and took it out of its own.
+    @Test func onlyTheFirstLineSpeaksForTheRollout() {
+        let own = #"{"type":"session_meta","payload":{"cwd":"/tmp/own","session_id":"own"}}"#
+        let copied = #"{"type":"session_meta","payload":{"cwd":"/tmp/parent","session_id":"parent","thread_source":"subagent"}}"#
+        let both = CodexSessionParser.meta(head: own + "\n" + copied + "\n")
+        #expect(both.cwd == "/tmp/own")
+        #expect(both.sessionId == "own")
+        #expect(!CodexSessionParser.isSubagent(head: own + "\n" + copied + "\n"))
+        for unread in [String(own.dropLast(3)), "1", #"{"type":"event_msg","payload":{"type":"x"}}"#] {
+            let head = unread + "\n" + copied + "\n", meta = CodexSessionParser.meta(head: head)
+            #expect(meta.cwd == nil && meta.sessionId == nil, "\(unread)")
+            #expect(!CodexSessionParser.isSubagent(head: head), "\(unread)")
+        }
+    }
+
     /// A file with no newline must not be read without bound.
     @Test func theWindowIsCapped() throws {
         let url = FileManager.default.temporaryDirectory

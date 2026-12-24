@@ -278,6 +278,58 @@ struct CodexPassBudgetTests {
         }
     }
 
+    /// Heads as an account can fill them: records of two bytes, in rollouts
+    /// that all grow a little at every poll. Each head was read whatever the
+    /// time, and every line of it tried as JSON, twice, so five hundred of
+    /// them held up every other user of the host for forty seconds.
+    @Test func headsOfTinyRecordsDoNotOutlastThePass() throws {
+        let tiny = Array(repeating: "1", count: 16 << 10)
+        try inHome({ dir in
+            for index in 0..<100 { try rollout(dir, StableID.uuid(for: "tiny-\(index)").uuidString.lowercased(), tiny) }
+        }) { home in
+            let took = processorSeconds { _ = pass(home, Budget(seconds: 0.2)) }
+            #expect(took < 3, "\(took) s")
+        }
+    }
+
+    /// A head there was no time for is not read, and says nothing of its
+    /// rollout: neither that it names no session nor, later, that it did not.
+    @Test func aHeadIsNotReadOnceTheTimeIsUp() throws {
+        try inHome({ dir in
+            try rollout(dir, Self.session, [CodexLines.meta(id: Self.session, session: Self.session), CodexLines.ended])
+        }) { home in
+            let late = pass(home, Budget(seconds: 0, uptime: Self.still))
+            #expect(late[Self.sessionID] != nil)
+            #expect(late[Self.sessionID]?.projectPath == nil)
+            #expect(pass(home, Budget(uptime: Self.still))[Self.sessionID]?.projectPath?.path == "/tmp/demo")
+        }
+    }
+
+    /// A rollout's first line never changes, so once it was read a pass with
+    /// no time to read it again still knows whose rollout it is. A subagent
+    /// that wrote something would turn into a row of its own otherwise, and
+    /// a session would lose its name.
+    @Test func aHeadNotReadAgainIsStillKnown() throws {
+        try inHome({ dir in
+            try rollout(dir, Self.session, [CodexLines.meta(id: Self.session, session: Self.session), CodexLines.ended])
+            try rollout(dir, Self.child, CodexOpenRolloutTests.asking())
+        }) { home in
+            #expect(Set(pass(home, Budget(uptime: Self.still)).keys) == [Self.sessionID])
+            let dir = home.appendingPathComponent(".codex/sessions/2026/08/01")
+            for id in [Self.session, Self.child] {
+                let file = dir.appendingPathComponent(CodexOpenRolloutTests.name(id))
+                let handle = try FileHandle(forWritingTo: file)
+                try handle.seekToEnd()
+                try handle.write(contentsOf: Data((CodexLines.ended + "\n").utf8))
+                try handle.close()
+                try date(file, 0)
+            }
+            let late = pass(home, Budget(seconds: 0, uptime: Self.still))
+            #expect(Set(late.keys) == [Self.sessionID])
+            #expect(late[Self.sessionID]?.projectName == "demo")
+        }
+    }
+
     /// Weighing the old rollouts that are still open comes out of the same
     /// budget, and one there was none left for may be asking.
     @Test func oldOpenRolloutsDrawOnTheSameBudget() throws {

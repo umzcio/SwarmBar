@@ -1067,6 +1067,21 @@ struct TailCacheTests {
         }
         #expect(took < 1, "\(took) s for 8000 stores")
     }
+
+    /// What was kept of an earlier version, for a file that cannot be read
+    /// again yet. Asking for the value never gives it.
+    @Test func theLastValueOutlivesItsVersion() throws {
+        let file = try tempFile("a\n")
+        defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+        let cache = TailCache<String>()
+        let modified = Date()
+        #expect(cache.last(for: file) == nil)
+        _ = cache.value(for: file, size: 2, modified: modified) { "one" }
+        #expect(cache.value(for: file, size: 4, modified: modified) { nil } == nil)
+        #expect(cache.last(for: file) == "one")
+        cache.retain(paths: [], under: [file.deletingLastPathComponent().path])
+        #expect(cache.last(for: file) == nil)
+    }
 }
 
 /// The Kimi-family engine changed state.json's shape in 0.34.0. These are
