@@ -3956,12 +3956,31 @@ class PaneInputTests(unittest.TestCase):
         table = self.agent(700, "codex", "node /usr/bin/codex") + self.agent(710, "codex", ppid=700)
         self.assertTrue(self.press(table, facts, (710, "codex"), started=together))
 
-    # An agent run as another's server: not one a person talks to.
+    # An agent run as another's server: not one a person talks to. Options
+    # of its own may come first, some with a value.
     SERVERS = (("codex", "codex mcp-server"), ("codex", "/opt/x/bin/codex -c model=x app-server --listen y"),
                ("codex", "codex exec --json -"), ("codex", "codex -c a=1 -c b=2 proto"),
+               ("codex", "codex -m gpt-5 mcp-server"), ("codex", "codex --profile work mcp-server"),
+               ("codex", "codex -s read-only app-server"), ("codex", "codex --config=model=x mcp-server"),
+               ("codex", "codex --search -C /w --add-dir /x -a never exec do things"),
                ("claude", "/home/a/.local/bin/claude mcp serve"), ("claude", "claude -p hello"),
-               ("kimi", "kimi acp"), ("opencode", "opencode serve --port 1"), ("grok", "grok agent stdio"),
-               ("agy", "agy --print hello"))
+               ("claude", "claude --debug mcp serve"), ("claude", "claude --resume x1 -p hello"),
+               ("claude", "claude --dangerously-skip-permissions --model opus --print"),
+               ("claude", "claude --output-format stream-json --input-format stream-json --verbose"),
+               ("kimi", "kimi acp"), ("kimi", "kimi -m k2 --prompt=hello"),
+               ("opencode", "opencode serve --port 1"), ("opencode", "opencode --log-level debug --print-logs acp"),
+               ("grok", "grok agent stdio"), ("grok", "grok -m x --always-approve agent stdio"),
+               ("grok", "grok --cwd /w --single hello"),
+               ("agy", "agy --print hello"), ("agy", "agy --model x --sandbox -p hello"))
+
+    # And what reads like it and is a session with a person in it.
+    TALKED_TO = (("codex", "codex -m gpt-5 fix the exec path"), ("codex", "codex --search fix exec"),
+                 ("codex", "codex --profile exec"), ("codex", "codex -m gpt-5 resume exec"),
+                 ("codex", "codex -- exec"), ("codex", "codex --unheard-of x mcp-server"),
+                 ("claude", "claude --model opus run mkdir -p x"), ("claude", "claude --continue"),
+                 ("claude", "claude --resume x1"), ("claude", "claude --model -"),
+                 ("grok", "grok --agent agent"), ("opencode", "opencode --model serve"),
+                 ("agy", "agy -i explain --print"))
 
     def test_a_server_child_does_not_take_the_keys_away(self):
         # Its input is a pipe or a socket, so nothing typed reaches it.
@@ -3983,12 +4002,16 @@ class PaneInputTests(unittest.TestCase):
         # And an agent that says nothing of being one, whatever it reads:
         # with its input piped in, a TUI opens the terminal itself.
         for name, args in (("codex", "codex"), ("claude", "claude --resume x"), ("codex", "codex resume exec"),
-                           ("claude", "claude mcp list"), ("opencode", "opencode /serve")):
+                           ("claude", "claude mcp list"), ("opencode", "opencode /serve")) + self.TALKED_TO:
             target = "claude" if name != "claude" else "codex"
             table = self.agent(700, target) + self.agent(710, name, args, ppid=700)
             facts = {700: {"tpgid": "700"}, 710: {"pgid": "700", "tpgid": "700", "stat": "S+",
                                                   "stdin": "pipe:[12]"}}
             self.assertFalse(self.press(table, facts, (700, target)), args)
+
+    def test_a_session_is_not_taken_for_a_server(self):
+        for name, args in self.TALKED_TO:
+            self.assertTrue(self.press(self.agent(700, name, args), target=(700, name)), args)
 
     # Ways a process with its input piped in can hold the terminal and read
     # what is typed there: opened by itself as /dev/tty, or by name to read.
