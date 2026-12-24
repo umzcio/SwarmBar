@@ -235,13 +235,13 @@ enum RemoteDiscovery {
                 home: local,
                 processes: facts,
                 // Kimi's index names its session directories by their path
-                // on the host. One the mirror refuses, or one in some other
-                // home, whose state is not this account's to show as its
-                // own, is pointed at a path that is never a directory, so
-                // that session is skipped rather than read from somewhere
-                // it does not live, and the refusal is reported.
+                // on the host. One the mirror refuses, or one that is not
+                // this home's own state but may be another account's, is
+                // pointed at a path that is never a directory, so that
+                // session is skipped rather than read from somewhere it
+                // does not live, and the refusal is reported.
                 locate: { path in
-                    if let mapped = mirror.local(path, in: local) { return mapped }
+                    if let mapped = mirror.local(path, stateOf: local) { return mapped }
                     refused.add(path)
                     return URL(fileURLWithPath: "/dev/null")
                 },
@@ -279,11 +279,11 @@ enum RemoteDiscovery {
             }
         }
         warnings += refused.paths.prefix(maxNamedDirectories).map {
-            "skipped session directory \(DisplayText.line($0)): it is not one of its own home's"
+            "skipped session directory \(DisplayText.line($0)): it is not its own home's state"
         }
         if refused.paths.count > maxNamedDirectories {
             warnings.append("skipped \(refused.paths.count - maxNamedDirectories) more session directories "
-                + "that are not their own home's")
+                + "that are not their own home's state")
         }
 
         return Result(

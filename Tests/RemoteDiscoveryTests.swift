@@ -780,15 +780,18 @@ struct RemoteDiscoveryMirrorTests {
 
     /// A Kimi index names its session directories by path, and the path is
     /// the account's to write. One naming another home's session would show
-    /// that home's state as this one's.
-    @Test func aKimiIndexNamingAnotherHomesSessionReadsNothing() throws {
+    /// that home's state as this one's, whether the other home stands beside
+    /// this one or inside it.
+    @Test(arguments: ["/home/v", "/home"])
+    func aKimiIndexNamingAnotherHomesSessionReadsNothing(home: String) throws {
         defer { try? FileManager.default.removeItem(at: mirror.root) }
         try writeKimiSession()
         try write(
             "{\"sessionId\":\"session_b\",\"sessionDir\":\"/home/u/.kimi-code/sessions/wd_proj_ab12/session_a\",\"workDir\":\"/home/v/proj\"}\n",
-            remote: "/home/v/.kimi-code/session_index.jsonl")
+            remote: home + "/.kimi-code/session_index.jsonl")
         let result = discover(snapshot(
-            homes: [RemoteHome(path: "/home/u", user: "u"), RemoteHome(path: "/home/v", user: "v")], processes: []))
+            homes: [RemoteHome(path: "/home/u", user: "u"), RemoteHome(path: home, user: "v")], processes: []))
+        #expect(result.frozenHomes.isEmpty)
         #expect(result.sessions[.kimiCode]?.map(\.remoteOwner) == ["u"])
         #expect(result.warnings.contains { $0.contains("/home/u/.kimi-code/sessions/wd_proj_ab12/session_a") })
     }

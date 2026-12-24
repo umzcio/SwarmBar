@@ -689,7 +689,7 @@ struct RemoteMirrorTests {
             dirs: [RemoteDirRecord(path: longDir, mtime: 1_792_000_000, created: nil)]))
         #expect(try bytes(try #require(mirror.local(other))) == Data("{}\n".utf8))
         for path in [longDir, longFile, deep] {
-            #expect(warnings.contains { $0.contains(path) })
+            #expect(warnings.contains { $0.contains(DisplayText.line(path)) })
         }
         // The next snapshot carries on from the same stream.
         try mirror.apply(snapshot(homes: ["/home/u", "/home/v"], files: [
@@ -697,6 +697,25 @@ struct RemoteMirrorTests {
             file(longFile, size: 3, chunks: [(0, "{}\n")]),
         ]))
         #expect(try bytes(try #require(mirror.local(other))) == Data("{}\n[]\n".utf8))
+    }
+
+    /// The names are an account's to choose, thousands of them a snapshot,
+    /// and each of these lines goes into the log.
+    @Test("skipped records are quoted as bounded lines, the first few of a home by name")
+    func skippedRecordsAreNamedBriefly() throws {
+        let mirror = makeMirror()
+        defer { try? mirror.reset() }
+        let names = (0..<60).map { "/home/u/.codex/\u{202E}a\nb\($0)/" + String(repeating: "d/", count: 300) + "s.jsonl" }
+        let other = "/home/v/.codex/" + String(repeating: "d/", count: 70) + "s.jsonl"
+        let warnings = try mirror.apply(snapshot(
+            homes: ["/home/u", "/home/v"], files: (names + [other]).map { file($0, size: 1, chunks: [(0, "x")]) }))
+        #expect(warnings.count == RemoteMirror.maxNamedSkips + 2)
+        #expect(warnings.contains { $0.contains(other) })
+        #expect(warnings.last == "skipped \(60 - RemoteMirror.maxNamedSkips) more records of /home/u")
+        for warning in warnings {
+            #expect(warning.unicodeScalars.count < 2 * DisplayText.maxScalars)
+            #expect(!warning.unicodeScalars.contains("\n") && !warning.unicodeScalars.contains("\u{202E}"))
+        }
     }
 
     @Test("only a refused name is one record's problem; a full disk still fails the snapshot")
@@ -856,6 +875,26 @@ struct RemoteMirrorTests {
         #expect(try bytes(try #require(mirror.local(other))) == Data("{}\n".utf8))
         #expect(!exists(try #require(mirror.local("/home/w"))))
         #expect(!exists(try #require(mirror.local("/home/u/a"))))
+    }
+
+    /// Two thousand components fit in the longest path looked at, and a
+    /// stack frame for each is more than a background thread has.
+    @Test("records and homes of thousands of components are placed without a stack to match")
+    func deepRecordsArePlaced() async throws {
+        let mirror = makeMirror()
+        defer { try? mirror.reset() }
+        let deep = String(repeating: "/a", count: RemoteMirror.maxRemotePathBytes / 2 - 20)
+        let other = "/home/v/.claude/projects/p/s.jsonl"
+        let one = snapshot(
+            homes: ["/home/u", "/home/v", "/srv" + deep],
+            files: [file("/home/u" + deep, size: 1, chunks: [(0, "x")]), file("/srv" + deep + "/b", size: 1, chunks: [(0, "x")]),
+                    file(other, size: 3, chunks: [(0, "{}\n")])])
+        try #require(one.files.allSatisfy { mirror.local($0.path) != nil })
+        // On the pool the monitor applies on.
+        let warnings = try await Task.detached { try mirror.apply(one) }.value
+        #expect(mirror.sharedHomes(in: one).isEmpty)
+        #expect(warnings.count == 3)
+        #expect(try bytes(try #require(mirror.local(other))) == Data("{}\n".utf8))
     }
 
     @Test("a path deeper than the mirror allows is refused, as a file, dir, omission or home")
@@ -1693,14 +1732,14 @@ struct RemoteMirrorTests {
                     created: nil, reset: true, chunks: [RemoteChunk(offset: 0, data: data)]))
             }
         }
-        // And one home at its limit of files, a head and a tail each, with
-        // directories for the rest of its records.
+        // And small files and directories beside them. As many as a home may
+        // list is thousands, and only arithmetic: the next test.
         let busy = homes[2], costly = files
-        let small = (0..<(4096 - 36)).map {
+        let small = (0..<300).map {
             file("\(busy)/.codex/sessions/\($0).jsonl", size: 4, chunks: [(0, "h\n"), (2, "t\n")])
         }
         files += small
-        dirs += (0..<(16_384 - 3 * 4096)).map {
+        dirs += (0..<300).map {
             RemoteDirRecord(path: "\(busy)/.grok/sessions/c/s/subagents/\($0)", mtime: 1_792_000_000, created: nil)
         }
         let one = snapshot(homes: homes, files: files, dirs: dirs)
@@ -1716,15 +1755,17 @@ struct RemoteMirrorTests {
         #expect(RemoteStateVouch.index(two, mirror: mirror).listed.count == files.count)
     }
 
-    /// The rest of the helper's worst case, its records in all, is only
-    /// arithmetic: eight homes, each at its own limit.
-    @Test("the standard budget holds as many entries as a snapshot can list")
-    func standardBudgetFitsEverySnapshotsEntries() {
+    /// The rest of the helper's worst case, a home at its limit of records
+    /// and a snapshot of eight such, against what a record can cost.
+    @Test("the standard budget holds as many records as a snapshot can list")
+    func standardBudgetFitsEverySnapshotsRecords() {
         let budget = RemoteMirror.Budget.standard
         #expect(budget.homeEntries >= 16_384)
         #expect(budget.entries >= 131_072 && budget.entries >= RemoteSnapshot.Limits.standard.records)
         #expect(budget.homeBytes >= 512 * Self.megabyte && budget.allocatedBytes >= 1536 * Self.megabyte)
-        // A full snapshot of the smallest files, each on blocks of its own.
+        // At most three blocks a record: a file of a head and a tail is
+        // three records and five blocks, one of a single chunk two and
+        // three, and a directory one of each.
         #expect(budget.homeBytes >= 16_384 * 3 * 4096 + 20 * Self.megabyte)
         #expect(budget.allocatedBytes >= 131_072 * 3 * 4096 + 48 * Self.megabyte)
     }
