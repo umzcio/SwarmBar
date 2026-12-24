@@ -44,13 +44,14 @@ enum SQLiteSnapshot {
     /// and the statements' own caps add up to as many times 32 MB as there
     /// are sessions.
     nonisolated static let maxConnectionBytes = 2 * maxResultBytes
-    /// Wall-clock allowance for all the databases of one pass over a home.
-    /// An honest read takes milliseconds.
+    /// Wall-clock allowance for one pass over a home (`Budget`). An honest
+    /// one takes milliseconds.
     nonisolated static let timeBudget: TimeInterval = 3
     /// The same for one read a click is waiting on.
     nonisolated static let pressTimeBudget: TimeInterval = 1
 
-    /// What the databases one pass reads may cost, shared by all of them.
+    /// What one pass over a home may cost in time, shared by its databases
+    /// and by the files read beside them.
     ///
     /// Whoever owns a home decides how many databases it holds and how
     /// their rows are laid out. The clock used to start again for each
@@ -61,6 +62,10 @@ enum SQLiteSnapshot {
     /// database, on every poll, while every other home on the host waited
     /// its turn. So the clock runs for the whole of a read, is looked at
     /// before every row (`nextRow`), and carries on into the next one.
+    ///
+    /// Between two looks a reader handles one row, one line or one file, so
+    /// a pass ends soon after its time does only while no single value can
+    /// take long by itself: see BoundedRead's `json` and `name`.
     ///
     /// A pass runs on one thread, so nothing here is locked.
     final class Budget: @unchecked Sendable {
@@ -344,6 +349,16 @@ enum SQLiteSnapshot {
             }
         }
         return .value(())
+    }
+
+    /// A row's text as the bytes it is, nil for NULL. For a value that is
+    /// going to be parsed: making a String of it first mends any byte that
+    /// is not UTF-8, which for sixteen megabytes of them takes half a
+    /// second.
+    nonisolated static func bytes(_ statement: OpaquePointer?, _ column: Int32) -> Data? {
+        // Asked for as text first, which is what the count is then of.
+        guard let text = sqlite3_column_text(statement, column) else { return nil }
+        return Data(bytes: text, count: Int(sqlite3_column_bytes(statement, column)))
     }
 
     /// SQLite's SQLITE_TRANSIENT, which has it copy the text it is bound.

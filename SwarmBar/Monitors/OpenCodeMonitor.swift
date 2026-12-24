@@ -8,24 +8,14 @@ struct OpenCodeMonitor: SessionMonitor {
     nonisolated static let processName = "opencode"
 
     func start(into store: SessionStore) async {
-        // What was last read, for a pass that did not look. The rows are
-        // synced from it again rather than left alone, so whatever only a
-        // sync lets go of (a hook's status past its grace) still goes.
-        var last: [AgentSession] = []
-        var looked = true
+        var last = LastReading(tool: .openCode)
         while !Task.isCancelled {
             if !store.isPaused {
                 let now = Date.now
                 let sessions = await Task.detached {
                     Self.discover(now: now, context: .local())
                 }.value
-                if sessions == nil, looked {
-                    SwarmLog.log("SwarmBar: OpenCode sessions keep their last reading: "
-                        + "their database costs more to read than one poll may spend")
-                }
-                looked = sessions != nil
-                last = sessions ?? last
-                store.sync(tool: .openCode, sessions: last)
+                store.sync(tool: .openCode, sessions: last.updated(by: sessions))
             }
             try? await Task.sleep(for: .seconds(5))
         }
@@ -40,23 +30,28 @@ struct OpenCodeMonitor: SessionMonitor {
     /// begun because the pass had nothing left: not looked at, which must
     /// not clear the rows as no sessions would.
     nonisolated static func discover(now: Date, context: DiscoveryContext) -> [AgentSession]? {
+        let budget = context.budget
         let sessions: [AgentSession]
         switch OpenCodeReader.read(
             dbPath: defaultDBPath(home: context.home).path,
             liveDirectories: liveDirectories(processes: context.processes),
-            now: now, budget: context.databaseBudget
+            now: now, budget: budget
         ) {
         case .value(let found): sessions = found
         case .unreadable, .refused: sessions = []
         case .overBudget: return nil
         }
         guard context.resolvesPids else { return sessions }
-        return sessions.map { session in
-            guard session.processAlive, let cwd = session.projectPath?.path else { return session }
-            var session = session
-            session.pid = context.processes.pid(processNames: [processName], cwd: cwd)
-                .flatMap { pid_t(processID: $0) }
-            return session
+        return budget.timed {
+            sessions.map { session in
+                // Without a pid, as past the budget, a row takes no keys.
+                guard session.processAlive, !budget.isSpent, let cwd = session.projectPath?.path
+                else { return session }
+                var session = session
+                session.pid = context.processes.pid(processNames: [processName], cwd: cwd)
+                    .flatMap { pid_t(processID: $0) }
+                return session
+            }
         }
     }
 

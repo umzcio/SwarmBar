@@ -40,11 +40,6 @@ struct AntigravityMonitor: SessionMonitor {
     /// as a remote home may contribute, so none of them is dropped later in
     /// favour of one that ended more recently.
     nonisolated static let maxSessions = RemoteDiscovery.maxSessionsPerToolAndHome
-    /// What the row of a live conversation says when a pass did not get to
-    /// it. The lock proves it is running and nothing says what it is
-    /// doing, so it must not read as ended, as asking or as quiet. Short,
-    /// because a row gives it one line.
-    nonisolated static let notLookedAt = "Not checked. Look at its terminal."
 
     func start(into store: SessionStore) async {
         while !Task.isCancelled {
@@ -65,20 +60,21 @@ struct AntigravityMonitor: SessionMonitor {
     nonisolated static func discover(now: Date, context: DiscoveryContext) -> [AgentSession] {
         let home = AntigravityReader.defaultHome(userHome: context.home)
         let live = AntigravityReader.liveConversations(home: home, processes: context.processes)
-        let history = AntigravityReader.history(atPath: home.appendingPathComponent("history.jsonl").path)
-        let running = discover(
+        let history = AntigravityReader.history(
+            atPath: home.appendingPathComponent("history.jsonl").path, budget: context.budget)
+        let running = running(
             home: home, live: live, history: history,
+            transcript: { transcript(at: $0) },
             screen: context.screen,
             cwd: { context.processes.cwd(pid: $0) },
-            now: now, budget: context.databaseBudget
+            now: now, budget: context.budget
         )
         // Read last, from what the live conversations left of the budget:
         // these are over, and a long history must not cost a prompt.
         let rows = AntigravityReader.rows(
             dbPath: AntigravityReader.databasePath(home: home),
-            since: now.addingTimeInterval(-discoveryWindow), budget: context.databaseBudget)
-        return newestFirst(running + ended(
-            rows, live: live, history: history, now: now, limit: maxSessions - running.count))
+            since: now.addingTimeInterval(-discoveryWindow), budget: context.budget)
+        return listing(running, live: live, ended: rows, history: history, now: now, budget: context.budget)
     }
 
     /// Defaults are inert rather than live, so a test that supplies one
@@ -87,29 +83,49 @@ struct AntigravityMonitor: SessionMonitor {
     ///
     /// `cwd` is where a live process was launched, which is the workspace
     /// whenever history.jsonl cannot name one.
-    ///
-    /// `budget` covers everything a home can make this cost: each live
-    /// conversation's transcript, database and the judging of its screen,
-    /// but not the wait for a terminal to hand a screen over. A
-    /// conversation it does not reach, or one past `maxConversations`,
-    /// still has its row, from its lock alone (`notLookedAt`): it is alive,
-    /// and with nothing read there is no request to approve.
     nonisolated static func discover(
         home: URL = AntigravityReader.defaultHome(),
         rows: [AntigravityReader.Row] = [],
         live: [String: Int] = [:],
         history: [String: AntigravityReader.HistoryEntry] = [:],
-        transcript: (URL) -> String? = { ClaudeCodeMonitor.tail(of: $0) },
+        transcript: (URL) -> String? = { transcript(at: $0) },
         screen: (Int) -> String? = { TerminalFocuser.screenText(pid: $0) },
         cwd: (Int) -> String? = { ProcessLiveness.cwd(pid: $0) },
         now: Date,
         budget: SQLiteSnapshot.Budget = SQLiteSnapshot.Budget()
     ) -> [AgentSession] {
+        let running = running(
+            home: home, live: live, history: history, transcript: transcript, screen: screen, cwd: cwd,
+            now: now, budget: budget)
+        return listing(running, live: live, ended: rows, history: history, now: now, budget: budget)
+    }
+
+    private nonisolated static func transcript(at url: URL) -> String? {
+        guard case .data(let lines) = BoundedRead.tail(of: url) else { return nil }
+        return String(decoding: lines, as: UTF8.self)
+    }
+
+    /// The live conversations.
+    ///
+    /// `budget` covers everything a home can make this cost: each one's
+    /// transcript, database and the judging of its screen, but not the wait
+    /// for a terminal to hand a screen over. A conversation it does not
+    /// reach, or one past `maxConversations`, still has its row, from its
+    /// lock alone (`DiscoveryContext.notLookedAt`): it is alive, and with
+    /// nothing read there is no request to approve.
+    private nonisolated static func running(
+        home: URL, live: [String: Int], history: [String: AntigravityReader.HistoryEntry],
+        transcript: (URL) -> String?, screen: (Int) -> String?, cwd: (Int) -> String?,
+        now: Date, budget: SQLiteSnapshot.Budget
+    ) -> [AgentSession] {
         // Newest first, and by id where nothing dates them, so what a pass
         // does not get to is what has been still the longest, and the same
         // from one pass to the next.
-        let touched = live.keys.reduce(into: [String: Date]()) { dates, id in
-            dates[id] = AntigravityReader.lastTouched(home: home, conversationID: id) ?? history[id]?.sentAt
+        let touched = budget.timed {
+            live.keys.reduce(into: [String: Date]()) { dates, id in
+                dates[id] = (budget.isSpent ? nil : AntigravityReader.lastTouched(home: home, conversationID: id))
+                    ?? history[id]?.sentAt
+            }
         }
         let ordered = live.sorted {
             (touched[$0.key] ?? .distantPast, $0.key) > (touched[$1.key] ?? .distantPast, $1.key)
@@ -121,12 +137,14 @@ struct AntigravityMonitor: SessionMonitor {
             var looked: SessionStatus?
             if position < maxConversations, !budget.isSpent {
                 looked = budget.timed {
-                    steps = transcript(
-                        AntigravityReader.transcriptPath(home: home, conversationID: id)
-                    ).map(AntigravityTranscript.steps(in:)) ?? []
-                    return status(
-                        home: home, id: id, pid: pid, steps: steps, entry: entry,
-                        screen: { pid in budget.untimed { screen(pid) } }, budget: budget)
+                    autoreleasepool {
+                        steps = transcript(
+                            AntigravityReader.transcriptPath(home: home, conversationID: id)
+                        ).map { AntigravityTranscript.steps(in: $0, budget: budget) } ?? []
+                        return status(
+                            home: home, id: id, pid: pid, steps: steps, entry: entry,
+                            screen: { pid in budget.untimed { screen(pid) } }, budget: budget)
+                    }
                 }
             }
             // A session whose process is alive belongs in Active even
@@ -141,7 +159,7 @@ struct AntigravityMonitor: SessionMonitor {
                 // both existed.
                 workspace: entry?.workspace ?? cwd(pid),
                 title: nil,
-                status: looked ?? .working(activity: notLookedAt),
+                status: looked ?? .working(activity: DiscoveryContext.notLookedAt),
                 lastActivity: looked == nil
                     ? touched[id] ?? now
                     : steps.last?.createdAt ?? entry?.sentAt ?? now,
@@ -149,42 +167,42 @@ struct AntigravityMonitor: SessionMonitor {
                 alive: true
             ))
         }
-        return newestFirst(sessions + ended(
-            rows, live: live, history: history, now: now, limit: maxSessions - sessions.count))
+        return sessions
     }
 
-    /// The newest `limit` of the conversations that ended inside the window.
-    private nonisolated static func ended(
-        _ rows: [AntigravityReader.Row], live: [String: Int],
-        history: [String: AntigravityReader.HistoryEntry], now: Date, limit: Int
+    /// Every row of a pass, newest first: those of the live conversations,
+    /// and as many as `maxSessions` leaves room for of the newest that ended
+    /// inside the window.
+    private nonisolated static func listing(
+        _ running: [AgentSession], live: [String: Int], ended rows: [AntigravityReader.Row],
+        history: [String: AntigravityReader.HistoryEntry], now: Date, budget: SQLiteSnapshot.Budget
     ) -> [AgentSession] {
-        rows.filter { row in
-            let age = now.timeIntervalSince(row.lastModified)
-            // A subagent names its parent, so the parent declares nothing
-            // and the child declares itself. Same conclusion as every other
-            // tool: read the tool's own statement of parentage, never infer
-            // it.
-            return live[row.conversationID] == nil && row.parentID.isEmpty
-                && age >= 0 && age < discoveryWindow
+        budget.timed {
+            let ended = rows.filter { row in
+                let age = now.timeIntervalSince(row.lastModified)
+                // A subagent names its parent, so the parent declares
+                // nothing and the child declares itself. Same conclusion as
+                // every other tool: read the tool's own statement of
+                // parentage, never infer it.
+                return live[row.conversationID] == nil && row.parentID.isEmpty
+                    && age >= 0 && age < discoveryWindow
+            }
+            let sessions = ended.sorted { $0.lastModified > $1.lastModified }
+                .prefix(maxSessions - running.count)
+                .map { row in
+                    let age = now.timeIntervalSince(row.lastModified)
+                    return session(
+                        id: row.conversationID,
+                        workspace: row.workspace ?? history[row.conversationID]?.workspace,
+                        title: row.title.isEmpty ? nil : row.title,
+                        status: AntigravitySessionState.status(for: row, age: age),
+                        lastActivity: row.lastModified,
+                        pid: nil,
+                        alive: AntigravitySessionState.isAlive(row, age: age)
+                    )
+                }
+            return (running + sessions).sorted { $0.lastActivityAt > $1.lastActivityAt }
         }
-        .sorted { $0.lastModified > $1.lastModified }
-        .prefix(limit)
-        .map { row in
-            let age = now.timeIntervalSince(row.lastModified)
-            return session(
-                id: row.conversationID,
-                workspace: row.workspace ?? history[row.conversationID]?.workspace,
-                title: row.title.isEmpty ? nil : row.title,
-                status: AntigravitySessionState.status(for: row, age: age),
-                lastActivity: row.lastModified,
-                pid: nil,
-                alive: AntigravitySessionState.isAlive(row, age: age)
-            )
-        }
-    }
-
-    private nonisolated static func newestFirst(_ sessions: [AgentSession]) -> [AgentSession] {
-        sessions.sorted { $0.lastActivityAt > $1.lastActivityAt }
     }
 
     /// A pending question outranks the transcript, because the transcript
@@ -194,8 +212,9 @@ struct AntigravityMonitor: SessionMonitor {
     /// the first live prompt, an orange row's worth of "needs you" filed
     /// quietly under Active.
     ///
-    /// Nil when the budget ran out before the database could be read,
-    /// since the transcript alone would then pass for the whole answer.
+    /// Nil when the budget ran out before the transcript and the database
+    /// had been read: the transcript alone would then pass for the whole
+    /// answer, and half of one for all of it.
     private nonisolated static func status(
         home: URL,
         id: String,
@@ -232,6 +251,7 @@ struct AntigravityMonitor: SessionMonitor {
                 ? .waitingApproval(command: pending.prompt)
                 : .runningTool(activity: pending.summary)
         }
+        guard !budget.isSpent else { return nil }
         return AntigravityTranscript.status(for: steps)
             ?? .working(activity: entry?.prompt ?? "Working…")
     }

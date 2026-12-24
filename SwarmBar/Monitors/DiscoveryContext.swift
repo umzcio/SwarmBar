@@ -129,11 +129,18 @@ struct DiscoveryContext: Sendable {
     /// poll here would only slow the Mac down. A remote host's facts come
     /// from a table already in memory, and remote answering needs the pid.
     var resolvesPids: Bool = false
-    /// What this pass may spend on the home's databases, and on what is
-    /// read beside each to make sense of it. A context is made for one
-    /// pass over one home, and its copies share this, so a home with a
-    /// thousand databases has no more to spend than a home with one.
-    var databaseBudget = SQLiteSnapshot.Budget()
+    /// What this pass may spend on the home's databases, on what is read
+    /// beside each to make sense of it, and on the Kimi family's files. A
+    /// context is made for one pass over one home, and its copies share
+    /// this, so a home with a thousand databases has no more to spend than a
+    /// home with one.
+    var budget = SQLiteSnapshot.Budget()
+
+    /// What the row of a live session says when a pass did not get to what
+    /// it is doing. That it runs is known and nothing else is, so it must
+    /// not read as ended, as asking or as quiet. Short, because a row gives
+    /// it one line.
+    nonisolated static let notLookedAt = "Not checked. Look at its terminal."
 
     nonisolated static func local() -> DiscoveryContext {
         DiscoveryContext(

@@ -36,6 +36,14 @@ enum OpenCodeReader {
     /// Every table the queries below read, for SQLiteSnapshot to hold to
     /// being ordinary tables. The 2.x pair is absent from a 1.x database.
     nonisolated static let tables = ["session", "message", "part", "session_v2", "session_message"]
+    /// What a session must keep to, to be listed: an id no longer than any
+    /// name and a directory no longer than any path. Asked in the query, so
+    /// that a value past it is never loaded: it takes up nothing the list
+    /// may hold, and is not there to be compared (see BoundedRead.name).
+    private nonisolated static let ordinaryNames = """
+        octet_length(id) <= \(BoundedRead.maxNameBytes)
+          AND ifnull(octet_length(directory), 0) <= \(BoundedRead.maxPathBytes)
+        """
 
     /// The sessions of one database, read on a budget of its own. A missing
     /// or unreadable database has none.
@@ -97,13 +105,14 @@ enum OpenCodeReader {
         budget: SQLiteSnapshot.Budget
     ) -> [AgentSession]? {
         guard let first = openCode1Sessions(db: db, now: now, budget: budget) else { return nil }
-        let listed = (first + openCode2Sessions(db: db, now: now, budget: budget))
-            .sorted { $0.updatedAt > $1.updatedAt }
-            .prefix(maxSessions)
+        let all = first + openCode2Sessions(db: db, now: now, budget: budget)
 
         var newestByDirectory: [String: Date] = [:]
         var results: [AgentSession] = []
-        for found in listed {
+        for found in all.sorted(by: { $0.updatedAt > $1.updatedAt }).prefix(maxSessions) {
+            // For every row, not only the ones that are looked into: to
+            // place a session in its directory is work of its own.
+            guard !budget.isOver else { return nil }
             let projectPath = found.directory.map(URL.workingDirectory)
             var session = AgentSession(
                 id: StableID.uuid(for: found.id),
@@ -122,8 +131,7 @@ enum OpenCodeReader {
                 projectPath.map { directories.contains($0.path) } ?? false
             }
             if found.updatedAt >= newest, live != false {
-                guard !budget.isOver else { return nil }
-                session.status = found.status()
+                session.status = autoreleasepool { found.status() }
                 session.processAlive = live == true && session.status != .idle
             }
             results.append(session)
@@ -151,7 +159,7 @@ enum OpenCodeReader {
         // rather than to fix an observed one.
         let sql = """
             SELECT id, directory, time_created, time_updated FROM session
-            WHERE parent_id IS NULL AND time_updated > ?
+            WHERE parent_id IS NULL AND time_updated > ? AND \(ordinaryNames)
             """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
@@ -201,9 +209,9 @@ enum OpenCodeReader {
     ) -> [Listed] {
         let sql = """
             SELECT id, directory, time_created, time_updated, time_busy, time_idle,
-                   idle_outcome, time_suspended
+                   idle_outcome = 'succeeded', time_suspended
             FROM session_v2
-            WHERE parent_id IS NULL AND time_archived IS NULL AND time_updated > ?
+            WHERE parent_id IS NULL AND time_archived IS NULL AND time_updated > ? AND \(ordinaryNames)
             """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
@@ -230,12 +238,12 @@ enum OpenCodeReader {
 
             let busy = optionalInt(4) ?? 0
             let idle = optionalInt(5) ?? 0
-            let outcome = sqlite3_column_text(stmt, 6).map { String(cString: $0) }
+            let succeeded = optionalInt(6) == 1
             let suspended = optionalInt(7) ?? 0
             results.append(Listed(id: id, directory: directory, createdAt: createdAt, updatedAt: updatedAt) {
                 if suspended >= max(busy, idle), suspended > 0 { return .idle }
                 if busy > idle { return .working(activity: "Working…") }
-                guard outcome == "succeeded", age < waitingAfter else { return .idle }
+                guard succeeded, age < waitingAfter else { return .idle }
                 let text = lastAssistantText(db: db, sessionId: id, budget: budget)
                 return .finishedTurn(fullText: text ?? "", preview: text.map(firstLine) ?? "")
             })
@@ -267,20 +275,20 @@ enum OpenCodeReader {
         sqlite3_bind_text(stmt, 1, sessionId, -1, sqliteTransient)
         var cursor = SQLiteSnapshot.Cursor(budget)
         guard SQLiteSnapshot.nextRow(stmt, &cursor),
-              let dataText = sqlite3_column_text(stmt, 0),
-              let object = (try? JSONSerialization.jsonObject(
-                with: Data(String(cString: dataText).utf8))) as? [String: Any],
+              let data = SQLiteSnapshot.bytes(stmt, 0),
+              let object = BoundedRead.json(data) as? [String: Any],
               let content = object["content"] as? [[String: Any]]
         else { return nil }
         let texts = content.compactMap { item -> String? in
-            guard item["type"] as? String == "text" else { return nil }
+            guard BoundedRead.name(item["type"]) == "text" else { return nil }
             return item["text"] as? String
         }
         return texts.isEmpty ? nil : texts.joined(separator: "\n")
     }
 
     private struct PartRow {
-        /// Nil for a part too long to be read.
+        /// Nil for a part too long to be read, or of a type too long to be
+        /// one.
         var type: String?
         var text: String?
     }
@@ -311,16 +319,12 @@ enum OpenCodeReader {
         var rows: [PartRow] = []
         var cursor = SQLiteSnapshot.Cursor(budget)
         while SQLiteSnapshot.nextRow(stmt, &cursor) {
-            guard let dataText = sqlite3_column_text(stmt, 0) else {
+            guard let data = SQLiteSnapshot.bytes(stmt, 0) else {
                 rows.append(PartRow())
                 continue
             }
-            let json = String(cString: dataText)
-            guard let data = json.data(using: .utf8),
-                  let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                  let type = object["type"] as? String
-            else { continue }
-            rows.append(PartRow(type: type, text: object["text"] as? String))
+            guard let object = BoundedRead.json(data) as? [String: Any], object["type"] is String else { continue }
+            rows.append(PartRow(type: BoundedRead.name(object["type"]), text: object["text"] as? String))
         }
         return rows
     }
@@ -343,9 +347,11 @@ enum OpenCodeReader {
         return .idle
     }
 
+    /// By scalar, and of no more than a row could show some of: a split
+    /// compares Characters, which is quadratic in one that is a long run of
+    /// combining marks.
     private nonisolated static func firstLine(_ text: String) -> String {
-        let line = text.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
-            .first.map(String.init) ?? text
+        let line = String(text.unicodeScalars.prefix(DisplayText.maxInputScalars).prefix { $0 != "\n" })
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         return trimmed.count <= 90 ? trimmed : String(trimmed.prefix(90)) + "…"
     }

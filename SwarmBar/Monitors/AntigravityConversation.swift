@@ -31,9 +31,11 @@ enum AntigravityConversation {
 
     /// Past this a step's metadata is not read at all: the step counts as a
     /// call SwarmBar cannot read, and the row offers the terminal. A file
-    /// write carries the file in its arguments, so this is generous, but a
-    /// remote host can ship far more than any real step holds.
-    nonisolated static let maxMetadataBytes = 8 << 20
+    /// write carries the file in its arguments, so this is several times
+    /// what a model writes in one call, but a remote host can ship far more
+    /// than any real step holds, and a click waits while it is read: up to
+    /// some two tenths of a second for this much.
+    nonisolated static let maxMetadataBytes = 2 << 20
 
     /// A step that has not settled. Two very different things arrive here.
     ///
@@ -65,8 +67,11 @@ enum AntigravityConversation {
         /// which is the blue waiting row. A tool that asks "which of these
         /// three files did you mean" must not be presented as if a wrong
         /// tap could approve a command.
+        ///
+        /// Only an option as short as those two is compared with them (see
+        /// BoundedRead.name): the model writes the options.
         var isApproval: Bool {
-            let lowered = Set(options.map { $0.lowercased() })
+            let lowered = Set(options.compactMap { BoundedRead.name($0, maxBytes: 16)?.lowercased() })
             return lowered.contains("approve") && lowered.contains("deny")
         }
 
@@ -313,7 +318,8 @@ enum AntigravityConversation {
     /// `}` opens an object, which must parse. An empty one is ignored:
     /// agy's own binary tails carry `{}`. A second object ends the scan,
     /// since two already make the call ambiguous; an opening that does not
-    /// parse ends it too, which keeps the work linear.
+    /// parse ends it too, which keeps the work linear. So does one that is
+    /// not safe to parse (BoundedRead.isSafeToParse).
     nonisolated static func argumentObjects(in bytes: [UInt8]) -> [Frame]? {
         guard bytes.count <= maxMetadataBytes else { return nil }
         var found: [Frame] = []
@@ -325,7 +331,7 @@ enum AntigravityConversation {
             }
             if let header = frameHeader(in: bytes, before: index) {
                 let end = index + header.length
-                guard end <= bytes.count,
+                guard end <= bytes.count, BoundedRead.isSafeToParse(bytes[index..<end]),
                       let object = strictObject(bytes[index..<end])
                 else { return nil }
                 found.append((header.tool, object))
@@ -337,19 +343,21 @@ enum AntigravityConversation {
             while next < bytes.count, [0x20, 0x09, 0x0A, 0x0D].contains(bytes[next]) {
                 next += 1
             }
-            guard next < bytes.count,
-                  bytes[next] == UInt8(ascii: "\"") || bytes[next] == UInt8(ascii: "}")
-            else {
+            if next < bytes.count, bytes[next] == UInt8(ascii: "}") {
+                // Empty, and told without parsing it: there can be a
+                // million of them.
+                index = next + 1
+                continue
+            }
+            guard next < bytes.count, bytes[next] == UInt8(ascii: "\"") else {
                 index += 1
                 continue
             }
-            guard let end = objectEnd(in: bytes, from: index),
+            guard let end = objectEnd(in: bytes, from: index), BoundedRead.isSafeToParse(bytes[index..<end]),
                   let object = strictObject(bytes[index..<end])
             else { return nil }
-            if !object.isEmpty {
-                found.append((nil, object))
-                if found.count > 1 { return found }
-            }
+            found.append((nil, object))
+            if found.count > 1 { return found }
             index = end
         }
         return found
