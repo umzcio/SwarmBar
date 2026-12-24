@@ -762,7 +762,7 @@ final class HookServer: ApprovalResponding {
 
     /// What Approve on an OpenCode request releases: the tool call the
     /// permission gates, from the call's own input, which the plugin sends
-    /// as `call: {tool, input}`. For a shell call that is the whole
+    /// as `call: {sessionID, tool, input}`. For a shell call that is the whole
     /// command and anything else that changes what runs; for any other
     /// tool, its name and every argument.
     ///
@@ -774,6 +774,12 @@ final class HookServer: ApprovalResponding {
     /// part as the whole, and Approve released the rest. A request without
     /// the call (an older plugin, or one that could not find it) is
     /// unreadable, so it is not held and the row offers the terminal.
+    ///
+    /// So is one whose call does not say it is the asking session's own.
+    /// An id means one call only within its session, and the plugin once
+    /// looked calls up by id alone, so a request came with whichever
+    /// session's call had used the id last. OpenCode keeps the plugin it
+    /// started with, so that one can still be running.
     nonisolated static func openCodePrompt(_ body: [String: Any]) -> ApprovalPrompt {
         guard let call = body["call"] as? [String: Any],
               let tool = (call["tool"] as? String).flatMap({ $0.isEmpty ? nil : $0 }),
@@ -781,6 +787,11 @@ final class HookServer: ApprovalResponding {
         else {
             return .unreadable(
                 "SwarmBar cannot read the exact call OpenCode is asking about. Review it in the terminal.")
+        }
+        guard call["sessionID"] as? String == body["sessionID"] as? String else {
+            return .unreadable(
+                "OpenCode is still running SwarmBar's older plugin. Review this in the terminal, "
+                    + "then restart OpenCode to answer from here.")
         }
         // Taken out of the arguments only once it is known to be a string:
         // removeValue runs before the cast, so removing first dropped an

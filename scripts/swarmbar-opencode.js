@@ -98,36 +98,77 @@ export function asV1Request(request, directory) {
   }
 }
 
-// The tool calls OpenCode is running, by call id. A permission request
-// names the call it gates but carries only the permission's patterns,
-// which are what a rule matches, not what runs: for a shell call they
-// drop redirections, cd, assignments and expansions, and other tools ask
-// with "*". So each request is relayed with the gated call's own input,
-// and SwarmBar shows that beside Approve. A call this plugin did not see
-// start is sent without one, and SwarmBar offers the terminal instead.
-const calls = new Map()
+// The tool calls OpenCode is running. A permission request names the call
+// it gates but carries only the permission's patterns, which are what a
+// rule matches, not what runs: for a shell call they drop redirections,
+// cd, assignments and expansions, and other tools ask with "*". So each
+// request is relayed with the gated call's own input, and SwarmBar shows
+// that beside Approve. A request whose call is not known for certain is
+// sent without one, and SwarmBar offers the terminal instead.
+//
+// Kept by where an id means one call: a session and, in OpenCode 2, one
+// message of it. Some providers number their calls from zero in every
+// conversation, and one process runs a session beside its subagents. A
+// call looked up by its id alone could be another session's, and Approve
+// then released a command the row did not show.
+//
+// Each scope holds at most MAX_CALLS calls, and at most MAX_SCOPES scopes
+// hold any. Past either a scope is set to null, never forgotten: a later
+// call under an id it had let go would pass for the one still running.
+const running = new Map()
 const MAX_CALLS = 256
+const MAX_SCOPES = 256
 
-function remember(id, read) {
-  if (typeof id !== "string" || id === "") return
-  calls.delete(id)
-  calls.set(id, read)
-  while (calls.size > MAX_CALLS) calls.delete(calls.keys().next().value)
+const isName = (value) => typeof value === "string" && value !== ""
+const scopeOf = (session, message) => JSON.stringify([session, message])
+
+// `call` is the object OpenCode goes on to run, kept rather than copied:
+// its tool and input are read when a request for it is relayed.
+function remember(session, message, id, call) {
+  if (!isName(session) || !isName(id)) return
+  const scope = scopeOf(session, message)
+  const calls = running.has(scope) ? running.get(scope) : []
+  calls?.push({ id, call })
+  running.delete(scope)
+  running.set(scope, calls && calls.length <= MAX_CALLS ? calls : null)
+  const holding = [...running].filter(([, held]) => held)
+  if (holding.length > MAX_SCOPES) running.set(holding[0][0], null)
 }
 
-function forget(id) {
-  if (typeof id === "string") calls.delete(id)
+// A call that ended leaves its own scope and no other. When two there ran
+// under one id, the one that ended is the one that ran this very input.
+function forget(session, message, id, input) {
+  const scope = scopeOf(session, message)
+  const calls = running.get(scope)
+  if (!calls) return
+  const same = calls.filter((entry) => entry.id === id)
+  const ended = same.length === 1 ? same[0] : same.find(({ call }) => call.input === input)
+  const left = calls.filter((entry) => entry !== ended)
+  if (left.length > 0) running.set(scope, left)
+  else running.delete(scope)
 }
 
-// The call as { tool, input }, or undefined when it is not known.
-function gatedCall(id) {
-  const read = typeof id === "string" ? calls.get(id) : undefined
-  if (!read) return undefined
+// The call a request gates as { sessionID, tool, input }, or undefined
+// when that cannot be told for certain. SwarmBar checks the session again.
+function gatedCall(session, message, id, asked) {
   try {
-    const { tool, input } = read()
-    if (typeof tool !== "string" || tool === "") return undefined
+    const calls = (isName(session) && running.get(scopeOf(session, message))) || []
+    let found = calls.filter((entry) => entry.id === id)
+    if (found.length > 1 || found[0]?.call.tool === "execute") {
+      // `execute` runs a code-mode program, and OpenCode asks for every
+      // step the program takes under the program's id, several at once if
+      // it likes. Its code does not say which step is asking. An MCP
+      // tool's request does: it asks by the tool's own name, and its
+      // metadata is the input it will send.
+      const said = JSON.stringify(asked.metadata)
+      found = calls.filter(({ call }) =>
+        call.tool === asked.permission && JSON.stringify({ input: call.input }) === said)
+    }
+    if (found.length !== 1) return undefined
+    const { tool, input } = found[0].call
+    if (!isName(tool)) return undefined
     if (!input || typeof input !== "object" || Array.isArray(input)) return undefined
-    return { tool, input }
+    return { sessionID: session, tool, input }
   } catch {
     return undefined
   }
@@ -158,17 +199,26 @@ async function server({ client, directory }) {
   return {
     // OpenCode 1 hands the tool the same args object it passes here, so
     // the object itself is kept, not a copy, and read when a request for
-    // the call is relayed.
-    "tool.execute.before": async (input, output) => {
-      const tool = input?.tool
-      const args = output?.args
-      remember(input?.callID, () => ({ tool, input: args }))
-    },
-    "tool.execute.after": async (input) => forget(input?.callID),
+    // the call is relayed. It does not say which message a call is in.
+    "tool.execute.before": async (input, output) =>
+      remember(input?.sessionID, undefined, input?.callID, { tool: input?.tool, input: output?.args }),
+    "tool.execute.after": async (input) =>
+      forget(input?.sessionID, undefined, input?.callID, input?.args),
     event: async ({ event }) => {
       const input = event.properties ?? {}
+      if (event.type === "message.part.updated") {
+        // tool.execute.after runs only for a call that worked, so one that
+        // failed or was denied is heard of here. Left in, it would stand
+        // in the way of the same id for the rest of the session. One cut
+        // off by an abort may still be running, so that one does stay.
+        const { type, sessionID, callID, state } = input.part ?? {}
+        if (type === "tool" && state?.status === "error" && !state.metadata?.interrupted) {
+          forget(sessionID, undefined, callID)
+        }
+      }
       if (event.type === "permission.asked") {
-        relay(withCall({ ...input, directory }, gatedCall(input.tool?.callID)), (response) =>
+        const call = gatedCall(input.sessionID, undefined, input.tool?.callID, input)
+        relay(withCall({ ...input, directory }, call), (response) =>
           client.postSessionIdPermissionsPermissionId({
             path: { id: input.sessionID, permissionID: input.id },
             body: { response },
@@ -187,10 +237,12 @@ async function setup(opencode) {
   // execute.before hook has run (a hook repairs it by assigning to it), so
   // the payload is kept and its tool and input are read at relay time.
   try {
-    Promise.resolve(opencode.tool.hook("execute.before", (call) => {
-      remember(call?.id, () => ({ tool: call.tool, input: call.input }))
-    })).catch(() => {})
-    Promise.resolve(opencode.tool.hook("execute.after", (call) => forget(call?.id))).catch(() => {})
+    Promise.resolve(opencode.tool.hook("execute.before", (call) =>
+      remember(call?.sessionID, call?.messageID, call?.id, call))).catch(() => {})
+    // Never called for a call the person declined or that was cut off. Its
+    // message is over by then, so no later call can be taken for it.
+    Promise.resolve(opencode.tool.hook("execute.after", (call) =>
+      forget(call?.sessionID, call?.messageID, call?.id, call?.input))).catch(() => {})
   } catch {
     // No tool hooks: every request goes without its call, to the terminal.
   }
@@ -204,8 +256,10 @@ async function setup(opencode) {
       const data = event.data ?? event.properties ?? {}
       const directory = event.location?.directory ?? opencode.location?.directory
       if (event.type === "permission.asked") {
-        const source = data.source?.type === "tool" ? data.source.id : undefined
-        relay(withCall(asV1Request(data, directory), gatedCall(source)), (decision) =>
+        const source = data.source?.type === "tool" ? data.source : undefined
+        const request = asV1Request(data, directory)
+        const call = gatedCall(data.sessionID, source?.messageID, source?.id, request)
+        relay(withCall(request, call), (decision) =>
           opencode.permission.reply({
             sessionID: data.sessionID, requestID: data.id, decision,
           }))
