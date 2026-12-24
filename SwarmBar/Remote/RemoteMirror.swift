@@ -1300,9 +1300,10 @@ struct RemoteMirror: Sendable {
 
     static let unheldReason = "its name is longer, or its path deeper, than this Mac's mirror allows"
 
-    /// Why a record would make a mirror file past `maxFileBytes`, or nil
-    /// when it would not. A chunk ending past the limit is skipped in
-    /// `write` instead, like one whose end overflows.
+    /// Why a record would make a mirror file past `maxFileBytes`, or one
+    /// that is not the host's, or nil when it would do neither. A chunk
+    /// ending past the limit is skipped in `write` instead, like one whose
+    /// end overflows.
     private static func oversizeReason(_ record: RemoteFileRecord) -> String? {
         if record.size > maxFileBytes {
             return "\(record.size) bytes is over the mirror's \(maxFileBytes) byte limit"
@@ -1318,13 +1319,20 @@ struct RemoteMirror: Sendable {
         if chunks.count > 2 || (chunks.count == 2 && !chunks.contains { $0.offset == 0 }) {
             return "its \(chunks.count) chunks are laid out as no SwarmBar helper ships them"
         }
+        // The last chunk runs to the file's end, unless the file shrank
+        // between the helper's look at it and its read. What is missing
+        // would be zeros here, under a size that says it was read. Not
+        // added up, since the host may name any offset.
+        if !chunks.isEmpty, chunks.allSatisfy({ $0.offset < record.size - $0.data.count }) {
+            return "its bytes stop short of the \(record.size) the file had"
+        }
         return nil
     }
 
     /// Whether `apply` leaves this record's mirror copy as it was, wholly
-    /// (an oversized record, an omission) or in part (a chunk whose end is
-    /// past `maxFileBytes`, which `write` skips). Either way the mirror
-    /// cannot vouch that its copy is what the host holds now
+    /// (one oversized or misshapen, an omission) or in part (a chunk whose
+    /// end is past `maxFileBytes`, which `write` skips). Either way the
+    /// mirror cannot vouch that its copy is what the host holds now
     /// (RemoteStateVouch).
     nonisolated static func keepsOldCopy(of record: RemoteFileRecord) -> Bool {
         oversizeReason(record) != nil || record.chunks.contains { chunk in

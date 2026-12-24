@@ -1517,6 +1517,34 @@ struct RemoteMirrorTests {
         #expect(exists(try #require(mirror.local(tailOnly))))
     }
 
+    /// A file that shrinks between the helper's look at it and its read is
+    /// shipped with fewer bytes than its size. The rest would be zeros
+    /// here, under a size that says they were read.
+    @Test("a record whose bytes stop short of its size is an omission until the file ships whole")
+    func aShortRecordIsLeftOut() throws {
+        let mirror = makeMirror()
+        defer { try? mirror.reset() }
+        let grown = "/home/u/.grok/sessions/c/s/events.jsonl", fresh = "/home/u/.codex/sessions/r.jsonl"
+        try mirror.apply(snapshot(files: [file(grown, size: 4, chunks: [(0, "one\n")])]))
+        let short = snapshot(files: [
+            file(grown, size: 12, reset: false, chunks: [(4, "two\n")]),
+            file(fresh, size: 200_000, chunks: [(0, "head\n"), (100_000, "\ntail\n")]),
+        ])
+        let warnings = try mirror.apply(short)
+        #expect(warnings.count == 2 && warnings.allSatisfy { $0.contains("short of") })
+        #expect(try bytes(try #require(mirror.local(grown))) == Data("one\n".utf8))
+        #expect(!exists(try #require(mirror.local(fresh))))
+        #expect(RemoteStateVouch.index(short, mirror: mirror).omitted == [grown, fresh])
+        #expect(mirror.betweenSnapshots { $0.omitted } == [grown, fresh])
+        // The helper sees it is not the file it shipped, and starts over.
+        let whole = snapshot(files: [
+            file(grown, size: 8, chunks: [(0, "one\ntwo\n")]), file(fresh, size: 0, chunks: [(0, "")]),
+        ])
+        #expect(try mirror.apply(whole).isEmpty)
+        #expect(try bytes(try #require(mirror.local(grown))) == Data("one\ntwo\n".utf8))
+        #expect(RemoteStateVouch.index(whole, mirror: mirror).listed == [grown, fresh])
+    }
+
     @Test("a file whose gap the file system would zero-fill past the budget is left out before writing")
     func gapFillPastTheBudgetIsLeftOut() throws {
         let budget = RemoteMirror.Budget(allocatedBytes: 4 * Self.megabyte, entries: 1000)
