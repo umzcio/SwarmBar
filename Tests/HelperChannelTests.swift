@@ -31,6 +31,7 @@ private func localHelper() throws -> HelperLaunch {
 /// then floods without ever answering. `hooks` pushes `count` events from
 /// `home`, held or not, and `homes` one from each of `count` homes;
 /// `hooksanddie` exits after them. `replies` says what `hook_reply` brought.
+/// `dense` answers with `count` numbers.
 private func scriptedHelper() throws -> HelperLaunch {
     let source = """
     import json, sys, time
@@ -89,6 +90,10 @@ private func scriptedHelper() throws -> HelperLaunch {
             while True:
                 sys.stdout.write("x" * 65536)
                 sys.stdout.flush()
+        if command == "dense":
+            sys.stdout.write('{"ok": true, "id": %d, "x": [%s0]}\\n' % (request["id"], "1," * request["count"]))
+            sys.stdout.flush()
+            continue
         if command == "bigline":
             print(json.dumps({"ok": True, "id": request["id"], "pad": "x" * request["size"]}), flush=True)
             continue
@@ -653,6 +658,23 @@ struct HelperChannelTests {
             Issue.record("a helper past the stdout ceiling must leave the host unreachable")
             return
         }
+        await channel.shutdown()
+    }
+
+    /// Ten megabytes, a small part of what a line may be, and over two
+    /// hundred to decode. The host pays for neither.
+    @Test("a reply holding more values than a helper sends is refused before it is decoded",
+          .enabled(if: pythonAvailable))
+    func aDenseReplyIsCutOff() async throws {
+        let channel = SSHChannel(launch: try scriptedHelper(), log: { _ in })
+        _ = try await channel.request("dense", ["count": .int(100_000)])
+        await #expect {
+            _ = try await channel.request("dense", ["count": .int(5_000_000)], timeout: .seconds(20))
+        } throws: { error in
+            guard case SSHChannelError.closed = error else { return false }
+            return true
+        }
+        #expect(await channel.currentBackoff == 2)
         await channel.shutdown()
     }
 

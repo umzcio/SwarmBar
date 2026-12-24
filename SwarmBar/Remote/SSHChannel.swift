@@ -734,6 +734,49 @@ actor SSHChannel {
         return false
     }
 
+    /// The most values one line may hold. Decoding JSON keeps a few words
+    /// for each of them, so a line's cost follows its values rather than its
+    /// length, and 256 MB of short numbers, inside every limit on bytes,
+    /// took gigabytes to read. The helper sends at most 131,072 records and
+    /// a record is a dozen values, so an honest line has half this many.
+    static let maxLineValues = 4 * 1024 * 1024
+
+    /// Whether decoding a line would cost more than any helper's does.
+    /// Counts what separates and opens values, and only between strings: a
+    /// file's name and a process's arguments are any user's to choose on the
+    /// host, and a name full of commas must not have everyone's snapshot
+    /// refused.
+    nonisolated static func holdsTooManyValues(_ line: Data, limit: Int = maxLineValues) -> Bool {
+        // A value and what comes before it take two bytes at the least, so
+        // most lines need no count.
+        guard line.count / 2 > limit else { return false }
+        return line.withUnsafeBytes { raw in
+            var values = 0, inString = false, escaped = false
+            for byte in raw {
+                if inString {
+                    if escaped {
+                        escaped = false
+                    } else if byte == UInt8(ascii: "\\") {
+                        escaped = true
+                    } else if byte == UInt8(ascii: "\"") {
+                        inString = false
+                    }
+                    continue
+                }
+                switch byte {
+                case UInt8(ascii: "\""):
+                    inString = true
+                case UInt8(ascii: ","), UInt8(ascii: ":"), UInt8(ascii: "["), UInt8(ascii: "{"):
+                    values += 1
+                    if values > limit { return true }
+                default:
+                    break
+                }
+            }
+            return false
+        }
+    }
+
     /// Sends one command and waits for the line that answers it. The line
     /// comes back undecoded, whatever its `ok`, because only the caller
     /// knows the shape its command returns.
@@ -1012,6 +1055,11 @@ actor SSHChannel {
     /// process that sent it is finished with and its reader should stop.
     private nonisolated func route(_ line: Data, _ heard: inout Heard) async -> Bool {
         let generation = heard.generation
+        // Before anything decodes it, here or further on.
+        guard !Self.holdsTooManyValues(line) else {
+            await overflowed(generation: generation)
+            return false
+        }
         switch Self.frame(of: line) {
         case .response(let id, let ok):
             if await deliver(Reply(line: line, ok: ok, generation: generation), id: id) { return true }
@@ -1063,9 +1111,10 @@ actor SSHChannel {
         }
     }
 
-    /// The helper sent more than the ceiling without ending a line. Counted
-    /// as a failure like any other broken helper, which tears the process
-    /// down and backs off before the next one.
+    /// The helper sent more than the ceiling without ending a line, or a
+    /// line holding more than any helper has to say. Counted as a failure
+    /// like any other broken helper, which tears the process down and backs
+    /// off before the next one.
     private func overflowed(generation: Int) {
         guard generation == self.generation, process != nil else { return }
         noteFailure("\(label) sent more output than SwarmBar accepts")

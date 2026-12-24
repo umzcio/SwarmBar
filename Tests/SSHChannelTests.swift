@@ -121,6 +121,28 @@ struct SSHChannelTests {
         #expect(third.admit(10))
     }
 
+    /// Decoding keeps a few words for every value a line holds, so what a
+    /// line costs to read follows its values and not its length: 8 MB of
+    /// short numbers took 192 MB.
+    @Test("a line is refused for its values, and never for what its strings say")
+    func denseLinesAreRefused() {
+        func dense(_ text: String) -> Bool { SSHChannel.holdsTooManyValues(Data(text.utf8), limit: 100) }
+        let numbers = { (count: Int) in "[" + Array(repeating: "1", count: count).joined(separator: ",") + "]" }
+        #expect(!dense(numbers(100)))
+        #expect(dense(numbers(400)))
+        #expect(dense(String(repeating: "[", count: 400)))
+        #expect(dense("[" + String(repeating: "{\"a\":0},", count: 100) + "0]"))
+        // File names and arguments are any user's to choose on the host, and
+        // must not get everyone's snapshot refused.
+        #expect(!dense("{\"args\":\"" + String(repeating: ",:[{", count: 400) + "\"}"))
+        #expect(!dense("{\"args\":\"" + String(repeating: "\\\",:[{\\\\", count: 400) + "\"}"))
+        #expect(dense("{\"args\":\"\\\\\",\"x\":" + numbers(400) + "}"))
+        // Everything the helper may send in one snapshot, at the dozen or
+        // so values its longest kind of record has.
+        #expect(SSHChannel.maxLineValues > 131_072 * 16 + 1_000_000)
+        #expect(SSHChannel.maxLineValues > RemoteSnapshot.Limits.standard.records * 16)
+    }
+
     @Test("backoff grows and is capped")
     func backoffIsCapped() {
         #expect(SSHChannel.backoffSeconds(afterFailures: 0) == 1)
