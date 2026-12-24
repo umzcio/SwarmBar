@@ -11015,6 +11015,55 @@ class StepReplyTests(unittest.TestCase):
             finally:
                 relay.close()
 
+    def test_a_job_is_whole_without_the_end_of_its_stream(self):
+        # macOS has a reader miss that a few times in a hundred thousand. A
+        # child that waited for it had the whole of a write in hand, and the
+        # write failed thirty seconds later.
+        path = os.path.join(os.path.realpath(self.root), ".claude", "settings.json")
+        with mock.patch.dict(os.environ, {"SWARMBAR_HELPER_HOMES": os.path.dirname(os.path.dirname(path))}), \
+                mock.patch.object(socket.socket, "shutdown", lambda sock, how: None), \
+                mock.patch.object(helper, "FILE_STEP_SECONDS", 20):
+            began = time.monotonic()
+            result = helper.write_file({"path": path, "content_b64": encoded("x" * 300000),
+                                        "expect_sha256": "absent", "mode": 0o600})
+        self.assertEqual(result, {"ok": True, "written": True, "backup": None})
+        self.assertLess(time.monotonic() - began, 19)
+        self.assertEqual(os.path.getsize(path), 300000)
+
+    def test_a_child_that_has_answered_may_be_gone_at_once(self):
+        # It knows its job is whole as soon as it has it, so this side may
+        # find it gone whatever it does next.
+        step = StandInStep(lambda sock: (helper._STEPS["read_job"](sock),
+                                         sock.sendall(b'{"ok": true, "removed": true}')))
+        real = socket.socket.sendall
+
+        def sendall(sock, data):
+            real(sock, data)
+            if threading.current_thread() is not step.thread:
+                step.thread.join(5)
+        with mock.patch.object(helper, "spawn_step", step), \
+                mock.patch.object(socket.socket, "sendall", sendall):
+            self.assertEqual(helper.run_file_step(self.owner, "remove", {"path": "/x"}),
+                             {"ok": True, "removed": True})
+
+    def test_a_job_cut_short_or_too_long_is_refused(self):
+        job = b'{"path": "/x"}'
+        for sent, limit, expected in ((len(job).to_bytes(8, "big") + job, 64, {"path": "/x"}),
+                                      (len(job).to_bytes(8, "big") + job, len(job) - 1, "job too large"),
+                                      ((1 << 60).to_bytes(8, "big") + job, 64, "job too large"),
+                                      ((len(job) + 1).to_bytes(8, "big") + job, 64, "job cut short"),
+                                      (b"\0\0", 64, "job cut short"), (b"", 64, "job cut short")):
+            left, right = socket.socketpair()
+            right.settimeout(20)
+            with left, right, mock.patch.dict(helper._STEPS, {"MAX_JOB_BYTES": limit}):
+                left.sendall(sent)
+                left.close()
+                try:
+                    found = helper._STEPS["read_job"](right)
+                except helper.StepError as error:
+                    found = str(error)
+            self.assertEqual(found, expected, sent)
+
     def test_a_file_step_reply_is_bounded_in_size(self):
         sent = []
 
@@ -11387,8 +11436,7 @@ class UnreapedChildTests(unittest.TestCase):
                 os.close(fd)
 
         def write(sock):
-            while sock.recv(65536):
-                pass
+            helper._STEPS["read_job"](sock)
             sock.sendall(b'{"ok": true, "written": true, "backup": null}')
         with mock.patch.object(helper, "spawn_step", Stays(prepare)):
             fds = helper.run_as_user(owner, "prepare", directory)
@@ -13214,6 +13262,14 @@ class CodexAnswerTests(unittest.TestCase):
             self.assertTrue(server.left)
             server.listener.close()
 
+    def test_a_request_is_whole_without_the_end_of_its_stream(self):
+        # As a file step's job is: macOS has a reader miss the end now and
+        # then, and an Approve that had arrived came to nothing.
+        server = self.serve()
+        with mock.patch.object(socket.socket, "shutdown", lambda sock, how: None):
+            self.assertEqual(self.answer(), self.said("answered"))
+        self.assertEqual(server.answers, [codex_answered()])
+
     def test_every_way_it_can_end_reaches_the_mac(self):
         self.assertEqual(self.answer(), self.said("not_served", "no_server"))
         for name, reason, script in (
@@ -13366,7 +13422,8 @@ class CodexAnswerTests(unittest.TestCase):
         data = b""
         while not data.endswith(b"}"):
             data += sock.recv(65536)
-        return json.loads(data)
+        self.assertEqual(int.from_bytes(data[:8], "big"), len(data) - 8)
+        return json.loads(data[8:])
 
     def test_a_child_says_nothing_but_the_words_of_the_list(self):
         for reason, outcome in helper.CODEX_REASONS.items():
@@ -13639,8 +13696,7 @@ class ApplyTests(unittest.TestCase):
         path = self.put(".claude/settings.json", "{}\n")
 
         def answer(sock):
-            while sock.recv(65536):
-                pass
+            helper._STEPS["read_job"](sock)
             sock.sendall(reply if isinstance(reply, bytes) else json.dumps(reply).encode("utf-8"))
         out = io.StringIO()
         with mock.patch.object(helper, "STEP_CHILD", True), \

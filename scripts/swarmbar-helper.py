@@ -6071,16 +6071,18 @@ FILE_BY_KIND = {"write": file_write, "remove": file_remove}
 
 
 def read_job(channel):
-    chunks, size = [], 0
-    while True:
-        chunk = channel.recv(65536)
-        if not chunk:
-            break
-        size += len(chunk)
+    """The job the parent sends, behind its length in eight bytes (as_job in
+    the helper), so that nothing here waits to see the stream end. macOS
+    has a blocked reader miss that a few times in a hundred thousand: the
+    child sat with a whole job in hand until the write was given up."""
+    with channel.makefile("rb") as pipe:
+        size = int.from_bytes(pipe.read(8), "big")
         if size > MAX_JOB_BYTES:
             raise StepError("job too large")
-        chunks.append(chunk)
-    return json.loads(b"".join(chunks).decode("utf-8"))
+        job = pipe.read(size)
+    if len(job) < size or not size:
+        raise StepError("job cut short")
+    return json.loads(job.decode("utf-8"))
 
 
 def run_child(argv):
@@ -6850,6 +6852,14 @@ def spawn_step(owner, kind, directory, child):
         start_new_session=True, **ids)
 
 
+def as_job(data):
+    """`data` as a step child is sent it: its length first, for the child
+    must not depend on seeing the end of the stream (read_job). Nor is the
+    stream shut behind it: a child that has answered may be gone by then,
+    and macOS makes an error of shutting one with nobody at the other end."""
+    return len(data).to_bytes(8, "big") + data
+
+
 # What each step hands back, slot by slot: "dir" and "file" are the
 # owner's own, "socket" a Unix stream socket.
 STEP_FDS = {"prepare": ("dir", "file"), "bind": ("socket", "socket"),
@@ -7054,8 +7064,7 @@ def run_file_step(owner, kind, job):
         try:
             deadline = time.monotonic() + FILE_STEP_SECONDS
             parent.settimeout(FILE_STEP_SECONDS)
-            parent.sendall(json.dumps(job).encode("utf-8"))
-            parent.shutdown(socket.SHUT_WR)
+            parent.sendall(as_job(json.dumps(job).encode("utf-8")))
             while True:
                 # The child runs as the home's owner, so how much it says
                 # and how slowly are the owner's to choose.
@@ -7982,13 +7991,14 @@ def masked(code, payload):
 
 
 def run_child(argv):
-    """The child's whole life: the request off the pipe, the exchange, and one
-    word back. A "!" goes ahead of an answer, so that whatever becomes of this
-    process then, it is known that the answer may have gone out; and when there
-    is nobody to tell, none does."""
+    """The child's whole life: the request off the pipe, behind its length
+    (read_job in STEP_SOURCE says why), the exchange, and one word back. A "!"
+    goes ahead of an answer, so that whatever becomes of this process then, it
+    is known that the answer may have gone out; and when there is nobody to
+    tell, none does."""
     channel = socket.socket(fileno=int(argv[3]))
     with channel.makefile("rb") as pipe:
-        ask = json.loads(pipe.read().decode("utf-8"))
+        ask = json.loads(pipe.read(int.from_bytes(pipe.read(8), "big")).decode("utf-8"))
     word = exchange(ask, lambda: channel.sendall(b"!"), ask["base"])
     channel.sendall(word.encode("ascii") + b"\n")
 
@@ -8140,8 +8150,7 @@ def codex_exchange(owner, job):
             child.close()
         try:
             parent.settimeout(left())
-            parent.sendall(job)
-            parent.shutdown(socket.SHUT_WR)
+            parent.sendall(as_job(job))
             listen()
         except Exception:
             # An error from here on does not tell whether an answer went out.
