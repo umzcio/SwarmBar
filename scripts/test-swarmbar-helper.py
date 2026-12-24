@@ -2074,6 +2074,42 @@ class SnapshotTimeTests(unittest.TestCase):
         self.assertLessEqual(took, helper.FILE_BUDGET_SECONDS + 4)
         self.assertIn("time", self.reason(snap, home))
 
+    def test_a_home_cut_short_is_named_in_a_warning(self):
+        # The Mac keeps what it has wherever the helper could not look, and
+        # says nothing of it: rows went stale, or never came, without a
+        # word anywhere. The warnings are what it logs.
+        slow, other = self.homes("a", "b")
+        for index in range(20):
+            self.put(os.path.join(slow, ".grok", "sessions", "w", "s%02d" % index, "events.jsonl"))
+        self.put(os.path.join(slow, ".claude-work", "projects", "p", "s.jsonl"))
+        self.assertEqual(self.snapshot()[0]["warnings"], [])
+        for cut in (self.slowed("file_chunks", [slow], 0.5), self.slowed("claude_root", [slow], 0.6),
+                    mock.patch.object(helper, "MAX_RECORDS_PER_HOME", 30),
+                    mock.patch.object(helper, "MAX_TEXT_BYTES_PER_HOME", 9000)):
+            forget_snapshots()
+            with cut:
+                # Alike every time, since the Mac logs whatever is new.
+                said = [self.snapshot()[0] for _ in range(3)]
+            reason = self.reason(said[0], slow)
+            self.assertTrue(reason)
+            for snap in said:
+                self.assertEqual(len(snap["warnings"]), 1, snap["warnings"])
+                self.assertIn(slow + " ", snap["warnings"][0])
+                self.assertIn(reason, snap["warnings"][0])
+
+    def test_homes_a_total_leaves_out_are_said_once_to_take_turns(self):
+        # Others miss out every time, so naming them would be news to log
+        # on every poll of a host with many slow homes.
+        homes = self.homes(*["h%02d" % index for index in range(30)])
+        with self.slowed("claude_root", homes, 0.25):
+            snaps = [self.snapshot()[0] for _ in range(4)]
+        missed = [set(home for home in homes if self.reason(snap, home)) for snap in snaps]
+        self.assertGreater(len(set.union(*missed)), len(missed[0]))
+        for snap in snaps:
+            self.assertEqual(snap["warnings"], snaps[0]["warnings"])
+            self.assertEqual(len(snap["warnings"]), 1)
+            self.assertIn("take turns", snap["warnings"][0])
+
     def test_a_home_of_unresolvable_names_costs_a_fixed_number_of_looks(self):
         # As many names as a walk will list, each as dear to resolve as a
         # full chain of links. Only once the loop was over were they

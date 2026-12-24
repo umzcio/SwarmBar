@@ -435,8 +435,6 @@ def home_claude_roots(home, walk, warnings):
     except OSError:
         return []
     if not whole:
-        warnings.append("Claude roots in %s only partly looked at: more than %d entries "
-                        "at its top level" % (home, MAX_ROOT_LISTING))
         walk.stop("more than %d entries at its top level, not looked at" % MAX_ROOT_LISTING)
         return []
     # The home's owner chooses how many names warn here, and the Mac counts
@@ -1104,7 +1102,9 @@ class HomeWalk(object):
         # When this turn at looking ends and whether that is a full share of
         # the time, and the most of a share that any turn has used.
         self.until, self.full, self.used = None, True, 0.0
-        self.stopped = None
+        # Why nothing more of it is looked at, once that is so, and whether
+        # a share of its own had run out rather than a total.
+        self.stopped, self.own_share = None, False
         # Whether a total ran out where the home's own share had not.
         self.cut_off = False
         # The home as spelled and as it really is, by components: a link
@@ -1147,7 +1147,7 @@ class HomeWalk(object):
 
     def stop(self, reason, cut_off=False):
         if self.stopped is None:
-            self.stopped = reason
+            self.stopped, self.own_share = reason, not cut_off
             self.cut_off = self.cut_off or cut_off
 
     def directory(self, at):
@@ -1943,6 +1943,18 @@ def manifest(now, warnings, shipped_before, barren=None, turns=None, held=None, 
     # there.
     omitted.extend({"path": home, "reason": walk.stopped}
                    for home, walk in walks.items() if walk.stopped)
+    # The Mac keeps what it has of such a home and says nothing of it, so
+    # these are the one word a person can find about rows that are old or
+    # missing. A home that ran out of a share of its own is named. Which
+    # homes a total leaves out changes every time, and the Mac logs all of
+    # the warnings again whenever one does, so those are not.
+    for home, walk in walks.items():
+        if walk.stopped and walk.own_share:
+            warnings.append("home %s only partly looked at, so its rows may be out of date: %s"
+                            % (home, walk.stopped))
+    if any(walk.stopped and not walk.own_share for walk in walks.values()):
+        warnings.append("not every home fits in one snapshot, so they take turns and their rows "
+                        "may be out of date")
     if turns is not None:
         for home, walk in walks.items():
             most = max([walk.used, records[home] / MAX_RECORDS_PER_HOME,
