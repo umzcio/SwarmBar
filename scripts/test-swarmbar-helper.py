@@ -1715,12 +1715,12 @@ class HeldRolloutTests(unittest.TestCase):
 
     OLD = helper.DISCOVERY_WINDOW_SECONDS + 3600
 
-    def snapshot(self, *processes, **patches):
+    def snapshot(self, *processes):
         """A snapshot of a host running these (user, comm, open files)."""
         table = [{"pid": 100 + index, "ppid": 1, "user": user, "tty": "", "comm": comm,
                   "args": comm, "cwd": "/", "pane": None, "open": list(paths)}
                  for index, (user, comm, paths) in enumerate(processes)]
-        with mock.patch.object(helper, "agent_processes", return_value=patches.get("table", table)):
+        with mock.patch.object(helper, "agent_processes", return_value=table):
             return helper.snapshot()
 
     def files(self, snap):
@@ -2026,8 +2026,8 @@ class SnapshotTimeTests(unittest.TestCase):
         self.assertTrue(snap["files"])
 
     def test_a_home_alone_may_use_the_whole_time(self):
-        # A share protects the other homes. With none waiting, a home that
-        # is honestly large and slow gets all there is.
+        # A share protects the other homes. With none to protect, a home
+        # that is honestly large and slow gets all there is.
         home, = self.homes("a")
         for index in range(60):
             self.put(os.path.join(home, ".grok", "sessions", "w", "s%02d" % index, "events.jsonl"))
@@ -2038,8 +2038,8 @@ class SnapshotTimeTests(unittest.TestCase):
         self.assertEqual(len([path for path in self.listed(snap, home) if "events" in path]), 60)
 
     def test_a_home_of_unresolvable_names_costs_a_fixed_number_of_looks(self):
-        # As many names as a walk will list, each one costing about the
-        # most that a resolve can. Only once the loop was over were they
+        # As many names as a walk will list, each as dear to resolve as a
+        # full chain of links. Only once the loop was over were they
         # counted, so all of them were tried, on every poll.
         hostile, other = self.homes("a", "b")
         whole = self.listed(self.snapshot()[0], other)
