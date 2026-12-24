@@ -17,8 +17,8 @@ struct ClaudeCodeMonitor: SessionMonitor {
         while !Task.isCancelled {
             if !store.isPaused {
                 let now = Date.now
-                let sessions = await Task.detached { Self.discover(now: now) }.value
-                store.sync(tool: .claudeCode, sessions: sessions)
+                let sessions = await Task.detached { Self.read(now: now, context: .local()) }.value
+                if let sessions { store.sync(tool: .claudeCode, sessions: sessions) }
             }
             try? await Task.sleep(for: .seconds(3))
         }
@@ -43,30 +43,49 @@ struct ClaudeCodeMonitor: SessionMonitor {
         return roots
     }
 
-    /// Caches only the raw tail text, never the parsed status: parse takes
+    /// The most sessions one pass gives, the newest there are.
+    nonisolated static let maxSessions = RemoteDiscovery.maxSessionsPerToolAndHome
+
+    /// Caches only the raw tail, never the parsed status: parse takes
     /// `now` and can downgrade a status to idle once it goes stale, so a
     /// cached parse would freeze that time-dependent verdict and the row
     /// would stop updating even though the file itself is fine. Re-parsing
     /// a cached tail is cheap; re-reading the file is the expensive part.
     /// Internal rather than private so a test can show that one home's
     /// discovery leaves another root's entries alone.
-    nonisolated static let tailCache = TailCache<String>()
+    nonisolated static let tailCache = TailCache<Data>()
 
     nonisolated static func discover(
         now: Date, context: DiscoveryContext = .local()
     ) -> [AgentSession] {
+        read(now: now, context: context) ?? []
+    }
+
+    /// One pass over a home, on the time it has for transcripts
+    /// (DiscoveryContext.textBudget), the newest first.
+    ///
+    /// Nil when that ran out before every recent transcript was read: not
+    /// looked at, which must not clear the rows as no sessions would.
+    nonisolated static func read(now: Date, context: DiscoveryContext) -> [AgentSession]? {
+        context.textBudget.timed { sessions(now: now, context: context, budget: context.textBudget) }
+    }
+
+    private nonisolated static func sessions(
+        now: Date, context: DiscoveryContext, budget: SQLiteSnapshot.Budget
+    ) -> [AgentSession]? {
         let fm = FileManager.default
-        var sessions: [AgentSession] = []
-        var seenPaths = Set<String>()
+        var recent: [(file: URL, project: String, id: UUID, size: Int, created: Date?, modified: Date)] = []
         let livePids = TerminalFocuser.claudePidsBySession(
             home: context.home,
             isLive: {
                 context.processes.isAgent($0, names: ProcessIdentity.claudeNames, recordedAt: $1)
-            })
+            },
+            isOver: { budget.isSpent })
         let scanned = roots(home: context.home)
         for root in scanned {
             let projectDirs = (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
             for projectDir in projectDirs {
+                guard !budget.isSpent else { return nil }
                 let files = (try? fm.contentsOfDirectory(
                     at: projectDir,
                     includingPropertiesForKeys: [.contentModificationDateKey, .creationDateKey, .fileSizeKey]
@@ -78,31 +97,43 @@ struct ClaudeCodeMonitor: SessionMonitor {
                           now.timeIntervalSince(mtime) < discoveryWindow,
                           let id = UUID(uuidString: file.deletingPathExtension().lastPathComponent)
                     else { continue }
-                    seenPaths.insert(file.path)
-                    guard let cachedTail = tailCache.value(
-                            for: file, size: values.fileSize ?? 0, modified: mtime,
-                            compute: { tail(of: file) }),
-                          let parsed = ClaudeSessionParser.parse(tail: cachedTail, now: now)
-                    else { continue }
-                    let cwd = parsed.cwd ?? ClaudeSessionParser.decodeProjectDir(projectDir.lastPathComponent)
-                    let projectPath = cwd.map { URL(fileURLWithPath: $0) }
-                    let pid = livePids[id.uuidString.lowercased()]
-                    sessions.append(AgentSession(
-                        id: id,
-                        tool: .claudeCode,
-                        projectName: projectPath?.lastPathComponent ?? projectDir.lastPathComponent,
-                        projectPath: projectPath,
-                        status: parsed.status,
-                        startedAt: values.creationDate ?? mtime,
-                        lastActivityAt: mtime,
-                        pid: pid.flatMap { pid_t(processID: $0) },
-                        processAlive: pid != nil,
-                        attentionEventID: parsed.attentionEventID
-                    ))
+                    recent.append((
+                        file, projectDir.lastPathComponent, id, values.fileSize ?? 0, values.creationDate, mtime))
                 }
             }
         }
-        tailCache.retain(paths: seenPaths, under: scanned.map(\.path))
+        if recent.count > maxSessions {
+            budget.leaveOut("kept the newest \(maxSessions) of \(recent.count) \(AgentTool.claudeCode.rawValue) sessions")
+        }
+        recent.sort { $0.modified > $1.modified }
+
+        var sessions: [AgentSession] = []
+        for found in recent.prefix(maxSessions) {
+            let tail = tailCache.value(for: found.file, size: found.size, modified: found.modified) {
+                guard case .data(let lines) = BoundedRead.tail(of: found.file) else { return nil }
+                return lines
+            }
+            let parsed = tail.flatMap { ClaudeSessionParser.parse(tail: $0, now: now, isOver: { budget.isSpent }) }
+            // Nor does one it ran out in the middle of say anything.
+            guard !budget.isSpent else { return nil }
+            guard let parsed else { continue }
+            let cwd = parsed.cwd ?? ClaudeSessionParser.decodeProjectDir(found.project)
+            let projectPath = cwd.map { URL(fileURLWithPath: $0) }
+            let pid = livePids[found.id.uuidString.lowercased()]
+            sessions.append(AgentSession(
+                id: found.id,
+                tool: .claudeCode,
+                projectName: projectPath?.lastPathComponent ?? found.project,
+                projectPath: projectPath,
+                status: parsed.status,
+                startedAt: found.created ?? found.modified,
+                lastActivityAt: found.modified,
+                pid: pid.flatMap { pid_t(processID: $0) },
+                processAlive: pid != nil,
+                attentionEventID: parsed.attentionEventID
+            ))
+        }
+        tailCache.retain(paths: Set(recent.map(\.file.path)), under: scanned.map(\.path))
         return sessions.sorted { $0.startedAt > $1.startedAt }
     }
 

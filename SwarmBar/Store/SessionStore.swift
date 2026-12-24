@@ -500,6 +500,20 @@ final class SessionStore {
     /// press into whatever the first answer left behind, so it sends nothing.
     @ObservationIgnored private(set) var answersInFlight: Set<UUID> = []
 
+    /// What was clicked on each row, here and on hosts, whose answer is on
+    /// its way: true for Approve. The row says so, and takes a Deny for as
+    /// long as it is an Approve.
+    private(set) var answersUnderWay: [UUID: Bool] = [:]
+
+    /// `allow` is nil once the answer has come to something.
+    func noteAnswerUnderWay(_ id: UUID, allow: Bool?) {
+        if answersUnderWay[id] != allow { answersUnderWay[id] = allow }
+    }
+
+    /// Rows on this Mac, as they were clicked, whose Deny came while an
+    /// Approve was on its way, and the route it was to take.
+    @ObservationIgnored private var overruled: [UUID: (session: AgentSession, route: ApprovalRoute)] = [:]
+
     /// Keys answering a prompt reached its terminal. Until the session's
     /// own state moves past that prompt, the row says what was sent.
     ///
@@ -877,6 +891,10 @@ final class SessionStore {
                 continue
             }
             guard let position = index[id] else { continue }
+            if Self.asks(rows[position], since: override) {
+                hookOverrides.removeValue(forKey: id)
+                continue
+            }
             if rows[position].status != override.status
                 || rows[position].attentionEventID != override.attentionEventID {
                 rows[position].status = override.status
@@ -886,6 +904,24 @@ final class SessionStore {
         }
         if changed { sessions = rows }
     }
+
+    /// Whether a row as its monitor read it shows a request asked since a
+    /// hook said what the agent was doing.
+    ///
+    /// Grok runs Claude's hooks, and every prompt and tool call says
+    /// "working" here for `hookGrace`. What it asked in that time is only in
+    /// its own record, so the request showed no row and gave no alert until
+    /// the grace was over. The time it was asked tells it from one answered
+    /// before the hook ran, which a poll that was already on its way brings.
+    private static func asks(_ row: AgentSession, since override: HookOverride) -> Bool {
+        guard !override.sticky, !override.status.needsAttention,
+              case .waitingApproval = row.status, let asked = row.promptAskedAt
+        else { return false }
+        return asked > override.at - hookDelay
+    }
+
+    /// How much later than it ran a hook may be heard here, from a host.
+    private static let hookDelay: TimeInterval = 1
 
     func update(id: UUID, _ mutate: (inout AgentSession) -> Void) {
         guard let index = sessions.firstIndex(where: { $0.id == id }) else { return }
@@ -1114,13 +1150,41 @@ final class SessionStore {
     /// One answer per session at a time. What became of it goes to the row,
     /// which offers Approve and Deny for that request again only when
     /// nothing was sent.
+    ///
+    /// A Deny clicked while an Approve is on its way is given once that has
+    /// come to nothing, and where it went out the row says that it had.
     private func answerByKeys(_ session: AgentSession, route: ApprovalRoute, allow: Bool) {
-        guard case .waitingApproval = session.status, answersInFlight.insert(session.id).inserted else { return }
+        guard case .waitingApproval = session.status else { return }
+        guard answersInFlight.insert(session.id).inserted else {
+            if !allow, answersUnderWay[session.id] == true { overruled[session.id] = (session, route) }
+            return
+        }
+        noteAnswerUnderWay(session.id, allow: allow)
         let answerer = keystrokeAnswerer ?? Self.answerAtTerminal
         Task {
             let outcome = await answerer(session, route, allow)
             answersInFlight.remove(session.id)
-            noteAnswer(outcome, to: session, allow: allow)
+            noteAnswerUnderWay(session.id, allow: nil)
+            if let denied = overruled.removeValue(forKey: session.id) {
+                if Self.isTooLate(denied.session, after: outcome, to: session) {
+                    noteAnswer(.unconfirmed(RemoteAnswerMessage.deniedTooLate), to: session, allow: allow)
+                } else if isStillAsking(denied.session) {
+                    answerByKeys(denied.session, route: denied.route, allow: false)
+                }
+            } else {
+                noteAnswer(outcome, to: session, allow: allow)
+            }
+        }
+    }
+
+    /// Whether the request on `denied`, a row as Deny was clicked on it, may
+    /// have been approved: the Approve that was on its way then, for
+    /// `session`, went out, and the row still showed that one's request.
+    static func isTooLate(_ denied: AgentSession, after outcome: AnswerOutcome, to session: AgentSession) -> Bool {
+        switch outcome {
+        case .notSent, .refused: false
+        case .sent, .confirmed, .unconfirmed, .lost:
+            denied.status == session.status && denied.attentionEventID == session.attentionEventID
         }
     }
 

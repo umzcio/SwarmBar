@@ -482,6 +482,11 @@ private final class FakeCodex: Sendable {
         return visit.withLock { $0 }
     }
 
+    func waiting(among sessions: [UUID], limits: CodexServer.Limits = .patient) -> Set<UUID> {
+        CodexServer.waiting(
+            among: sessions, codexHome: URL(fileURLWithPath: layout.home), limits: limits, base: layout.base)
+    }
+
     /// One message from the client.
     struct Sent {
         let method: String?
@@ -1725,5 +1730,40 @@ struct CodexServerTests {
             #expect(codex.answer(request) == .answered)
             #expect(codex.finish().answers.count == 1)
         }
+    }
+}
+
+/// Asking a server how its sessions stand, which every pass may do.
+struct CodexServerLookTests {
+    private static let session = UUID(uuidString: Said.thread)!
+
+    @Test func onlyASessionThatWaitsOnAnApprovalIsNamed() throws {
+        let asking = Said.session(["type": "active", "activeFlags": ["waitingOnUserInput"]])
+        let subagent = Said.session(
+            ["type": "active", "activeFlags": ["waitingOnApproval"]], ["parentThreadId": "01a2b3c4-d5e6-7f80-9a1b-000000000009"])
+        for (read, waits) in [(Said.waiting, true), (Said.idle, false), (asking, false), (subagent, false),
+                              (Said.session(["type": "notLoaded"]), false), (["error": ["code": 1, "message": "no"]], false)] as [(J, Bool)] {
+            let codex = try FakeCodex { try $0.serve(FakeCodex.Play(reads: [read])) }
+            #expect(codex.waiting(among: [Self.session]) == (waits ? [Self.session] : []))
+            let visit = codex.finish()
+            #expect(visit.answers.isEmpty)
+            #expect(visit.left)
+            #expect(!visit.messages.contains { $0.contains("thread/resume") }, "it joins no session")
+        }
+    }
+
+    /// No server, another home's, or one that never says: nothing waits, and
+    /// what was heard before it fell silent stands.
+    @Test func aServerThatSaysNothingHasNothingWaiting() throws {
+        let nobody = try Layout()
+        defer { nobody.remove() }
+        #expect(CodexServer.waiting(
+            among: [Self.session], codexHome: URL(fileURLWithPath: nobody.home), base: nobody.base) == [])
+        let other = try FakeCodex { try $0.serve(FakeCodex.Play(home: "/somewhere/else")) }
+        #expect(other.waiting(among: [Self.session]) == [])
+        #expect(!other.finish().messages.contains { $0.contains("thread/read") })
+        let silent = try FakeCodex { try $0.upgrade() }
+        #expect(silent.waiting(among: [Self.session], limits: .init(seconds: 0.3)) == [])
+        _ = silent.finish()
     }
 }

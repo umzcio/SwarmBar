@@ -1608,6 +1608,8 @@ struct RemoteMirror: Sendable {
     /// Among the first `maxHeadLines` only, and none that opens no object is
     /// decoded: the file's owner chooses how a head of a megabyte splits
     /// into lines, and each one decoded holds up every other home's poll.
+    /// Nor is one given to the parser that it may not come back from
+    /// (BoundedRead.json): three kilobytes of nested lists ended the app.
     private static func headTimestamp(_ record: RemoteFileRecord) -> Date? {
         guard let chunk = record.chunks.first(where: { $0.offset == 0 }),
               chunk.data.first == UInt8(ascii: "{")
@@ -1617,7 +1619,7 @@ struct RemoteMirror: Sendable {
         for _ in 0..<maxHeadLines {
             guard let newline = window[start...].firstIndex(of: UInt8(ascii: "\n")) else { return nil }
             if window[start] == UInt8(ascii: "{"),
-               let line = (try? JSONSerialization.jsonObject(with: window[start..<newline])) as? [String: Any],
+               let line = autoreleasepool(invoking: { BoundedRead.json(window[start..<newline]) }) as? [String: Any],
                let stamp = line["timestamp"] as? String,
                let date = ClaudeSessionParser.date(stamp) {
                 return date

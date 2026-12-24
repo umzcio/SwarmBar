@@ -69,6 +69,10 @@ enum RemoteDiscovery {
         /// Every home the snapshot listed, read or not. The record kept for
         /// frozen homes holds these and no others (carryingFrozenHomes).
         var listedHomes: Set<String> = []
+        /// Per home, the sessions that a Codex server runs and that have
+        /// stood still, by their own ids. Only that server can tell whether
+        /// one waits on an approval that its rollout says nothing of.
+        var codexStandingStill: [String: [UUID]] = [:]
     }
 
     /// `result`'s sessions with each frozen home's previous sessions carried
@@ -231,8 +235,12 @@ enum RemoteDiscovery {
     ///
     /// Homes are read one after another, so every other home waits for what
     /// one costs. `budgetPerHome` makes each its own (DiscoveryContext.budget).
+    ///
+    /// `codexWaiting` is which sessions of `codexStandingStill` in an earlier
+    /// pass over the same snapshot wait on an approval, by home.
     nonisolated static func discover(
         snapshot: RemoteSnapshot, mirror: RemoteMirror, hostID: UUID, hostName: String, now: Date,
+        codexWaiting: [String: Set<UUID>] = [:],
         budgetPerHome: () -> SQLiteSnapshot.Budget = { SQLiteSnapshot.Budget() }
     ) -> Result {
         var warnings: [String] = []
@@ -248,6 +256,7 @@ enum RemoteDiscovery {
         var frozenTools: [String: Set<AgentTool>] = [:]
         var unseen: [String: [AgentTool: RemoteUnseen]] = [:]
         var owners: [UUID: String] = [:]
+        var standingStill: [String: [UUID]] = [:]
         // By their bytes, as RemoteProcessRecord.isRun compares names.
         let over = Set((snapshot.processesOver ?? []).map { Array($0.utf8) })
         let read = mirror.index(of: snapshot), leftOut = mirror.unseen(by: snapshot)
@@ -309,6 +318,7 @@ enum RemoteDiscovery {
             }
             if !unread.isEmpty { frozenTools[home.path] = unread }
 
+            let asked = AskedSessions(), waiting = codexWaiting[home.path] ?? []
             let context = DiscoveryContext(
                 home: local,
                 processes: facts,
@@ -327,8 +337,14 @@ enum RemoteDiscovery {
                 isLeftOut: { RemoteStateVouch.leavesOut(read, home: home.path, path: $0) },
                 hostNow: Date(timeIntervalSince1970: snapshot.now),
                 resolvesPids: true,
-                budget: budgetPerHome())
+                codexSessionsWaiting: { sessions in
+                    asked.note(sessions)
+                    return waiting
+                },
+                budget: budgetPerHome(),
+                textBudget: budgetPerHome())
             let discovered = discoverAll(now: now, context: context)
+            if !asked.sessions.isEmpty { standingStill[home.path] = asked.sessions }
             for tool in AgentTool.allCases where discovered[tool] == nil {
                 warnings.append("\(tool.rawValue) sessions in \(DisplayText.line(home.path)) keep their "
                     + "last reading: they could not be read in full within what one home may spend")
@@ -336,7 +352,9 @@ enum RemoteDiscovery {
             }
             // What a reader left out it says itself, since what it hands
             // over is within every cap already.
-            warnings += context.budget.leftOut.map { "\($0) in \(DisplayText.line(home.path))" }
+            warnings += (context.budget.leftOut + context.textBudget.leftOut).map {
+                "\($0) in \(DisplayText.line(home.path))"
+            }
             for (tool, all) in discovered where !unread.contains(tool) {
                 let sessions = capped(all)
                 if sessions.count < all.count {
@@ -397,7 +415,8 @@ enum RemoteDiscovery {
             sessions: found, warnings: warnings,
             processesFailed: snapshot.processesFailed, unverifiedTools: unverified,
             vouched: vouched, byHome: byHome, frozenHomes: frozen, frozenTools: frozenTools,
-            unseen: unseen, owners: owners, listedHomes: Set(snapshot.homes.map(\.path)))
+            unseen: unseen, owners: owners, listedHomes: Set(snapshot.homes.map(\.path)),
+            codexStandingStill: standingStill)
     }
 
     /// How many refused session directories, and how many homes that share
@@ -447,11 +466,13 @@ enum RemoteDiscovery {
         now: Date, context: DiscoveryContext
     ) -> [AgentTool: [AgentSession]] {
         var found: [AgentTool: [AgentSession]] = [
-            .claudeCode: ClaudeCodeMonitor.discover(now: now, context: context),
             .codex: CodexMonitor.discover(now: now, context: context),
-            .grokBuild: GrokBuildMonitor.discover(now: now, context: context),
             .antigravity: AntigravityMonitor.discover(now: now, context: context),
         ]
+        // Grok first: a prompt of its is only ever found in its files, and
+        // Claude Code's arrive through its hooks.
+        found[.grokBuild] = GrokBuildMonitor.read(now: now, context: context)
+        found[.claudeCode] = ClaudeCodeMonitor.read(now: now, context: context)
         // After Antigravity, which they share the home's budget with. An
         // Antigravity prompt is only ever found in its database, where
         // theirs arrive through their hooks and OpenCode's plugin.
@@ -459,6 +480,19 @@ enum RemoteDiscovery {
         found[.bearCode] = KimiMonitor.discover(now: now, context: context, tool: .bearCode)
         found[.openCode] = OpenCodeMonitor.discover(now: now, context: context)
         return found
+    }
+
+    /// The sessions a pass asked about, collected the same way.
+    private final class AskedSessions: Sendable {
+        private let storage = Mutex<[UUID]>([])
+
+        nonisolated func note(_ sessions: [UUID]) {
+            storage.withLock { $0 += sessions }
+        }
+
+        nonisolated var sessions: [UUID] {
+            storage.withLock { $0 }
+        }
     }
 
     /// Paths `locate` refused, collected from inside a `@Sendable` closure.

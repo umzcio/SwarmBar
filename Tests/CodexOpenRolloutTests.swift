@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import SwarmBar
 
@@ -6,6 +7,8 @@ import Testing
 /// nothing else about any process. `held` is nil when the look failed.
 struct CodexHolders: ProcessFacts {
     var held: [String: Int]?
+    /// The one that holds them is Codex's own server.
+    var isServer = false
 
     init(_ files: [String]?, pid: Int = 4102) {
         held = files.map { names in
@@ -14,6 +17,7 @@ struct CodexHolders: ProcessFacts {
     }
 
     func isAlive(_ pid: Int) -> Bool { false }
+    func isCodexServer(_ pid: Int) -> Bool { isServer }
     func directoryCounts(processNames: [String]) -> [String: Int] { [:] }
     func directoryCounts(processName: String, orCommandPattern: String) -> [String: Int] { [:] }
     func codexPidsBySessionSuffix(sessionsRoot: String) -> [String: Int]? { held }
@@ -113,6 +117,128 @@ struct CodexOpenRolloutTests {
             sessionID: try #require(UUID(uuidString: Self.session)), home: home, processes: processes)
         #expect((press?.asked != nil) == (press?.prompt.offersApprove == true), "only a request that is known is handed over")
         return (shown, press?.prompt)
+    }
+
+    /// The session's row, its request as a press reads it, and which sessions
+    /// Codex's server was asked about, where one of `waiting` waits.
+    private func look(
+        _ rollouts: [Rollout], open: [String], isServed: Bool = false, waiting: [String] = []
+    ) throws -> (row: AgentSession?, press: WaitingCall?, asked: [UUID]) {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("codex-look-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: home) }
+        try Self.write(rollouts, in: home)
+        var processes = CodexHolders(open.map(Self.name))
+        processes.isServer = isServed
+        let asked = Mutex<[UUID]>([])
+        let rows = CodexMonitor.discover(now: .now, context: DiscoveryContext(
+            home: home, processes: processes, locate: { URL(fileURLWithPath: $0) },
+            codexSessionsWaiting: { sessions in
+                asked.withLock { $0 += sessions }
+                return Set(waiting.compactMap(UUID.init(uuidString:)))
+            }))
+        let press = CodexAnswerCheck.waiting(
+            sessionID: try #require(UUID(uuidString: Self.session)), home: home, processes: processes)
+        return (rows.first { $0.id == UUID(uuidString: Self.session) }, press, asked.withLock { $0 })
+    }
+
+    private static let quiet = [CodexLines.meta(id: session, session: session)] + CodexLines.turn() + [CodexLines.ended]
+
+    /// What a subagent asks is drawn in its parent's terminal and written
+    /// nowhere in the parent's rollout, so there was no row and no alert.
+    @Test func aSubagentThatAsksSpeaksThroughItsParent() throws {
+        func parent(_ child: [String], open: [String]) throws -> AgentSession? {
+            try look([Rollout(id: Self.session, lines: Self.quiet), Rollout(id: Self.child, lines: child)], open: open).row
+        }
+        let both = [Self.session, Self.child]
+        let row = try #require(try parent(Self.asking(), open: both))
+        #expect(row.status == .waitingApproval(command: .unreadable(CodexMonitor.subagentAsksReason)))
+        #expect(row.attentionEventID == "call:call_hidden", "one alert for each request")
+        // Its process is gone, or Codex's own reviewer answers it.
+        for (child, open) in [(Self.asking(), [Self.session]), (Self.asking(reviewer: "auto_review"), both)] {
+            #expect(try parent(child, open: open)?.status == .done(summary: "Tidied."))
+        }
+        // The parent's own request comes first.
+        let own = try look(
+            [Rollout(id: Self.session, lines: Self.parent), Rollout(id: Self.child, lines: Self.asking())], open: both)
+        #expect(own.row?.status == .waitingApproval(command: .unreadable(CodexMonitor.otherThreadReason)))
+    }
+
+    /// Of a long rollout a host ships the end, and what came before is a hole
+    /// here that may hide a script still running. That matters to whoever
+    /// reads the request off a screen. Codex's own server takes an answer to
+    /// this one request, and its session never got Approve for it.
+    @Test(arguments: [true, false])
+    func whatAHoleHidesMattersOnlyToAScreen(isServed: Bool) throws {
+        let lines = [CodexLines.meta(id: Self.session, session: Self.session), String(repeating: "\0", count: 64)]
+            + CodexLines.turn() + [CodexLines.escalation("ls", id: "call_shown")]
+        let seen = try look([Rollout(id: Self.session, lines: lines)], open: [Self.session], isServed: isServed)
+        let shown: ApprovalPrompt = isServed ? "ls" : .unreadable(CodexMonitor.earlierCellReason)
+        #expect(seen.row?.status == .waitingApproval(command: shown))
+        #expect(seen.press?.prompt == shown)
+        #expect((seen.press?.asked != nil) == isServed)
+        // Nor does a subagent that may be asking too.
+        let beside = try look(
+            [Rollout(id: Self.session, lines: Self.parent), Rollout(id: Self.child, lines: Self.asking())],
+            open: [Self.session, Self.child], isServed: isServed)
+        #expect(beside.row?.status == .waitingApproval(
+            command: isServed ? "ls" : .unreadable(CodexMonitor.otherThreadReason)))
+        #expect((beside.press?.asked != nil) == isServed)
+    }
+
+    private static func plain(_ call: String) -> [String] {
+        [CodexLines.line("response_item", call)]
+    }
+    private static let unmarked = plain(
+        #"{"type":"function_call","name":"exec_command","call_id":"call_plain","arguments":"{\"cmd\":\"make\"}"}"#)
+
+    /// A rule of the person's own, or the `untrusted` policy, asks about a
+    /// call that looks like any other. Only the server that runs the session
+    /// can say so, and the row said "Running" while Codex waited.
+    @Test func whatOnlyCodexKnowsItAsksIsARequest() throws {
+        // Written `ago`, and so are its records.
+        func session(_ last: [String], reviewer: String = "user", age: TimeInterval = 30) -> [Rollout] {
+            let written = Date.now.addingTimeInterval(-age).ISO8601Format(.iso8601(timeZone: .gmt, includingFractionalSeconds: true))
+            let lines = [CodexLines.meta(id: Self.session, session: Self.session)]
+                + CodexLines.turn(policy: "untrusted", reviewer: reviewer) + last
+            return [Rollout(
+                id: Self.session,
+                lines: lines.map { $0.replacingOccurrences(of: "2026-08-01T10:04:00.000Z", with: written) }, age: age)]
+        }
+        func look(_ rollouts: [Rollout], isServed: Bool = true, waits: Bool = true) throws
+            -> (row: AgentSession?, press: WaitingCall?, asked: [UUID]) {
+            try self.look(rollouts, open: [Self.session], isServed: isServed, waiting: waits ? [Self.session] : [])
+        }
+        let id = try #require(UUID(uuidString: Self.session))
+        let running = try #require(try look(session(Self.unmarked), waits: false).row?.status)
+        #expect(running.isActive)
+
+        let seen = try look(session(Self.unmarked))
+        #expect(seen.asked == [id])
+        #expect(seen.row?.status == .waitingApproval(command: "make"))
+        #expect(seen.row?.attentionEventID == "call:call_plain")
+        guard case .codex(let request)? = seen.press?.asked else {
+            Issue.record("the press knows no request")
+            return
+        }
+        #expect([request.callID, request.command, request.directory] == ["call_plain", "make", "/tmp/demo"])
+        // It waits for as long as nobody answers, and is not idle for that.
+        let old = try look(session(Self.unmarked, age: 3 * 60 * 60))
+        #expect(old.row?.status == .waitingApproval(command: "make"))
+
+        // Something with no command to show, and nothing in the rollout at all.
+        let patch = Self.plain(#"{"type":"custom_tool_call","name":"apply_patch","call_id":"call_patch","input":"*** Begin Patch"}"#)
+        for last in [patch, []] {
+            guard case .waitingApproval(let prompt)? = try look(session(last)).row?.status else {
+                Issue.record("no request on the row")
+                continue
+            }
+            #expect(!prompt.offersApprove)
+        }
+        // Codex's own reviewer answers, so nobody is asked.
+        #expect(try look(session(Self.unmarked, reviewer: "auto_review")).row?.status.isActive == true)
+        // Nobody is asked about a session that moves, or that no server runs.
+        #expect(try look(session(Self.unmarked, age: 0)).asked == [])
+        #expect(try look(session(Self.unmarked), isServed: false).asked == [])
     }
 
     static func write(_ rollouts: [Rollout], in home: URL) throws {

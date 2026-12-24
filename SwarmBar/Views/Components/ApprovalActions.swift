@@ -19,6 +19,14 @@ struct ApprovalActions: View {
                 Button("Deny") { store.deny(session) }
                     .buttonStyle(ActionPill.deny)
                     .accessibilityLabel("Deny")
+                    .opacity(store.answersUnderWay[session.id] == false ? 0.4 : 1)
+                // Behind both, so that neither moves under a second click.
+                if let allow = store.answersUnderWay[session.id] {
+                    Text(allow ? "Sending Approve…" : "Sending Deny…")
+                        .swarmFont(.meta)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
             } else if let host = session.host {
                 // A remote row's terminal is on its host, never here.
                 Text(RemoteRowLabel.terminalOnlyNote(host: host))
@@ -39,9 +47,10 @@ extension View {
     /// For Approve, wherever a row draws it. A click on it counts only once
     /// the row has stood still for a moment (SessionStore.approveSettle).
     ///
-    /// It is faint until then: a click that did nothing on a button that
-    /// looked ready read as a dead button. And it says when it moves
-    /// sideways, which neither the store nor the height of a row can tell.
+    /// It is faint until then, and while an answer is on its way: a click
+    /// that did nothing on a button that looked ready read as a dead button.
+    /// And it says when it moves sideways, which neither the store nor the
+    /// height of a row can tell.
     func countsOnceStill(_ session: AgentSession) -> some View {
         modifier(CountsOnceStill(session: session))
     }
@@ -55,8 +64,9 @@ private struct CountsOnceStill: ViewModifier {
 
     func body(content: Content) -> some View {
         let since = store.approveWaitsSince(session)
+        let isUnderWay = store.answersUnderWay[session.id] != nil
         content
-            .opacity(since == nil || since == seenOut ? 1 : 0.4)
+            .opacity(!isUnderWay && (since == nil || since == seenOut) ? 1 : 0.4)
             .task(id: since) {
                 guard let since else { return }
                 let left = store.approveSettleInterval - store.clock().timeIntervalSince(since)

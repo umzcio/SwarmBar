@@ -149,6 +149,7 @@ struct CompactSessionRow: View {
                     MicroButton(.approve, help: "Approve") { store.approve(session) }
                         .countsOnceStill(session)
                     MicroButton(.deny, help: "Deny") { store.deny(session) }
+                        .opacity(store.answersUnderWay[session.id] == false ? 0.4 : 1)
                 } else if approvalPrompt?.takesAnswerHere ?? false {
                     MicroButton(.review, help: reviewing ? "Hide request" : "Review request") {
                         reviewing.toggle()

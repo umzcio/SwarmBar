@@ -18,6 +18,9 @@ struct WaitingCall: Equatable, Sendable {
     /// (AgentSession.attentionEventID). An agent can ask for the same words
     /// again, and that is another request. Nil where the record gives none.
     var eventID: String?
+    /// When it was asked, by the clock of the machine it was asked on. Nil
+    /// where the record does not say.
+    var askedAt: Date?
 
     /// `prompt` as the row shows it, with buttons only for a request that an
     /// answer could reach.

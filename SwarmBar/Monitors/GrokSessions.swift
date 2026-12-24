@@ -122,6 +122,7 @@ final class GrokSessions {
     private let active: (byID: [String?: [GrokBuildMonitor.ActiveEntry]], byProcess: [Int?: [GrokBuildMonitor.ActiveEntry]])?
     private let isLive: (Int, Date?) -> Bool
     private let isLeftOut: (String) -> Bool
+    private let isOver: () -> Bool
     private let budget: BoundedRead.Budget
     /// `lastAsked` of the sessions looked at, by their directory's path, and
     /// `askers` by the process. Every row of a home may have the same ones
@@ -132,10 +133,12 @@ final class GrokSessions {
 
     /// `isLive` is asked whether a listed pid is still the Grok process that
     /// opened the session then. `isLeftOut` says which files and directories
-    /// the caller's look at a host left out (DiscoveryContext.isLeftOut).
+    /// the caller's look at a host left out (DiscoveryContext.isLeftOut), and
+    /// `isOver` that the caller has no time left, after which what a session
+    /// is found to ask means nothing.
     init(
         root: URL, isLive: @escaping (Int, Date?) -> Bool, isLeftOut: @escaping (String) -> Bool = { _ in false },
-        bytes: Int = GrokSessions.passBytes
+        isOver: @escaping () -> Bool = { false }, bytes: Int = GrokSessions.passBytes
     ) {
         let files = FileManager.default
         func directories(in url: URL) -> [URL] {
@@ -150,6 +153,7 @@ final class GrokSessions {
         }
         self.isLive = isLive
         self.isLeftOut = isLeftOut
+        self.isOver = isOver
         budget = BoundedRead.Budget(bytes: bytes)
     }
 
@@ -160,8 +164,9 @@ final class GrokSessions {
         let entries = ids.flatMap { active?.byID[$0] ?? [] }
         guard case .open(let request) = GrokPrompt.read(in: directory), isShown(request.asked, by: entries)
         else { return nil }
-        var call = GrokBuildMonitor.call(of: request, in: directory)
+        var call = GrokBuildMonitor.call(of: request, in: directory, isOver: isOver)
         call.eventID = request.asked.map { "asked:\($0.timeIntervalSince1970)" }
+        call.askedAt = request.asked
         guard call.prompt.offersApprove else { return call }
         if let below = lastAskedBelow(directory, depth: 0), isShown(below, by: entries) {
             return .unreadable(Self.subagentReason)

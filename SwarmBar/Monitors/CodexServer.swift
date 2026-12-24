@@ -90,6 +90,30 @@ enum CodexServer {
         }
     }
 
+    /// Which of `sessions` the server of their Codex home has waiting on an
+    /// approval. None where there is no server, or it cannot be asked or
+    /// understood. It joins no session and answers nothing: it only asks how
+    /// each stands, as `answer` does first, on one connection. Blocking, for
+    /// `limits.seconds` at the most.
+    static func waiting(
+        among sessions: [UUID], codexHome: URL, limits: Limits = Limits(seconds: 1.5),
+        base: String = "/tmp", peerOwner: (Int32) -> uid_t? = CodexServer.peerOwner(of:)
+    ) -> Set<UUID> {
+        var waiting: Set<UUID> = []
+        do throws(Stop) {
+            // Of no session, so whatever the server sends is nobody's here.
+            let nothing = Request(codexHome: codexHome, threadID: "", callID: nil, command: "", directory: "")
+            let link = try connect(nothing, thread: "", limits: limits, base: base, peerOwner: peerOwner)
+            defer { link.close() }
+            for session in sessions {
+                if case .waiting = try standing(of: session.uuidString.lowercased(), on: link) { waiting.insert(session) }
+            }
+        } catch {
+            // What was heard until then stands.
+        }
+        return waiting
+    }
+
     /// How SwarmBar introduces itself.
     ///
     /// The server takes on the name of whoever connects: it puts it in the
@@ -175,23 +199,8 @@ enum CodexServer {
         guard let thread = UUID(uuidString: request.threadID)?.uuidString.lowercased() else {
             throw .refused(Reason.unchecked)
         }
-        let place = try locate(home: request.codexHome.path, base: base)
-        let link = try Link.open(
-            to: place, hearing: Heard(thread: thread, request: request), limits: limits, peerOwner: peerOwner)
+        let link = try connect(request, thread: thread, limits: limits, base: base, peerOwner: peerOwner)
         defer { link.close() }
-
-        // Without experimentalApi the server leaves out that a command also
-        // asks for extra permissions, and says nothing about leaving it out.
-        guard case .result(let hello) = try link.call("initialize", [
-            "clientInfo": clientInfo,
-            "capabilities": ["experimentalApi": true, "optOutNotificationMethods": unneeded] as [String: Any],
-        ]) else { throw .refused(Reason.unclear) }
-        // Compared as text. The path is the server's word, and looking up a
-        // path somebody else chose can hang on a mount for good.
-        guard [request.codexHome.path, place.home].contains(where: { same(hello["codexHome"], $0) }) else {
-            throw .refused(Reason.misplaced)
-        }
-        try link.send(["method": "initialized"])
 
         switch try standing(of: thread, on: link) {
         case .waiting: break
@@ -252,6 +261,35 @@ enum CodexServer {
         case .unclear: return .unconfirmed(Reason.unconfirmed)
         case nil: return allow ? .answered : .unconfirmed(Reason.unconfirmed)
         }
+    }
+
+    /// A connection to the server of the request's Codex home, introduced and
+    /// known to be that home's.
+    private static func connect(
+        _ request: Request, thread: String, limits: Limits, base: String, peerOwner: (Int32) -> uid_t?
+    ) throws(Stop) -> Link {
+        let place = try locate(home: request.codexHome.path, base: base)
+        let link = try Link.open(
+            to: place, hearing: Heard(thread: thread, request: request), limits: limits, peerOwner: peerOwner)
+        do throws(Stop) {
+            // Without experimentalApi the server leaves out that a command
+            // also asks for extra permissions, and says nothing about leaving
+            // it out.
+            guard case .result(let hello) = try link.call("initialize", [
+                "clientInfo": clientInfo,
+                "capabilities": ["experimentalApi": true, "optOutNotificationMethods": unneeded] as [String: Any],
+            ]) else { throw .refused(Reason.unclear) }
+            // Compared as text. The path is the server's word, and looking up
+            // a path somebody else chose can hang on a mount for good.
+            guard [request.codexHome.path, place.home].contains(where: { same(hello["codexHome"], $0) }) else {
+                throw .refused(Reason.misplaced)
+            }
+            try link.send(["method": "initialized"])
+        } catch {
+            link.close()
+            throw error
+        }
+        return link
     }
 
     private enum Standing {

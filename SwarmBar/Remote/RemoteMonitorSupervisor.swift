@@ -72,6 +72,9 @@ final class RemoteMonitorSupervisor {
     }
     /// Sessions with an answer in flight. See `performAnswer`.
     @ObservationIgnored var answering: Set<UUID> = []
+    /// Rows, as they were clicked, whose Deny came while an Approve was on
+    /// its way. That Approve goes no further, and the Deny is given instead.
+    @ObservationIgnored var overruled: [UUID: AgentSession] = [:]
     @ObservationIgnored private var running: [UUID: Running] = [:]
     /// A stopped monitor until it has actually finished, and its mirror is
     /// deleted where that was asked for. Cancel is only a request: a poll in

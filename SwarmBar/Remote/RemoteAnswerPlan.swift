@@ -88,6 +88,18 @@ struct RemoteRolloutAnchor: Equatable, Sendable {
 /// session gets no answer the local one would not, so nothing settled by a
 /// live round is re-derived.
 enum RemoteAnswerPlan {
+    /// The most sessions one `codex_waiting` takes (CODEX_LOOK_MAX there).
+    static let maxCodexLook = 64
+
+    /// Which of `asked` a `codex_waiting` reply says wait on an approval, or
+    /// nil when it does not say.
+    static func codexWaiting(from data: Data, among asked: [UUID]) -> Set<UUID>? {
+        guard let object = BoundedRead.json(data) as? [String: Any], object["ok"] as? Bool == true,
+              let waiting = object["waiting"] as? [String]
+        else { return nil }
+        return Set(asked).intersection(waiting.compactMap(UUID.init(uuidString:)))
+    }
+
     /// The digit that answers a Kimi-family prompt, or nil whenever none can
     /// be pressed safely.
     ///

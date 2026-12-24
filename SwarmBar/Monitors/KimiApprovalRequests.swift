@@ -312,9 +312,13 @@ enum KimiAnswerCheck {
             .map { rightTrimmed(String($0)) }
     }
 
+    /// By bytes, from the end. Taking one Character at a time off a line
+    /// costs what is left of it each time, and a host's pane can hold a line
+    /// of tens of thousands of spaces, which held the app up for minutes.
     private nonisolated static func rightTrimmed(_ text: String) -> String {
-        var text = Substring(text)
-        while let last = text.last, last == " " || last == "\t" { text = text.dropLast() }
-        return String(text)
+        let bytes = text.utf8
+        guard let last = bytes.lastIndex(where: { $0 != UInt8(ascii: " ") && $0 != UInt8(ascii: "\t") })
+        else { return "" }
+        return String(decoding: bytes[...last], as: UTF8.self)
     }
 }

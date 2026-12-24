@@ -363,6 +363,69 @@ struct RemoteCallAnswerTests {
         #expect(await rig.helper.calls.count == calls.count)
     }
 
+    /// An Approve takes seconds to reach a host. A Deny clicked meanwhile was
+    /// dropped without a word, and the command ran.
+    @Test(arguments: tools)
+    func aDenyOverrulesAnApproveThatHasNotGoneOut(tool: AgentTool) async throws {
+        let asking = AskingHost(tool)
+        let rig = Rig(replies: Self.replies(asking.screen))
+        let row = try rig.read(asking)
+        var isClicked = false
+        rig.onFreshState {
+            guard !isClicked else { return }
+            isClicked = true
+            #expect(rig.store.answersUnderWay == [row.id: true])
+            rig.store.deny(row)
+        }
+        #expect(await rig.supervisor.performAnswer(row, allow: true), "an answer was given, and it was the Deny")
+        let presses = await rig.helper.calls.filter { $0.command == "keys" }.map { $0.arguments["keys"] }
+        #expect(presses == [.array(AskingHost.keys(tool, allow: false).map(JSONValue.string))])
+        #expect(rig.said == SessionStore.keysSentReason(allow: false, tool: tool))
+        #expect(rig.store.answersUnderWay.isEmpty)
+    }
+
+    /// One that comes when the Approve is out already can't take it back, and
+    /// the row says so.
+    @Test(arguments: [true, false])
+    func aDenyThatComesTooLateSaysSo(inServer: Bool) async throws {
+        var asking = AskingHost(.codex)
+        asking.inServer = inServer
+        let step = inServer ? "codex_answer" : "keys"
+        let rig = Rig(replies: [
+            "codex_answer": inServer ? Self.answered : Self.notServed, "capture": Self.capture(asking.screen), "keys": Self.sent,
+        ])
+        rig.onFreshState()
+        let row = try rig.read(asking)
+        await rig.helper.during(step) { rig.store.deny(row) }
+        #expect(await rig.supervisor.performAnswer(row, allow: true))
+        #expect(await rig.helper.calls.filter { $0.command == step }.count == 1)
+        #expect(rig.said == Message.deniedTooLate)
+        #expect(rig.store.answersUnderWay.isEmpty)
+    }
+
+    /// Unless the row had moved on to the next request by then. That one is
+    /// denied, whatever became of the first.
+    @Test func aDenyOfTheNextRequestIsGivenAfterTheApprove() async throws {
+        var asking = AskingHost(.codex)
+        asking.inServer = true
+        let rig = Rig(replies: ["codex_answer": Self.answered])
+        rig.onFreshState()
+        let row = try rig.read(asking)
+        var next = asking
+        next.ask("rm -rf build")
+        next.callID = "call_2"
+        var isRead = false
+        await rig.helper.during("codex_answer") { [next] in
+            guard !isRead else { return }
+            isRead = true
+            do { rig.store.deny(try rig.read(next)) } catch { Issue.record(error) }
+        }
+        #expect(await rig.supervisor.performAnswer(row, allow: true))
+        let answers = await rig.helper.calls.filter { $0.command == "codex_answer" }.map(\.arguments)
+        #expect(answers.map { $0["command"] } == [.string("make test"), .string("rm -rf build")])
+        #expect(answers.map { $0["allow"] } == [.bool(true), .bool(false)])
+    }
+
     private func waiting(_ asking: AskingHost, on rig: Rig) async -> WaitingCall? {
         guard let mirror = rig.connection?.mirror else { return nil }
         let id = asking.id(on: rig.host.id), host = rig.host.id, tool = asking.tool, homes = asking.homes.map(\.path)

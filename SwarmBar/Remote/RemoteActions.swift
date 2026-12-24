@@ -113,6 +113,7 @@ enum RemoteAnswerMessage {
     static let lostPlace = "SwarmBar lost track of this session while answering, so nothing was sent. Answer it in the terminal."
     static let lostReply = "The host did not say what came of this answer, so it may have gone in. Check the session in the terminal."
     static let keysCut = "The answer may have reached the terminal only in part. Check the session there."
+    static let deniedTooLate = "Approve had already gone out when you clicked Deny, so the command may be running. Check the session in the terminal."
 }
 
 /// An answer that ended before anything went out, and what the row says.
@@ -323,11 +324,18 @@ extension RemoteMonitorSupervisor: RemoteActing {
         }
         // A second click while the first is in flight would read the same
         // screen and could press into whatever the first answer left behind.
+        // But an Approve takes seconds to reach a host, and a Deny clicked in
+        // that time was dropped without a word while the command ran.
         guard answering.insert(session.id).inserted else {
-            remoteAnswerLog.notice("answer: already answering on \(host, privacy: .public), nothing sent")
+            if !allow, store.answersUnderWay[session.id] == true {
+                overruled[session.id] = session
+                log(session, "denied while an Approve was on its way")
+            } else {
+                remoteAnswerLog.notice("answer: already answering on \(host, privacy: .public), nothing sent")
+            }
             return false
         }
-        defer { answering.remove(session.id) }
+        store.noteAnswerUnderWay(session.id, allow: allow)
 
         let toggles = keystrokeToggles()
         let route = ApprovalRouter.route(
@@ -346,8 +354,24 @@ extension RemoteMonitorSupervisor: RemoteActing {
         } catch {
             outcome = error.outcome
         }
-        store.noteAnswer(outcome, to: session, allow: allow)
+        store.noteAnswerUnderWay(session.id, allow: nil)
+        answering.remove(session.id)
+        if let denied = overruled.removeValue(forKey: session.id) {
+            guard SessionStore.isTooLate(denied, after: outcome, to: session) else {
+                return await performAnswer(denied, allow: false)
+            }
+            store.noteAnswer(.unconfirmed(RemoteAnswerMessage.deniedTooLate), to: session, allow: allow)
+        } else {
+            store.noteAnswer(outcome, to: session, allow: allow)
+        }
         return outcome == .sent || outcome == .confirmed
+    }
+
+    /// Ends an Approve that a Deny has overruled, before its next step.
+    private func holdIfOverruled(_ session: AgentSession) throws(NothingSent) {
+        guard overruled[session.id] != nil else { return }
+        log(session, "overruled by a Deny, nothing sent")
+        throw NothingSent(outcome: .notSent)
     }
 
     /// A Kimi-family answer: the digit of the option read off the pane.
@@ -530,6 +554,7 @@ extension RemoteMonitorSupervisor: RemoteActing {
         _ request: CodexServer.Request, for session: AgentSession, allow: Bool, on connection: RemoteHostConnection
     ) async throws(NothingSent) -> CodexServer.Outcome? {
         guard rowStillAsks(session) else { throw .rowMovedOn }
+        try holdIfOverruled(session)
         // The home as the helper spells it, found by the row's own id. The
         // request names it in a URL, which may spell it otherwise.
         guard answerTarget(for: session)?.connection === connection,
@@ -559,6 +584,7 @@ extension RemoteMonitorSupervisor: RemoteActing {
     private func capture(
         _ session: AgentSession, in target: PaneTarget
     ) async throws(NothingSent) -> RemoteAnswerPlan.Screen {
+        try holdIfOverruled(session)
         guard let data = try? await requester(target.connection).request(
                   "capture", ["pane": Self.value(of: target.pane)], timeout: .seconds(30)),
               let screen = RemoteAnswerPlan.screen(fromCapture: data)
@@ -580,6 +606,7 @@ extension RemoteMonitorSupervisor: RemoteActing {
         _ command: RemoteKeyCommand, for session: AgentSession, in target: PaneTarget
     ) async throws(NothingSent) -> AnswerOutcome {
         guard rowStillAsks(session) else { throw .rowMovedOn }
+        try holdIfOverruled(session)
         guard let current = keystrokeTarget(for: session), current.connection === target.connection,
               current.pane == target.pane, current.process.pid == target.process.pid
         else { throw refusal(session, RemoteAnswerMessage.lostPlace, "its pane or its host changed") }

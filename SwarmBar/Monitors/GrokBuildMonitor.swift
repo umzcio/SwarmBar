@@ -16,9 +16,9 @@ struct GrokBuildMonitor: SessionMonitor {
             if !store.isPaused {
                 let now = Date.now
                 let sessions = await Task.detached {
-                    Self.discover(now: now, context: .local())
+                    Self.read(now: now, context: .local())
                 }.value
-                store.sync(tool: .grokBuild, sessions: sessions)
+                if let sessions { store.sync(tool: .grokBuild, sessions: sessions) }
             }
             try? await Task.sleep(for: .seconds(5))
         }
@@ -33,13 +33,22 @@ struct GrokBuildMonitor: SessionMonitor {
     /// The root under the context's home, with a registered pid judged
     /// alive by the context's process table rather than by this Mac's.
     nonisolated static func discover(now: Date, context: DiscoveryContext) -> [AgentSession] {
-        discover(
+        read(now: now, context: context) ?? []
+    }
+
+    /// One pass over a home, on the time it has for transcripts
+    /// (DiscoveryContext.textBudget). Nil when that ran out before every
+    /// session was looked at, which must not clear the rows as no sessions
+    /// would.
+    nonisolated static func read(now: Date, context: DiscoveryContext) -> [AgentSession]? {
+        read(
             root: defaultRoot(home: context.home), now: now,
             isLive: {
                 context.processes.isAgent($0, names: ProcessIdentity.grokNames, recordedAt: $1)
             },
             isNamed: { context.processes.isNamedAgent($0, names: ProcessIdentity.grokNames) },
-            isLeftOut: context.isLeftOut)
+            isLeftOut: context.isLeftOut, budget: context.textBudget,
+            clockOffset: context.hostNow.map { now.timeIntervalSince($0) } ?? 0)
     }
 
     /// The session ids that are subagents of another session in the same
@@ -78,13 +87,38 @@ struct GrokBuildMonitor: SessionMonitor {
         root: URL, now: Date, isLive: @escaping (Int, Date?) -> Bool = defaultIsLive,
         isNamed: (Int) -> Bool = defaultIsNamed, isLeftOut: @escaping (String) -> Bool = { _ in false }
     ) -> [AgentSession] {
+        read(root: root, now: now, isLive: isLive, isNamed: isNamed, isLeftOut: isLeftOut,
+             budget: SQLiteSnapshot.Budget()) ?? []
+    }
+
+    /// `clockOffset` is how far this Mac's clock is ahead of the one that
+    /// stamped the files.
+    nonisolated static func read(
+        root: URL, now: Date, isLive: @escaping (Int, Date?) -> Bool, isNamed: (Int) -> Bool,
+        isLeftOut: @escaping (String) -> Bool = { _ in false }, budget: SQLiteSnapshot.Budget,
+        clockOffset: TimeInterval = 0
+    ) -> [AgentSession]? {
+        // Where Grok never ran, that is known without looking far.
+        guard BoundedRead.facts(of: root.appendingPathComponent("sessions")) != nil else { return [] }
+        return budget.timed {
+            sessions(root: root, now: now, isLive: isLive, isNamed: isNamed, isLeftOut: isLeftOut,
+                     budget: budget, clockOffset: clockOffset)
+        }
+    }
+
+    private nonisolated static func sessions(
+        root: URL, now: Date, isLive: @escaping (Int, Date?) -> Bool, isNamed: (Int) -> Bool,
+        isLeftOut: @escaping (String) -> Bool, budget: SQLiteSnapshot.Budget, clockOffset: TimeInterval
+    ) -> [AgentSession]? {
         let active = activeSessions(root: root, isLive: isLive, isNamed: isNamed)
-        let all = GrokSessions(root: root, isLive: isLive, isLeftOut: isLeftOut)
+        let all = GrokSessions(root: root, isLive: isLive, isLeftOut: isLeftOut, isOver: { budget.isSpent })
 
         var sessions: [AgentSession] = []
         for sessionDirs in all.projects {
+            guard !budget.isSpent else { return nil }
             let subagents = subagentIDs(in: sessionDirs)
             for sessionDir in sessionDirs {
+                guard !budget.isSpent else { return nil }
                 // A subagent gets a full session directory beside its
                 // parent's, so promoting every directory turned one Grok run
                 // into a row per subagent, all sharing the project's name and
@@ -92,11 +126,14 @@ struct GrokBuildMonitor: SessionMonitor {
                 // finished.
                 guard !subagents.contains(sessionDir.lastPathComponent),
                       let session = parseSession(
-                        dir: sessionDir, activeIds: active.ids, pids: active.pids, among: all, now: now)
+                        dir: sessionDir, activeIds: active.ids, pids: active.pids, among: all, now: now,
+                        budget: budget, clockOffset: clockOffset)
                 else { continue }
                 sessions.append(session)
             }
         }
+        // What was being read as it ran out says nothing.
+        guard !budget.isSpent else { return nil }
         return sessions.sorted { $0.startedAt > $1.startedAt }
     }
 
@@ -115,8 +152,10 @@ struct GrokBuildMonitor: SessionMonitor {
     }
 
     /// The call that `request`, an open prompt of the session in `dir`, is
-    /// about, read now.
-    nonisolated static func call(of request: GrokPrompt.Request, in dir: URL) -> WaitingCall {
+    /// about, read now. `isOver` says that there is no time left for it.
+    nonisolated static func call(
+        of request: GrokPrompt.Request, in dir: URL, isOver: () -> Bool = { false }
+    ) -> WaitingCall {
         let tool = request.tool ?? "tool"
         guard let updates = promptUpdates(at: dir.appendingPathComponent("updates.jsonl")) else {
             return .unreadable(
@@ -124,7 +163,7 @@ struct GrokBuildMonitor: SessionMonitor {
         }
         return GrokUpdatesParser.pendingToolCall(
             tail: updates.text, tool: tool, callID: request.callID,
-            fromStart: updates.fromStart, message: request.message)
+            fromStart: updates.fromStart, message: request.message, isOver: isOver)
     }
 
     /// updates.jsonl for finding a gated call: the whole file up to the
@@ -284,7 +323,8 @@ struct GrokBuildMonitor: SessionMonitor {
     }
 
     private nonisolated static func parseSession(
-        dir: URL, activeIds: Set<String>, pids: [String: Int], among sessions: GrokSessions, now: Date
+        dir: URL, activeIds: Set<String>, pids: [String: Int], among sessions: GrokSessions, now: Date,
+        budget: SQLiteSnapshot.Budget, clockOffset: TimeInterval
     ) -> AgentSession? {
         let summaryPath = dir.appendingPathComponent("summary.json")
         guard let data = BoundedRead.data(of: summaryPath),
@@ -304,15 +344,17 @@ struct GrokBuildMonitor: SessionMonitor {
 
         let isActive = infoId.map { activeIds.contains($0) } ?? false
         let status: SessionStatus
+        var asked: Date?
         if isActive {
             // events.jsonl records permission prompts explicitly
             // (phase_changed to permission_prompt + permission_requested);
             // otherwise the update stream carries the working state.
             if let call = sessions.waiting(in: dir, id: infoId) {
                 status = .waitingApproval(command: call.prompt)
+                asked = call.askedAt?.addingTimeInterval(clockOffset)
             } else {
                 status = ClaudeCodeMonitor.tail(of: dir.appendingPathComponent("updates.jsonl"))
-                    .flatMap { GrokUpdatesParser.parse(tail: $0) }
+                    .flatMap { GrokUpdatesParser.parse(tail: $0, isOver: { budget.isSpent }) }
                     ?? .working(activity: "Working…")
             }
         } else {
@@ -333,7 +375,8 @@ struct GrokBuildMonitor: SessionMonitor {
             startedAt: createdAt,
             lastActivityAt: updatedAt,
             pid: isActive ? infoId.flatMap { pids[$0] }.flatMap { pid_t(processID: $0) } : nil,
-            processAlive: isActive
+            processAlive: isActive,
+            promptAskedAt: asked
         )
     }
 

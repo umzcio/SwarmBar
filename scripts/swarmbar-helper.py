@@ -7864,6 +7864,12 @@ class Limits(object):
     message = 4 << 20
 
 
+class LookLimits(Limits):
+    """The same for a look at how sessions stand, which is part of a poll."""
+
+    seconds = 1.5
+
+
 class Stop(Exception):
     """Why an exchange ended early, as one of the helper's CODEX_REASONS."""
 
@@ -7898,9 +7904,28 @@ def exchange(ask, answering, base, limits=Limits):
         return stop.reason
 
 
-def converse(ask, link, real, answering, limits):
-    """All that is said to the server and heard from it, in order."""
-    thread, allow = ask["thread"], ask["allow"]
+def look(ask, base, limits=LookLimits):
+    """How the sessions of ask["look"] stand, a digit each and in order: "1"
+    for one that waits on an approval, and "0" for the rest, and for all that
+    the server was not there to say, or could not be asked or understood
+    about. It joins no session, and answers nothing."""
+    said = ""
+    try:
+        path, real = locate(ask["codex_home"], base)
+        link = Link(path, Heard(ask), limits)
+        try:
+            greet(ask, link, real)
+            for thread in ask["look"]:
+                said += str(int(standing(thread, link) is None))
+        finally:
+            link.close()
+    except Stop:
+        pass
+    return said.ljust(len(ask["look"]), "0")
+
+
+def greet(ask, link, real):
+    """Introduces this client, and makes sure whose server it is."""
     # Without experimentalApi the server leaves out that a command also asks
     # for extra permissions, and says nothing about leaving it out.
     hello, _ = link.call("initialize", {"clientInfo": CLIENT, "capabilities": {
@@ -7913,6 +7938,11 @@ def converse(ask, link, real, answering, limits):
         raise Stop("misplaced")
     link.send({"method": "initialized"})
 
+
+def converse(ask, link, real, answering, limits):
+    """All that is said to the server and heard from it, in order."""
+    thread, allow = ask["thread"], ask["allow"]
+    greet(ask, link, real)
     why = standing(thread, link)
     if why is not None:
         raise Stop(why)
@@ -8599,11 +8629,14 @@ def run_child(argv):
     (read_job in STEP_SOURCE says why), the exchange, and one word back. A "!"
     goes ahead of an answer, so that whatever becomes of this process then, it
     is known that the answer may have gone out; and when there is nobody to
-    tell, none does."""
+    tell, none does. Or, where only a look was asked for, its digits."""
     channel = socket.socket(fileno=int(argv[3]))
     with channel.makefile("rb") as pipe:
         ask = json.loads(pipe.read(int.from_bytes(pipe.read(8), "big")).decode("utf-8"))
-    word = exchange(ask, lambda: channel.sendall(b"!"), ask["base"])
+    if "look" in ask:
+        word = look(ask, ask["base"])
+    else:
+        word = exchange(ask, lambda: channel.sendall(b"!"), ask["base"])
     channel.sendall(word.encode("ascii") + b"\n")
 
 
@@ -8664,6 +8697,9 @@ CODEX_SECONDS = 8
 CODEX_COMMAND_MAX = 1024 * 1024
 CODEX_TEXT_MAX = 64 * 1024
 CODEX_THREAD = re.compile(r"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+# The same as CODEX_SECONDS for a look, and the most sessions of one.
+CODEX_LOOK_SECONDS = 2.5
+CODEX_LOOK_MAX = 64
 
 
 def codex_answer(request):
@@ -8684,15 +8720,86 @@ def codex_answer(request):
     more at the most."""
     if not codex_request_fits(request):
         return {"ok": False, "error": "malformed request"}
-    # Compared with each home as text, so that nothing is ever looked up by a
-    # path the request names.
-    home = next((each for each in home_dirs() if request["home"] in (each, resolved_home(each))), None)
-    owner = home_owner(home) if home is not None else (None, None, None)
-    if owner[1] is None or os.geteuid() not in (0, owner[1]):
+    home, owner = codex_home_of(request)
+    if owner is None:
         return {"ok": False, "error": "not allowed"}
     job = dict((name, request[name]) for name in ("call", "command", "cwd", "allow"))
     job.update(thread=request["thread"].lower(), codex_home=os.path.join(home, ".codex"), base=CODEX_SOCKETS)
     return codex_exchange(owner, json.dumps(job).encode("ascii"))
+
+
+def codex_home_of(request):
+    """(home, owner) of the home a request names, or (None, None) when it is
+    not this helper's to serve. Compared with each home as text, so that
+    nothing is ever looked up by a path the request names."""
+    home = next((each for each in home_dirs() if request["home"] in (each, resolved_home(each))), None)
+    owner = home_owner(home) if home is not None else (None, None, None)
+    if owner[1] is None or os.geteuid() not in (0, owner[1]):
+        return None, None
+    return home, owner
+
+
+def codex_waiting(request):
+    """{home, threads}: which of these Codex sessions of `home` wait on an
+    approval, by the word of the server that runs them. The Mac asks it of
+    sessions that have stood still for a moment: a rollout does not say that a
+    prompt is up which a rule of the person's or the `untrusted` policy raised.
+
+    Answers {"ok": true, "waiting": [thread]}, or {"ok": false, "error": why}
+    when nothing was asked of any server, or its owner's child was not heard
+    from in CODEX_LOOK_SECONDS."""
+    threads = request.get("threads")
+    if set(request) - {"id", "cmd"} != {"home", "threads"} or not isinstance(request["home"], str) \
+            or not isinstance(threads, list) or not 0 < len(threads) <= CODEX_LOOK_MAX \
+            or not all(isinstance(each, str) and CODEX_THREAD.fullmatch(each) for each in threads):
+        return {"ok": False, "error": "malformed request"}
+    home, owner = codex_home_of(request)
+    if owner is None:
+        return {"ok": False, "error": "not allowed"}
+    job = {"look": [each.lower() for each in threads], "thread": "", "call": None, "command": "", "cwd": "",
+           "codex_home": os.path.join(home, ".codex"), "base": CODEX_SOCKETS}
+    said = codex_look(owner, json.dumps(job).encode("ascii"), len(threads))
+    if said is None:
+        return {"ok": False, "error": "no word from its owner's child"}
+    return {"ok": True, "waiting": [each for each, digit in zip(threads, said) if digit == "1"]}
+
+
+def codex_look(owner, job, count):
+    """The `count` digits a child of `owner`'s says of the sessions in `job`,
+    or None when it could not be started, or did not say them in time. It is
+    theirs, as codex_exchange has it, so it can say nothing else."""
+    key, deadline, said = (owner[1], STEP_NAME), time.monotonic() + CODEX_LOOK_SECONDS, b""
+    parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        try:
+            check_unreaped(key)
+            proc = spawn_step(owner, CODEX_STEP, "-", child)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return None
+        finally:
+            child.close()
+        whole = None
+        try:
+            parent.settimeout(CODEX_LOOK_SECONDS)
+            parent.sendall(as_job(job))
+            while len(said) <= count:
+                parent.settimeout(max(deadline - time.monotonic(), 0))
+                heard = parent.recv(count + 1 - len(said))
+                if not heard:
+                    break
+                said += heard
+            whole = re.fullmatch(rb"([01]{%d})\n" % count, said)
+        except Exception:
+            pass
+        finally:
+            if whole is None:
+                kill_child(proc, key)
+        if whole is None:
+            return None
+        end_step(proc, key)
+        return whole.group(1).decode("ascii")
+    finally:
+        parent.close()
 
 
 def codex_request_fits(request):
@@ -11208,6 +11315,8 @@ def serve_requests(stdin, relay):
                 response = remove_file(request)
             elif command == "codex_answer":
                 response = codex_answer(request)
+            elif command == "codex_waiting":
+                response = codex_waiting(request)
             elif command == "kimi_events":
                 response = kimi_events(request)
             elif command == "uninstall":

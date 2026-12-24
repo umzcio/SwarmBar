@@ -40,6 +40,9 @@ struct AgentSession: Identifiable, Equatable, Sendable {
     /// Identity of the request itself, independent of transcript mtime.
     /// Nil for providers that only expose a status snapshot.
     var attentionEventID: String?
+    /// When the request on the row was asked, by this Mac's clock, for a
+    /// tool whose own record says so. Nil for the rest.
+    var promptAskedAt: Date?
     /// For a remote row, the home on its host it was read from, spelled as
     /// the helper's `homes` spells it, and the account that owns that home
     /// by the same list. Nil for this Mac. Both come from the helper's own
@@ -79,7 +82,8 @@ struct AgentSession: Identifiable, Equatable, Sendable {
             host: host,
             attentionEventID: attentionEventID,
             remoteHome: remoteHome,
-            remoteOwner: remoteOwner)
+            remoteOwner: remoteOwner,
+            promptAskedAt: promptAskedAt)
     }
 
     init(
@@ -97,7 +101,8 @@ struct AgentSession: Identifiable, Equatable, Sendable {
         host: String? = nil,
         attentionEventID: String? = nil,
         remoteHome: String? = nil,
-        remoteOwner: String? = nil
+        remoteOwner: String? = nil,
+        promptAskedAt: Date? = nil
     ) {
         self.id = id
         self.tool = tool
@@ -113,6 +118,7 @@ struct AgentSession: Identifiable, Equatable, Sendable {
         self.host = host
         self.attentionEventID = attentionEventID
         self.remoteHome = remoteHome
+        self.promptAskedAt = promptAskedAt
         self.remoteOwner = DisplayText.line(remoteOwner)
     }
 

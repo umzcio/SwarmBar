@@ -55,6 +55,48 @@ private func scriptedHelper(
     return .local(python: "/usr/bin/python3", script: path, homes: [])
 }
 
+/// A stand-in for the bundled helper on a host with one Codex session, run by
+/// Codex's own server, whose last call says nothing of a prompt. Asked which
+/// sessions wait, it notes that in `asked.log` and replies with `waiting`.
+private func codexHelper(in base: URL, thread: String, waiting: String) throws -> HelperLaunch {
+    let bundled = try #require(Bundle.main.url(forResource: "swarmbar-helper", withExtension: "py"))
+    let call = #"{"type":"function_call","name":"exec_command","call_id":"call_plain","arguments":"{\"cmd\":\"make\"}"}"#
+    let lines = [CodexLines.meta(id: thread, session: thread)] + CodexLines.turn() + [CodexLines.line("response_item", call)]
+    try (lines.joined(separator: "\n") + "\n")
+        .write(to: base.appendingPathComponent("rollout.jsonl"), atomically: true, encoding: .utf8)
+    let source = """
+    import base64, json, os, sys, time
+    here = os.path.dirname(os.path.abspath(__file__))
+    rollout = open(os.path.join(here, "rollout.jsonl"), "rb").read()
+    path = "/home/u/.codex/sessions/2026/08/01/rollout-2026-08-01T10-00-00-\(thread).jsonl"
+    for line in sys.stdin:
+        request = json.loads(line)
+        command = request.get("cmd")
+        if command == "ping":
+            reply = {"ok": True, "protocol": 3, "sha256": "\(HelperInstaller.sha256(try Data(contentsOf: bundled)))", "stream": "s"}
+        elif command == "snapshot":
+            now = time.time()
+            reply = {"ok": True, "protocol": 3, "stream": "s", "hostname": "devbox", "system": "Linux", "now": now,
+                     "homes": [{"path": "/home/u", "user": "u"}], "dirs": [], "omitted": [], "warnings": [],
+                     "files": [{"path": path, "size": len(rollout), "mtime": now - 30, "created": None, "reset": True,
+                                "chunks": [[0, base64.b64encode(rollout).decode()]]}],
+                     "processes": [{"pid": 4242, "ppid": 1, "user": "u", "comm": "codex", "args": "codex app-server",
+                                    "cwd": "/", "tty": "", "pane": None, "open": [path], "server": True}],
+                     "processes_failed": False}
+        elif command == "codex_waiting":
+            with open(os.path.join(here, "asked.log"), "a") as log:
+                log.write(json.dumps([request["home"], request["threads"]]) + "\\n")
+            reply = \(waiting)
+        else:
+            reply = {"ok": False, "error": "unknown command"}
+        reply["id"] = request["id"]
+        print(json.dumps(reply), flush=True)
+    """
+    let path = base.appendingPathComponent("codex-helper.py").path
+    try source.write(toFile: path, atomically: true, encoding: .utf8)
+    return .local(python: "/usr/bin/python3", script: path, homes: [])
+}
+
 private let stalePing = #"{"ok": True, "protocol": 3, "sha256": "0" * 64, "stream": "old-helper"}"#
 
 /// Records whether an install was attempted, from inside a `@Sendable`
@@ -494,6 +536,44 @@ struct RemoteHostMonitorTests {
         await settle { !FileManager.default.fileExists(atPath: mirrorRoot.path) }
         #expect(!FileManager.default.fileExists(atPath: mirrorRoot.path))
         #expect(!store.sessions.contains { $0.host == "devbox" })
+    }
+
+    /// The rollout doesn't say that Codex asks, so its server is asked, and
+    /// what it says reaches the row in the same poll.
+    @Test("a prompt only Codex's server knows of shows on the row", .enabled(if: pythonAvailable))
+    func aPromptOnlyTheServerKnowsOfShows() async throws {
+        let thread = "0198a6b9-3333-7abc-9def-0123456789ab"
+        let rig = try MonitorRig(launch: {
+            try codexHelper(in: $0, thread: thread, waiting: #"{"ok": True, "waiting": request["threads"]}"#)
+        })
+        defer { rig.remove() }
+        rig.start()
+        await settle { rig.rows.first?.status.needsAttention == true }
+        await rig.stop()
+        let row = try #require(rig.rows.first)
+        #expect(row.status == .waitingApproval(command: "make"))
+        #expect(row.id == RemoteIdentity.sessionID(
+            hostID: rig.host.id, home: "/home/u", localID: try #require(UUID(uuidString: thread))))
+        let asked = try String(contentsOf: rig.base.appendingPathComponent("asked.log"), encoding: .utf8)
+        #expect(asked.hasPrefix(#"["/home/u", ["\#(thread)"]]"#))
+    }
+
+    /// A home whose own process keeps the answer back costs every other home
+    /// on the host the wait once, and not at every poll.
+    @Test("a home that keeps its answer back is left alone", .enabled(if: pythonAvailable))
+    func aSilentHomeIsAskedOnce() async throws {
+        let rig = try MonitorRig(launch: {
+            try codexHelper(in: $0, thread: "0198a6b9-3333-7abc-9def-0123456789ab",
+                            waiting: #"{"ok": False, "error": "no word from its owner's child"}"#)
+        })
+        defer { rig.remove() }
+        let pauses = PauseLog()
+        rig.start(pause: { _ = pauses.note($0) })
+        await settle { pauses.delays.count >= 4 }
+        await rig.stop()
+        #expect(rig.rows.first?.status.needsAttention == false)
+        let asked = try String(contentsOf: rig.base.appendingPathComponent("asked.log"), encoding: .utf8)
+        #expect(asked.split(separator: "\n").count == 1)
     }
 
     @Test("a tool the pass cannot vouch for keeps its rows", .enabled(if: pythonAvailable))

@@ -77,6 +77,8 @@ Monitors are strictly read-only. Nothing is ever written to an agent's session o
 
 Since 0.157 Codex runs its sessions in its own background server by default. SwarmBar answers
 through that server, so any terminal will do. Only a Codex without one is answered by hotkeys.
+SwarmBar also asks that server which of its sessions wait for an approval, since the rollout says
+nothing of a prompt that a rule of yours or the `untrusted` policy raises.
 
 Keys are pressed only while the terminal shows the very request in the row. One it cannot show
 whole, such as most file edits, is yours to answer in the terminal.

@@ -8,9 +8,12 @@ import Foundation
 /// ask_user_question tool call is the agent explicitly waiting on the
 /// user and surfaces its first question as the prompt.
 enum GrokUpdatesParser {
-    nonisolated static func parse(tail: String) -> SessionStatus? {
+    /// `isOver` says that the pass this belongs to has no time left, and then
+    /// nothing was found.
+    nonisolated static func parse(tail: String, isOver: () -> Bool = { false }) -> SessionStatus? {
         var sawStop = false
         for raw in lines(of: tail).reversed() {
+            guard !isOver() else { return nil }
             guard let line = StrictJSONObject.parsed(raw) as? [String: Any],
                   let params = line["params"] as? [String: Any]
             else { continue }
@@ -98,7 +101,8 @@ enum GrokUpdatesParser {
     /// to the same tool beside it then passed for the only one. After the
     /// call it can be what a hook made of it.
     nonisolated static func pendingToolCall(
-        tail: String, tool: String, callID: String?, fromStart: Bool, message: GrokPrompt.Message? = nil
+        tail: String, tool: String, callID: String?, fromStart: Bool, message: GrokPrompt.Message? = nil,
+        isOver: () -> Bool = { false }
     ) -> WaitingCall {
         // `at` is when the message a call came in began to arrive, one time
         // for all of its calls. `isHooked` is whether a hook ran on it and
@@ -113,6 +117,9 @@ enum GrokUpdatesParser {
         // read.
         var missed: Int?
         for raw in lines(of: tail) {
+            guard !isOver() else {
+                return .unreadable("SwarmBar could not read this \(tool) call in time. Review it in the terminal.")
+            }
             guard let line = StrictJSONObject.parsed(raw) as? [String: Any] else {
                 missed = calls.count
                 continue
