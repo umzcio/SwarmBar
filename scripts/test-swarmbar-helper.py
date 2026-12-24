@@ -4326,6 +4326,40 @@ class PaneInputTests(unittest.TestCase):
         for name, args in self.TALKED_TO:
             self.assertEqual(self.shipped(self.agent(700, name, args)), {700: True}, args)
 
+    def test_a_codex_server_says_that_it_can_be_answered_through(self):
+        # By name, so that the Mac offers Approve without a pane only where
+        # this helper can answer without one. No other process ever says so.
+        def marked(*lines, **options):
+            """Which of these processes' records say so."""
+            self.shipped("".join(lines), **options)
+            self.assertFalse([each for each in self.found if each.get("server", True) is not True])
+            return [each["pid"] for each in self.found if "server" in each]
+        mine = {"owners": {self.ME}}
+        for args in ("codex app-server --listen unix:// --analytics-default-enabled --managed-daemon",
+                     "/home/a/x/bin/codex app-server --remote-control --listen unix:// -c features.x=true",
+                     "codex app-server --listen=unix://", "codex -c model=x --search app-server --listen unix://"):
+            table = (self.agent(700, "codex"), self.server(720, args))
+            self.assertEqual(marked(*table, **mine), [720], args)
+            self.assertIsNone([each for each in self.found if each["pid"] == 720][0]["pane"])
+        for args in ("codex", "codex app-server", "codex app-server --managed-daemon", "codex app-server --stdio",
+                     # Reached by a pipe, by a port, or by another socket.
+                     "codex app-server --listen stdio://", "codex app-server --listen ws://127.0.0.1:4500",
+                     "codex app-server --listen unix:///w/codex.sock", "codex app-server --listen=unix://x",
+                     "codex app-server --listen off", "codex app-server --listen",
+                     # What sees to the server, or passes on to it.
+                     "codex app-server daemon pid-update-loop", "codex app-server proxy",
+                     # Not that subcommand at all.
+                     "codex mcp-server --listen unix://", "codex exec app-server --listen unix://",
+                     "codex explain app-server --listen unix://", "codex -- app-server --listen unix://",
+                     "claude app-server --listen unix://", "claude -p app-server --listen unix://"):
+            self.assertEqual(marked(self.server(720, args), **mine), [], args)
+        # Setup's probe lists everybody's processes, also of users who have no
+        # home here for this helper to answer in.
+        table = self.server(720, "codex app-server --listen unix://")
+        self.assertEqual(marked(table, screens=False), [])
+        self.assertEqual(marked(table, screens=False, first={self.ME}), [720])
+        self.assertEqual(marked(table, screens=False, first={self.ME + 1}), [])
+
     def test_a_row_that_stands_for_another_process_keeps_its_pane(self):
         # OpenCode's and the Kimi family's rows name the newest process of
         # the name in their directory, which stands for the one above it

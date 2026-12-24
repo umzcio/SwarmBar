@@ -3089,6 +3089,13 @@ def agent_processes(warnings, screens=True, over=None, owners=None, first=()):
             "pane": pane if not screens or keys_could_reach(row, listed_agents, parents, terminal) else None,
             "open": paths,
         })
+        if is_codex_server(row) and uid in (first if owners is None else owners):
+            # The sessions whose files it holds are answered through it
+            # (codex_answer). No pane has them, so this is what says that
+            # Approve and Deny can work for them here: a helper from before
+            # it could do that sends no such field, and the Mac then offers
+            # neither.
+            entry["server"] = True
         if row["comm"] in KIMI_AGENTS:
             entry["started"] = process_start(pid) if call_timeout() > 0 else None
         if row["comm"] in RECORDED_PID_AGENTS and call_timeout() > 0:
@@ -4554,10 +4561,10 @@ VALUE_OPTIONS = {
 }
 
 
-def is_server(row):
-    """Whether an agent's arguments say it is there for another program
-    (SERVER_WORDS), whichever options of its own come before that. One that
-    renamed itself says nothing."""
+def server_words(row):
+    """The arguments of an agent that is there for another program, from the
+    ones that say so (SERVER_WORDS) on, whichever options of its own come
+    before that. None for any other. One that renamed itself says nothing."""
     name, words = agent_name(row), row["args"].split()
     program = next((index for index, word in enumerate(words)
                     if word.split("/")[-1] == name or word.endswith(BEARCODE_ARGS)), None)
@@ -4567,12 +4574,27 @@ def is_server(row):
         # --print=x says what --print x does.
         said = [words[0].split("=", 1)[0]] + words[1:]
         if any(said[:len(known.split())] == known.split() for known in SERVER_WORDS.get(name, ())):
-            return True
+            return said
         if not words[0].startswith("-") or words[0] == "--":
-            return False
+            return None
         value = words[0] in valued and len(words) > 1 and not words[1].startswith("-")
         words = words[2 if value else 1:]
-    return False
+    return None
+
+
+def is_server(row):
+    """Whether an agent's arguments say it is there for another program."""
+    return server_words(row) is not None
+
+
+def is_codex_server(row):
+    """Whether this is the server Codex runs the sessions of a Codex home in,
+    where a second client can reach it (CODEX_SOURCE): `codex app-server` told
+    to listen at `unix://`, which without a path is the socket the home links
+    to. One that an editor starts speaks to that editor alone, over a pipe, and
+    `app-server daemon` and `app-server proxy` are no servers themselves."""
+    said = " ".join(server_words(row) or ()).replace("--listen=", "--listen ") + " "
+    return agent_name(row) == "codex" and said.startswith("app-server ") and " --listen unix:// " in said
 
 
 # A launcher starts its agent as soon as it runs itself. One agent that
