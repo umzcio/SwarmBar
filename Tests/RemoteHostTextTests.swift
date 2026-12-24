@@ -180,9 +180,12 @@ struct RemoteHostTextTests {
             #expect(try row(.claudeCode).attentionEventID.map { $0.utf8.count <= 128 } == true)
             #expect(try row(.grokBuild).projectPath == nil)
         }
-        // Nor is one no file system could have, however short its names.
-        _ = try poll(folder: String(repeating: "/abcdefg", count: 1_000), question: id)
-        #expect(try row(.grokBuild).projectPath == nil)
+        // Nor is any that no file system could have a folder, for one of its
+        // names or for all of them together.
+        for folder in ["/w/" + String(repeating: "x", count: 1_000), String(repeating: "/abcdefg", count: 1_000)] {
+            _ = try poll(folder: folder, question: id)
+            #expect(try row(.grokBuild).projectPath == nil)
+        }
     }
 
     /// Two homes whose names differ only in how an accent is composed are

@@ -1018,7 +1018,9 @@ struct RemoteMirrorTests {
 
     /// Whatever runs an apply has half a megabyte of stack or less, and how
     /// deep a tree goes must not decide whether that is enough. This one is
-    /// as deep as a path can name, far past what the mirror itself makes.
+    /// nearly as deep as a path can name, far past what the mirror itself
+    /// makes: the last few bytes are left for a temporary directory reached
+    /// through a link, as /var is.
     @Test("no tree in the mirror is too deep for a small stack")
     func deepTreesNeedNoStack() throws {
         let mirror = makeMirror()
@@ -1027,17 +1029,18 @@ struct RemoteMirrorTests {
         try mirror.apply(snapshot(files: [file(mine, size: 3, chunks: [(0, "{}\n")])]))
         var directory = try #require(mirror.local("/home/u/.codex/sessions")).path
         var levels = 0
-        while directory.utf8.count + 2 < Int(PATH_MAX), mkdir(directory + "/d", 0o700) == 0 {
+        while directory.utf8.count < Int(PATH_MAX) - 32, mkdir(directory + "/d", 0o700) == 0 {
             directory += "/d"
             levels += 1
         }
         #expect(levels > 300)
         let left = snapshot(files: [], omitted: [RemoteOmission(path: "/home/u", reason: "synthetic")])
         let listed = snapshot(files: [file(mine, size: 3, reset: false, chunks: [])])
-        let failure = Mutex<(any Error)?>(nil), done = DispatchSemaphore(value: 0)
+        let failure = Mutex<(any Error)?>(nil), counted = Mutex(0), done = DispatchSemaphore(value: 0)
         let thread = Thread {
             do {
                 try mirror.apply(left)
+                counted.withLock { $0 = mirror.usage().entries }
                 try mirror.apply(listed)
             } catch {
                 failure.withLock { $0 = error }
@@ -1048,6 +1051,9 @@ struct RemoteMirrorTests {
         thread.start()
         done.wait()
         #expect(failure.withLock { $0 } == nil)
+        // Nor is it followed past where the mirror itself writes: so many
+        // directories, one in another, and the file.
+        #expect(counted.withLock { $0 } == RemoteMirror.maxDepth + 1)
         #expect(onDisk(mirror).entries == 5)
     }
 
@@ -2176,9 +2182,14 @@ struct RemoteMirrorTests {
         let other = snapshot(files: next.files, omitted: [])
         #expect(mirror.index(of: other).omitted.isEmpty)
         #expect(mirror.betweenSnapshots { $0 }.omitted == [paths[0]])
-        // And of none once there is none.
+        // And of none once there is none, or once one was not written whole.
         try mirror.reset()
         #expect(mirror.betweenSnapshots { $0.listed.isEmpty && $0.omitted.isEmpty })
         #expect(mirror.index(of: next).listed.count == paths.count - 1)
+        try mirror.apply(first)
+        #expect(mirror.betweenSnapshots { $0 }.listed.count == paths.count)
+        try FileManager.default.removeItem(at: mirror.root)
+        #expect(throws: (any Error).self) { try mirror.apply(next) }
+        #expect(mirror.betweenSnapshots { $0.listed.isEmpty && $0.omitted.isEmpty })
     }
 }
