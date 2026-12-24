@@ -105,16 +105,19 @@ struct RemoteHostTextTests {
     }
 
     /// Compared with the last poll's, and logged when they differ.
-    @Test("a host's warnings are short lines, and no more of them than a helper sends")
+    @Test("a host's warnings are short lines, and neither they nor those about it are more than a helper sends")
     func warningsAreShortLines() {
         let said = ["skipped backup-looking root: /home/a/.claude.bak", "one\nline \u{202E}each"]
-        #expect(RemoteHostMonitor.readable(said) == [said[0], DisplayText.line(said[1])])
+        #expect(RemoteHostMonitor.warnings(from: said, about: ["mine"]) == [said[0], DisplayText.line(said[1]), "mine"])
         let flood = Array(repeating: Self.marks, count: 3) + (0..<3_000).map { "warning \($0)" }
-        let lines = RemoteHostMonitor.readable(flood)
-        #expect(lines.count == RemoteHostMonitor.maxHostWarnings + 1)
-        #expect(lines.last == "\(3_003 - RemoteHostMonitor.maxHostWarnings) more warnings, not logged")
+        let lines = RemoteHostMonitor.warnings(from: flood, about: [])
+        #expect(lines.count == RemoteHostMonitor.maxWarnings + 1)
+        #expect(lines.last == "\(3_003 - RemoteHostMonitor.maxWarnings) more warnings, not logged")
         #expect(lines.allSatisfy { $0.unicodeScalars.count <= DisplayText.maxScalars })
-        let other = RemoteHostMonitor.readable(Array(repeating: Self.marks + "x", count: 3) + flood.dropFirst(3))
+        #expect(RemoteHostMonitor.warnings(from: [], about: Array(flood.dropFirst(3)))
+            == (0..<RemoteHostMonitor.maxWarnings).map { "warning \($0)" } + ["\(3_000 - RemoteHostMonitor.maxWarnings) more warnings, not logged"])
+        let other = RemoteHostMonitor.warnings(
+            from: Array(repeating: Self.marks + "x", count: 3) + flood.dropFirst(3), about: [])
         let took = processorSeconds { for _ in 0..<20 { _ = lines == other } }
         #expect(took < 0.1, "\(took) s for twenty")
     }

@@ -266,7 +266,7 @@ struct RemoteHostMonitor: SessionMonitor {
                 snapshot: snapshot, mirror: mirror, hostID: hostID, hostName: name, now: now)
             let carried = RemoteDiscovery.carryingFrozenHomes(
                 result, previous: earlier, existing: existing, since: since, now: now)
-            return (result, carried, Self.readable(snapshot.warnings) + mirrorWarnings + result.warnings)
+            return (result, carried, Self.warnings(from: snapshot.warnings, about: mirrorWarnings + result.warnings))
         }.value
         if Task.isCancelled { return pollInterval }
 
@@ -315,18 +315,22 @@ struct RemoteHostMonitor: SessionMonitor {
         return pollInterval
     }
 
-    /// The most warnings of its own a helper sends (MAX_WARNINGS in
+    /// The most warnings of one poll that are kept, those of a host and
+    /// those about it each. No helper sends more of its own (MAX_WARNINGS in
     /// swarmbar-helper.py).
-    nonisolated static let maxHostWarnings = 1024
+    nonisolated static let maxWarnings = 1024
 
-    /// A host's own warnings as they are kept for the next poll and logged:
-    /// one bounded line each, and no more than a helper sends. As they came
-    /// they could be every megabyte of a reply, compared and written out on
-    /// the main actor.
-    nonisolated static func readable(_ warnings: [String]) -> [String] {
-        let more = warnings.count - maxHostWarnings
-        return warnings.prefix(maxHostWarnings).map { DisplayText.line($0) }
-            + (more > 0 ? ["\(more) more warnings, not logged"] : [])
+    /// What a poll warned of, as it is kept for the next one and logged: what
+    /// the host said, a line each, and what this Mac has to say of it, which
+    /// names nothing of the host's at any length but may do so once for each
+    /// home there is. As they came they could be every megabyte of a reply,
+    /// compared and written out on the main actor.
+    nonisolated static func warnings(from host: [String], about it: [String]) -> [String] {
+        func cut(_ all: [String]) -> [String] {
+            let more = all.count - maxWarnings
+            return more > 0 ? all.prefix(maxWarnings) + ["\(more) more warnings, not logged"] : all
+        }
+        return cut(host).map { DisplayText.line($0) } + cut(it)
     }
 
     private func push(_ host: RemoteHost, _ channel: SSHChannel) async -> InstallOutcome {
