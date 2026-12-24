@@ -29,7 +29,7 @@ struct CodexMonitor: SessionMonitor {
     /// Caches only the raw tail text, never the parsed SessionStatus:
     /// CodexSessionParser.parse takes `now` and downgrades to idle once a
     /// line goes stale (staleAfter), so a cached parse would freeze that
-    /// time-dependent verdict. Re-parsing a cached tail is cheap.
+    /// time-dependent verdict (`readings` keeps the ones that have none).
     /// Internal rather than private so a test can show eviction reaches
     /// the scanned root under its real path. A nil kept here says the file
     /// was read and holds no complete record in reach, so that finding out
@@ -214,8 +214,8 @@ struct CodexMonitor: SessionMonitor {
     /// ones that a record bigger than that takes are not, or a home of files
     /// that are each one endless record would cost 8 MB apiece.
     fileprivate nonisolated static func tail(of file: URL, budget: CodexCellLedger.Budget) throws -> String? {
-        try text(of: file, startingAt: ClaudeCodeMonitor.tailBytes, budget: budget, free: ClaudeCodeMonitor.tailBytes)?
-            .text
+        let first = ClaudeCodeMonitor.tailBytes
+        return try text(of: file, startingAt: first, budget: budget, free: first)?.text
     }
 
     /// What a pass made of one version of a rollout.
@@ -873,7 +873,8 @@ enum CodexAnswerCheck {
     /// the discovery window count while a process has them open, which
     /// `processes` is asked afresh, and only when there are any. That look
     /// takes a moment, so nothing found before it is relied on: the rollouts
-    /// are listed again, and the session's own is read, after it.
+    /// are listed again, and the session's own is read, after it. `budget`
+    /// is for everything the press reads.
     nonisolated static func livePending(
         sessionID: UUID, home: URL = FileManager.default.homeDirectoryForCurrentUser,
         processes: any ProcessFacts = LocalProcessFacts(), now: Date = .now,

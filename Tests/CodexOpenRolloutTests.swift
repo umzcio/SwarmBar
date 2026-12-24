@@ -337,9 +337,9 @@ struct CodexHolderSweepTests {
             inLsofOutput: "p7\nn\(root)/x\r\nn\(held)", sessionsRoot: root) == [key: 7])
         #expect(TerminalFocuser.codexPids(
             inLsofOutput: "p6\nn\(root)/x\r\np7\nn\(held)", sessionsRoot: root) == [key: 7])
-        // Nor can one from a host pass for lines of its own.
+        // Nor can one from a host pass for another line.
         let mirror = RemoteMirror(root: URL(fileURLWithPath: "/tmp/codex-holder-mirror"))
-        let forged = RemoteCodexRolloutTests.codex(6, open: ["\(root)/x\r\np9\r\nn\(held)"])
+        let forged = RemoteCodexRolloutTests.codex(6, open: ["\(root)/x\r\nn\(held)"])
         #expect(RemoteProcessFacts(processes: [forged], failed: false, mirror: mirror)
             .codexPidsBySessionSuffix(sessionsRoot: try #require(mirror.local(root)).path) == [:])
     }

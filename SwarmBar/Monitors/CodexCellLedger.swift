@@ -55,7 +55,8 @@ enum CodexCellLedger {
 
     /// What a pass may still read, in bytes and in time. Shared by every
     /// file of one pass, for the ledger and for everything else CodexMonitor
-    /// reads past a rollout's cached tail and head.
+    /// reads. The first window of a rollout's tail and of its head, which
+    /// every rollout has, costs only the time.
     ///
     /// The time is there because bytes do not bound it. A megabyte of records
     /// takes a tenth of a second to parse, so all the bytes there are would
