@@ -40,7 +40,7 @@ enum LocalAnswer {
     /// Blocking, for as long as Codex's server may take to say what came of
     /// it. Call it off the main actor, one at a time for a session.
     static func give(
-        _ session: AgentSession, route: ApprovalRoute, allow: Bool, through channels: Channels = .live
+        _ session: AgentSession, route: ApprovalRoute, allow: Bool, through channels: Channels = .live()
     ) -> AnswerOutcome {
         guard case .waitingApproval(let shown) = session.status else { return .notSent }
         do throws(Stop) {
@@ -151,28 +151,41 @@ enum LocalAnswer {
 }
 
 extension LocalAnswer.Channels {
-    static let live = LocalAnswer.Channels(
-        waiting: { session in
-            switch session.tool {
-            case .codex: CodexAnswerCheck.waiting(sessionID: session.id)
-            case .grokBuild: GrokAnswerCheck.waiting(sessionID: session.id)
-            case .antigravity: AntigravityAnswerCheck.waiting(sessionID: session.id)
-            // Held by a hook, or known by one.
-            case .claudeCode, .openCode, .kimiCode, .bearCode: nil
-            }
-        },
-        kimiRequest: { KimiRequests.answerable($0.id) },
-        askCodexServer: { CodexServer.answer($0, allow: $1) },
-        target: { session in
-            TerminalFocuser.typingTarget(
-                forSession: session.id, tool: session.tool, projectPath: session.projectPath, forAnswer: true)
-        },
-        takesKeys: { TerminalFocuser.takesKeys($0, of: $1) },
-        screen: { TerminalFocuser.screen(tty: $0.tty) },
-        press: { TerminalFocuser.press($0, tty: $1.tty) },
-        pressNumber: { option, block, target in
-            TerminalFocuser.answerNumbered(
-                tty: target.tty, number: option.number, expectedLabel: option.label, expectedBlock: block)
-        },
-        focus: { TerminalFocuser.focus(sessionID: $0.id, tool: $0.tool, projectPath: $0.projectPath) })
+    /// The real ones. What they rest on can be replaced, so that a test goes
+    /// through the very checks the app does: every rule here once held for
+    /// the test's own channels alone.
+    static func live(
+        home: URL = FileManager.default.homeDirectoryForCurrentUser,
+        lookups: TerminalFocuser.SessionLookups = .live, kernel: TerminalInput.Kernel = .live,
+        iTerm: TerminalFocuser.ITerm = .live
+    ) -> LocalAnswer.Channels {
+        LocalAnswer.Channels(
+            waiting: { session in
+                switch session.tool {
+                case .codex: CodexAnswerCheck.waiting(sessionID: session.id, home: home)
+                case .grokBuild: GrokAnswerCheck.waiting(
+                    sessionID: session.id, root: GrokBuildMonitor.defaultRoot(home: home))
+                case .antigravity: AntigravityAnswerCheck.waiting(
+                    sessionID: session.id, home: AntigravityReader.defaultHome(userHome: home))
+                // Held by a hook, or known by one.
+                case .claudeCode, .openCode, .kimiCode, .bearCode: nil
+                }
+            },
+            kimiRequest: { KimiRequests.answerable($0.id) },
+            askCodexServer: { CodexServer.answer($0, allow: $1) },
+            target: { session in
+                TerminalFocuser.typingTarget(
+                    forSession: session.id, tool: session.tool, projectPath: session.projectPath, forAnswer: true,
+                    lookups: lookups, kernel: kernel)
+            },
+            takesKeys: { TerminalFocuser.takesKeys($0, of: $1, kernel: kernel) },
+            screen: { TerminalFocuser.screen(tty: $0.tty, in: iTerm) },
+            press: { TerminalFocuser.press($0, tty: $1.tty, in: iTerm) },
+            pressNumber: { option, block, target in
+                TerminalFocuser.answerNumbered(
+                    tty: target.tty, number: option.number, expectedLabel: option.label, expectedBlock: block,
+                    in: iTerm)
+            },
+            focus: { TerminalFocuser.focus(sessionID: $0.id, tool: $0.tool, projectPath: $0.projectPath) })
+    }
 }

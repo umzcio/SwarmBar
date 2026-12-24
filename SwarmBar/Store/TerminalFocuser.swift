@@ -361,11 +361,9 @@ enum TerminalFocuser {
 
     /// What the terminal on `tty` shows, and how wide it is, read in one
     /// script. Nil without iTerm2, or for a screen with nothing on it.
-    nonisolated static func screen(tty: String) -> Screen? {
-        guard isRunning("iTerm2") else { return nil }
-        let invocation = scriptInvocation(screenScript, arguments: ["/dev/\(tty)"])
-        return run("/usr/bin/osascript", invocation.arguments, input: invocation.input)
-            .flatMap(screen(fromScript:))
+    nonisolated static func screen(tty: String, in iTerm: ITerm = .live) -> Screen? {
+        guard iTerm.isRunning() else { return nil }
+        return iTerm.run(screenScript, ["/dev/\(tty)"]).flatMap(screen(fromScript:))
     }
 
     /// The reading half: the width, a line break, and the screen exactly as
@@ -472,14 +470,14 @@ enum TerminalFocuser {
     /// there said nothing: every gate of a tool carries the same ones, and a
     /// subagent's, or the next in line, took the answer meant for the one on
     /// the row. A Codex hotkey did not even look.
-    nonisolated static func press(_ answer: PromptAnswer, tty: String) -> PressOutcome {
+    nonisolated static func press(_ answer: PromptAnswer, tty: String, in iTerm: ITerm = .live) -> PressOutcome {
         guard let script = promptScript(keys: answer.keys) else { return .promptChanged }
-        guard isRunning("iTerm2") else { return .noTerminal }
-        return pressOutcome(runScript(script, arguments: promptArguments(answer, tty: tty)))
+        guard iTerm.isRunning() else { return .noTerminal }
+        return pressOutcome(iTerm.run(script, promptArguments(answer, tty: tty)))
     }
 
     private nonisolated static func pressOutcome(_ said: String?) -> PressOutcome {
-        switch said {
+        switch said?.trimmingCharacters(in: .whitespacesAndNewlines) {
         case "SENT":    .sent
         case "CHANGED": .promptChanged
         case "UNSURE":  .unsure
@@ -622,11 +620,11 @@ enum TerminalFocuser {
     /// of the screen, so the digit lands in the request the row showed and
     /// not in another drawn since.
     nonisolated static func answerNumbered(
-        tty: String, number: Int, expectedLabel: String, expectedBlock: String
+        tty: String, number: Int, expectedLabel: String, expectedBlock: String, in iTerm: ITerm = .live
     ) -> PressOutcome {
-        guard !expectedBlock.isEmpty, isRunning("iTerm2") else { return .noTerminal }
-        return pressOutcome(runScript(
-            numberedAnswerScript(number: number), arguments: ["/dev/\(tty)", expectedLabel, expectedBlock]))
+        guard !expectedBlock.isEmpty, iTerm.isRunning() else { return .noTerminal }
+        return pressOutcome(iTerm.run(
+            numberedAnswerScript(number: number), ["/dev/\(tty)", expectedLabel, expectedBlock]))
     }
 
     // MARK: - Inline reply
@@ -680,7 +678,7 @@ enum TerminalFocuser {
                 if tty of s is "/dev/\(AppleScriptLiteral.escape(tty))" then
                   set payload to \(payload)
                   tell s to write text ((character id 27) & "[200~" & payload & (character id 27) & "[201~") newline NO
-                  return "PASTED"
+                  return "SENT"
                 end if
               end repeat
             end repeat
@@ -696,24 +694,26 @@ enum TerminalFocuser {
     /// composer is recoverable, a half-delivered prompt that was submitted is
     /// not. See `deliverReply` for the checks.
     nonisolated static func sendReply(
-        sessionID: UUID, tool: AgentTool, projectPath: URL?, text raw: String
+        sessionID: UUID, tool: AgentTool, projectPath: URL?, text raw: String,
+        lookups: SessionLookups = .live, kernel: TerminalInput.Kernel = .live, in iTerm: ITerm = .live
     ) -> ReplyOutcome {
         // What lands is the filtered text, so the probe is taken from it too.
         let text = RemoteAnswerPlan.pasteText(raw)
-        guard isRunning("iTerm2") else { return .noTerminal }
+        guard iTerm.isRunning() else { return .noTerminal }
         guard let target = typingTarget(
-            forSession: sessionID, tool: tool, projectPath: projectPath, forAnswer: false)
+            forSession: sessionID, tool: tool, projectPath: projectPath, forAnswer: false, lookups: lookups,
+            kernel: kernel)
         else {
             // Which of the two it is only changes what the person is told.
-            return tty(forSession: sessionID, tool: tool, projectPath: projectPath) == nil
+            return tty(forSession: sessionID, tool: tool, projectPath: projectPath, lookups: lookups) == nil
                 ? .noTerminal : .elsewhere(pasted: false)
         }
         return deliverReply(
             text: text,
-            readScreen: { screen(tty: target.tty)?.text },
-            takesKeys: { takesKeys(target, of: tool) },
-            paste: { runScript(pasteScript(tty: target.tty, text: text)) == "PASTED" },
-            pressEnter: { runScript(keyScript(tty: target.tty, keys: ["\n"])) == "SENT" })
+            readScreen: { screen(tty: target.tty, in: iTerm)?.text },
+            takesKeys: { takesKeys(target, of: tool, kernel: kernel) },
+            paste: { pressOutcome(iTerm.run(pasteScript(tty: target.tty, text: text), [])) == .sent },
+            pressEnter: { pressOutcome(iTerm.run(keyScript(tty: target.tty, keys: ["\n"]), [])) == .sent })
     }
 
     /// `sendReply`'s steps with the terminal taken out, so their order and
@@ -1519,9 +1519,27 @@ enum TerminalFocuser {
     /// `arguments` reach the script's `on run argv` handler as data, never
     /// as source, which is how anything read off a terminal gets in.
     nonisolated static func runScript(_ script: String, arguments: [String] = []) -> String? {
+        osascript(script, arguments: arguments)?.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// The same with all that osascript printed, to the last blank.
+    private nonisolated static func osascript(_ script: String, arguments: [String]) -> String? {
         let invocation = scriptInvocation(script, arguments: arguments)
-        return run("/usr/bin/osascript", invocation.arguments, input: invocation.input)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return run("/usr/bin/osascript", invocation.arguments, input: invocation.input)
+    }
+
+    /// iTerm2, as far as anything here reads it or types into it. A test
+    /// brings its own, and sees which scripts reach a terminal, and when,
+    /// without one.
+    struct ITerm: Sendable {
+        var isRunning: @Sendable () -> Bool
+        /// Runs a script, which gets `arguments` as its argv, and returns
+        /// what it printed, or nil when osascript could not start.
+        var run: @Sendable (_ script: String, _ arguments: [String]) -> String?
+
+        nonisolated static let live = ITerm(
+            isRunning: { TerminalFocuser.isRunning("iTerm2") },
+            run: { TerminalFocuser.osascript($0, arguments: $1) })
     }
 
     /// `mustSucceed` gives nil for a tool that failed or was killed, whose

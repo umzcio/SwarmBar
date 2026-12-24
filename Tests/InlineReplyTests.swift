@@ -451,6 +451,74 @@ struct LocalReplyDeliveryTests {
     }
 }
 
+/// A reply the way the app sends it: its own lookups, its own look at who
+/// reads the terminal, and the scripts that ship, against processes and an
+/// iTerm2 that are made up.
+struct LocalReplyScriptTests {
+    private static let composer = "  Which branch should I push to?\n\n> ", typed = composer + "main"
+    private static let pasted = "\u{1B}[200~main\u{1B}[201~"
+    private let agent = MadeTerminal.Process(pid: 700, args: "claude")
+    private var suspended: MadeTerminal.Process {
+        var process = agent
+        process.state = .stopped
+        return process
+    }
+
+    private func send(
+        _ iTerm: MadeITerm, _ processes: MadeProcesses, lookups: TerminalFocuser.SessionLookups = .made(700)
+    ) -> TerminalFocuser.ReplyOutcome {
+        TerminalFocuser.sendReply(
+            sessionID: UUID(), tool: .claudeCode, projectPath: nil, text: "main", lookups: lookups,
+            kernel: processes.kernel, in: iTerm.iTerm)
+    }
+
+    @Test func itIsPastedSeenAndThenSubmitted() {
+        let iTerm = MadeITerm(Self.composer, Self.typed)
+        #expect(send(iTerm, .init([agent])) == .sent)
+        #expect(iTerm.typed == [Self.pasted, "\r"] && iTerm.scripts.count == 4)
+    }
+
+    /// Nothing is typed for the shell a suspended agent leaves, nor for an
+    /// agent beside it, whenever it is that they turn up.
+    @Test func nothingIsTypedForAnybodyElse() {
+        for others in [[suspended], [agent, .init(pid: 710, args: "codex", foreground: 700)], []] {
+            let before = MadeITerm(Self.composer, Self.typed)
+            #expect(send(before, .init(others)) == .elsewhere(pasted: false))
+            #expect(before.scripts.isEmpty)
+
+            let first = MadeITerm(Self.composer, Self.typed), processes = MadeProcesses([agent])
+            first.whenRead = { processes.made = others }
+            #expect(send(first, processes) == .elsewhere(pasted: false))
+            #expect(first.typed.isEmpty)
+
+            let second = MadeITerm(Self.composer, Self.typed), after = MadeProcesses([agent])
+            second.whenRead = { if !second.typed.isEmpty { after.made = others } }
+            #expect(send(second, after) == .elsewhere(pasted: true))
+            #expect(second.typed == [Self.pasted])
+        }
+    }
+
+    @Test func aSelectorGetsNeitherThePasteNorEnter() {
+        let there = MadeITerm(LocalReplyDeliveryTests.claudeDialog)
+        #expect(send(there, .init([agent])) == .selectorShown)
+        #expect(there.typed.isEmpty)
+        let later = MadeITerm(Self.composer, LocalReplyDeliveryTests.claudeDialog + "\nmain")
+        #expect(send(later, .init([agent])) == .selectorShown)
+        #expect(later.typed == [Self.pasted])
+    }
+
+    @Test func withoutATerminalNothingIsRun() {
+        let closed = MadeITerm(Self.composer)
+        closed.isRunning = false
+        #expect(send(closed, .init([agent])) == .noTerminal)
+        let nowhere = MadeITerm(Self.composer)
+        var lookups = TerminalFocuser.SessionLookups.made(700)
+        lookups.tty = { _ in nil }
+        #expect(send(nowhere, .init([agent]), lookups: lookups) == .noTerminal)
+        #expect(closed.scripts.isEmpty && nowhere.scripts.isEmpty)
+    }
+}
+
 /// A held answer that never reached its agent leaves the agent's own
 /// permission dialog on screen. The row must not offer a reply into it.
 @MainActor
