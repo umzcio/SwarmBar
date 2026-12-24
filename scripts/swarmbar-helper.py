@@ -913,10 +913,11 @@ def created_time(stat):
 # One row of SPECS. `tail_start` is the first tail window for "tail" and
 # "head_tail"; `gate`, when set, is a predicate a matched path must pass;
 # `stamped_head` makes a "head_tail" head run to the first timestamped line;
-# `kept`, when set, is a predicate that lists a windowed file whatever its age.
+# `kept`, when set, is a predicate that lists a windowed file whatever its age;
+# `empty` lists a "tail" file with nothing in it as read, and not as omitted.
 Spec = collections.namedtuple(
-    "Spec", "tool pattern mode windowed tail_start gate stamped_head kept",
-    defaults=(TAIL_BYTES, None, False, None))
+    "Spec", "tool pattern mode windowed tail_start gate stamped_head kept empty",
+    defaults=(TAIL_BYTES, None, False, None, False))
 
 # Patterns under this prefix expand only beneath the Claude config dirs
 # that claude_roots accepts, so backups are skipped and a symlinked second
@@ -1021,7 +1022,14 @@ SPECS = (
         # was read (grok_events_quiet). A prompt answered between the two
         # reads leaves its mark past that. Read the other way round, the
         # next prompt would stand beside the last call.
-        Spec("grok", ".grok/sessions/*/*/events.jsonl", "tail", True, kept=is_open_in_grok),
+        #
+        # The first is made with the session and stays empty until somebody
+        # uses that. Such a session asks nothing, which the Mac has to be
+        # told: with the file left out like any other empty one, an unused
+        # tab took Approve from every other session of its process. Grok only
+        # ever adds to it, so it is empty for no other reason.
+        Spec("grok", ".grok/sessions/*/*/events.jsonl", "tail", True, kept=is_open_in_grok,
+             empty=True),
         Spec("grok", ".grok/sessions/*/*/updates.jsonl", "tail", True),
         Spec("grok", ".grok/sessions/*/*/subagents/*", "dir", False),
         # What says that a subagent is over once its events, which say so as
@@ -1168,6 +1176,8 @@ def file_chunks(spec, path, size, mtime, prev, opener=None, meter=None):
             return False, [found], Shipped(
                 size, mtime, prev.covered, last_newline_in([found], prev.last_newline))
     tail = tail_chunk(path, size, spec.tail_start, opener, meter)
+    if tail is INCOMPLETE and size == 0 and spec.empty:
+        return True, [(0, b"")], Shipped(size, mtime, 0, -1)
     if tail in (OVERSIZED, INCOMPLETE):
         return tail
     reason = omission_reason(tail)

@@ -590,7 +590,8 @@ struct GrokSharedTerminalTests {
 
     /// The bundled helper on a host whose Grok was opened days ago. A tab
     /// from then and a subagent that is long done take Approve from nobody,
-    /// though neither has written anything inside the window.
+    /// though neither has written anything inside the window. Nor does a tab
+    /// that was never used, whose events Grok leaves empty.
     @Test(.enabled(if: FileManager.default.isExecutableFile(atPath: "/usr/bin/python3")))
     func anOldTabIsStillRead() async throws {
         let base = FileManager.default.temporaryDirectory.appendingPathComponent("grok-tabs-\(UUID().uuidString)")
@@ -628,6 +629,7 @@ struct GrokSharedTerminalTests {
         do {
             let done = [Lines.ended(at: 40_000)]
             #expect(try await prompt(tab: done, subagent: "completed") == Self.shown)
+            #expect(try await prompt(tab: [], subagent: "completed") == Self.shown)
             #expect(try await prompt(tab: done, subagent: "running") == Self.behindSubagent)
             #expect(try await prompt(tab: Lines.asks(at: 50_000), subagent: "completed") == Self.behindSession)
         } catch {

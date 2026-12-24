@@ -1902,6 +1902,52 @@ class OpenGrokTests(unittest.TestCase):
         self.put("active_sessions.json", b'["second"]')
         self.assertEqual(self.listed(self.snapshot()), sorted([second] + second_notes))
 
+    def test_a_session_nobody_has_used_is_listed_as_read(self):
+        # Grok makes the file with the session and writes nothing in it until
+        # the first prompt. Left out, it could not be told from one that asks.
+        unused, _ = self.session("unused")
+        self.put("active_sessions.json", b'["unused"]')
+
+        def write(data):
+            with open(unused, "wb") as handle:
+                handle.write(data)
+            os.utime(unused, (time.time() - self.OLD, time.time() - self.OLD))
+        write(b"")
+        for foreign in (None, os.geteuid()):
+            with mock.patch.object(helper, "cross_user", return_value=foreign):
+                snap = self.snapshot()
+                (item,) = [item for item in snap["files"] if item["path"] == unused]
+                self.assertEqual((item["size"], item["reset"], decode_chunks(item)), (0, True, [(0, b"")]))
+                self.assertEqual(snap["omitted"], [])
+                (again,) = [item for item in helper.snapshot()["files"] if item["path"] == unused]
+                self.assertEqual((again["size"], again["reset"], again["chunks"]), (0, False, []))
+        # What is written then is all there is, from the first byte.
+        write(b'{"type":"y"}\n')
+        (item,) = [item for item in helper.snapshot()["files"] if item["path"] == unused]
+        self.assertEqual((item["reset"], decode_chunks(item)), (False, [(0, b'{"type":"y"}\n')]))
+
+        # Begun and not finished is not nothing, and one that cannot be read
+        # was not looked at, however little is in it.
+        write(b'{"type":"x"')
+        self.assertEqual(self.snapshot()["omitted"], [{"path": unused, "reason": "no complete record yet"}])
+        write(b"")
+        with mock.patch.object(helper, "tail_window", return_value=None):
+            self.assertEqual(self.snapshot()["omitted"], [{"path": unused, "reason": "unreadable"}])
+
+    def test_no_other_file_is_listed_empty(self):
+        # One that is written anew can be caught with nothing in it, and an
+        # empty copy on the Mac would end every session it told of.
+        path = os.path.join(self.home, ".kimi-code", "session_index.jsonl")
+        os.makedirs(os.path.dirname(path))
+        updates = self.put("sessions/p/fresh/updates.jsonl", b"")
+        for data in (b'{"sessionId":"s"}\n', b""):
+            with open(path, "wb") as handle:
+                handle.write(data)
+            snap = helper.snapshot()
+            self.assertEqual([item["path"] for item in snap["files"]], [path] if data else [])
+            left = {item["path"]: item["reason"] for item in snap["omitted"]}
+            self.assertEqual(left, dict.fromkeys([updates] + ([] if data else [path]), "no complete record yet"))
+
     def test_a_list_that_names_nothing_leaves_it_to_age(self):
         self.session("open", ["one"])
         fresh = self.put("sessions/p/fresh/events.jsonl", b'{"type":"x"}\n')
