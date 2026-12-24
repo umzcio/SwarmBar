@@ -431,6 +431,18 @@ struct RemoteMirror: Sendable {
         }
     }
 
+    /// The processes the newest snapshot listed for the user of `home`, for
+    /// what is read in `betweenSnapshots`: they go with the files there. Nil
+    /// for a home it did not list, and when it could not list them.
+    func processes(ofHome home: String) -> RemoteProcessFacts? {
+        guard let snapshot = notes.current.whole, !snapshot.processesFailed,
+              let user = snapshot.homes.first(where: { $0.path.utf8.elementsEqual(home.utf8) })?.user,
+              snapshot.processesOver?.contains(where: { $0.utf8.elementsEqual(user.utf8) }) != true
+        else { return nil }
+        return RemoteProcessFacts(
+            processes: snapshot.processes.filter { $0.isRun(by: user) }, failed: false, mirror: self)
+    }
+
     /// Writes one snapshot into the mirror. Throwing leaves the mirror in an
     /// unknown state relative to what the helper believes it shipped, so the
     /// caller must reset it and start a fresh helper stream rather than

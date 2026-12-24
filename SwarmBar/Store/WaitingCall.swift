@@ -1,0 +1,71 @@
+import Foundation
+
+/// One request a tool has waiting, read from the tool's own record at the
+/// moment somebody answers it.
+///
+/// The row that was clicked can be a poll old, and no screen says all there
+/// is about the request it draws. So the record is read again for every
+/// answer. `prompt` must then still be what the row showed, and `asked` is
+/// what the tool's server, or its screen, is held to. That comes from the
+/// record itself, never out of the row's text, which adds lines of its own.
+struct WaitingCall: Equatable, Sendable {
+    /// What a row drawn from this record shows.
+    var prompt: ApprovalPrompt
+    /// Nil where the record cannot say exactly what an answer would allow,
+    /// and then nothing is answered.
+    var asked: Asked?
+
+    enum Asked: Equatable, Sendable {
+        case codex(CodexServer.Request)
+        /// `arguments` is the call's own JSON object, as text.
+        case grok(tool: String, arguments: String)
+        case antigravity(AgyPromptScreen.Request)
+    }
+
+    /// A request nothing can be answered for, and why, in the row's words.
+    static func unreadable(_ reason: String) -> WaitingCall { WaitingCall(prompt: .unreadable(reason)) }
+
+    /// Whether answering this is answering `shown`, the request on the row
+    /// that was clicked.
+    func isWhat(_ shown: ApprovalPrompt) -> Bool {
+        shown.offersApprove && prompt == shown && asked != nil
+    }
+
+    /// The keys that give this answer in a terminal drawn as `screen`,
+    /// `columns` wide, and what it must still draw when they are pressed. Or
+    /// why no key may be.
+    func answer(allow: Bool, screen: String, columns: Int) -> Result<PromptAnswer, PromptScreen.Refusal> {
+        switch asked {
+        case nil:
+            return .failure(PromptScreen.Refusal("the record does not say what is asked"))
+        case .codex(let request):
+            return CodexPromptScreen.answer(
+                allow: allow, command: request.command, screen: screen, columns: columns)
+        case .grok(let tool, let arguments):
+            guard let parsed = StrictJSONObject.arguments(StrictJSONObject.parsed(arguments[...])) else {
+                return .failure(PromptScreen.Refusal("the record of the call cannot be read"))
+            }
+            return GrokPromptScreen.answer(allow: allow, tool: tool, arguments: parsed, screen: screen)
+        case .antigravity(let request):
+            return AgyPromptScreen.answer(allow: allow, request: request, screen: screen)
+        }
+    }
+}
+
+/// How an answer that was typed into a terminal, or given to a tool's own
+/// server, ended.
+enum AnswerOutcome: Equatable, Sendable {
+    /// The tool itself said that it took it.
+    case confirmed
+    /// The keys went into the prompt the row showed.
+    case sent
+    /// It went out, and what came of it is not known. It is never sent
+    /// again: the row says so and offers neither button until the tool asks
+    /// about something else.
+    case unconfirmed(String)
+    /// Nothing was sent, and the row says why.
+    case refused(String)
+    /// Nothing was sent, and nothing more is to be said: the terminal is in
+    /// front, or the row has already moved on.
+    case notSent
+}

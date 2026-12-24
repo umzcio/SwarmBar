@@ -61,6 +61,9 @@ enum AntigravityConversation {
         /// `ask_question`, and for a gated tool call its name and real
         /// arguments, or a plain statement that they could not be read.
         let prompt: ApprovalPrompt
+        /// What the gate or the question on screen must draw, or nil for a
+        /// call that could not be read.
+        var asked: AgyPromptScreen.Request? = nil
 
         /// Approve and deny get the orange approval row with its own
         /// buttons; anything else is a question the user answers in words,
@@ -261,7 +264,8 @@ enum AntigravityConversation {
                 question: prompt,
                 options: (first["options"] as? [String]) ?? [],
                 summary: (call.arguments["toolSummary"] as? String) ?? prompt,
-                prompt: ApprovalPrompt(prompt)
+                prompt: ApprovalPrompt(prompt),
+                asked: .question(text: prompt, options: (first["options"] as? [String]) ?? [])
             )
         }
         // A framed call counts whether or not the model wrote summary keys
@@ -270,7 +274,7 @@ enum AntigravityConversation {
         guard let summary else { return nil }
         return Pending(
             question: nil, options: [], summary: summary,
-            prompt: gatedPrompt(call, summary: summary))
+            prompt: gatedPrompt(call, summary: summary), asked: .other(call.tool ?? ""))
     }
 
     /// The gated call's own arguments, for the approval row. The summary
@@ -469,14 +473,61 @@ enum AntigravityAnswerCheck {
         return pending.question == nil || pending.isApproval
     }
 
+    /// The request of the live conversation behind a row on this Mac, read
+    /// from its database now.
+    nonisolated static func waiting(
+        sessionID: UUID, home: URL = AntigravityReader.defaultHome(),
+        processes: any ProcessFacts = LocalProcessFacts()
+    ) -> WaitingCall? {
+        livePending(sessionID: sessionID, home: home, processes: processes).map(waiting)
+    }
+
+    /// The same for a row of a host, from its mirror: files and processes of
+    /// one snapshot, and only ones that snapshot read.
+    nonisolated static func remoteWaiting(
+        sessionID: UUID, hostID: UUID, homes: [String], mirror: RemoteMirror
+    ) -> WaitingCall? {
+        mirror.betweenSnapshots { read in
+            for home in homes {
+                guard let local = mirror.home(home), let processes = mirror.processes(ofHome: home),
+                      let found = pending(in: AntigravityReader.defaultHome(userHome: local), processes: processes, of: {
+                          RemoteIdentity.sessionID(hostID: hostID, home: home, localID: $0) == sessionID
+                      })
+                else { continue }
+                guard RemoteStateVouch.vouches(read, home: home, tool: .antigravity, localID: found.localID)
+                else { return nil }
+                return found.pending.map(waiting)
+            }
+            return nil
+        }
+    }
+
+    private nonisolated static func waiting(_ pending: AntigravityConversation.Pending) -> WaitingCall {
+        let canAnswer = pending.prompt.offersApprove && (pending.question == nil || pending.isApproval)
+        return WaitingCall(
+            prompt: pending.prompt, asked: canAnswer ? pending.asked.map(WaitingCall.Asked.antigravity) : nil)
+    }
+
     /// The newest unsettled step of the live conversation behind a row on
     /// this Mac, read from its database now.
-    nonisolated static func livePending(sessionID: UUID) -> AntigravityConversation.Pending? {
-        let home = AntigravityReader.defaultHome()
-        guard let id = AntigravityReader.liveConversations(home: home).keys
-            .first(where: { StableID.uuid(for: $0) == sessionID })
-        else { return nil }
-        return AntigravityConversation.pending(
-            dbPath: AntigravityConversation.conversationPath(home: home, conversationID: id).path)
+    nonisolated static func livePending(
+        sessionID: UUID, home: URL = AntigravityReader.defaultHome(),
+        processes: any ProcessFacts = LocalProcessFacts()
+    ) -> AntigravityConversation.Pending? {
+        pending(in: home, processes: processes) { $0 == sessionID }?.pending
+    }
+
+    /// The one live conversation under `home` whose row's local id is
+    /// `isRow`'s, and what it has waiting.
+    private nonisolated static func pending(
+        in home: URL, processes: any ProcessFacts, of isRow: (UUID) -> Bool
+    ) -> (localID: UUID, pending: AntigravityConversation.Pending?)? {
+        AntigravityReader.liveConversations(home: home, processes: processes).keys.lazy
+            .map { (id: $0, localID: StableID.uuid(for: $0)) }
+            .first { isRow($0.localID) }
+            .map { found in
+                (found.localID, AntigravityConversation.pending(
+                    dbPath: AntigravityConversation.conversationPath(home: home, conversationID: found.id).path))
+            }
     }
 }

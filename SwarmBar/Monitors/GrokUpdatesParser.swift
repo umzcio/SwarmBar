@@ -76,9 +76,9 @@ enum GrokUpdatesParser {
     /// call nested too deep, a hole in a host's mirror, a line still being
     /// written) can be the very call being asked about, and a harmless call
     /// to the same tool beside it then passed for the only one.
-    nonisolated static func pendingToolPrompt(
+    nonisolated static func pendingToolCall(
         tail: String, tool: String, callID: String?, fromStart: Bool
-    ) -> ApprovalPrompt {
+    ) -> WaitingCall {
         var calls: [(id: String?, title: String, rawInput: NSDictionary?)] = []
         var finished = Set<String>()
         // How many calls came before the last turn boundary, once one is seen.
@@ -140,10 +140,14 @@ enum GrokUpdatesParser {
             return .unreadable(
                 "Grok has not recorded what this \(tool) call would do. Review it in the terminal.")
         }
-        guard var input = StrictJSONObject.arguments(rawInput) else {
+        guard var input = StrictJSONObject.arguments(rawInput),
+              let written = try? JSONSerialization.data(
+                withJSONObject: rawInput, options: [.sortedKeys, .withoutEscapingSlashes])
+        else {
             return .unreadable(
                 "SwarmBar cannot read what this \(tool) call would do. Review it in the terminal.")
         }
+        let asked = WaitingCall.Asked.grok(tool: call.title, arguments: String(decoding: written, as: UTF8.self))
         // The bare command line is Grok's shell tool's alone, named by the
         // call: a string `command` on any other tool once became the whole
         // first line with the tool's name dropped, so a write or an MCP
@@ -157,10 +161,19 @@ enum GrokUpdatesParser {
             // The whole command, every line of it, with anything else the
             // call carries (its working directory, say) after it.
             let rest = ApprovalPrompt.describeArguments(input)
-            return ApprovalPrompt(rest.isEmpty ? command : command + "\n" + rest)
+            return WaitingCall(prompt: ApprovalPrompt(rest.isEmpty ? command : command + "\n" + rest), asked: asked)
         }
-        return ApprovalPrompt(ApprovalPrompt.describe(
-            tool: call.title, arguments: input, acting: ActingArguments.grok))
+        return WaitingCall(
+            prompt: ApprovalPrompt(ApprovalPrompt.describe(
+                tool: call.title, arguments: input, acting: ActingArguments.grok)),
+            asked: asked)
+    }
+
+    /// `pendingToolCall`, as a row shows it.
+    nonisolated static func pendingToolPrompt(
+        tail: String, tool: String, callID: String?, fromStart: Bool
+    ) -> ApprovalPrompt {
+        pendingToolCall(tail: tail, tool: tool, callID: callID, fromStart: fromStart).prompt
     }
 
     /// Split by byte, never by Character: a letter under a megabyte of

@@ -22,9 +22,9 @@ enum CodexSessionParser {
         tail: String, now: Date = .now, reviewer: String? = nil, fromStart: Bool = false
     ) -> ParsedStatus? {
         switch pendingRequest(tail: tail, reviewer: reviewer, fromStart: fromStart) {
-        case .waiting(let prompt, let id):
+        case .waiting(let prompt, let id, let call):
             return ParsedStatus(status: .waitingApproval(command: prompt),
-                cwd: nil, attentionEventID: "call:\(id)")
+                cwd: nil, attentionEventID: "call:\(id)", codexCall: call)
         case .turnNotRead(let id):
             return ParsedStatus(
                 status: .waitingApproval(command: .unreadable(
@@ -125,10 +125,43 @@ enum CodexSessionParser {
         return payload["approvals_reviewer"] as? String
     }
 
+    /// The one call waiting, in its own words, for what answers it
+    /// (WaitingCall). The row's text adds a line of its own to the command.
+    struct Call: Equatable, Sendable {
+        var command: String
+        /// The folder it runs in, as Codex spells it, or nil when the text
+        /// read does not say.
+        var folder: String?
+        /// Nil in code mode, where Codex names the command itself.
+        var callID: String?
+    }
+
+    /// `workdir`, a call's own, in the folder of its turn, joined the way
+    /// Codex does it: by text, with empty and `.` parts taken out and `..`
+    /// taking the part before it along. No link is followed, and nothing of
+    /// Foundation's is used, which strips /private: Codex compares and names
+    /// folders by these very bytes.
+    static func folder(_ workdir: String?, in cwd: String?) -> String? {
+        let slash = UInt8(ascii: "/")
+        let base = cwd.flatMap { $0.utf8.first == slash ? $0 : nil }
+        guard let workdir, !workdir.isEmpty else { return base }
+        var whole = Array(workdir.utf8)
+        if whole.first != slash {
+            guard let base else { return nil }
+            whole = Array(base.utf8) + [slash] + whole
+        }
+        var parts: [ArraySlice<UInt8>] = []
+        for part in whole.split(separator: slash) {
+            if part.elementsEqual(".".utf8) { continue }
+            if part.elementsEqual("..".utf8) { _ = parts.popLast() } else { parts.append(part) }
+        }
+        return "/" + String(decoding: Array(parts.joined(separator: [slash])), as: UTF8.self)
+    }
+
     private enum PendingState {
         case none
         /// The one request waiting, or a statement that there are several.
-        case waiting(ApprovalPrompt, id: String)
+        case waiting(ApprovalPrompt, id: String, call: Call?)
         /// An escalation is waiting, but the text does not reach back to
         /// the turn's start, so an earlier call of the turn may be waiting
         /// too. `id` is the newest waiting call.
@@ -145,8 +178,9 @@ enum CodexSessionParser {
         /// exec policy asks about). Alone it makes no row; beside an
         /// escalation it may be the prompt on screen.
         case nothing
-        /// A prompt, exact or saying it cannot be read.
-        case prompt(ApprovalPrompt)
+        /// A prompt, exact or saying it cannot be read. An exact one comes
+        /// with the call's own words.
+        case prompt(ApprovalPrompt, command: String? = nil, workdir: String? = nil)
         /// Its arguments could not be read and its source does not spell
         /// out an escalation marker. That is no proof it asks for nothing:
         /// Codex reads code mode with a JavaScript engine, which can build
@@ -206,7 +240,7 @@ enum CodexSessionParser {
     private static func pendingRequest(tail: String, reviewer: String? = nil, fromStart: Bool) -> PendingState {
         let scan = scan(tail, reviewer: reviewer, fromStart: fromStart)
         guard scan.reviewer != "auto_review" else { return .none }
-        var waiting: [(prompt: ApprovalPrompt, id: String)] = []
+        var waiting: [(prompt: ApprovalPrompt, id: String, call: Call?)] = []
         var unknown = scan.unparsed + scan.runningCells.count
         for call in scan.unanswered {
             let callId = call["call_id"] as? String
@@ -217,14 +251,17 @@ enum CodexSessionParser {
             switch request(in: call) {
             case .nothing, .unknown:
                 unknown += 1
-            case .prompt(let prompt):
+            case .prompt(let prompt, let command, let workdir):
                 // A call with no id can never be matched to its answer, so
                 // it is never the one request shown.
                 guard let callId else {
                     unknown += 1
                     continue
                 }
-                waiting.append((prompt, callId))
+                let isCodeMode = call["type"] as? String == "custom_tool_call"
+                waiting.append((prompt, callId, command.map {
+                    Call(command: $0, folder: folder(workdir, in: scan.turnCwd), callID: isCodeMode ? nil : callId)
+                }))
             }
         }
         guard let newest = waiting.last else { return .none }
@@ -232,9 +269,9 @@ enum CodexSessionParser {
         guard waiting.count == 1, unknown == 0 else {
             return .waiting(.unreadable(
                 "Codex has more than one command waiting, and SwarmBar cannot tell which one it is asking about. Review it in the terminal."),
-                id: newest.id)
+                id: newest.id, call: nil)
         }
-        return .waiting(newest.prompt, id: newest.id)
+        return .waiting(newest.prompt, id: newest.id, call: newest.prompt.offersApprove ? newest.call : nil)
     }
 
     /// Whether another thread of a session, a subagent with its own
@@ -274,6 +311,8 @@ enum CodexSessionParser {
         /// turn_context, or nil when the text does not hold it.
         var turnPolicy: String?
         var turnReviewer: String?
+        /// The folder of the current turn, from the same record.
+        var turnCwd: String?
         /// Whether the current turn ended (task_complete or turn_aborted)
         /// with nothing after it.
         var turnEnded: Bool
@@ -349,6 +388,7 @@ enum CodexSessionParser {
                 }
                 result.turnPolicy = payload["approval_policy"] as? String
                 result.turnReviewer = payload["approvals_reviewer"] as? String
+                result.turnCwd = payload["cwd"] as? String
                 continue
             }
             guard let type = payload["type"] as? String else { continue }
@@ -357,6 +397,7 @@ enum CodexSessionParser {
                 turnStarts()
                 result.turnPolicy = nil
                 result.turnReviewer = nil
+                result.turnCwd = nil
             case "event_msg" where type == "task_complete" || type == "turn_aborted":
                 result.turnEnded = true
             case "response_item":
@@ -470,8 +511,9 @@ enum CodexSessionParser {
             return .prompt(.unreadable(
                 "SwarmBar cannot read the exact command Codex is asking to run. Review it in the terminal."))
         }
-        let workdir = (arguments["workdir"] as? String).map { "\nworkdir: \($0)" } ?? ""
-        return .prompt(ApprovalPrompt(command + workdir))
+        let workdir = arguments["workdir"] as? String
+        return .prompt(
+            ApprovalPrompt(command + (workdir.map { "\nworkdir: \($0)" } ?? "")), command: command, workdir: workdir)
     }
 
     /// Whether the row, which shows the command and `workdir`, accounts for

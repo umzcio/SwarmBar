@@ -859,6 +859,42 @@ enum CodexAnswerCheck {
         pending == shown
     }
 
+    /// `waiting`, as a row would show it.
+    nonisolated static func livePending(
+        sessionID: UUID, home: URL = FileManager.default.homeDirectoryForCurrentUser,
+        processes: any ProcessFacts = LocalProcessFacts(), now: Date = .now,
+        budget: CodexCellLedger.Budget = CodexCellLedger.Budget()
+    ) -> ApprovalPrompt? {
+        waiting(sessionID: sessionID, home: home, processes: processes, now: now, budget: budget)?.prompt
+    }
+
+    /// `waiting` for a row of a host, from its mirror: files and processes of
+    /// one snapshot, and only ones that snapshot read. The row's id names the
+    /// home too, so at most one of `homes` holds the session.
+    nonisolated static func remoteWaiting(
+        sessionID: UUID, hostID: UUID, homes: [String], mirror: RemoteMirror, now: Date = .now,
+        budget: CodexCellLedger.Budget = CodexCellLedger.Budget()
+    ) -> WaitingCall? {
+        mirror.betweenSnapshots { read in
+            for home in homes {
+                guard let local = mirror.home(home), let processes = mirror.processes(ofHome: home),
+                      let thread = threads(in: local).first(where: {
+                          RemoteIdentity.sessionID(hostID: hostID, home: home, localID: $0) == sessionID
+                      })
+                else { continue }
+                guard RemoteStateVouch.vouches(
+                    read, home: home, tool: .codex, localID: thread,
+                    sessionOfRollout: { mirror.local($0).flatMap(CodexMonitor.knownSession(ofRollout:)) })
+                else { return nil }
+                let codexHome = (home.hasSuffix("/") ? String(home.dropLast()) : home) + "/.codex"
+                return waiting(
+                    sessionID: thread, home: local, codexHome: URL(fileURLWithPath: codexHome, isDirectory: true),
+                    processes: processes, now: now, budget: budget)
+            }
+            return nil
+        }
+    }
+
     /// The request the session's rollout has waiting now, read fresh rather
     /// than from the discovery cache, or nil when it has none or the
     /// rollout cannot be found.
@@ -870,12 +906,14 @@ enum CodexAnswerCheck {
     /// `processes` is asked afresh, and only when there are any. That look
     /// takes a moment, so nothing found before it is relied on: the rollouts
     /// are listed again, and the session's own is read, after it. `budget`
-    /// is for everything the press reads.
-    nonisolated static func livePending(
-        sessionID: UUID, home: URL = FileManager.default.homeDirectoryForCurrentUser,
+    /// is for everything the press reads. `codexHome` is where the session's
+    /// own machine keeps `home`'s Codex files, which is not where they are
+    /// read when that is a mirror.
+    nonisolated static func waiting(
+        sessionID: UUID, home: URL = FileManager.default.homeDirectoryForCurrentUser, codexHome: URL? = nil,
         processes: any ProcessFacts = LocalProcessFacts(), now: Date = .now,
         budget: CodexCellLedger.Budget = CodexCellLedger.Budget()
-    ) -> ApprovalPrompt? {
+    ) -> WaitingCall? {
         let root = home.appendingPathComponent(".codex/sessions")
         guard var found = rollouts(of: sessionID, under: root, now: now) else { return nil }
         var holders: [String: Int]?
@@ -887,10 +925,11 @@ enum CodexAnswerCheck {
         let file = found.own
         guard let read = try? CodexMonitor.text(
                   of: file, startingAt: ClaudeCodeMonitor.tailBytes, budget: budget, free: ClaudeCodeMonitor.tailBytes),
-              case .waitingApproval(let prompt) = CodexMonitor.parsedStatus(
-                  of: file, tail: read.text, fromStart: read.fromStart, now: now, budget: budget)?.status
+              let parsed = CodexMonitor.parsedStatus(
+                  of: file, tail: read.text, fromStart: read.fromStart, now: now, budget: budget),
+              case .waitingApproval(let prompt) = parsed.status
         else { return nil }
-        guard prompt.offersApprove else { return prompt }
+        guard prompt.offersApprove else { return WaitingCall(prompt: prompt) }
         let held = found.older.filter { CodexMonitor.isHeldOpen($0, by: holders) }
         guard held.count == found.older.count || CodexMonitor.isHeldOpen(file, by: holders)
         else { return .unreadable(CodexMonitor.holdersUnknownReason) }
@@ -904,7 +943,26 @@ enum CodexAnswerCheck {
             file: file, sessionId: sessionID.uuidString, among: CodexMonitor.ThreadSet(threads, budget: budget)) {
             return .unreadable(CodexMonitor.otherThreadReason)
         }
-        return prompt
+        let asked = parsed.codexCall.flatMap { call in
+            call.folder.map { folder in
+                WaitingCall.Asked.codex(CodexServer.Request(
+                    codexHome: codexHome ?? home.appendingPathComponent(".codex"),
+                    threadID: sessionID.uuidString, callID: call.callID, command: call.command, directory: folder))
+            }
+        }
+        return WaitingCall(prompt: prompt, asked: asked)
+    }
+
+    /// The threads with a rollout in `home`, by the id each file's name ends
+    /// in.
+    private nonisolated static func threads(in home: URL) -> [UUID] {
+        guard let files = FileManager.default.enumerator(
+            at: home.appendingPathComponent(".codex/sessions"), includingPropertiesForKeys: nil) else { return [] }
+        return files.compactMap { file in
+            guard let name = (file as? URL)?.lastPathComponent, name.hasPrefix("rollout-"), name.hasSuffix(".jsonl")
+            else { return nil }
+            return UUID(uuidString: String(name.dropLast(6).suffix(36)))
+        }
     }
 
     /// The rollout of `sessionID`, every other written inside the discovery

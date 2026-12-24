@@ -140,16 +140,19 @@ struct GrokBuildMonitor: SessionMonitor {
 
     /// The request the session's pending permission prompt is about, read
     /// now, or nil when the session is not at one.
-    nonisolated static func pendingPrompt(dir: URL) -> ApprovalPrompt? {
+    nonisolated static func pendingCall(dir: URL) -> WaitingCall? {
         guard let pending = pendingPermission(dir: dir) else { return nil }
         guard let updates = promptUpdates(at: dir.appendingPathComponent("updates.jsonl")) else {
             return .unreadable(
                 "Grok has not recorded what this \(pending.tool) call would do. Review it in the terminal.")
         }
-        return GrokUpdatesParser.pendingToolPrompt(
+        return GrokUpdatesParser.pendingToolCall(
             tail: updates.text, tool: pending.tool, callID: pending.callID,
             fromStart: updates.fromStart)
     }
+
+    /// `pendingCall`, as a row shows it.
+    nonisolated static func pendingPrompt(dir: URL) -> ApprovalPrompt? { pendingCall(dir: dir)?.prompt }
 
     /// updates.jsonl for finding a gated call: the whole file up to the
     /// tail ceiling, else its last ceiling's worth, and whether the text
@@ -396,17 +399,24 @@ enum GrokAnswerCheck {
         return pending == shown
     }
 
-    /// The pending prompt of the session behind a row on this Mac, read
+    /// The pending request of the session behind a row on this Mac, read
     /// from its state now. Nil when it is not at a prompt or its
     /// directory cannot be found.
+    nonisolated static func waiting(
+        sessionID: UUID, root: URL = GrokBuildMonitor.defaultRoot()
+    ) -> WaitingCall? {
+        guard let dir = GrokBuildMonitor.sessionDir(id: sessionID, root: root) else { return nil }
+        return GrokBuildMonitor.pendingCall(dir: dir)
+    }
+
+    /// `waiting`, as a row shows it.
     nonisolated static func livePending(
         sessionID: UUID, root: URL = GrokBuildMonitor.defaultRoot()
     ) -> ApprovalPrompt? {
-        guard let dir = GrokBuildMonitor.sessionDir(id: sessionID, root: root) else { return nil }
-        return GrokBuildMonitor.pendingPrompt(dir: dir)
+        waiting(sessionID: sessionID, root: root)?.prompt
     }
 
-    /// What a remote Grok answer is bound to: the pending prompt read from
+    /// What a remote Grok answer is bound to: the pending request read from
     /// the host's mirror now, the host path of the session's events.jsonl,
     /// and that file's size as the mirror holds it. The helper presses only
     /// if nothing written to the file since that size records a prompt
@@ -420,9 +430,9 @@ enum GrokAnswerCheck {
     /// the prompt itself (RemoteStateVouch.readsGrokPrompt). Nil otherwise,
     /// though the row was vouched for: a poll can have written its snapshot
     /// here and not yet reached the row.
-    nonisolated static func remoteBinding(
+    nonisolated static func remoteWaiting(
         sessionID: UUID, hostID: UUID, homes: [String], mirror: RemoteMirror
-    ) -> (prompt: ApprovalPrompt?, events: RemoteEventsAnchor)? {
+    ) -> (call: WaitingCall?, events: RemoteEventsAnchor)? {
         mirror.betweenSnapshots { read in
             var found: [(home: String, dir: URL)] = []
             for home in homes {
@@ -443,8 +453,16 @@ enum GrokAnswerCheck {
             guard RemoteStateVouch.readsGrokPrompt(read, home: home, directory: directory),
                   let size = (try? FileManager.default.attributesOfItem(atPath: events.path))?[.size] as? Int
             else { return nil }
-            return (GrokBuildMonitor.pendingPrompt(dir: dir),
+            return (GrokBuildMonitor.pendingCall(dir: dir),
                     RemoteEventsAnchor(path: directory + "/events.jsonl", size: size))
         }
+    }
+
+    /// `remoteWaiting`, as a row shows it.
+    nonisolated static func remoteBinding(
+        sessionID: UUID, hostID: UUID, homes: [String], mirror: RemoteMirror
+    ) -> (prompt: ApprovalPrompt?, events: RemoteEventsAnchor)? {
+        remoteWaiting(sessionID: sessionID, hostID: hostID, homes: homes, mirror: mirror)
+            .map { ($0.call?.prompt, $0.events) }
     }
 }
