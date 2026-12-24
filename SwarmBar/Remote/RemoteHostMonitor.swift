@@ -12,6 +12,7 @@ struct RemoteHostMonitor: SessionMonitor {
     let connection: RemoteHostConnection
     let pollInterval: Duration
     let installRunner: HelperInstaller.Runner?
+    let pause: (@Sendable (Duration) async -> Void)?
 
     /// Gentler than the local 3 seconds. Remote hosts relay through
     /// Tailscale and a snapshot is one round trip for the whole host.
@@ -23,13 +24,16 @@ struct RemoteHostMonitor: SessionMonitor {
     /// than one a poll.
     static let staleRetry: Duration = .seconds(60)
 
-    /// `pollInterval` and `installRunner` are for tests, which cannot wait
-    /// ten seconds a poll and must never run ssh.
+    /// `pollInterval`, `installRunner` and `pause` are for tests, which
+    /// cannot wait ten seconds a poll and must never run ssh. `pause` takes
+    /// each wait between polls in place of sleeping it.
     init(connection: RemoteHostConnection, pollInterval: Duration = .seconds(Self.pollSeconds),
-         installRunner: HelperInstaller.Runner? = nil) {
+         installRunner: HelperInstaller.Runner? = nil,
+         pause: (@Sendable (Duration) async -> Void)? = nil) {
         self.connection = connection
         self.pollInterval = pollInterval
         self.installRunner = installRunner
+        self.pause = pause
     }
 
     /// Whether a failed poll should force a helper reinstall on the next
@@ -118,6 +122,10 @@ struct RemoteHostMonitor: SessionMonitor {
     /// wait is: a backoff after a failure is kept whole, since the answer
     /// cannot be sent to a host that is failing anyway.
     private func rest(for delay: Duration) async {
+        if let pause {
+            await pause(delay)
+            return
+        }
         guard delay == pollInterval else {
             try? await Task.sleep(for: delay)
             return
@@ -288,6 +296,10 @@ struct RemoteHostMonitor: SessionMonitor {
             SwarmLog.log("SwarmBar: \(name) reported warnings: \(warnings)")
         }
         state.lastWarnings = warnings
+        // Last, after every store write: this waits on the channel, and a
+        // write after a wait could bring back rows the supervisor has just
+        // cleared.
+        await channel.notePollCompleted()
         return pollInterval
     }
 

@@ -3,6 +3,8 @@ import Network
 import Testing
 @testable import SwarmBar
 
+private let pythonAvailable = FileManager.default.isExecutableFile(atPath: "/usr/bin/python3")
+
 /// Hook events relayed from a host by the helper. Every case here is one
 /// where the wrong answer is silent: a Grok prompt held long enough to read
 /// as consent, an Approve button that can no longer answer anything, or a
@@ -1158,6 +1160,109 @@ struct RemoteHookRelayTests {
         #expect(store.discoveredRows(host: "devbox").isEmpty)
         store.sync(tool: .claudeCode, host: "devbox", sessions: [row])
         #expect(store.discoveredRows(host: "devbox").map(\.id) == [row.id])
+    }
+
+    // MARK: - One user's flood, end to end
+
+    /// Posts to a hook socket as a bridge does, `count` times over one after
+    /// another, and prints the last answer. It waits for the socket, which
+    /// a helper that has just started may still be setting up.
+    private static let poster = """
+    import json, socket, sys, time
+    path, event, count, body = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4].encode()
+    deadline = time.monotonic() + 20
+    def connect():
+        while True:
+            client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                client.connect(path)
+                return client
+            except (FileNotFoundError, ConnectionRefusedError):
+                client.close()
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(0.02)
+    for _ in range(count):
+        client = connect()
+        client.sendall(("POST /hook/%s HTTP/1.1\\r\\nHost: swarmbar\\r\\nContent-Length: %d\\r\\n\\r\\n"
+                        % (event, len(body))).encode() + body)
+        got = b""
+        while True:
+            chunk = client.recv(65536)
+            if not chunk:
+                break
+            got += chunk
+        client.close()
+    print(got.split(b"\\r\\n\\r\\n", 1)[-1].decode())
+    """
+
+    /// Two users on one host, watched through the one helper both of them
+    /// share, which is the bundled one. One posts to their own hook socket
+    /// in a loop while nothing here handles an event at all. The other's
+    /// request still reaches its row, and Approve still reaches its agent.
+    @Test(.enabled(if: pythonAvailable))
+    func oneUsersFloodLeavesAnothersApprovalWorking() async throws {
+        let fm = FileManager.default
+        // Under /tmp by name: a socket's path has to stay within 104 bytes.
+        let base = "/tmp/sbf-\(UUID().uuidString.prefix(8))"
+        defer { try? fm.removeItem(atPath: base) }
+        let homes = ["a", "b"].map { "\(base)/\($0)" }
+        for home in homes {
+            try fm.createDirectory(atPath: home + "/.swarmbar", withIntermediateDirectories: true)
+            try Data().write(to: URL(fileURLWithPath: home + "/.swarmbar/swarmbar-remote-hook.sh"))
+        }
+        let poster = base + "/post.py"
+        try Self.poster.write(toFile: poster, atomically: true, encoding: .utf8)
+        func post(_ event: String, to home: String, count: Int = 1, body: [String: Any]) throws -> (Process, Pipe) {
+            let process = Process(), output = Pipe()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+            process.arguments = [poster, home + "/.swarmbar/hook.sock", event, String(count),
+                                 String(decoding: try JSONSerialization.data(withJSONObject: body), as: UTF8.self)]
+            process.standardOutput = output
+            try process.run()
+            return (process, output)
+        }
+        func wait(until condition: () -> Bool) async {
+            let deadline = ContinuousClock.now + .seconds(30)
+            while !condition(), ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(20)) }
+        }
+
+        let script = try #require(Bundle.main.url(forResource: "swarmbar-helper", withExtension: "py"))
+        let channel = SSHChannel(
+            launch: .local(python: "/usr/bin/python3", script: script.path, homes: homes), log: { _ in })
+        _ = try await channel.request("ping")
+
+        let (flood, _) = try post("Stop", to: homes[0], count: 1_500, body: ["session_id": UUID().uuidString])
+        await wait { !flood.isRunning }
+        #expect(flood.terminationStatus == 0)
+        let (ask, answer) = try post("OpenCodePermission", to: homes[1], body: [
+            "id": "per_1", "sessionID": "ses_b", "permission": "bash", "patterns": ["ls -la"],
+            "directory": "/home/b/web",
+            "call": ["sessionID": "ses_b", "tool": "bash", "input": ["command": "ls -la"]],
+        ])
+        defer { if ask.isRunning { ask.terminate() } }
+
+        // Only now does anything here take an event.
+        let (store, server) = rig()
+        let relay = RemoteHookRelay(
+            hostID: hostID, hostName: "devbox", mirror: try makeMirror(), events: channel.events,
+            replier: channel, hookServer: server, approvalsOff: { [] })
+        let running = Task { await relay.run() }
+        defer { running.cancel() }
+        let id = RemoteIdentity.sessionID(hostID: hostID, home: homes[1], localID: StableID.uuid(for: "ses_b"))
+        await wait { server.isHolding(sessionID: id) }
+        let row = try #require(store.sessions.first { $0.id == id })
+        store.approve(row)
+        await wait { !ask.isRunning }
+        #expect(ask.terminationStatus == 0)
+        let said = decode(answer.fileHandleForReading.readDataToEndOfFile())
+        #expect(said["decision"] as? String == "allow")
+
+        // One helper throughout, and never a failure held against the host.
+        #expect(await channel.generation == 1)
+        #expect(await channel.reachability == .reachable)
+        #expect(await channel.currentBackoff == 1)
+        await channel.shutdown()
     }
 
     // MARK: - Scripts

@@ -124,7 +124,6 @@ import heapq
 import http.server
 import json
 import platform
-import queue
 import re
 import select
 import selectors
@@ -153,11 +152,45 @@ PROTOCOL_VERSION = 3
 # helper restarted underneath it and that anything cached is stale.
 STREAM_ID = os.urandom(8).hex()
 
-# The stream main was given, and the lock that keeps lines whole. Socket
-# threads push events while the request loop answers, so every write goes
-# through write_line or two JSON objects could interleave mid-line.
+# The stream main was given. Socket threads push events while the request
+# loop answers, so every line goes through write_text, which writes one at a
+# time, or two JSON objects could interleave mid-line.
 _OUT = sys.stdout
-_WRITE_LOCK = threading.Lock()
+
+
+class OutputTurn(object):
+    """Whose turn it is to write to the Mac: one line at a time, and an
+    answer before any event.
+
+    A lock let events go first. While one home floods, the event writer has
+    its next line ready the moment the last is written, and it took the lock
+    back before the answer waiting for it had woken: python hands a lock to
+    whoever is there, not to whoever waited longest. On a slow link that
+    put several lines of megabytes ahead of an answer, and the Mac ends a
+    helper it has waited 30 seconds for, for every home on the host."""
+
+    def __init__(self):
+        self.changed = threading.Condition()
+        self.writing = False
+        self.answers = 0
+
+    def take(self, answer):
+        with self.changed:
+            if answer:
+                self.answers += 1
+            while self.writing or (self.answers and not answer):
+                self.changed.wait()
+            if answer:
+                self.answers -= 1
+            self.writing = True
+
+    def give(self):
+        with self.changed:
+            self.writing = False
+            self.changed.notify_all()
+
+
+_TURN = OutputTurn()
 
 
 def valid_text(text):
@@ -219,12 +252,19 @@ def json_line(obj):
     return json.dumps(valid_unicode(obj)) + "\n"
 
 
-def write_line(obj):
+def write_text(line, answer=False):
     """The only function that writes to the output stream."""
-    text = json_line(obj)
-    with _WRITE_LOCK:
-        _OUT.write(text)
+    _TURN.take(answer)
+    try:
+        _OUT.write(line)
         _OUT.flush()
+    finally:
+        _TURN.give()
+
+
+def write_line(obj):
+    """Answers a request."""
+    write_text(json_line(obj), answer=True)
 
 # Only files touched inside this window are worth shipping. Matches
 # ClaudeCodeMonitor.discoveryWindow on the Mac. A Codex rollout that is still
@@ -6044,6 +6084,13 @@ MAX_HOOK_BODY = 256 * 1024
 # An oversized body up to this is read and discarded, so its client gets the
 # {} rather than a broken pipe mid-send. Past it the connection just closes.
 MAX_HOOK_DRAIN = 4 * 1024 * 1024
+# A body may come in chunks, and each is a few lines of python to take
+# whatever is in it: 256 KB a byte at a time, from as many connections as one
+# home may have, kept every thread here waiting for minutes. A client sends
+# one chunk for each write it makes, and what follows the last is a handful
+# of header lines that are read and forgotten.
+MAX_HOOK_CHUNKS = 1024
+MAX_HOOK_TRAILERS = 16
 # A held request gives up just inside the bridge's own curl -m 350, so the
 # agent hears {} rather than a dropped connection.
 HOLD_SECONDS = 345
@@ -6084,34 +6131,101 @@ HOOK_READ_TIMEOUT = 10
 # A follower that stops reading is dropped rather than allowed to stall
 # the owner's broadcasts.
 BROKER_SEND_TIMEOUT = 2
-MAX_BROKER_LINE = 8 * 1024 * 1024
+# What a follower sends its owner is replies: the id of a request and the
+# decision for it. Anyone who can reach a home's broker can send it what they
+# like, so a longer line is never parsed and ends the connection.
+MAX_REPLY_LINE = 64 * 1024
 # What a follower takes from its broker for one hook event, which may be the
 # home's own user rather than another helper, so nothing it relays may be
 # bigger than a home's own socket would take: a rid as the owner makes one
 # (uuid4().hex, with room to spare), an account no longer than http.server
 # lets a header line run, and a whole event line no longer than the most an
 # owner sends for a body at MAX_HOOK_BODY, which python's escaping can grow
-# to six bytes for each one read. The Mac drops its whole channel, every
-# home's holds with it, for one event line past 4 MB.
+# to six bytes for each one read. For one event line past 4 MB the Mac goes
+# without the event, and an older one drops its whole channel, every home's
+# holds with it. A longer line from the broker is never parsed: it ends the
+# connection.
 RELAYED_RID = re.compile(r"^[0-9A-Za-z_-]{1,64}$")
 HOOK_HEADER_MAX = 65536
 MAX_RELAYED_EVENT = 2 * 1024 * 1024
-# Events for this helper's Mac wait here for the one writer thread. A Mac
-# that stops reading costs dropped events, never a stalled request: a held
-# request whose event is dropped times out to {}.
-EMIT_QUEUE_SIZE = 256
+# The request line and headers of one hook request together. http.server
+# takes a hundred header lines of 64 KB, and joins folded ones into a single
+# header as long as all of them.
+HOOK_HEAD_MAX = 2 * HOOK_HEADER_MAX
+# What the Mac's JSON readers take of a hook's body. python reads and writes
+# more: NaN and the infinities, integers of any length, nesting past 512. A
+# line holding one is refused whole over there, so the request in it would
+# be held with nobody told of it, and any user can send one. Both limits are
+# well inside the Mac's and far past any tool call.
+MAC_JSON_DEPTH = 256
+MAC_INT_LIMIT = 10 ** 100
+# Events for this helper's Mac wait for the one writer thread, at most this
+# many and this many bytes of them. A Mac that stops reading costs dropped
+# events, never a stalled request: a held request whose event is dropped is
+# answered {} at once.
+EMIT_QUEUE_SIZE = 4096
+EMIT_QUEUE_BYTES = 32 * 1024 * 1024
 # One root helper serves every home's sockets, and any user can opt their
 # home in with a marker file, so each home gets a fixed share of what that
 # process has: connections served at once on its hook socket (a hold is
 # one, and MAX_HOLDS bounds those) and its broker (one per other helper
 # following it), the time a whole hook request may take to arrive, and
-# events waiting in the queue to this helper's Mac. Past a budget a
-# connection is closed at once without an answer, and an event is dropped,
-# so one home's owner never silences another home's hooks.
+# events waiting for this helper's Mac. Past a budget a connection is
+# closed at once without an answer, and an event is dropped, so one home's
+# owner never silences another home's hooks.
 MAX_HOOK_CONNECTIONS = 64
 MAX_FOLLOWERS = 8
 HOOK_REQUEST_SECONDS = 10
-EMIT_HOME_SHARE = 32
+EMIT_HOME_SHARE = 512
+EMIT_HOME_BYTES = 4 * 1024 * 1024
+# What one home may send over time, by its socket and by a broker alike. A
+# share of the queue bounds only what waits, and a Mac that reads as fast as
+# it is written to keeps nothing waiting, so a home posting events in a loop
+# reached the Mac at full speed, where one budget serves the whole host, and
+# took every other home's held requests down with the connection. Each home
+# draws on a bucket of events and one of bytes that fill at a steady rate up
+# to a burst. Bytes are counted as they come, headers and all, and again as
+# they go, since the line to the Mac can be six times as long.
+#
+# The numbers sit past anything honest. Kimi Code and BearCode fire most
+# often, once for a tool call and three times for one that asks first:
+# twenty agents in one home, each starting eight that ask in the same
+# instant, are 480 events, and each finishing three a second without a pause
+# is 60 a second. A body is text a model wrote, a few hundred bytes a second
+# from each agent, and the byte burst takes fifteen at MAX_HOOK_BODY, in and
+# out.
+HOME_EVENT_BURST = 512
+HOME_EVENTS_PER_SECOND = 64
+HOME_BYTE_BURST = 8 * 1024 * 1024
+HOME_BYTES_PER_SECOND = 1024 * 1024
+# And what one home's sockets may have of this process's time, in processor
+# seconds. python runs one thread at a time. Bytes that are cheap to send can
+# be dear to take, nested lists or a million blank lines above all, and with
+# one home's threads busy a snapshot waits its turn after each file it looks
+# at, until the Mac gives up on the helper every home shares. So a home pays
+# for the time its own threads take, whatever took it, and one that owes is
+# not heard until it has paid. What its broker or a follower sends is left
+# unread meanwhile. Its agents are not kept waiting, since Grok takes a hook
+# that runs past 3 seconds for consent: their connections are closed, or
+# answered {}, at once, and each shows its own prompt.
+#
+# An event costs about a fifth of a millisecond, and one that asks, whose
+# process and all above it are looked up, up to twenty-five on macOS, where
+# that is a ps for each. Those 480 are four and a half seconds at the most,
+# and what twenty agents send in an ordinary minute is a small part of one.
+HOME_WORK_BURST = 5
+HOME_WORK_PER_SECOND = 0.2
+# A debt smaller than this many seconds is left to grow, so that a broker at
+# its home's limit waits now and then rather than after every line.
+MIN_REST_SECONDS = 0.05
+# Closing a connection takes a little time too, and a home's owner can make
+# them without end. One is closed each this many seconds, which with sixteen
+# waiting to be accepted still keeps none of them long.
+REFUSAL_SECONDS = 0.02
+# How long a request waits for its home's others to be gone through. Past it
+# the request is answered {}, with time left in Grok's 3 seconds for the
+# decision that would have followed.
+TURN_SECONDS = 1
 # Decisions to hold (permission_check) running at once for one home. A
 # decision answered {} at DECIDE_SECONDS cannot be stopped, so its thread
 # runs on, and it counts here until it really ends: past this share a
@@ -6128,7 +6242,11 @@ STEP_CHILD = True if os.environ.get("SWARMBAR_HELPER_STEP_CHILD") == "1" \
     and os.geteuid() != 0 else None
 # A step child that has not answered by then is killed.
 USER_STEP_SECONDS = 5
-GROK_INDEX_MAX_BYTES = 4 * 1024 * 1024
+# ~/.grok/active_sessions.json past this counts as Grok unread. It holds a
+# few hundred bytes for each open session. Every request that might be held
+# has it parsed anew, which holds up every home's threads for as long as that
+# takes, and its owner chooses what is in it.
+GROK_INDEX_MAX_BYTES = 512 * 1024
 # Entries of ~/.grok/sessions looked at before the session counts as Grok
 # unexamined. Grok makes one per working directory; past this the listing
 # is one user's input sized to slow the decision every home waits behind.
@@ -6183,29 +6301,47 @@ def names_session(value, session_id):
     """Whether parsed JSON names a session: as a bare string in a list, as a
     key, or under one of GROK_SESSION_KEYS, at any depth. Broader than the
     file's shape needs, which only ever refuses more."""
-    if isinstance(value, list):
-        return any(item == session_id or names_session(item, session_id) for item in value)
-    if isinstance(value, dict):
-        if session_id in value:
-            return True
-        if any(value.get(key) == session_id for key in GROK_SESSION_KEYS):
-            return True
-        return any(names_session(item, session_id) for item in value.values())
+    level = [value]
+    while level:
+        inner = []
+        for item in level:
+            if isinstance(item, dict):
+                if session_id in item or any(item.get(key) == session_id for key in GROK_SESSION_KEYS):
+                    return True
+                inner.extend(item.values())
+            elif isinstance(item, list):
+                if session_id in item:
+                    return True
+                inner.extend(item)
+        level = inner
     return False
 
 
-def grok_session(home, session_id):
+def index_names(data, session_id, turn):
+    """Whether active_sessions.json, as read, names a session. One that is
+    not JSON counts as if it did. `turn` is held while it is gone through,
+    so that however many of a home's requests ask at once, they have one
+    thread of this process between them."""
+    with turn:
+        try:
+            return names_session(loads_untrusted(data.decode("utf-8")), session_id)
+        except (ValueError, RecursionError):
+            return True
+
+
+def grok_session(home, session_id, turn=contextlib.nullcontext()):
     """Whether a session might be Grok's, mirroring HookServer.originTool:
     named in ~/.grok/active_sessions.json, or a ~/.grok/sessions/*/<id>
     directory. A session id that cannot be checked, or Grok state that
     exists but cannot be read, counts as Grok: the cost is one prompt
-    answered in the terminal, where the other mistake approves it."""
+    answered in the terminal, where the other mistake approves it. `turn` is
+    for index_names."""
     if not isinstance(session_id, str) or not session_id or "/" in session_id \
             or "\0" in session_id or session_id in (".", ".."):
         return True
     foreign = cross_user(home)
     if foreign is not None:
-        return grok_session_walked(os.path.realpath(home), foreign, session_id)
+        return grok_session_walked(os.path.realpath(home), foreign, session_id, turn)
     grok = os.path.join(home, ".grok")
     try:
         # Not followed, and never blocking on a FIFO: this may run as root
@@ -6226,10 +6362,7 @@ def grok_session(home, session_id):
             return True
         finally:
             os.close(fd)
-        try:
-            if names_session(loads_untrusted(data.decode("utf-8")), session_id):
-                return True
-        except (ValueError, RecursionError):
+        if index_names(data, session_id, turn):
             return True
     sessions = os.path.join(grok, "sessions")
     try:
@@ -6295,7 +6428,7 @@ def grok_dir_parts(real_home, uid):
     return path[len(real_home.rstrip("/")) + 1:].split("/")
 
 
-def grok_session_walked(real_home, uid, session_id):
+def grok_session_walked(real_home, uid, session_id, turn):
     """grok_session for another user's home, run as root: every path is
     reached from the home down with no link followed, through directories
     that user owns. Their link to a directory only root can search is
@@ -6331,10 +6464,7 @@ def grok_session_walked(real_home, uid, session_id):
                 return True
             finally:
                 os.close(fd)
-            try:
-                if names_session(loads_untrusted(data.decode("utf-8")), session_id):
-                    return True
-            except (ValueError, RecursionError):
+            if index_names(data, session_id, turn):
                 return True
         try:
             sessions = os.open("sessions", DIRECTORY_FLAGS, dir_fd=grok)
@@ -8245,13 +8375,17 @@ def kimi_events(request):
     return {"events": events}
 
 
-def read_lines(sock, stopping):
-    """Lines from a socket that has a timeout, until EOF or `stopping()`.
+def read_lines(sock, stopping, limit):
+    """Lines from a socket that has a timeout, until EOF, `stopping()` or a
+    line longer than `limit`, which is never handed over: parsing one holds
+    up every thread of this process until it is done.
 
     The broker's sockets carry a send timeout, which python applies to
     reads as well, so a quiet connection times out on every read and is
     simply read again."""
-    buffered = b""
+    # A bytearray, since a long line comes in many reads, and joining each to
+    # the last copied all of the line so far.
+    buffered = bytearray()
     while True:
         try:
             chunk = sock.recv(65536)
@@ -8264,10 +8398,16 @@ def read_lines(sock, stopping):
         if not chunk:
             return
         buffered += chunk
-        while b"\n" in buffered:
-            line, buffered = buffered.split(b"\n", 1)
-            yield line
-        if len(buffered) > MAX_BROKER_LINE:
+        if b"\n" in chunk:
+            # All at once: taking them one by one copied the rest of the
+            # read for each, and the other end chooses how short they are.
+            lines = bytes(buffered).split(b"\n")
+            buffered = bytearray(lines.pop())
+            for line in lines:
+                if len(line) > limit:
+                    return
+                yield line
+        if len(buffered) > limit:
             return
 
 
@@ -8278,6 +8418,30 @@ def parse_line(line):
     except (ValueError, RecursionError):
         return None
     return message if isinstance(message, dict) else None
+
+
+def mac_can_read(value):
+    """Whether the Mac can read parsed JSON once this helper has written it
+    out again. See MAC_JSON_DEPTH. A level at a time: a call for each value
+    cost ten times what parsing them did."""
+    level = [value]
+    for _ in range(MAC_JSON_DEPTH):
+        inner = []
+        for item in level:
+            if isinstance(item, dict):
+                inner.extend(item.values())
+            elif isinstance(item, list):
+                inner.extend(item)
+            elif isinstance(item, float):
+                # Not 0 for the infinities, nor for NaN, which equals nothing.
+                if item - item != 0:
+                    return False
+            elif isinstance(item, int) and not -MAC_INT_LIMIT < item < MAC_INT_LIMIT:
+                return False
+        if not inner:
+            return True
+        level = inner
+    return False
 
 
 def encode_lines(messages):
@@ -8301,6 +8465,17 @@ def client_gone(sock):
         return True
 
 
+def can_write(sock):
+    """Whether a short message fits a connection now, without waiting for
+    the other end to read. Not one that has been closed since."""
+    try:
+        poller = select.poll()
+        poller.register(sock, select.POLLOUT)
+        return bool(poller.poll(0))
+    except (OSError, ValueError):
+        return False
+
+
 def drop_connection(sock):
     """Closes a connection so its peer sees EOF, never an answer."""
     try:
@@ -8311,27 +8486,31 @@ def drop_connection(sock):
 
 def read_hook_body(handler):
     """The request body, or None when it is too large or malformed."""
+    handler.rfile.limit = None
     if "chunked" in handler.headers.get("Transfer-Encoding", "").lower():
         # node's http.request sends chunked unless told a length, and the
         # OpenCode plugin posts through it.
-        data = b""
-        while True:
+        chunks, held = [], 0
+        for _ in range(MAX_HOOK_CHUNKS + 1):
             line = handler.rfile.readline(1024)
             try:
                 size = int(line.split(b";", 1)[0].strip(), 16)
             except ValueError:
                 return None
             if size == 0:
-                while handler.rfile.readline(1024).strip():
-                    pass
-                return data
-            if size < 0 or len(data) + size > MAX_HOOK_BODY:
+                for _ in range(MAX_HOOK_TRAILERS):
+                    if not handler.rfile.readline(1024).strip():
+                        break
+                return b"".join(chunks)
+            held += size
+            if size < 0 or held > MAX_HOOK_BODY:
                 return None
             chunk = handler.rfile.read(size)
             if len(chunk) != size:
                 return None
-            data += chunk
+            chunks.append(chunk)
             handler.rfile.readline(1024)
+        return None
     try:
         length = int(handler.headers.get("Content-Length", "0"))
     except ValueError:
@@ -8349,11 +8528,40 @@ def read_hook_body(handler):
     return data if len(data) == length else None
 
 
+class CountedReader(object):
+    """A connection as http.server reads a request from it. All that comes is
+    counted, since its home pays for the whole of it, and a head that goes on
+    past HOOK_HEAD_MAX is refused the way one of too many lines is."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.taken = 0
+        # Until the head is in. A body has limits of its own.
+        self.limit = HOOK_HEAD_MAX
+
+    def counted(self, data):
+        self.taken += len(data)
+        if self.limit is not None and self.taken > self.limit:
+            raise http.client.HTTPException("more than %d bytes" % self.limit)
+        return data
+
+    def readline(self, size=-1):
+        return self.counted(self.stream.readline(size))
+
+    def read(self, size=-1):
+        return self.counted(self.stream.read(size))
+
+    def close(self):
+        self.stream.close()
+
+
 class _QuietServer(socketserver.ThreadingUnixStreamServer):
     """One home's socket. `limit` is how many connections it serves at
     once; one past it is closed as it is accepted, before any thread or
     answer, so a home's owner holding connections open spends only their
-    own home's share of this process."""
+    own home's share of this process. The time its threads take is counted
+    against the home too, and while it owes any, every connection is closed
+    that way."""
     daemon_threads = True
     hub = None
     limit = None
@@ -8364,6 +8572,9 @@ class _QuietServer(socketserver.ThreadingUnixStreamServer):
         self.active_lock = threading.Lock()
 
     def verify_request(self, request, client_address):
+        if self.hub.refuses():
+            self.hub.stopped.wait(REFUSAL_SECONDS)
+            return False
         with self.active_lock:
             if self.limit is not None and self.active >= self.limit:
                 return False
@@ -8383,6 +8594,7 @@ class _QuietServer(socketserver.ThreadingUnixStreamServer):
                 self, request, client_address)
         finally:
             self.release()
+            self.hub.count()
 
     def release(self):
         with self.active_lock:
@@ -8406,6 +8618,7 @@ class HookHandler(http.server.BaseHTTPRequestHandler):
         # connection is dropped unanswered. A held request is read long
         # before its wait begins, so holding is untouched.
         http.server.BaseHTTPRequestHandler.setup(self)
+        self.rfile = CountedReader(self.rfile)
         self.reaper = threading.Timer(HOOK_REQUEST_SECONDS, self.reap)
         self.reaper.daemon = True
         self.reaper.start()
@@ -8456,24 +8669,34 @@ class BrokerHandler(socketserver.BaseRequestHandler):
         if not hub.add_follower(conn):
             return
         try:
-            for line in read_lines(conn, lambda: hub.closing):
-                message = parse_line(line)
+            for line in read_lines(conn, lambda: hub.closing, MAX_REPLY_LINE):
+                with hub.turn:
+                    message = parse_line(line)
                 if message and message.get("type") == "reply":
                     hub.resolve(message.get("rid"), message.get("body"))
+                hub.rest()
         finally:
             hub.remove_follower(conn)
 
 
 class Held(object):
-    """One request waiting for a Mac's decision, and the event announcing
-    it, kept to replay to followers that connect while it waits."""
+    """One request waiting for a Mac's decision, and the lines that announce
+    it to a follower, kept for those that connect while it waits. Encoded,
+    since it may wait for minutes, and parsed, 256 KB of nested lists take
+    up some 7 MB."""
 
-    def __init__(self, conn, message):
+    def __init__(self, conn, lines):
         self.conn = conn
-        self.message = message
+        self.lines = lines
         self.done = threading.Event()
         self.body = None
         self.dropped = False
+        # Whether this helper's own Mac is told of it.
+        self.told = False
+
+
+# Processor seconds the calling thread has had. Tests replace this.
+thread_seconds = time.thread_time
 
 
 class HookHome(object):
@@ -8505,9 +8728,43 @@ class HookHome(object):
         self.error = None
         # Decisions running for this home, past their deadline or not.
         self.deciding = 0
+        # Held by whichever thread is parsing or encoding what this home
+        # sent. python runs one thread at a time and gives each that is busy
+        # the same turn, so sixty-four of one home's left a sixty-fifth of
+        # the time for everybody else.
+        self.turn = threading.Lock()
+        # What each of this home's threads had last been counted for.
+        self.counted = threading.local()
 
     def owner(self):
         return self.user, self.uid, self.gid
+
+    # What this home takes of the process every home shares
+
+    def count(self):
+        """Counts against this home the processor time the calling thread
+        has had since it last did. Whatever takes something this home's owner
+        sent runs on a thread that works for this home alone, and each of
+        those calls this, so a thing is paid for by what it took and not by
+        what it looks like."""
+        now = thread_seconds()
+        spent, self.counted.seconds = now - getattr(self.counted, "seconds", 0), now
+        self.relay.charge(self.home, work=spent)
+
+    def refuses(self):
+        """Whether this home owes time, so that whoever is asking for some
+        goes unheard. Each that does is counted as an event dropped."""
+        self.count()
+        return self.relay.refuses(self.home)
+
+    def rest(self, sent=False):
+        """Where a thread stops between one thing it takes from this home's
+        broker or a follower and the next, for as long as the home owes time,
+        and with `sent`, events and bytes too. No other home waits with it."""
+        self.count()
+        owed = self.relay.owed(self.home, sent)
+        while owed > MIN_REST_SECONDS and not self.stopped.wait(min(owed, 1)):
+            owed = self.relay.owed(self.home, sent)
 
     # Setup
 
@@ -8580,7 +8837,8 @@ class HookHome(object):
         while not self.closing:
             if self.take_over():
                 return
-            conn = self.connect_broker()
+            # Not while this helper's Mac could be shown nothing: see leave.
+            conn = self.connect_broker() if self.relay.has_room(self.home) else None
             if conn is not None:
                 self.read_broker(conn)
                 if self.take_over():
@@ -8600,7 +8858,7 @@ class HookHome(object):
             # the agent has fallen back to its own prompt.
             lost, self.relayed, self.replayed = self.relayed, set(), set()
             for rid in sorted(lost):
-                self.relay.emit({"event": "hook_resolved", "rid": rid})
+                self.relay.emit(self.resolved(rid))
             try:
                 self.become_owner()
                 return True
@@ -8627,29 +8885,58 @@ class HookHome(object):
         """Relays until the connection drops. Dropping clears nothing: the
         owner may simply have let this follower go, and its holds are still
         open. Only a resolution, the owner's "pending" list on reconnect, or
-        taking the lock from a dead owner clears a row."""
+        taking the lock from a dead owner clears a row.
+
+        The broker may be the home's own user, sending as fast as this
+        reads. So each line is counted before it is parsed, whatever it
+        turns out to be, and the next is not looked at while the home owes
+        for the last: past its rate a flood waits on its own socket. Nothing
+        is dropped for that, since an owner sends no more than its home may,
+        and what it does send may come bunched together."""
         try:
-            for line in read_lines(conn, lambda: self.closing):
+            for line in read_lines(conn, lambda: self.closing, MAX_RELAYED_EVENT):
+                self.relay.charge(self.home, size=len(line))
                 message = parse_line(line)
                 if message is not None:
                     self.relay_message(message)
+                self.rest(sent=True)
         finally:
             with self.lock:
                 self.broker = None
             conn.close()
 
+    def resolved(self, rid):
+        """The event that ends a hold. It names its home, so that it counts
+        against that home and no other."""
+        return {"event": "hook_resolved", "rid": rid, "home": self.home}
+
+    def leave(self):
+        """Lets the owner go, because it is holding a request this helper's
+        Mac cannot be shown: it is not reading, and as much waits for it as
+        may. The owner counts each follower as a Mac that could answer, so
+        one that stayed would have an agent wait out the hold for nobody.
+        Only this helper leaves. The owner's own Mac, or another behind it,
+        may well have the request on screen, and an answer from here, even an
+        empty one, would take it from them. Once its Mac reads again this
+        helper is back (follow), and is told of every hold still open."""
+        conn = self.broker
+        if conn is not None:
+            drop_connection(conn)
+
     def relay_message(self, message):
         kind, rid = message.get("type"), message.get("rid")
+        if not isinstance(rid, str):
+            rid = None
         if kind == "pending":
             rids = message.get("rids")
             still = set(r for r in rids if isinstance(r, str)) if isinstance(rids, list) else set()
             for gone in sorted(self.relayed - still):
-                self.relay.emit({"event": "hook_resolved", "rid": gone})
+                self.relay.emit(self.resolved(gone))
             self.relayed &= still
             self.replayed &= still
             return
         if kind == "held":
-            if isinstance(rid, str) and RELAYED_RID.match(rid):
+            if rid is not None and RELAYED_RID.match(rid):
                 if rid in self.relayed:
                     self.replayed.add(rid)
                 elif len(self.relayed) < MAX_HOLDS:
@@ -8665,16 +8952,26 @@ class HookHome(object):
             return
         if event == "hook_resolved":
             # Only a hold this broker announced is its to end.
-            if not isinstance(rid, str) or rid not in self.relayed:
+            if rid not in self.relayed:
                 return
             self.relayed.discard(rid)
             self.replayed.discard(rid)
-            self.relay.emit({"event": "hook_resolved", "rid": rid})
+            self.relay.emit(self.resolved(rid))
             return
         if event == "hook":
+            self.relay.charge(self.home, events=1)
             rebuilt = self.followed_hook(message)
-            if rebuilt is not None:
-                self.relay.emit(rebuilt)
+            if rebuilt is None:
+                if rid in self.relayed:
+                    # Nothing any Mac could take, so nobody will hear of it.
+                    # The owner is told to let the agent go rather than have
+                    # it wait out the hold.
+                    self.forward_reply(rid, {})
+            elif not self.relay.emit(rebuilt) and rebuilt["held"]:
+                # Forgotten, or a replay of it would pass for one this Mac
+                # already shows.
+                self.relayed.discard(rid)
+                self.leave()
 
     def followed_hook(self, message):
         """A hook event from the broker, rebuilt for this helper's Mac, or
@@ -8688,7 +8985,8 @@ class HookHome(object):
         does; the rest is checked for shape and taken as data."""
         rid, path, body = message.get("rid"), message.get("path"), message.get("body")
         if not isinstance(rid, str) or not RELAYED_RID.match(rid) or not isinstance(path, str) \
-                or not HOOK_PATH.match(path) or not isinstance(body, dict):
+                or not HOOK_PATH.match(path) or not isinstance(body, dict) \
+                or not mac_can_read(body):
             return None
         account = message.get("account")
         if isinstance(account, str) and len(account) > HOOK_HEADER_MAX:
@@ -8715,14 +9013,25 @@ class HookHome(object):
         return rebuilt
 
     def forward_reply(self, rid, body):
+        """Passes a reply on to the owner this home is followed at. True once
+        it is sent, and only for a hold that owner has announced and not
+        ended, since no other could take it.
+
+        Never waited for. The thread that answers the Mac's requests, for
+        every home, passes these on, and a broker that does not read could
+        otherwise keep it for BROKER_SEND_TIMEOUT each time."""
         conn = self.broker
-        if conn is None:
-            return
+        if conn is None or rid not in self.relayed:
+            return False
         with self.broker_send:
             try:
+                if not can_write(conn):
+                    return False
                 conn.sendall(encode_lines([{"type": "reply", "rid": rid, "body": body}]))
+                return True
             except OSError:
                 drop_connection(conn)
+                return False
 
     # Owner
 
@@ -8735,14 +9044,12 @@ class HookHome(object):
             if self.closing:
                 return False
             self.followers[conn] = send_lock
-            open_holds = [(rid, held.message) for rid, held in self.pending.items()
+            open_holds = [(rid, held.lines) for rid, held in self.pending.items()
                           if not held.done.is_set()]
             send_lock.acquire()
         try:
-            messages = [{"type": "pending", "rids": [rid for rid, _ in open_holds]}]
-            for rid, message in open_holds:
-                messages += [{"type": "held", "rid": rid}, message]
-            conn.sendall(encode_lines(messages))
+            conn.sendall(encode_lines([{"type": "pending", "rids": [rid for rid, _ in open_holds]}])
+                         + b"".join(lines for _, lines in open_holds))
         except OSError:
             drop_connection(conn)
         finally:
@@ -8757,48 +9064,47 @@ class HookHome(object):
         with self.lock:
             return len(self.followers)
 
-    def broadcast(self, messages):
-        """Sends messages to every follower in one write each, and returns
-        how many took them. One that cannot take them in BROKER_SEND_TIMEOUT
-        is dropped, and reconnects."""
-        data = encode_lines(messages)
+    def broadcast(self, lines):
+        """Sends encoded lines to every follower in one write each. One that
+        cannot take them in BROKER_SEND_TIMEOUT is dropped, and reconnects."""
         with self.lock:
             followers = list(self.followers.items())
-        delivered = 0
         for conn, send_lock in followers:
             failed = False
             with send_lock:
                 try:
-                    conn.sendall(data)
+                    conn.sendall(lines)
                 except OSError:
                     failed = True
             if failed:
                 drop_connection(conn)
                 self.remove_follower(conn)
-            else:
-                delivered += 1
-        return delivered
 
-    def publish(self, message, held=False):
+    def publish(self, message, lines=None):
         """To every follower first, then queued for this helper's Mac, so a
-        Mac that is not reading delays nobody. Returns whether any Mac will
-        see it."""
-        delivered = self.broadcast(
-            ([{"type": "held", "rid": message["rid"]}] if held else []) + [message])
-        return self.relay.emit(message) or delivered > 0
+        Mac that is not reading delays nobody. Returns whether that Mac will
+        see it. `lines` is what followers are sent, when it is not just the
+        message."""
+        if lines is None and self.follower_count():
+            with self.turn:
+                lines = encode_lines([message])
+        if lines is not None:
+            self.broadcast(lines)
+        with self.turn:
+            return self.relay.emit(message)
 
     def resolve(self, rid, body):
         """Answers a held request with the first reply to reach it. True
-        when this home was holding that rid, answered or not."""
+        when that was this one: a reply that came second settled nothing,
+        and its Mac must not say that it did."""
         if not isinstance(rid, str) or not isinstance(body, dict):
             return False
         with self.lock:
             held = self.pending.get(rid)
-            if held is None:
+            if held is None or held.done.is_set():
                 return False
-            if not held.done.is_set():
-                held.body = body
-                held.done.set()
+            held.body = body
+            held.done.set()
         return True
 
     def permission_check(self, sock, body):
@@ -8813,7 +9119,7 @@ class HookHome(object):
             return peer, False, home_agent(peer_agent(sock), self.uid)
         if not is_holdable("PermissionRequest", peer):
             return peer, False, None
-        return peer, not grok_session(self.home, body.get("session_id")), None
+        return peer, not grok_session(self.home, body.get("session_id"), self.turn), None
 
     def decide(self, sock, body):
         """permission_check, bounded at DECIDE_SECONDS and by this home's
@@ -8829,6 +9135,7 @@ class HookHome(object):
             try:
                 return self.permission_check(sock, body)
             finally:
+                self.count()
                 with self.lock:
                     self.deciding -= 1
         try:
@@ -8839,6 +9146,31 @@ class HookHome(object):
                 self.deciding -= 1
             return refused
 
+    def hear(self, body, size):
+        """The body of a request that took `size` bytes, parsed, or None when
+        it is no JSON object the Mac could read, or its home is not to be
+        heard. A request that is over its home's rate, or whose home owes
+        time, is answered like any that is not forwarded, before it is parsed
+        or anything is looked up for it: no Mac hears of it, so nothing could
+        answer it, and its agent shows its own prompt."""
+        if not self.relay.admit(self.home, size):
+            return None
+        if not self.turn.acquire(timeout=TURN_SECONDS):
+            self.relay.drop(self.home)
+            return None
+        try:
+            # Asked again, since as many as a home may have can all be
+            # accepted before the first of them is counted.
+            if self.refuses():
+                return None
+            payload = parse_line(body)
+            if payload is not None and not mac_can_read(payload):
+                payload = None
+            self.count()
+            return payload
+        finally:
+            self.turn.release()
+
     def handle_post(self, handler):
         match = HOOK_PATH.match(handler.path)
         try:
@@ -8846,8 +9178,11 @@ class HookHome(object):
         except OSError:
             body = None
         handler.request_read = True
-        payload = parse_line(body) if body is not None else None
-        if match is None or payload is None or self.closing:
+        account = handler.headers.get("X-Claude-Account", "").strip() or None
+        payload = self.hear(body, handler.rfile.taken) if body is not None else None
+        # A follower takes no longer account either (followed_hook).
+        if match is None or payload is None or self.closing \
+                or (account is not None and len(account) > HOOK_HEADER_MAX):
             handler.answer({})
             return
         event = match.group(1)
@@ -8856,7 +9191,6 @@ class HookHome(object):
         peer, holdable, agent = [], event == "OpenCodePermission", None
         if event == "PermissionRequest":
             peer, holdable, agent = self.decide(handler.connection, payload)
-        account = handler.headers.get("X-Claude-Account", "").strip() or None
         message = {
             "event": "hook",
             "rid": uuid.uuid4().hex,
@@ -8870,6 +9204,8 @@ class HookHome(object):
             "held": holdable,
         }
         if holdable:
+            # The message has it, and hold lets go of it there.
+            del body, payload
             self.hold(handler, message)
             return
         # Answered before anything else happens, Grok above all: the Macs
@@ -8877,14 +9213,16 @@ class HookHome(object):
         handler.answer({})
         self.publish(message)
 
-    def can_answer(self):
-        """Whether any Mac could answer a hold here: this helper's own, if
-        it has been heard from lately, or one behind a follower."""
-        return self.relay.mac_live() or self.follower_count() > 0
+    def can_answer(self, held):
+        """Whether any Mac could answer a hold: this helper's own, if it was
+        told of it and has been heard from lately, or one behind a follower,
+        which leaves when its Mac cannot be told."""
+        return (held.told and self.relay.mac_live()) or self.follower_count() > 0
 
     def hold(self, handler, message):
         rid = message["rid"]
-        held = Held(handler.connection, message)
+        with self.turn:
+            held = Held(handler.connection, encode_lines([{"type": "held", "rid": rid}, message]))
         deadline = time.monotonic() + HOLD_SECONDS
         with self.lock:
             if self.closing:
@@ -8898,10 +9236,15 @@ class HookHome(object):
             handler.answer({})
             self.publish(message)
             return
-        if not self.publish(message, held=True) or not self.can_answer():
+        held.told = self.publish(message, held.lines)
+        # From here on its lines are enough: see Held.
+        message.clear()
+        if not self.can_answer(held):
             # No Mac will see this request, or none is awake to answer it,
             # and waiting out the hold would only stall the agent.
             self.resolve(rid, {})
+        # What it took so far, rather than when the wait is over.
+        self.count()
         gone = False
         while not held.done.is_set():
             remaining = deadline - time.monotonic()
@@ -8912,9 +9255,10 @@ class HookHome(object):
             if client_gone(held.conn):
                 gone = True
                 break
-            if not self.can_answer():
-                # The Mac went quiet mid-hold, and no follower is there to
-                # answer instead: let the agent show its own prompt.
+            if not self.can_answer(held):
+                # The Mac went quiet mid-hold, or the last follower left, and
+                # nobody is there to answer instead: let the agent show its
+                # own prompt.
                 self.resolve(rid, {})
         with self.lock:
             self.pending.pop(rid, None)
@@ -8925,7 +9269,11 @@ class HookHome(object):
             return
         if not gone:
             handler.answer(body if body is not None else {})
-        self.publish({"event": "hook_resolved", "rid": rid})
+        # A few words, which wait for no turn: until they are out, a row goes
+        # on offering Approve.
+        over = self.resolved(rid)
+        self.broadcast(encode_lines([over]))
+        self.relay.emit(over)
 
     # Shutdown
 
@@ -8953,7 +9301,7 @@ class HookHome(object):
             broker = self.broker
         self.stopped.set()
         if dropped:
-            self.broadcast([{"event": "hook_resolved", "rid": rid} for rid, _ in dropped])
+            self.broadcast(encode_lines([self.resolved(rid) for rid, _ in dropped]))
         with self.transition:
             with self.lock:
                 servers, self.servers = self.servers, []
@@ -8981,14 +9329,58 @@ class HookHome(object):
             server.server_close()
 
 
+class HomeShare(object):
+    """One home's part of this helper and of its line to its Mac: what the
+    home may still send and have done for it, what of it waits, and the
+    holds the Mac has been told of and not yet that they are over. Read and
+    changed under the relay's lock."""
+
+    def __init__(self, now):
+        self.events, self.bytes, self.work = HOME_EVENT_BURST, HOME_BYTE_BURST, HOME_WORK_BURST
+        self.filled = now
+        # Lines as they will be written, oldest first, so that what they
+        # take is what they are counted as.
+        self.lines = collections.deque()
+        self.lines_bytes = 0
+        # Bytes written for this home, in step with the others' (next_line).
+        self.sent = 0
+        self.told = set()
+        # Since the last snapshot: dropped for being over the rate, dropped
+        # for want of room while the Mac was not reading, and whether any of
+        # this home's threads had to wait for it to pay.
+        self.hurried = 0
+        self.unread = 0
+        self.slowed = False
+
+    @property
+    def waiting(self):
+        return len(self.lines)
+
+    def fill(self, now):
+        since, self.filled = max(0, now - self.filled), now
+        self.events = min(HOME_EVENT_BURST, self.events + since * HOME_EVENTS_PER_SECOND)
+        self.bytes = min(HOME_BYTE_BURST, self.bytes + since * HOME_BYTES_PER_SECOND)
+        self.work = min(HOME_WORK_BURST, self.work + since * HOME_WORK_PER_SECOND)
+
+    def take(self, size, now):
+        """One event of `size` bytes from the allowance, when it is there."""
+        self.fill(now)
+        if self.events < 1 or self.bytes < size:
+            return False
+        self.events -= 1
+        self.bytes -= size
+        return True
+
+
 class HookRelay(object):
-    """Every hook home this helper serves or follows. `emit` sends one event
-    to this helper's Mac; it is write_line except in tests. Events reach it
-    through a bounded queue and one writer thread, so a Mac that stops
-    reading never stalls a request or another Mac."""
+    """Every hook home this helper serves or follows. `emit` takes one line
+    for this helper's Mac; it is write_text except in tests. Events wait for
+    one writer thread, so a Mac that stops reading never stalls a request or
+    another Mac, and each home has its own share of the wait and of the
+    line, so one home's events never stand in another's way."""
 
     def __init__(self, emit=None, clock=None):
-        self.emit_line = emit if emit is not None else write_line
+        self.write = emit if emit is not None else write_text
         # Monotonic, and injectable so tests can let a Mac go quiet.
         self.clock = clock if clock is not None else time.monotonic
         # The helper was started by its Mac a moment ago.
@@ -8996,9 +9388,16 @@ class HookRelay(object):
         self.hubs = {}
         self.lock = threading.Lock()
         self.closed = False
-        self.dropped = 0
-        self.waiting = collections.Counter()
-        self.queue = queue.Queue(EMIT_QUEUE_SIZE)
+        self.shares = {}
+        # The shares with an event waiting, and where the one written last
+        # stood in bytes (next_line).
+        self.turns = []
+        self.reached = 0
+        self.ready = threading.Condition(self.lock)
+        # All that waits, in events and in bytes.
+        self.waiting = 0
+        self.waiting_bytes = 0
+        self.queue_size = EMIT_QUEUE_SIZE
         writer = threading.Thread(target=self.drain, name="swarmbar-emit")
         writer.daemon = True
         writer.start()
@@ -9016,51 +9415,170 @@ class HookRelay(object):
             last = self.last_heard
         return self.clock() - last <= MAC_QUIET_SECONDS
 
+    def share(self, home):
+        """A home's share, made on first use. The caller holds the lock."""
+        if home not in self.shares:
+            self.shares[home] = HomeShare(self.clock())
+        return self.shares[home]
+
+    def admit(self, home, size):
+        """Whether a home may send one more event, of `size` bytes as it
+        arrived. Asked once for each, on its way in and before any work is
+        done for it. One that may not is counted against that home and goes
+        nowhere."""
+        with self.lock:
+            share = self.share(home)
+            if share.take(size, self.clock()):
+                return True
+            share.hurried += 1
+            return False
+
+    def refuses(self, home):
+        """Whether a home owes time and is not to be heard, counting one
+        more event dropped when it does."""
+        with self.lock:
+            share = self.share(home)
+            share.fill(self.clock())
+            if share.work >= 0:
+                return False
+            share.hurried += 1
+            return True
+
+    def drop(self, home):
+        """Counts an event that went nowhere because its home had too much
+        else going."""
+        with self.lock:
+            self.share(home).hurried += 1
+
+    def charge(self, home, events=0, size=0, work=0):
+        """Counts what a home has had, whether or not it had that much left:
+        what it owes is what it waits for (owed)."""
+        with self.lock:
+            share = self.share(home)
+            share.fill(self.clock())
+            share.events -= events
+            share.bytes -= size
+            share.work -= work
+
+    def owed(self, home, sent=False):
+        """Seconds until a home will have paid for the time it has had, and
+        with `sent`, for the events and bytes too: what a thread reading its
+        broker or a follower waits for. 0 when it owes nothing."""
+        with self.lock:
+            share = self.share(home)
+            share.fill(self.clock())
+            waits = [-share.work / HOME_WORK_PER_SECOND]
+            if sent:
+                waits += [-share.events / HOME_EVENTS_PER_SECOND, -share.bytes / HOME_BYTES_PER_SECOND]
+            owed = max(0, *waits)
+            share.slowed = share.slowed or owed > MIN_REST_SECONDS
+            return owed
+
+    def fits(self, share, size):
+        """Whether one more line of `size` may wait for the Mac. The caller
+        holds the lock."""
+        return share.waiting < EMIT_HOME_SHARE and self.waiting < self.queue_size \
+            and share.lines_bytes + size <= EMIT_HOME_BYTES \
+            and self.waiting_bytes + size <= EMIT_QUEUE_BYTES
+
+    def has_room(self, home):
+        """Whether a home's next event may wait for the Mac, however long."""
+        with self.lock:
+            return self.fits(self.share(home), MAX_RELAYED_EVENT)
+
     def emit(self, message):
         """Queues an event for this helper's Mac. False when it was dropped:
-        the queue is full, or the event's home already has EMIT_HOME_SHARE
-        events waiting, so one home flooding its own socket cannot crowd
-        out another home's held request."""
-        home = message.get("home") if isinstance(message, dict) else None
+        as much as may wait is waiting, for its home or in all.
+
+        The end of a hold is never dropped, since the row would go on
+        offering Approve for a request that is over. It takes a place no
+        flood can fill: there is one for each held request the Mac was told
+        of, and those were let in under their home's share and rate. One
+        the Mac was never told of has nothing to end and is not sent, or a
+        broker could send them without end."""
+        home, rid = message.get("home"), message.get("rid")
+        line = json_line(message)
+        size = len(line)
         with self.lock:
-            if self.waiting[home] >= EMIT_HOME_SHARE:
-                self.dropped += 1
+            share = self.share(home)
+            if message.get("event") == "hook_resolved":
+                if rid not in share.told:
+                    return False
+                share.told.discard(rid)
+                share.events -= 1
+            elif not self.fits(share, size):
+                share.unread += 1
                 return False
-            self.waiting[home] += 1
-        try:
-            self.queue.put_nowait((home, message))
-            return True
-        except queue.Full:
-            with self.lock:
-                self.waiting[home] -= 1
-                self.dropped += 1
-            return False
+            elif message.get("held"):
+                share.told.add(rid)
+            if not share.lines:
+                share.sent = max(share.sent, self.reached)
+                self.turns.append(share)
+            share.lines.append(line)
+            share.lines_bytes += size
+            share.bytes -= size
+            self.waiting += 1
+            self.waiting_bytes += size
+            self.ready.notify()
+        return True
+
+    def next_line(self):
+        """The next line to write: from the home that has had the least
+        written for it, the longest waiting where that is even. One line
+        each in turn would hold a home of short events to one for every long
+        one of another's, on a link slow enough for lines to wait. A home
+        that has been quiet starts level with the rest. The caller holds the
+        lock and knows there is one."""
+        share = min(self.turns, key=lambda share: share.sent)
+        self.turns.remove(share)
+        self.reached = share.sent
+        line = share.lines.popleft()
+        share.sent += len(line)
+        if share.lines:
+            self.turns.append(share)
+        share.lines_bytes -= len(line)
+        self.waiting -= 1
+        self.waiting_bytes -= len(line)
+        return line
 
     def drain(self):
         while True:
-            try:
-                home, message = self.queue.get(timeout=0.2)
-            except queue.Empty:
-                if self.closed:
-                    return
-                continue
             with self.lock:
-                self.waiting[home] -= 1
+                if not self.turns:
+                    if self.closed:
+                        return
+                    self.ready.wait(0.2)
+                    continue
+                line = self.next_line()
             try:
-                self.emit_line(message)
+                self.write(line)
             except Exception:
                 # The Mac is gone or going. Its helper exits on stdin EOF.
                 pass
+
+    def dropped_warnings(self):
+        """What each home lost since the last call, a line for each reason."""
+        warnings = []
+        with self.lock:
+            for home, share in sorted(self.shares.items(), key=lambda item: str(item[0])):
+                if share.hurried:
+                    warnings.append("dropped %d hook events from %s: over the rate one home may send"
+                                    % (share.hurried, home))
+                if share.unread:
+                    warnings.append("dropped %d hook events from %s: the Mac was not reading"
+                                    % (share.unread, home))
+                if share.slowed:
+                    warnings.append("slowed hook events from %s: more at once than one home may send"
+                                    % home)
+                share.hurried = share.unread = 0
+                share.slowed = False
+        return warnings
 
     def refresh(self):
         """Starts a hub for every newly qualifying home and keeps the rest.
         Returns warnings: homes that cannot be served, which are retried on
         the next refresh, and events dropped since the last one."""
-        warnings = []
-        with self.lock:
-            dropped, self.dropped = self.dropped, 0
-        if dropped:
-            warnings.append("dropped %d hook events: the Mac was not reading" % dropped)
+        warnings = self.dropped_warnings()
         for home in hook_homes():
             with self.lock:
                 if self.closed:
@@ -9091,16 +9609,19 @@ class HookRelay(object):
 
     def handle_reply(self, request):
         """The hook_reply request. The rid is answered here when this helper
-        holds it, and otherwise passed to each owner it follows."""
+        holds it, and otherwise passed to the owner holding it, when this
+        helper follows that one. With neither, the request is over or never
+        was, and saying ok would have the Mac tell its user that an answer
+        was delivered which nothing was there to take."""
         rid, body = request.get("rid"), request.get("body")
         if not isinstance(rid, str) or not isinstance(body, dict):
             return {"ok": False, "error": "bad reply"}
         with self.lock:
             hubs = list(self.hubs.values())
-        if not any(hub.resolve(rid, body) for hub in hubs):
-            for hub in hubs:
-                hub.forward_reply(rid, body)
-        return {"ok": True}
+        if any(hub.resolve(rid, body) for hub in hubs) \
+                or any(hub.forward_reply(rid, body) for hub in hubs):
+            return {"ok": True}
+        return {"ok": False, "error": "no request here is waiting for that answer"}
 
     def close(self):
         with self.lock:
@@ -9819,8 +10340,16 @@ def apply_main(args, stdin=None):
     return 0
 
 
+# How long a thread that is computing keeps another waiting for its turn, in
+# seconds. python's own 5 ms is paid after every file looked at and every word
+# with a process, dozens of times to decide on one request, so while one home's
+# lines were parsed another's decision came too late and was refused.
+THREAD_TURN_SECONDS = 0.0005
+
+
 def main(stdin=None, stdout=None):
     global _OUT
+    sys.setswitchinterval(THREAD_TURN_SECONDS)
     stdin = stdin if stdin is not None else sys.stdin
     _OUT = stdout if stdout is not None else sys.stdout
     hold_watch_lock()

@@ -2980,6 +2980,24 @@ class CrossUserProbeTests(unittest.TestCase):
             self.assertTrue(check())
             self.assertLess(time.monotonic() - began, 0.5)
 
+    def test_an_index_past_its_limit_counts_as_grok_unread(self):
+        # Parsing one holds up every home's threads, and it is parsed for
+        # every request that might be held.
+        self.assertLessEqual(helper.GROK_INDEX_MAX_BYTES, 1024 * 1024)
+        os.makedirs(os.path.join(self.home, ".grok"))
+        with open(os.path.join(self.home, ".grok", "active_sessions.json"), "w") as handle:
+            json.dump([{"id": "g-%d" % n} for n in range(20)], handle)
+            size = handle.tell()
+        checks = (lambda: helper.grok_session(self.home, "claude-session"),
+                  lambda: self.answers("claude-session"))
+        for check in checks:
+            with mock.patch.object(helper, "GROK_INDEX_MAX_BYTES", size):
+                self.assertFalse(check())
+            with mock.patch.object(helper, "GROK_INDEX_MAX_BYTES", size - 1), \
+                    mock.patch.object(helper, "loads_untrusted") as parse:
+                self.assertTrue(check())
+                parse.assert_not_called()
+
     def test_more_session_directories_than_are_looked_at_count_as_grok(self):
         for index in range(5):
             os.makedirs(os.path.join(self.home, ".grok", "sessions", "cwd-%d" % index))
@@ -3218,6 +3236,14 @@ class ProtocolTests(unittest.TestCase):
             helper.probe_main()
         self.assertEqual(self.assert_strict_unicode(out.getvalue())["home"], "/home/\ufffd")
 
+    def test_serving_takes_short_turns_between_threads(self):
+        # With python's own, a request that is decided on while another
+        # home's lines are parsed is decided too late.
+        with mock.patch.object(helper.sys, "setswitchinterval") as turns:
+            self.run_main({"id": 1, "cmd": "ping"})
+        turns.assert_called_once_with(helper.THREAD_TURN_SECONDS)
+        self.assertLessEqual(helper.THREAD_TURN_SECONDS, 0.001)
+
     def test_ping_echoes_id(self):
         (reply,) = self.run_main({"id": 7, "cmd": "ping"})
         self.assertEqual(reply["id"], 7)
@@ -3271,6 +3297,61 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(len(lines), 1600)
         for line in lines:
             json.loads(line)
+
+    def test_an_answer_goes_ahead_of_the_events_that_wait(self):
+        # A home that floods always has its next line ready. Each time one
+        # was written its thread took the output back before the answer
+        # waiting for it had woken, and on a slow link lines of megabytes
+        # went first until the Mac gave up on the helper.
+        class SlowOut(object):
+            """Every line but the first waits for the test to let it by."""
+
+            def __init__(self):
+                self.lines, self.started = [], threading.Semaphore(0)
+                self.go = threading.Semaphore(0)
+
+            def write(self, text):
+                self.lines.append(json.loads(text))
+                self.started.release()
+                self.go.acquire(timeout=5)
+
+            def flush(self):
+                pass
+
+        out = SlowOut()
+        with mock.patch.object(helper, "_OUT", out):
+            relay = helper.HookRelay()
+            self.addCleanup(relay.close)
+            for n in range(6):
+                self.assertTrue(relay.emit({"event": "hook", "home": "/home/a", "n": n}))
+            # The first is on its way, and nothing takes its place.
+            self.assertTrue(out.started.acquire(timeout=5))
+            answers = [threading.Thread(target=helper.write_line, args=({"id": n},)) for n in (1, 2)]
+            for answer in answers:
+                answer.start()
+            self.assertTrue(wait_until(lambda: helper._TURN.answers == 2))
+            for _ in range(8):
+                out.go.release()
+            for answer in answers:
+                answer.join(5)
+            self.assertTrue(wait_until(lambda: len(out.lines) == 8))
+        self.assertEqual([line.get("n", "answer") for line in out.lines],
+                         [0, "answer", "answer", 1, 2, 3, 4, 5])
+        self.assertEqual(sorted(line["id"] for line in out.lines[1:3]), [1, 2])
+
+    def test_an_output_that_is_gone_keeps_nobody_waiting(self):
+        # The writer goes on to its next event, and the next answer fails
+        # as the last did rather than wait for a turn that never comes.
+        gone = mock.Mock()
+        gone.write.side_effect = BrokenPipeError
+        with mock.patch.object(helper, "_OUT", gone):
+            for _ in range(2):
+                with self.assertRaises(BrokenPipeError):
+                    helper.write_line({"id": 1})
+                with self.assertRaises(BrokenPipeError):
+                    helper.write_text("{}\n")
+        self.assertFalse(helper._TURN.writing)
+        self.assertEqual(helper._TURN.answers, 0)
 
     def test_homes_override(self):
         a = tempfile.mkdtemp(prefix="swarmbar-home-a-")
@@ -6689,7 +6770,8 @@ class TmuxBudgetTests(unittest.TestCase):
 class EventSink(object):
     """Collects what a relay sends its Mac, from any thread.
 
-    Works as an emit callable for HookRelay and as a stdout stream for main.
+    Works as an emit callable for HookRelay, which hands it lines, and as a
+    stdout stream for main.
     While `gate` is an unset Event, every emit blocks on it, which proves an
     answer reached the client before anything was forwarded.
     """
@@ -6700,12 +6782,12 @@ class EventSink(object):
         self.gate = None
         self.partial = ""
 
-    def __call__(self, obj):
+    def __call__(self, line):
         gate = self.gate
         if gate is not None:
             gate.wait(5)
         with self.cond:
-            self.events.append(obj)
+            self.events.append(json.loads(line))
             self.cond.notify_all()
 
     def write(self, text):
@@ -6750,12 +6832,68 @@ class FakeClock(object):
             self.now += seconds
 
 
+class ThreadClock(object):
+    """Processor time as a test deals it out: `spend` is what the calling
+    thread has just used. Stands in for helper.thread_seconds."""
+
+    def __init__(self):
+        self.local = threading.local()
+
+    def __call__(self):
+        return getattr(self.local, "seconds", 0.0)
+
+    def spend(self, seconds):
+        self.local.seconds = self() + seconds
+
+
+class Rests(object):
+    """Stands in for a hub's `stopped`: each wait moves the relay's clock on
+    by as much and is over at once, so that what a home is made to wait for
+    is tested without waiting."""
+
+    def __init__(self, clock):
+        self.clock = clock
+
+    def wait(self, seconds):
+        self.clock.advance(seconds)
+        return False
+
+    def set(self):
+        pass
+
+
 def is_hook(path):
     return lambda e: e.get("event") == "hook" and e.get("path") == path
 
 
 def is_resolved(rid):
     return lambda e: e.get("event") == "hook_resolved" and e.get("rid") == rid
+
+
+def nested(opening, closing, depth):
+    return opening * depth + b"1" + closing * depth
+
+
+# JSON to python and not to the Mac: numbers no double holds, an integer
+# past what its parser takes, and nesting past its limit, the last of them
+# read by python and too deep for it to write.
+UNREADABLE_ON_MAC = (b"NaN", b"-Infinity", b"1e999", b"9" * 200, nested(b"[", b"]", 300),
+                     nested(b'{"x":', b"}", 300), nested(b'{"x":', b"}", 700))
+READABLE_ON_MAC = (b"1.7976931348623157e+308", b"-" + b"9" * 90, b"true", b"null",
+                   nested(b"[", b"]", 200), nested(b'{"x":', b"}", 200))
+
+
+def everything_written(relay, sink):
+    """Waits until every request `relay` has taken is served and every event
+    that came of it is written, by sending one more behind them all, and
+    returns the events without it."""
+    servers = [server for hub in relay.hubs.values() for server in hub.servers]
+    marker = {"event": "marker", "home": "/marker", "rid": os.urandom(8).hex()}
+    if not (wait_until(lambda: not any(server.active for server in servers))
+            and wait_until(lambda: relay.waiting == 0) and relay.emit(marker)
+            and sink.wait_for(lambda e: e == marker)):
+        raise AssertionError("the relay did not come to rest")
+    return sink.matching(lambda e: e.get("event") != "marker")
 
 
 def wait_until(predicate, timeout=3):
@@ -6843,6 +6981,7 @@ class HookRelayTests(unittest.TestCase):
 
     DECISION = {"hookSpecificOutput": {"hookEventName": "PermissionRequest",
                                        "decision": {"behavior": "allow"}}}
+    NOBODY = {"ok": False, "error": "no request here is waiting for that answer"}
 
     def setUp(self):
         self.home = os.path.realpath(tempfile.mkdtemp(dir="/tmp", prefix="sbh-"))
@@ -7034,9 +7173,10 @@ class HookRelayTests(unittest.TestCase):
         self.assertEqual(follower.handle_reply({"rid": first["rid"], "body": decision}),
                          {"ok": True})
         self.assertEqual(read_response(client)[2], decision)
-        # The slower Mac's answer arrives after the first one won.
+        # The slower Mac's answer arrives after the first one won, and that
+        # Mac must not tell its user it was the one that counted.
         self.assertEqual(owner.handle_reply({"rid": first["rid"], "body": self.DECISION}),
-                         {"ok": True})
+                         self.NOBODY)
         self.assertIsNotNone(owner_sink.wait_for(is_resolved(first["rid"])))
         self.assertIsNotNone(follower_sink.wait_for(is_resolved(first["rid"])))
 
@@ -7073,7 +7213,7 @@ class HookRelayTests(unittest.TestCase):
                                      "body": {}}) + "\n")
             writer.flush()
             self.assertEqual(sink.wait_for(lambda e: e.get("id") == 5),
-                             {"ok": True, "id": 5})
+                             dict(self.NOBODY, id=5))
             writer.close()
             thread.join(3)
             self.assertFalse(thread.is_alive())
@@ -7270,7 +7410,7 @@ class HookRelayTests(unittest.TestCase):
         self.assertIsNotNone(event)
         self.assertEqual(read_response(self.post("Stop", {"n": 2}), timeout=2)[2], {})
         started = time.monotonic()
-        self.assertEqual(owner.handle_reply({"rid": "unknown", "body": {}}), {"ok": True})
+        self.assertEqual(owner.handle_reply({"rid": "unknown", "body": {}}), self.NOBODY)
         self.assertLess(time.monotonic() - started, 0.5)
         follower.handle_reply({"rid": event["rid"], "body": self.DECISION})
         self.assertEqual(read_response(client, timeout=2)[2], self.DECISION)
@@ -7328,9 +7468,9 @@ class HookRelayTests(unittest.TestCase):
         with mock.patch.object(helper, "EMIT_QUEUE_SIZE", 1):
             relay, _ = self.relay(blocked)
         read_response(self.post("Stop", {"n": 1}))
-        self.assertTrue(wait_until(lambda: relay.queue.qsize() == 0))
+        self.assertTrue(wait_until(lambda: relay.waiting == 0))
         read_response(self.post("Stop", {"n": 2}))
-        self.assertTrue(wait_until(lambda: relay.queue.qsize() == 1))
+        self.assertTrue(wait_until(lambda: relay.waiting == 1))
         client = self.post("PermissionRequest", {"session_id": "s1"})
         self.assertEqual(read_response(client, timeout=2)[2], {})
         self.assertEqual(self.hub(relay).pending, {})
@@ -7440,6 +7580,25 @@ class HookRelayTests(unittest.TestCase):
         self.assertEqual(read_response(client)[2], self.DECISION)
         self.assertIsNotNone(follower_sink.wait_for(is_resolved(event["rid"])))
 
+    def test_a_held_request_is_not_kept_parsed(self):
+        # It may wait for minutes, 32 of them for each home, and nested lists
+        # take thirty times the room parsed that they do as text.
+        relay, sink = self.relay()
+        mark = "mark-%s" % os.urandom(8).hex()
+        client, event = self.hold_one(relay, sink, {"session_id": "s1", "x": [mark]})
+        self.assertEqual(event["body"]["x"], [mark])
+        rid = event["rid"]
+        # What the test itself has of it.
+        del event
+        sink.events.clear()
+        self.assertTrue(wait_until(lambda: not any(
+            type(each) is list and each == [mark] for each in gc.get_objects())))
+        # A follower that comes now is told all the same.
+        _, late = self.relay()
+        self.assertEqual(late.wait_for(is_hook("/hook/PermissionRequest"))["body"]["x"], [mark])
+        relay.handle_reply({"rid": rid, "body": self.DECISION})
+        self.assertEqual(read_response(client)[2], self.DECISION)
+
     def drop_followers(self, owner):
         hub = self.hub(owner)
         with hub.lock:
@@ -7525,6 +7684,74 @@ class HookRelayTests(unittest.TestCase):
         follower.handle_reply({"rid": event["rid"], "body": self.DECISION})
         self.assertEqual(read_response(client)[2], self.DECISION)
 
+    def full_follower(self, owner):
+        """A follower of `owner` whose Mac is not reading, with as much
+        waiting for it as may. Returns it, its sink, and the gate that has
+        its Mac read again."""
+        sink = EventSink()
+        sink.gate = threading.Event()
+        self.addCleanup(sink.gate.set)
+        follower, _ = self.relay(sink)
+        self.assertTrue(wait_until(lambda: self.hub(owner).follower_count() == 1))
+        for n in range(6):
+            read_response(self.post("Stop", {"n": n}))
+        self.assertTrue(wait_until(lambda: not follower.has_room(self.home)))
+        return follower, sink, sink.gate
+
+    def test_a_request_one_mac_has_no_room_for_waits_for_the_other(self):
+        # A laptop asleep with its connection open takes nothing in. Answering
+        # {} for it would take the request off the screen of the Mac that is
+        # awake, and every other request on that host with it.
+        with mock.patch.object(helper, "EMIT_HOME_SHARE", 3):
+            owner, owner_sink = self.relay()
+            follower, follower_sink, gate = self.full_follower(owner)
+            client, event = self.hold_one(owner, owner_sink)
+            self.assertTrue(wait_until(lambda: self.hub(owner).follower_count() == 0))
+            # Nor is that helper back before its Mac could be shown anything.
+            with mock.patch.object(helper.HookHome, "connect_broker", return_value=None) as connect:
+                self.assertFalse(answered_within(client, 0.3))
+                connect.assert_not_called()
+            # Awake again, that Mac is shown the request too, and may be the
+            # one that answers it.
+            gate.set()
+            shown = follower_sink.wait_for(is_hook("/hook/PermissionRequest"))
+            self.assertEqual(shown, event)
+            self.assertEqual(follower.handle_reply({"rid": event["rid"], "body": self.DECISION}),
+                             {"ok": True})
+            self.assertEqual(read_response(client)[2], self.DECISION)
+
+    def test_a_request_no_mac_has_room_for_is_let_go(self):
+        # The owner's own Mac has gone quiet, and the only other cannot be
+        # told of it.
+        with mock.patch.object(helper, "EMIT_HOME_SHARE", 3):
+            owner, owner_sink, clock = self.quiet_relay()
+            self.full_follower(owner)
+            clock.advance(helper.MAC_QUIET_SECONDS + 1)
+            started = time.monotonic()
+            client = self.post("PermissionRequest", {"session_id": "s1"})
+            self.assertEqual(read_response(client, timeout=2)[2], {})
+            self.assertLess(time.monotonic() - started, 1.5)
+            self.assertEqual(self.hub(owner).pending, {})
+
+    def test_a_mac_that_was_never_told_does_not_keep_a_request_waiting(self):
+        # It is awake, but it has as much waiting as it may, so the request
+        # went to the other Mac alone, and that one has gone.
+        with mock.patch.object(helper, "EMIT_HOME_SHARE", 3):
+            blocked = EventSink()
+            blocked.gate = threading.Event()
+            self.addCleanup(blocked.gate.set)
+            owner, _ = self.relay(blocked)
+            for n in range(6):
+                read_response(self.post("Stop", {"n": n}))
+            self.assertTrue(wait_until(lambda: not owner.has_room(self.home)))
+            follower, sink = self.relay()
+            self.assertTrue(wait_until(lambda: self.hub(owner).follower_count() == 1))
+            client = self.post("PermissionRequest", {"session_id": "s1"})
+            self.assertIsNotNone(sink.wait_for(is_hook("/hook/PermissionRequest")))
+            self.assertFalse(answered_within(client, 0.2))
+            follower.close()
+            self.assertEqual(read_response(client, timeout=2)[2], {})
+
     def test_quiet_mac_still_hears_events(self):
         # Answering at once is about the agent; the event still goes out,
         # so a Mac that wakes sees what happened.
@@ -7568,6 +7795,65 @@ class HookRelayTests(unittest.TestCase):
                 True)
             self.assertFalse(answered_within(first, 0.1))
 
+    def test_a_reply_nothing_waits_for_is_not_reported_as_delivered(self):
+        # The Mac shows the row as answered on ok, so ok means a hold took
+        # it, here or at the owner this helper follows.
+        owner, owner_sink = self.relay()
+        follower, follower_sink = self.relay()
+        self.assertTrue(wait_until(lambda: self.hub(owner).follower_count() == 1))
+        client, event = self.hold_one(owner, owner_sink)
+        rid = event["rid"]
+        self.assertIsNotNone(follower_sink.wait_for(is_hook("/hook/PermissionRequest")))
+        for relay in (owner, follower):
+            self.assertEqual(relay.handle_reply({"rid": "never-held", "body": {}}), self.NOBODY)
+        self.assertEqual(follower.handle_reply({"rid": rid, "body": self.DECISION}), {"ok": True})
+        self.assertEqual(read_response(client)[2], self.DECISION)
+        # Over: neither the owner nor, once it has heard, the follower takes
+        # another for it.
+        self.assertIsNotNone(follower_sink.wait_for(is_resolved(rid)))
+        self.assertIsNotNone(owner_sink.wait_for(is_resolved(rid)))
+        for relay in (owner, follower):
+            self.assertEqual(relay.handle_reply({"rid": rid, "body": self.DECISION}), self.NOBODY)
+
+    def test_only_the_reply_that_counted_is_reported_as_delivered(self):
+        # The second one comes before the first has woken the hold, when the
+        # request is still listed though its answer is settled.
+        relay, _ = self.relay()
+        hub = self.hub(relay)
+        held = helper.Held(None, b"")
+        hub.pending["r1"] = held
+        self.assertEqual(relay.handle_reply({"rid": "r1", "body": self.DECISION}), {"ok": True})
+        self.assertEqual(relay.handle_reply({"rid": "r1", "body": {}}), self.NOBODY)
+        self.assertEqual(held.body, self.DECISION)
+        hub.pending.clear()
+
+    def test_a_reply_that_cannot_reach_the_owner_is_not_reported_as_delivered(self):
+        relay, _ = self.relay()
+        hub = self.hub(relay)
+        hub.relayed.add("r1")
+        self.assertEqual(relay.handle_reply({"rid": "r1", "body": {}}), self.NOBODY)
+        ours, theirs = socket.socketpair()
+        self.addCleanup(theirs.close)
+        self.addCleanup(ours.close)
+        hub.broker = ours
+        self.assertEqual(relay.handle_reply({"rid": "r1", "body": {}}), {"ok": True})
+        self.assertEqual(json.loads(theirs.recv(65536)), {"type": "reply", "rid": "r1", "body": {}})
+        ours.close()
+        self.assertEqual(relay.handle_reply({"rid": "r1", "body": {}}), self.NOBODY)
+        hub.broker = None
+        hub.relayed.clear()
+
+    def test_the_end_of_a_hold_names_its_home(self):
+        owner, owner_sink = self.relay()
+        follower, follower_sink = self.relay()
+        self.assertTrue(wait_until(lambda: self.hub(owner).follower_count() == 1))
+        client, event = self.hold_one(owner, owner_sink)
+        self.assertIsNotNone(follower_sink.wait_for(is_hook("/hook/PermissionRequest")))
+        owner.handle_reply({"rid": event["rid"], "body": {}})
+        for sink in (owner_sink, follower_sink):
+            self.assertEqual(sink.wait_for(is_resolved(event["rid"])),
+                             {"event": "hook_resolved", "rid": event["rid"], "home": self.home})
+
     def test_non_object_bodies_are_answered_and_not_forwarded(self):
         relay, sink = self.relay()
         for raw in (b"[1, 2]", b'"text"', b"7", b"[" * 100000 + b"]" * 100000):
@@ -7608,7 +7894,10 @@ class HookBudgetTests(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
         self.sink = EventSink()
-        self.relay = helper.HookRelay(emit=self.sink)
+        # Stopped unless a test moves it, so a home's allowance over time
+        # is exactly its burst however slowly the test runs.
+        self.clock = FakeClock()
+        self.relay = helper.HookRelay(emit=self.sink, clock=self.clock)
         self.addCleanup(self.relay.close)
         self.relay.refresh()
         self.clients = []
@@ -7673,7 +7962,7 @@ class HookBudgetTests(unittest.TestCase):
         # nearly GROK_INDEX_MAX_BYTES. Home b's Grok must still hear {}
         # well inside the 3 seconds Grok waits before taking a hook as
         # consent.
-        self.grok_index(self.a, "[" + "7" * (2 * 1024 * 1024) + "]")
+        self.grok_index(self.a, "[" + "7" * (helper.GROK_INDEX_MAX_BYTES - 2) + "]")
         self.grok_index(self.b, json.dumps({"sessions": [{"id": "g1"}]}))
         # Timed from before home a's request: the servers run in this
         # process, so a stall holding the GIL stalls this thread too, and
@@ -7733,6 +8022,506 @@ class HookBudgetTests(unittest.TestCase):
         self.assertIsNotNone(self.sink.wait_for(lambda e: e.get("home") == self.b))
         # Once the Mac has taken them, the home has its share again.
         self.assertTrue(wait_until(lambda: self.relay.emit({"event": "hook", "home": self.a})))
+
+    def from_home(self, home, event="hook"):
+        return self.sink.matching(lambda e: e.get("event") == event and e.get("home") == home)
+
+    def ask(self, home, event="PermissionRequest", body=None):
+        client = post_hook(home, event, body or {"session_id": "s1"})
+        self.clients.append(client)
+        return client
+
+    def test_a_flooding_home_is_held_to_its_rate_and_costs_no_other(self):
+        # The Mac takes each line the moment it is written here, so nothing
+        # ever waits and only the rate can hold the flood.
+        with mock.patch.object(helper, "HOME_EVENT_BURST", 20), \
+                mock.patch.object(helper, "HOME_EVENTS_PER_SECOND", 5):
+            for n in range(60):
+                self.assertEqual(read_response(self.ask(self.a, "Stop", {"n": n}))[2], {})
+            self.assertTrue(wait_until(lambda: len(self.from_home(self.a)) == 20))
+            # Another home's request gets through and is answered as ever.
+            held = self.ask(self.b)
+            asked = self.sink.wait_for(lambda e: e.get("home") == self.b and e.get("held"))
+            self.assertIsNotNone(asked)
+            self.assertEqual(self.relay.handle_reply({"rid": asked["rid"], "body": {"x": 1}}),
+                             {"ok": True})
+            self.assertEqual(read_response(held)[2], {"x": 1})
+            # What was over is counted, against the home that sent it alone.
+            warnings = [w for w in self.relay.refresh() if "dropped" in w]
+            self.assertEqual(len(warnings), 1, warnings)
+            self.assertIn("40", warnings[0])
+            self.assertIn(self.a, warnings[0])
+            self.assertEqual([w for w in self.relay.refresh() if "dropped" in w], [])
+            # A second later the home may send its rate more, and no more.
+            self.clock.advance(1)
+            for n in range(20):
+                read_response(self.ask(self.a, "Stop", {"n": n}))
+            everything_written(self.relay, self.sink)
+            self.assertEqual(len(self.from_home(self.a)), 25)
+
+    def send(self, home, request):
+        """One whole request as given, and what came back: the body of the
+        answer, or None for a connection closed without one."""
+        client = self.connect(home)
+        try:
+            client.sendall(request)
+        except OSError:
+            # Closed on it before all of it was read.
+            pass
+        try:
+            answer = read_response(client)
+        except OSError:
+            return None
+        return answer and answer[2]
+
+    def events_after(self, home, requests):
+        """How many of `requests`, sent one after another, reach the Mac."""
+        before = len(self.from_home(home))
+        for request in requests:
+            self.send(home, request)
+            everything_written(self.relay, self.sink)
+        return len(self.from_home(home)) - before
+
+    def request(self, body=b"{}", head=b"", event=b"Stop"):
+        return (b"POST /hook/%s HTTP/1.1\r\nHost: s\r\n%sContent-Length: %d\r\n\r\n%s"
+                % (event, head, len(body), body))
+
+    def test_a_home_is_held_to_its_bytes_over_time(self):
+        # 40 KB as it comes, and 40 KB again on its way to the Mac.
+        body = self.request(json.dumps({"session_id": "s1", "pad": "x" * 40000}).encode())
+        with mock.patch.object(helper, "HOME_BYTE_BURST", 200000), \
+                mock.patch.object(helper, "HOME_BYTES_PER_SECOND", 50000):
+            self.assertEqual(self.events_after(self.a, [body] * 5), 2)
+            self.assertEqual(self.events_after(self.b, [body]), 1)
+            self.clock.advance(1)
+            self.assertEqual(self.events_after(self.a, [body] * 2), 1)
+
+    def test_everything_a_request_carries_is_counted(self):
+        # The body was all that counted. A header, or an event's name, went
+        # to the Mac with it for nothing, 64 times a second.
+        with mock.patch.object(helper, "HOME_BYTE_BURST", 200000), \
+                mock.patch.object(helper, "HOME_BYTES_PER_SECOND", 1):
+            for request in (self.request(head=b"X-Claude-Account: " + b"a" * 45000 + b"\r\n"),
+                            self.request(event=b"S" * 45000),
+                            self.request(head=b"X-Other: " + b"a" * 60000 + b"\r\n")):
+                self.relay.shares.clear()
+                self.assertLessEqual(self.events_after(self.a, [request] * 5), 3, request[:40])
+                self.relay.shares.clear()
+
+    def test_what_an_event_grows_to_on_its_way_is_counted(self):
+        # python writes a byte outside ASCII as six, so what is cheap to
+        # send need not be cheap to pass on.
+        plain = self.request(b'{"pad": "' + b"x" * 10000 + b'"}')
+        grown = self.request(b'{"pad": "' + b"\x7f" * 10000 + b'"}')
+        with mock.patch.object(helper, "HOME_BYTE_BURST", 100000), \
+                mock.patch.object(helper, "HOME_BYTES_PER_SECOND", 1):
+            self.assertEqual(self.events_after(self.a, [plain] * 8), 5)
+            self.assertEqual(self.events_after(self.b, [grown] * 8), 2)
+
+    def test_an_account_longer_than_a_follower_takes_is_not_passed_on(self):
+        # http.server joins the lines of a folded header, so one could be as
+        # long as a hundred of them.
+        line = b"a" * 40000
+        folded = b"X-Claude-Account: " + line + b"\r\n " + line + b"\r\n"
+        self.assertEqual(self.send(self.a, self.request(head=folded)), {})
+        self.assertEqual(everything_written(self.relay, self.sink), [])
+        self.assertEqual(self.send(self.a, self.request(
+            head=b"X-Claude-Account: " + line + b"\r\n")), {})
+        self.assertEqual([e["account"] for e in everything_written(self.relay, self.sink)],
+                         [line.decode()])
+
+    def test_a_head_of_more_than_its_share_is_cut_off(self):
+        # A hundred lines of 64 KB are what http.server takes by itself, from
+        # each of 64 connections.
+        lines = b"".join(b"X-%d: %s\r\n" % (n, b"y" * 60000) for n in range(20))
+        client = self.connect(self.a)
+        try:
+            client.sendall(self.request(head=lines))
+        except OSError:
+            pass
+        self.assertTrue(wait_until(lambda: not self.relay.hubs[self.a].servers[0].active))
+        self.assertEqual(everything_written(self.relay, self.sink), [])
+        # As many lines as a client sends, or twice that, are no trouble.
+        lines = b"".join(b"X-%d: y\r\n" % n for n in range(60))
+        self.assertEqual(self.send(self.a, self.request(head=lines)), {})
+        self.assertEqual(len(everything_written(self.relay, self.sink)), 1)
+
+    def chunked(self, chunks, trailers=b""):
+        return (b"POST /hook/Stop HTTP/1.1\r\nHost: s\r\nTransfer-Encoding: chunked\r\n\r\n"
+                + b"".join(b"%x\r\n%s\r\n" % (len(chunk), chunk) for chunk in chunks)
+                + b"0\r\n" + trailers + b"\r\n")
+
+    def test_a_body_in_more_chunks_than_a_client_sends_is_not_read(self):
+        # Each is a few lines of python however little it holds. 256 KB a
+        # byte at a time, from every connection a home may have, stopped the
+        # helper for every other home until the Mac ended it.
+        body = b'{"session_id": "s1", "pad": "%s"}' % (b"x" * 5000)
+        by = lambda size: [body[i:i + size] for i in range(0, len(body), size)]
+        self.assertEqual(self.send(self.a, self.chunked(by(64), b"X-After: 1\r\n")), {})
+        self.assertEqual([e["body"] for e in everything_written(self.relay, self.sink)],
+                         [json.loads(body)])
+        reads = []
+        real = helper.CountedReader.read
+        with mock.patch.object(helper.CountedReader, "read",
+                               lambda reader, size=-1: (reads.append(size), real(reader, size))[1]):
+            self.send(self.a, self.chunked(by(1)))
+            self.assertTrue(wait_until(lambda: not self.relay.hubs[self.a].servers[0].active))
+        self.assertLessEqual(len(reads), helper.MAX_HOOK_CHUNKS + 1)
+        self.assertEqual(len(everything_written(self.relay, self.sink)), 1)
+
+    def test_what_follows_the_last_chunk_is_read_a_few_lines_of(self):
+        lines = []
+        real = helper.CountedReader.readline
+        with mock.patch.object(helper.CountedReader, "readline",
+                               lambda reader, size=-1: (lines.append(size), real(reader, size))[1]):
+            self.assertIn(self.send(self.a, self.chunked([b"{}"], b"a: b\r\n" * 5000)), ({}, None))
+        self.assertLessEqual(len(lines), 10 + helper.MAX_HOOK_TRAILERS)
+
+    def costly(self, seconds, name="parse_line"):
+        """Has every call of one of the helper's functions take the thread
+        that makes it this much processor time, and counts them."""
+        clock, calls, real = ThreadClock(), [], getattr(helper, name)
+
+        def work(*args, **kwargs):
+            calls.append(args)
+            clock.spend(seconds)
+            return real(*args, **kwargs)
+        for patch in (mock.patch.object(helper, "thread_seconds", clock),
+                      mock.patch.object(helper, name, work)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        return calls
+
+    def test_a_home_past_its_time_is_turned_away_at_once_and_no_other_is(self):
+        # What a home sends is cheap for it and can be dear to take, and the
+        # threads of every home, the request loop's included, run one at a
+        # time. Here each request takes a second of the processor.
+        calls = self.costly(1)
+        for _ in range(helper.HOME_WORK_BURST + 1):
+            # The last is taken while the home owes nothing yet.
+            self.assertEqual(read_response(self.ask(self.a, "Stop"))[2], {})
+        self.assertTrue(wait_until(lambda: self.relay.shares[self.a].work == -1))
+        began = time.monotonic()
+        for event in (b"Stop", b"PermissionRequest", b"OpenCodePermission"):
+            self.assertIsNone(self.send(self.a, self.request(event=event)))
+        # Kept waiting instead, a Grok of theirs would take it for consent.
+        self.assertLess(time.monotonic() - began, 2)
+        # Meanwhile the other home is served as ever.
+        self.assertEqual(read_response(self.ask(self.b, "Stop"))[2], {})
+        self.assertEqual(len(calls), helper.HOME_WORK_BURST + 2)
+        # What was turned away is counted, against that home alone.
+        dropped = [w for w in self.relay.refresh() if "dropped" in w]
+        self.assertEqual(len(dropped), 1, dropped)
+        self.assertIn("dropped 3 hook events from %s" % self.a, dropped[0])
+        # Once it has paid, it is heard again.
+        self.clock.advance(1 / helper.HOME_WORK_PER_SECOND)
+        self.assertEqual(read_response(self.ask(self.a, "Stop"))[2], {})
+        self.assertEqual(len(calls), helper.HOME_WORK_BURST + 3)
+
+    def test_requests_accepted_together_are_not_all_gone_through(self):
+        # As many as a home may have can be in before the first is counted,
+        # and one after another they were many times its share.
+        clock, gate, calls, parse = ThreadClock(), threading.Event(), [], helper.parse_line
+        self.addCleanup(gate.set)
+
+        def costly(line):
+            calls.append(line)
+            gate.wait(5)
+            clock.spend(helper.HOME_WORK_BURST + 1)
+            return parse(line)
+        with mock.patch.object(helper, "thread_seconds", clock), \
+                mock.patch.object(helper, "parse_line", costly):
+            clients = [self.ask(self.a, "Stop") for _ in range(helper.MAX_HOOK_CONNECTIONS)]
+            server = self.relay.hubs[self.a].servers[0]
+            self.assertTrue(wait_until(lambda: server.active == len(clients)))
+            gate.set()
+            # All are answered at once, and the first alone was looked at.
+            for client in clients:
+                self.assertEqual(read_response(client)[2], {})
+            self.assertEqual(len(calls), 1)
+        self.assertEqual(len(everything_written(self.relay, self.sink)), 1)
+
+    def test_a_request_is_answered_when_its_turn_does_not_come(self):
+        # Behind a queue of the longest bodies there are, a home's own Grok
+        # would wait past the 3 seconds it takes for consent.
+        with mock.patch.object(helper, "TURN_SECONDS", 0.1), \
+                mock.patch.object(helper, "parse_line") as parse, \
+                self.relay.hubs[self.a].turn:
+            for event in (b"PermissionRequest", b"Stop"):
+                self.assertEqual(self.send(self.a, self.request(event=event)), {})
+            parse.assert_not_called()
+        self.assertTrue(any("dropped 2 hook events from %s" % self.a in w for w in self.relay.refresh()))
+        self.assertEqual(everything_written(self.relay, self.sink), [])
+        self.assertLess(helper.TURN_SECONDS + helper.DECIDE_SECONDS, 3)
+
+    def test_turning_a_home_away_takes_next_to_no_time(self):
+        # Whoever makes the connections can do nothing else, and closing them
+        # as fast as they came would be a thread that never rests.
+        self.costly(helper.HOME_WORK_BURST + 1)
+        read_response(self.ask(self.a, "Stop"))
+        hub = self.relay.hubs[self.a]
+        self.assertTrue(wait_until(lambda: self.relay.shares[self.a].work < 0))
+        waits = []
+        stopped, hub.stopped = hub.stopped, mock.Mock()
+        self.addCleanup(setattr, hub, "stopped", stopped)
+        hub.stopped.wait.side_effect = waits.append
+        for _ in range(5):
+            self.assertIsNone(self.send(self.a, self.request()))
+        self.assertEqual(waits, [helper.REFUSAL_SECONDS] * 5)
+        # Sixteen may be waiting to be accepted, each behind the others.
+        self.assertLess(16 * helper.REFUSAL_SECONDS, 1)
+
+    def test_the_end_of_a_hold_waits_for_no_turn(self):
+        # A row goes on offering Approve until it is out, and what its home
+        # has yet to pay for can be a long wait.
+        held = self.ask(self.a)
+        asked = self.sink.wait_for(lambda e: e.get("home") == self.a and e.get("held"))
+        with self.relay.hubs[self.a].turn:
+            self.assertEqual(self.relay.handle_reply({"rid": asked["rid"], "body": {"x": 1}}),
+                             {"ok": True})
+            self.assertEqual(read_response(held)[2], {"x": 1})
+            self.assertIsNotNone(self.sink.wait_for(is_resolved(asked["rid"])))
+
+    def test_a_request_that_comes_to_nothing_is_paid_for(self):
+        # Its chunks are none, so it never counts as an event, but it had to
+        # be read to find that out.
+        self.costly(helper.HOME_WORK_BURST + 1, "read_hook_body")
+        broken = self.request(b"zz\r\n").replace(b"Content-Length: 4", b"Transfer-Encoding: chunked")
+        self.assertEqual(self.send(self.a, broken), {})
+        self.assertTrue(wait_until(lambda: self.relay.shares[self.a].work == -1))
+        self.assertIsNone(self.send(self.a, self.request()))
+        self.assertEqual(self.send(self.b, self.request()), {})
+
+    def test_a_decision_is_paid_for_by_its_home(self):
+        # It runs on a thread of its own, and how long it takes is up to what
+        # the home keeps in its Grok state.
+        self.costly(2, "names_session")
+        self.grok_index(self.a, "{}")
+        client = self.ask(self.a)
+        self.assertIsNotNone(self.sink.wait_for(lambda e: e.get("home") == self.a))
+        self.assertAlmostEqual(self.relay.shares[self.a].work, helper.HOME_WORK_BURST - 2, places=1)
+        client.close()
+
+    def test_a_homes_requests_are_gone_through_one_at_a_time(self):
+        # Each thread that is busy gets the same turn, so as many of one
+        # home's as it has connections left other homes a small part.
+        busy, most, lock = [0], [0], threading.Lock()
+        parse, names = helper.parse_line, helper.names_session
+
+        def slow(real):
+            def work(*args):
+                with lock:
+                    busy[0] += 1
+                    most[0] = max(most[0], busy[0])
+                time.sleep(0.02)
+                with lock:
+                    busy[0] -= 1
+                return real(*args)
+            return work
+        self.grok_index(self.a, "{}")
+        with mock.patch.object(helper, "parse_line", slow(parse)), \
+                mock.patch.object(helper, "names_session", slow(names)):
+            clients = [self.ask(self.a) for _ in range(helper.MAX_HOOK_CONNECTIONS)]
+            self.assertTrue(wait_until(
+                lambda: len(self.from_home(self.a)) == helper.MAX_HOOK_CONNECTIONS))
+        self.assertEqual(most[0], 1)
+        for client in clients:
+            client.close()
+
+    def test_a_followers_lines_are_paid_for_by_its_home(self):
+        calls = self.costly(1)
+        follower = self.connect(self.a, "broker.sock")
+        self.assertTrue(follower.recv(65536))
+        follower.sendall(b"{}\n" * 50)
+        self.assertTrue(wait_until(lambda: len(calls) == helper.HOME_WORK_BURST + 1))
+        self.assertFalse(wait_until(lambda: len(calls) > helper.HOME_WORK_BURST + 1, 0.3))
+        self.clock.advance(1 / helper.HOME_WORK_PER_SECOND)
+        self.assertTrue(wait_until(lambda: len(calls) == helper.HOME_WORK_BURST + 2))
+
+    def test_a_line_longer_than_a_reply_is_never_parsed(self):
+        # Nested lists of a few megabytes, from someone who says they are a
+        # follower, held up every home for seconds a line.
+        with mock.patch.object(helper, "parse_line") as parse:
+            follower = self.connect(self.a, "broker.sock")
+            self.assertTrue(follower.recv(65536))
+            try:
+                follower.sendall(b"[" * (helper.MAX_REPLY_LINE + 1) + b"\n")
+            except OSError:
+                pass
+            self.assertTrue(connection_dropped(follower))
+            parse.assert_not_called()
+        self.assertTrue(wait_until(lambda: self.relay.hubs[self.a].follower_count() == 0))
+
+    def test_a_request_over_its_homes_rate_is_answered_at_once(self):
+        # Dropped with nobody told, so its agent must not wait for an answer
+        # that cannot come. Nor is anything looked up for it: that runs ps.
+        with mock.patch.object(helper, "HOME_EVENT_BURST", 1), \
+                mock.patch.object(helper, "HOME_EVENTS_PER_SECOND", 0):
+            read_response(self.ask(self.a, "Stop"))
+            with mock.patch.object(helper.HookHome, "decide") as decide, \
+                    mock.patch.object(helper, "parse_line") as parse:
+                self.assertEqual(read_response(self.ask(self.a), timeout=2)[2], {})
+                self.assertEqual(read_response(self.ask(self.a, "OpenCodePermission", {"id": "p"}),
+                                               timeout=2)[2], {})
+                decide.assert_not_called()
+                parse.assert_not_called()
+            self.assertEqual(self.relay.hubs[self.a].pending, {})
+            everything_written(self.relay, self.sink)
+            self.assertEqual(len(self.from_home(self.a)), 1)
+
+    def test_a_working_home_never_meets_its_limits(self):
+        # Twenty agents in one home, each starting eight tool calls that ask
+        # first in the same instant: three events a call. Then an hour of
+        # each finishing three calls a second without a pause.
+        size = 2048
+        event = {"event": "hook", "home": self.a, "body": {"pad": "x" * size}}
+        self.sink.gate = threading.Event()
+        self.addCleanup(self.sink.gate.set)
+        for n in range(480):
+            self.assertTrue(self.relay.admit(self.a, size), n)
+            # The Mac is reading nothing at all meanwhile, as while a large
+            # snapshot is on the wire ahead of it.
+            self.assertTrue(self.relay.emit(event), n)
+        self.sink.gate.set()
+        self.assertTrue(wait_until(lambda: self.relay.waiting == 0))
+        for second in range(3600):
+            self.clock.advance(1)
+            for n in range(60):
+                self.assertTrue(self.relay.admit(self.a, size), (second, n))
+        self.assertEqual([w for w in self.relay.refresh() if "dropped" in w], [])
+        # And the largest body the socket takes, fifteen times over, each
+        # passed on before the next.
+        largest = {"event": "hook", "home": self.b, "body": {"pad": "x" * (helper.MAX_HOOK_BODY - 11)}}
+        for n in range(15):
+            self.assertTrue(self.relay.admit(self.b, helper.MAX_HOOK_BODY + 400), n)
+            self.assertTrue(self.relay.emit(largest), n)
+            self.assertTrue(wait_until(lambda: self.relay.waiting == 0))
+
+    def test_the_end_of_a_hold_is_never_dropped(self):
+        # A lost one leaves a row offering Approve for a request that is
+        # over. Here the Mac reads nothing, and both homes have filled all
+        # that may wait for it.
+        self.sink.gate = threading.Event()
+        self.addCleanup(self.sink.gate.set)
+        with mock.patch.object(helper, "EMIT_HOME_SHARE", 4):
+            asked = {"event": "hook", "home": self.b, "rid": "r1", "held": True}
+            self.assertTrue(self.relay.emit(asked))
+            # In the writer's hands, where it stays until the gate opens.
+            self.assertTrue(wait_until(lambda: self.relay.waiting == 0))
+            for home in (self.a, self.b):
+                for _ in range(10):
+                    self.relay.emit({"event": "hook", "home": home})
+            self.relay.queue_size = self.relay.waiting
+            self.assertFalse(self.relay.emit({"event": "hook", "home": "/home/c"}))
+            over = {"event": "hook_resolved", "rid": "r1", "home": self.b}
+            self.assertTrue(self.relay.emit(over))
+            # Once: a second one has nothing left to end.
+            self.assertFalse(self.relay.emit(over))
+        self.sink.gate.set()
+        self.assertIsNotNone(self.sink.wait_for(is_resolved("r1")))
+        self.assertTrue(wait_until(lambda: self.relay.waiting == 0))
+        mine = self.sink.matching(lambda e: e.get("rid") == "r1")
+        self.assertEqual(mine, [asked, over])
+
+    def test_one_homes_resolutions_never_push_out_anothers(self):
+        # Every end of a hold used to count under one share for all homes.
+        self.sink.gate = threading.Event()
+        self.addCleanup(self.sink.gate.set)
+        rid = "victim"
+        self.assertTrue(self.relay.emit({"event": "hook", "home": self.b, "rid": rid, "held": True}))
+        for n in range(3000):
+            self.relay.emit({"event": "hook", "home": self.a, "rid": "a%d" % n, "held": True})
+            self.relay.emit({"event": "hook_resolved", "home": self.a, "rid": "a%d" % n})
+        self.assertLessEqual(self.relay.shares[self.a].waiting, helper.EMIT_HOME_SHARE + 1)
+        self.assertTrue(self.relay.emit({"event": "hook_resolved", "home": self.b, "rid": rid}))
+        self.sink.gate.set()
+        self.assertIsNotNone(self.sink.wait_for(is_resolved(rid)))
+
+    def test_the_end_of_a_hold_the_mac_never_heard_of_is_not_sent(self):
+        self.assertFalse(self.relay.emit({"event": "hook_resolved", "home": self.a, "rid": "x"}))
+        # Dropped for want of room, and then over: nothing to say either.
+        with mock.patch.object(helper, "EMIT_HOME_SHARE", 0):
+            self.assertFalse(self.relay.emit(
+                {"event": "hook", "home": self.a, "rid": "y", "held": True}))
+        self.assertFalse(self.relay.emit({"event": "hook_resolved", "home": self.a, "rid": "y"}))
+        self.assertEqual(everything_written(self.relay, self.sink), [])
+
+    def test_an_event_the_mac_cannot_read_holds_nobody(self):
+        # python reads and writes all of these, and the Mac refuses the
+        # whole line, so the request was held with nobody told of it. Any
+        # user can send them, and a hundred such lines are what the Mac takes
+        # a broken helper to send.
+        for value in UNREADABLE_ON_MAC:
+            raw = b'{"session_id": "s1", "x": %s}' % value
+            with mock.patch.object(helper.HookHome, "decide") as decide:
+                client = post_hook(self.a, "PermissionRequest", raw=raw)
+                self.clients.append(client)
+                self.assertEqual(read_response(client, timeout=2)[2], {}, raw[:60])
+                decide.assert_not_called()
+        self.assertEqual(everything_written(self.relay, self.sink), [])
+        for value in READABLE_ON_MAC:
+            raw = b'{"session_id": "s1", "x": %s}' % value
+            client = post_hook(self.a, "Stop", raw=raw)
+            self.clients.append(client)
+            read_response(client)
+        self.assertEqual(len(everything_written(self.relay, self.sink)), len(READABLE_ON_MAC))
+
+    def test_homes_take_turns_on_a_slow_line(self):
+        # On a link slower than what one home may send, its backlog must not
+        # stand between another home's held request and the Mac.
+        self.sink.gate = threading.Event()
+        self.addCleanup(self.sink.gate.set)
+        for n in range(200):
+            self.assertTrue(self.relay.emit({"event": "hook", "home": self.a, "n": n}))
+        self.assertTrue(self.relay.emit({"event": "hook", "home": self.b, "held": True, "rid": "b"}))
+        self.sink.gate.set()
+        self.assertTrue(wait_until(lambda: len(self.sink.events) == 201))
+        order = [e["home"] for e in self.sink.events]
+        self.assertLessEqual(order.index(self.b), 3)
+        self.assertEqual([e["n"] for e in self.sink.events if e["home"] == self.a], list(range(200)))
+
+    def test_turns_on_the_line_follow_what_each_home_sends(self):
+        # One line each in turn would let a home of the longest events hold
+        # another to one of its own for each of those, on a slow link.
+        self.sink.gate = threading.Event()
+        self.addCleanup(self.sink.gate.set)
+        self.assertTrue(self.relay.emit({"event": "hook", "home": "/first"}))
+        self.assertTrue(wait_until(lambda: self.relay.waiting == 0))
+        for n in range(4):
+            self.assertTrue(self.relay.emit({"event": "hook", "home": self.a, "pad": "x" * 500000}))
+        for n in range(200):
+            self.assertTrue(self.relay.emit({"event": "hook", "home": self.b, "n": n}))
+        self.sink.gate.set()
+        self.assertTrue(wait_until(lambda: len(self.sink.events) == 205))
+        order = [e["home"] for e in self.sink.events[1:]]
+        last_of_b = len(order) - 1 - order[::-1].index(self.b)
+        self.assertLessEqual(order[:last_of_b].count(self.a), 1)
+
+    def test_a_quiet_home_is_owed_no_more_than_its_turn(self):
+        long = {"event": "hook", "pad": "x" * 100000}
+        for _ in range(30):
+            self.assertTrue(self.relay.emit(dict(long, home=self.a)))
+        self.assertTrue(wait_until(lambda: len(self.sink.events) == 30))
+        self.sink.gate = threading.Event()
+        self.addCleanup(self.sink.gate.set)
+        self.assertTrue(self.relay.emit({"event": "hook", "home": "/first"}))
+        self.assertTrue(wait_until(lambda: self.relay.waiting == 0))
+        for home in (self.a, self.b):
+            for _ in range(20):
+                self.assertTrue(self.relay.emit(dict(long, home=home)))
+        self.sink.gate.set()
+        self.assertTrue(wait_until(lambda: len(self.sink.events) == 71))
+        order = [e["home"] for e in self.sink.events[31:]]
+        self.assertIn(order[:20].count(self.a), range(8, 13))
+
+    def test_what_waits_for_the_mac_is_bounded_in_bytes(self):
+        self.sink.gate = threading.Event()
+        self.addCleanup(self.sink.gate.set)
+        event = {"event": "hook", "home": self.a, "pad": "x" * (512 * 1024)}
+        taken = sum(self.relay.emit(event) for _ in range(40))
+        self.assertLessEqual(taken * 512 * 1024, helper.EMIT_HOME_BYTES + 512 * 1024)
+        self.assertGreater(taken, 4)
+        self.assertTrue(self.relay.emit({"event": "hook", "home": self.b}))
 
 
 class FollowerRelayTests(unittest.TestCase):
@@ -7868,7 +8657,223 @@ class FollowerRelayTests(unittest.TestCase):
         self.assertEqual(self.sent, [])
         self.hub.relay_message({"type": "held", "rid": "r4"})
         self.hub.relay_message({"event": "hook_resolved", "rid": "r4", "home": "/root"})
-        self.assertEqual(self.sent, [{"event": "hook_resolved", "rid": "r4"}])
+        self.assertEqual(self.sent, [{"event": "hook_resolved", "rid": "r4", "home": self.home}])
+
+    def followed(self, **limits):
+        """This hub under a real relay, and the socket its broker holds. What
+        its home is made to wait for passes at once, on the relay's clock."""
+        self.clock = FakeClock()
+        sink = EventSink()
+        relay = helper.HookRelay(emit=sink, clock=self.clock)
+        self.addCleanup(relay.close)
+        self.hub = helper.HookHome(relay, self.home)
+        self.hub.stopped = Rests(self.clock)
+        ours, theirs = socket.socketpair()
+        self.addCleanup(theirs.close)
+        self.addCleanup(ours.close)
+        theirs.settimeout(2)
+        self.hub.broker = ours
+        # Threads take no processor time but what a test gives them.
+        for name, value in dict({"thread_seconds": ThreadClock()}, **limits).items():
+            patch = mock.patch.object(helper, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        return relay, sink, theirs
+
+    def read_from_broker(self, data):
+        """Has the hub read `data` and then EOF, as from a broker that sends
+        as fast as it is read. Returns when each line was parsed, in seconds
+        on the relay's clock."""
+        began, parsed, parse = self.clock(), [], helper.parse_line
+
+        def note(line):
+            parsed.append(self.clock() - began)
+            return parse(line)
+        reads = [data[i:i + 65536] for i in range(0, len(data), 65536)] + [b""]
+        conn = mock.Mock()
+        conn.recv.side_effect = lambda size: reads.pop(0)
+        with mock.patch.object(helper, "parse_line", side_effect=note):
+            self.hub.read_broker(conn)
+        return parsed
+
+    def test_a_brokers_events_are_read_at_its_homes_rate_and_none_is_lost(self):
+        relay, sink, _ = self.followed(HOME_EVENT_BURST=20, HOME_EVENTS_PER_SECOND=5)
+        lines = helper.encode_lines([self.hook(rid="r%d" % n) for n in range(100)])
+        parsed = self.read_from_broker(lines)
+        self.assertEqual(len(parsed), 100)
+        for n, at in enumerate(parsed):
+            self.assertLessEqual(n + 1, 20 + 5 * at + 2, "%d lines in %.1f s" % (n + 1, at))
+        self.assertLess(parsed[-1], 20)
+        self.assertEqual([e["rid"] for e in everything_written(relay, sink)],
+                         ["r%d" % n for n in range(100)])
+        self.assertEqual([w.split(" from ")[0] for w in relay.dropped_warnings()], ["slowed hook events"])
+
+    def test_a_brokers_lines_are_paid_for_by_their_length(self):
+        # Whatever they turn out to mean: nothing is known of that before
+        # they are parsed, and parsing is what costs.
+        relay, sink, _ = self.followed(HOME_BYTE_BURST=100000, HOME_BYTES_PER_SECOND=10000)
+        parsed = self.read_from_broker((b'{"type": "none", "x": "' + b"x" * 9977 + b'"}\n') * 30)
+        self.assertEqual(len(parsed), 30)
+        for n, at in enumerate(parsed):
+            self.assertLessEqual(10000 * n, 100000 + 10000 * at + 1000, "%d lines in %.1f s" % (n, at))
+        self.assertLess(parsed[-1], 21)
+        self.assertEqual(everything_written(relay, sink), [])
+
+    def test_a_brokers_lines_are_paid_for_by_the_time_they_take(self):
+        # Blank ones and words about holds cost it nothing to send, by the
+        # million, and each is a little python here.
+        spending = ThreadClock()
+        relay, _, _ = self.followed(thread_seconds=spending)
+        parse = helper.parse_line
+
+        def costly(line):
+            spending.spend(0.5)
+            return parse(line)
+        for line in (b"\n", b'{"type": "held", "rid": "x"}\n', b'{"type": "pending", "rids": []}\n'):
+            relay.shares.clear()
+            with mock.patch.object(helper, "parse_line", costly):
+                parsed = self.read_from_broker(line * 20)
+            for n, at in enumerate(parsed):
+                self.assertLessEqual(0.5 * n, helper.HOME_WORK_BURST + helper.HOME_WORK_PER_SECOND * at + 0.6)
+            self.assertGreater(
+                parsed[-1], (0.5 * 18 - helper.HOME_WORK_BURST) / helper.HOME_WORK_PER_SECOND)
+
+    def test_a_line_longer_than_an_event_ends_the_brokers_connection_unparsed(self):
+        # Parsing one of 8 MB held every thread of this process up for
+        # seconds, whoever they were working for.
+        relay, sink, _ = self.followed()
+        whole = helper.encode_lines([self.hook(rid="r1")])
+        long = self.hook(rid="r2", body={"x": "y" * helper.MAX_RELAYED_EVENT})
+        self.assertEqual(len(self.read_from_broker(
+            whole + helper.encode_lines([long, self.hook(rid="r3")]))), 1)
+        self.assertEqual([e["rid"] for e in everything_written(relay, sink)], ["r1"])
+        # One that does not end is no better.
+        self.assertEqual(len(self.read_from_broker(whole + b"[" * (helper.MAX_RELAYED_EVENT + 65536))), 1)
+
+    def test_a_brokers_event_the_mac_cannot_read_is_let_go(self):
+        relay, sink, broker = self.followed()
+        for n, value in enumerate(UNREADABLE_ON_MAC):
+            rid = "r%d" % n
+            self.hub.relay_message({"type": "held", "rid": rid})
+            message = helper.parse_line(b'{"event": "hook", "rid": "%s", "path": "/hook/PermissionRequest", '
+                                        b'"held": true, "body": {"x": %s}}' % (rid.encode(), value))
+            self.assertIsNotNone(message, value[:40])
+            self.hub.relay_message(message)
+            self.assertEqual(json.loads(broker.recv(65536)), {"type": "reply", "rid": rid, "body": {}})
+        self.assertEqual(everything_written(relay, sink), [])
+
+    def test_a_broker_resolving_holds_it_never_relayed_sends_nothing(self):
+        # Announcing and ending holds costs a broker nothing, so on its own
+        # it must reach no Mac.
+        relay, sink, _ = self.followed()
+        for n in range(500):
+            self.hub.relay_message({"type": "held", "rid": "h%d" % n})
+            self.hub.relay_message({"event": "hook_resolved", "rid": "h%d" % n})
+        self.hub.relay_message({"type": "held", "rid": "real"})
+        self.hub.relay_message(self.hook(rid="real", held=True))
+        self.hub.relay_message({"event": "hook_resolved", "rid": "real"})
+        self.assertEqual([(e["event"], e["rid"]) for e in everything_written(relay, sink)],
+                         [("hook", "real"), ("hook_resolved", "real")])
+
+    def test_a_request_its_mac_has_no_room_for_has_a_follower_leave(self):
+        # It could not be shown here, and the owner took this helper for a
+        # Mac that could answer it, so the agent waited out the hold for
+        # nobody.
+        relay, sink, broker = self.followed(EMIT_HOME_SHARE=3)
+        sink.gate = threading.Event()
+        self.addCleanup(sink.gate.set)
+        self.hub.relay_message(self.hook(rid="s0"))
+        self.assertTrue(wait_until(lambda: relay.waiting == 0))
+        self.assertTrue(relay.has_room(self.home))
+        for n in range(1, 5):
+            # What is only news is dropped, and nobody waits for it.
+            self.hub.relay_message(self.hook(rid="s%d" % n))
+        self.assertFalse(relay.has_room(self.home))
+        self.assertFalse(answered_within(broker, 0.05))
+        self.hub.relay_message({"type": "held", "rid": "h1"})
+        self.hub.relay_message(self.hook(rid="h1", held=True))
+        # EOF, and no reply: another Mac may have it on screen.
+        self.assertEqual(broker.recv(65536), b"")
+        # The Mac reads again, and the owner says what is still open. It is
+        # news here, not a replay of something shown.
+        sink.gate.set()
+        self.assertTrue(wait_until(lambda: relay.has_room(self.home)))
+        for message in ({"type": "pending", "rids": ["h1"]}, {"type": "held", "rid": "h1"},
+                        self.hook(rid="h1", held=True), {"event": "hook_resolved", "rid": "h1"}):
+            self.hub.relay_message(message)
+        self.assertEqual([(e["event"], e["rid"]) for e in everything_written(relay, sink)][-2:],
+                         [("hook", "h1"), ("hook_resolved", "h1")])
+
+    def test_a_reply_never_waits_for_a_broker_that_does_not_read(self):
+        # The thread that passes it on is the one that answers the Mac for
+        # every home.
+        relay, _, broker = self.followed()
+        relay.hubs[self.home] = self.hub
+        self.hub.relayed.add("h1")
+        ours = self.hub.broker
+        ours.setblocking(False)
+        try:
+            while True:
+                ours.send(b"x" * 1024)
+        except BlockingIOError:
+            pass
+        ours.settimeout(helper.BROKER_SEND_TIMEOUT)
+        with mock.patch.object(helper, "drop_connection") as drop:
+            began = time.monotonic()
+            self.assertEqual(relay.handle_reply({"rid": "h1", "body": {}}), HookRelayTests.NOBODY)
+            self.assertLess(time.monotonic() - began, helper.BROKER_SEND_TIMEOUT / 2)
+            drop.assert_not_called()
+        # Nothing went half way, so once there is room again it goes.
+        while broker.recv(65536)[-1:] == b"x" and answered_within(broker, 0.05):
+            pass
+        self.assertEqual(relay.handle_reply({"rid": "h1", "body": {}}), {"ok": True})
+        self.assertEqual(json.loads(broker.recv(65536)), {"type": "reply", "rid": "h1", "body": {}})
+
+    def lines_from(self, chunks, limit=helper.MAX_RELAYED_EVENT):
+        """What read_lines makes of these reads, then EOF."""
+        reads = list(chunks) + [b""]
+        sock = mock.Mock()
+        sock.recv.side_effect = lambda size: reads.pop(0)
+        return list(helper.read_lines(sock, lambda: False, limit))
+
+    def test_lines_are_split_wherever_the_reads_fall(self):
+        whole = b'{"a": 1}\n\n{"b": 2}\n{"c"'
+        expected = [b'{"a": 1}', b"", b'{"b": 2}']
+        self.assertEqual(self.lines_from([whole]), expected)
+        self.assertEqual(self.lines_from(whole[i:i + 1] for i in range(len(whole))), expected)
+        self.assertEqual(self.lines_from([whole[:9], whole[9:]]), expected)
+
+    def test_short_lines_cost_a_broker_no_more_than_long_ones(self):
+        # Whoever holds a home's lock is its broker, and copying the rest of
+        # a read for every line in it let blank ones keep a thread of the
+        # helper every home shares busy for as long as they came. This much
+        # at once cost over ten seconds that way, and costs a fraction of one.
+        blank = b"\n" * (1024 * 1024)
+        began = time.monotonic()
+        self.assertEqual(len(self.lines_from([blank])), len(blank))
+        self.assertLess(time.monotonic() - began, 4)
+
+    def test_a_line_past_the_limit_stops_the_reading(self):
+        # Whether or not it ends, and whether or not it does so in the read
+        # it began in.
+        for chunks in ([b"a\n" + b"x" * 60, b"x" * 60, b"\nlate\n"],
+                       [b"a\n" + b"x" * 60, b"x" * 60 + b"\nlate\n"],
+                       [b"a\n" + b"x" * 120 + b"\nlate\n"]):
+            self.assertEqual(self.lines_from(chunks, 100), [b"a"])
+        self.assertEqual(self.lines_from([b"a\n" + b"x" * 60, b"x" * 40 + b"\nlate\n"], 100),
+                         [b"a", b"x" * 100, b"late"])
+        # And no more is read of one that goes on and on.
+        endless = mock.Mock()
+        endless.recv.side_effect = [b"x" * 60] * 20 + [b""]
+        self.assertEqual(list(helper.read_lines(endless, lambda: False, 100)), [])
+        self.assertEqual(endless.recv.call_count, 2)
+
+    def test_a_request_id_that_is_no_string_ends_nothing(self):
+        for rid in ([], {}, None, 7):
+            self.hub.relay_message(self.hook(rid=rid))
+            self.hub.relay_message({"type": "held", "rid": rid})
+            self.hub.relay_message({"event": "hook_resolved", "rid": rid})
+        self.assertEqual(self.sent, [])
 
 
 class BridgeScriptTests(unittest.TestCase):
