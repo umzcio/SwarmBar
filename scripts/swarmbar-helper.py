@@ -1377,7 +1377,7 @@ class HomeWalk(object):
                 continue
             if above:
                 if part != self.real[-above]:
-                    raise LeadsOutside(where="/" + "/".join(self.real[:-above] + [part] + pending[::-1]))
+                    raise self.leaves(above, [part] + pending[::-1])
                 above -= 1
                 continue
             try:
@@ -1406,10 +1406,16 @@ class HomeWalk(object):
                     steps, above = steps[len(self.spelled):], 0
             pending.extend(reversed(steps))
         if above:
-            raise LeadsOutside(where="/" + "/".join(self.real[:-above]))
+            raise self.leaves(above, [])
         if info is None and not missing:
             info = os.fstat(self.directory(at))
         return at, links, names, info
+
+    def leaves(self, above, names):
+        """LeadsOutside for a path that goes on to `names` from so many
+        directories `above` the home."""
+        return LeadsOutside(where="/" + "/".join(
+            self.real[:-above] + [name for name in names if name not in ("", ".")]))
 
     def place(self, directory):
         """Where a directory leads, as `places` holds it, each directory
@@ -1454,6 +1460,14 @@ class HomeWalk(object):
         """os.stat, which in another user's home follows only what `find`
         does."""
         return os.stat(path) if self.foreign is None else self.find(path)[1]
+
+    def lstat(self, path):
+        """os.lstat, which in another user's home looks only in a directory
+        that `find` leads to."""
+        if self.foreign is None:
+            return os.lstat(path)
+        directory, name = os.path.split(path)
+        return os.stat(name, dir_fd=self.directory(self.place(directory)[0]), follow_symlinks=False)
 
     def leads_to(self, path):
         """The real path of a path in the home, as `stat` may look."""
@@ -4128,7 +4142,7 @@ CONFIG_TOOLS = (
 # setup plan cannot edit what it did not read, and no real config is this big.
 CONFIG_TEXT_MAX = 256 * 1024
 # Each tool's state directory, which says the tool is in use in a home.
-# Claude is found the way discovery finds it, through claude_config_dirs.
+# Claude is found the way discovery finds it, through HomeLook.profiles.
 TOOL_STATE_DIRS = (
     ("codex", ".codex"),
     ("kimi", ".kimi-code"),
@@ -4172,31 +4186,6 @@ PROBE_TEXT_TOTAL = 16 * 1024 * 1024
 MAX_PROBE_WARNINGS_PER_HOME = 16
 
 
-def claude_config_dirs(home):
-    """<home>/.claude* directories, backups left out by name, the same way
-    claude_roots leaves them out of discovery. Only a share of them
-    (claude_profiles)."""
-    return claude_profiles(home)[0]
-
-
-def claude_profiles(home):
-    """(dirs, whole): the first MAX_PROBE_PROFILES_PER_HOME of a home's
-    .claude* directories, from at most MAX_ROOT_LISTING names at its top
-    level, and whether that was all of them."""
-    try:
-        entries, whole = top_level(home)
-    except OSError:
-        return [], True
-    found = []
-    for entry in entries:
-        if entry.startswith(".claude") and not is_backup_name(entry) \
-                and os.path.isdir(os.path.join(home, entry)):
-            if len(found) >= MAX_PROBE_PROFILES_PER_HOME:
-                return found, False
-            found.append(os.path.join(home, entry))
-    return found, whole
-
-
 def fit_config_text(entries, budget):
     """(bytes kept, entries cut): drops the text and backup_text of each
     of a home's config entries past `budget` bytes of the reply, keeping
@@ -4223,14 +4212,18 @@ def fit_config_text(entries, budget):
 PROBE_READ_MAX = WHOLE_MAX_BYTES
 PROBE_READ_BLOCK = 1024 * 1024
 
+# What a file holds, as far as the probe asks: its sha256, its bytes when
+# there are few enough, and whether BRIDGE_MARK is among them.
+Contents = collections.namedtuple("Contents", "sha256 data marked")
+
 
 def bounded_digest(handle, limit=None):
-    """(sha256, bytes or None) of what `handle` reads, hashed in blocks, or
-    None past PROBE_READ_MAX. The bytes come back only when there are at
-    most `limit` of them (any number up to the ceiling for None)."""
+    """The Contents of what `handle` reads, gone through in blocks, or None
+    past PROBE_READ_MAX. The bytes come back only when there are at most
+    `limit` of them (any number up to the ceiling for None)."""
     digest = hashlib.sha256()
     kept = bytearray()
-    total = 0
+    total, marked, before = 0, False, b""
     while True:
         block = handle.read(min(PROBE_READ_BLOCK, PROBE_READ_MAX + 1 - total))
         if not block:
@@ -4239,19 +4232,21 @@ def bounded_digest(handle, limit=None):
         if total > PROBE_READ_MAX:
             return None
         digest.update(block)
+        # Part of the mark may have come with the block before.
+        marked = marked or BRIDGE_MARK in before + block
+        before = block[1 - len(BRIDGE_MARK):]
         if kept is not None:
             if limit is not None and total > limit:
                 kept = None
             else:
                 kept.extend(block)
-    return digest.hexdigest(), bytes(kept) if kept is not None else None
+    return Contents(digest.hexdigest(), bytes(kept) if kept is not None else None, marked)
 
 
-def file_digest(path, limit=None, opener=None, uid=None):
-    """(sha256, bytes or None) of a regular file, or None when it cannot be
-    read, is not a regular file, is not `uid`'s when one is given, or is
-    larger than PROBE_READ_MAX. The bytes come back only when the file is
-    at most `limit`. Opened without blocking, so a FIFO is refused rather
+def file_digest(path, opener=None, uid=None):
+    """The sha256 of a regular file, or None when it cannot be read, is not
+    a regular file, is not `uid`'s when one is given, or is larger than
+    PROBE_READ_MAX. Opened without blocking, so a FIFO is refused rather
     than waited on, and through `opener` when one is given."""
     if opener is None:
         def opener(name, flags):
@@ -4261,23 +4256,10 @@ def file_digest(path, limit=None, opener=None, uid=None):
             info = os.fstat(handle.fileno())
             if not stat_module.S_ISREG(info.st_mode) or (uid is not None and info.st_uid != uid):
                 return None
-            return bounded_digest(handle, limit)
+            held = bounded_digest(handle, 0)
+            return held and held.sha256
     except OSError:
         return None
-
-
-def lookup_state(path):
-    """"absent", "present" or "unknown" for a path, not following a final
-    link. Absent only when lstat says there is no such entry: a directory
-    on the way that cannot be searched hides the file, and that is could
-    not look, never not there."""
-    try:
-        os.lstat(path)
-    except FileNotFoundError:
-        return "absent"
-    except OSError:
-        return "unknown"
-    return "present"
 
 
 def owner_only_path(home, resolved, uid):
@@ -4302,159 +4284,273 @@ def owner_only_path(home, resolved, uid):
     return True
 
 
-def read_owned_bytes(path, uid, size=-1):
-    """Up to `size` bytes of a file that must be `uid`'s own regular file,
-    checked on the descriptor actually read, so a swap after the path was
-    checked is caught. None when it is not, or cannot be read."""
-    def opener(name, flags):
-        return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+# What a HomeLook says of a path in place of what is there: nothing is, or it
+# could not be looked at, or it is not its home's owner's own, as where a link
+# takes it out of the home.
+ABSENT, UNKNOWN, REFUSED = "absent", "unknown", "refused"
+
+
+def is_there(found):
+    """Whether what a HomeLook has of a path is its lstat result."""
+    return isinstance(found, os.stat_result)
+
+
+class HomeLook(object):
+    """One home as the probe looks at it.
+
+    The probe's questions overlap: whether a profile has its hooks, what its
+    settings say and whether it has any are three of them about one file. So
+    where a path leads and what a file holds is found out once, and answers
+    whatever else is asked about it.
+
+    In another user's home this goes no further than a snapshot does
+    (HomeWalk). What a link there leads out to is not touched, so nobody can
+    have root wait on a mount that has stalled, and it reads the same
+    whatever is there. This process's own home is looked at as its links
+    have it. Whoever makes one must `close` it.
+    """
+
+    def __init__(self, home):
+        self.home = home
+        self.uid = home_owner(home)[1]
+        self.walk = HomeWalk(home)
+        self.found = {}
+
+    def close(self):
+        self.walk.close()
+
+    def once(self, look, path):
+        # By name: a method kept here would hold this look in a circle.
+        key = look.__name__, path
+        if key not in self.found:
+            self.found[key] = look(path)
+        return self.found[key]
+
+    def profiles(self):
+        """(dirs, whole): the first MAX_PROBE_PROFILES_PER_HOME of a home's
+        .claude* directories (may_be_directory), from at most
+        MAX_ROOT_LISTING names at its top level, and whether that was all of
+        them. Backups are left out by name, the same way claude_roots leaves
+        them out of discovery."""
+        return self.once(self.look_for_profiles, self.home)
+
+    def look_for_profiles(self, home):
+        try:
+            entries, whole = top_level(home)
+        except OSError:
+            return [], True
+        found = []
+        for entry in entries:
+            if entry.startswith(".claude") and not is_backup_name(entry) \
+                    and self.may_be_directory(os.path.join(home, entry)):
+                if len(found) >= MAX_PROBE_PROFILES_PER_HOME:
+                    return found, False
+                found.append(os.path.join(home, entry))
+        return found, whole
+
+    def lead(self, path):
+        """(where, found): the real path of what `path` leads to, and its
+        lstat result or ABSENT, UNKNOWN or REFUSED."""
+        return self.once(self.look_where, path)
+
+    def look_where(self, path):
+        try:
+            if self.walk.foreign is None:
+                where = real_path(path)
+                return where, os.lstat(where)
+            at, info = self.walk.find(path)
+            return os.path.join(self.walk.real_home, *at), info
+        except NotShipped:
+            found = REFUSED
+        except FileNotFoundError:
+            found = ABSENT
+        except OSError:
+            # Could not resolve is could not look, never absent.
+            found = UNKNOWN
+        try:
+            return self.walk.target(path), found
+        except LeadsOutside as error:
+            # By which the Mac tells that it is not this home's to set up.
+            return error.where, found
+        except OSError:
+            return path, found
+
+    def itself(self, path):
+        """The lstat result of `path`, a link there not followed, or ABSENT,
+        UNKNOWN or REFUSED. Absent only when there is no such entry: a
+        directory on the way that cannot be searched hides the file, and
+        that is could not look, never not there."""
+        return self.once(self.look_at, path)
+
+    def look_at(self, path):
+        try:
+            return self.walk.lstat(self.spelled(path))
+        except NotShipped:
+            return REFUSED
+        except FileNotFoundError:
+            return ABSENT
+        except OSError:
+            return UNKNOWN
+
+    def spelled(self, where):
+        """A real path in another user's home as the walk takes it, by the
+        name the home goes by."""
+        if self.walk.foreign is None or not inside(where, self.walk.real_home):
+            return where
+        return os.path.join(self.walk.home, *self.below(where))
+
+    def may_be_directory(self, path):
+        """Whether `path` leads to a directory, or in another user's home to
+        what may be one for all that can be told: a link that leads out may
+        lead to a profile, and is not to read as none."""
+        found = self.lead(path)[1]
+        if is_there(found):
+            return stat_module.S_ISDIR(found.st_mode)
+        return found != ABSENT and self.walk.foreign is not None
+
+    def owns(self, directory):
+        """Whether a tool's state directory belongs to the home it was found
+        in. In another user's home it must resolve inside that home to a
+        directory that user owns, the rule claude_roots applies, so a link
+        cannot pass off someone else's profile as theirs and have setup write
+        there in their name. This process's own home is taken as it is."""
+        found = self.lead(directory)[1]
+        return is_there(found) and stat_module.S_ISDIR(found.st_mode) \
+            and self.walk.foreign in (None, found.st_uid)
+
+    def read(self, where):
+        """The Contents of the file at a real path, with no more than
+        CONFIG_TEXT_MAX of its bytes. REFUSED unless it is the home owner's
+        own all the way down: run as root, reading it would hand its
+        contents to whoever planted it. UNKNOWN when it cannot be read, is no
+        regular file or is larger than PROBE_READ_MAX."""
+        return self.once(self.look_into, where)
+
+    def look_into(self, where):
+        try:
+            if not self.owned_down_to(where):
+                return REFUSED
+            with open(where, "rb", opener=self.opener) as handle:
+                info = os.fstat(handle.fileno())
+                if info.st_uid != self.uid or not only_owner_can_write(info):
+                    return REFUSED
+                if not stat_module.S_ISREG(info.st_mode):
+                    return UNKNOWN
+                return bounded_digest(handle, CONFIG_TEXT_MAX) or UNKNOWN
+        except NotShipped:
+            return REFUSED
+        except OSError:
+            return UNKNOWN
+
+    def owned_down_to(self, where):
+        """owner_only_path of a real path. In another user's home that is
+        told by the descriptors of the directories above it."""
+        if self.walk.foreign is None:
+            return owner_only_path(self.home, where, self.uid)
+        parts = self.below(where)
+        return all(only_owner_can_write(os.fstat(self.walk.directory(parts[:count])))
+                   for count in range(len(parts)))
+
+    def opener(self, where, flags):
+        """Opens a real path: through no link, though it may have become one
+        since, and never blocking."""
+        flags |= os.O_NOFOLLOW | os.O_NONBLOCK
+        if self.walk.foreign is None:
+            return os.open(where, flags)
+        parts = self.below(where)
+        return os.open(parts[-1], flags, dir_fd=self.walk.directory(parts[:-1]))
+
+    def below(self, where):
+        """The components of a real path below the home."""
+        return tuple(where[len(self.walk.real_home):].strip("/").split("/"))
+
+
+def text_of(held):
+    """The text of a file a HomeLook read, or None when it could not be
+    read, holds more than CONFIG_TEXT_MAX or is not UTF-8."""
+    if not isinstance(held, Contents) or held.data is None:
+        return None
     try:
-        with open(path, "rb", opener=opener) as handle:
-            info = os.fstat(handle.fileno())
-            if not stat_module.S_ISREG(info.st_mode) or info.st_uid != uid:
-                return None
-            return handle.read(size)
-    except OSError:
+        return held.data.decode("utf-8")
+    except UnicodeDecodeError:
         return None
 
 
-def read_owned(path, uid, limit=None):
-    """file_digest of `uid`'s own regular file, opened as read_owned_bytes
-    opens it: not through a final link, and never blocking. None as well
-    past PROBE_READ_MAX, read in blocks, so no user's file can make the
-    probe hold more than that."""
-    def opener(name, flags):
-        return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
-    return file_digest(path, limit, opener, uid)
-
-
-def home_configs(home, warnings):
+def home_configs(look, warnings):
     """The agent config files in a home that exist, each once by realpath.
 
-    Each readable one carries backup_text: its .backup-swarmbar, if any.
-    One that is there and could not be read adds "backup_unreadable": true,
-    or the Mac would take it for a config that never had one.
+    Each readable one carries backup_text: its .backup-swarmbar, if any,
+    read just as carefully. Undo writes those bytes back when they mean what
+    removing SwarmBar's entries made, so the user gets their own file,
+    formatting and all. One that is there and could not be read adds
+    "backup_unreadable": true, or the Mac would take it for a config that
+    never had one.
 
     One that exists but cannot be read is still listed, with a null hash
     and text and a warning: dropping it would make the plan create a file
     that is already there, and could-not-read would read as absent. So is
-    one that is not the home owner's own all the way down (owner_only_path):
-    run as root, reading it would hand its contents to whoever planted it.
+    one that is not the home owner's own all the way down (HomeLook.read).
 
     Each entry carries the file's dev and ino, so the Mac can plan one
     write for profiles that share one file by hardlink: two realpaths, one
     file, and a second write would find the hash it expected already gone."""
     configs = []
     seen = set()
-    uid = home_owner(home)[1]
     for tool, pattern in CONFIG_TOOLS:
         if pattern.startswith(".claude*/"):
-            candidates = [os.path.join(d, pattern[len(".claude*/"):])
-                          for d in claude_config_dirs(home)]
+            candidates = [os.path.join(d, pattern[len(".claude*/"):]) for d in look.profiles()[0]]
         else:
-            candidates = [os.path.join(home, pattern)]
+            candidates = [os.path.join(look.home, pattern)]
         for candidate in candidates:
-            try:
-                resolved = real_path(candidate)
-                state = lookup_state(resolved)
-            except OSError:
-                # Could not resolve is could not look, never absent.
-                resolved, state = candidate, "unknown"
-            if resolved in seen:
+            path, found = look.lead(candidate)
+            there = is_there(found)
+            if path in seen or found == ABSENT or (there and not stat_module.S_ISREG(found.st_mode)):
                 continue
-            if state == "absent" or (state == "present" and not os.path.isfile(resolved)):
-                continue
-            seen.add(resolved)
-            if state == "unknown":
-                warnings.append("cannot read %s config %s: cannot look in its directory"
-                                % (tool, resolved))
-                configs.append({"tool": tool, "path": resolved, "sha256": None, "text": None,
-                                "dev": None, "ino": None})
-                continue
-            # stat reads no contents, so it is safe even on a refused file.
-            try:
-                info = os.stat(resolved)
-                identity = {"dev": info.st_dev, "ino": info.st_ino}
-            except OSError:
-                identity = {"dev": None, "ino": None}
-            entry = {"tool": tool, "path": resolved, "sha256": None, "text": None}
-            entry.update(identity)
-            if not owner_only_path(home, resolved, uid):
-                warnings.append("refusing %s config %s: it is not the home owner's own"
-                                % (tool, resolved))
-                configs.append(entry)
-                continue
-            digest = read_owned(resolved, uid, CONFIG_TEXT_MAX)
-            if digest is None:
-                warnings.append("cannot read %s config %s" % (tool, resolved))
-                configs.append(entry)
-                continue
-            text = None
-            if digest[1] is not None:
-                try:
-                    text = digest[1].decode("utf-8")
-                except UnicodeDecodeError:
-                    text = None
-            entry["sha256"], entry["text"] = digest[0], text
-            entry["backup_text"] = config_backup_text(home, resolved, uid)
-            if entry["backup_text"] is None and lookup_state(resolved + BACKUP_SUFFIX) != "absent":
-                entry["backup_unreadable"] = True
+            seen.add(path)
+            entry = {"tool": tool, "path": path, "sha256": None, "text": None,
+                     "dev": found.st_dev if there else None, "ino": found.st_ino if there else None}
             configs.append(entry)
+            held = look.read(path) if there else found
+            if held == REFUSED:
+                warnings.append("refusing %s config %s: it is not the home owner's own" % (tool, path))
+                continue
+            if held == UNKNOWN:
+                warnings.append("cannot read %s config %s%s"
+                                % (tool, path, "" if there else ": cannot look in its directory"))
+                continue
+            entry["sha256"], entry["text"] = held.sha256, text_of(held)
+            backup = look.itself(path + BACKUP_SUFFIX)
+            if is_there(backup):
+                backup = look.read(path + BACKUP_SUFFIX)
+            entry["backup_text"] = text_of(backup)
+            if entry["backup_text"] is None and backup != ABSENT:
+                entry["backup_unreadable"] = True
     return configs
 
 
-def config_backup_text(home, resolved, uid):
-    """The text of the config's .backup-swarmbar, or None when there is
-    none or it cannot be read just as carefully as the config itself. Undo
-    writes these bytes back when they mean what removing SwarmBar's entries
-    made, so the user gets their own file, formatting and all."""
-    path = resolved + BACKUP_SUFFIX
-    if lookup_state(path) != "present" or not owner_only_path(home, path, uid):
-        return None
-    digest = read_owned(path, uid, CONFIG_TEXT_MAX)
-    if digest is None or digest[1] is None:
-        return None
-    try:
-        return digest[1].decode("utf-8")
-    except UnicodeDecodeError:
-        return None
-
-
-def owned_state(home, path, uid):
+def owned_state(look, path):
     """("absent", None), ("present", sha256) or ("unreadable", None) for a
     file the setup plan may write. Absent only when lstat says there is no
     such file: anything else that stops the read is unreadable, which must
     never plan as a new file. The read is the configs' own: refused unless
     the file is the home owner's all the way down."""
-    try:
-        os.lstat(path)
-    except FileNotFoundError:
+    if look.itself(path) == ABSENT:
         return "absent", None
-    except OSError:
-        return "unreadable", None
-    try:
-        resolved = real_path(path)
-    except OSError:
-        return "unreadable", None
-    if not owner_only_path(home, resolved, uid):
-        return "unreadable", None
-    digest = read_owned(resolved, uid, 0)
-    if digest is None:
-        return "unreadable", None
-    return "present", digest[0]
+    where, found = look.lead(path)
+    held = look.read(where) if is_there(found) else None
+    return ("present", held.sha256) if isinstance(held, Contents) else ("unreadable", None)
 
 
-def home_bridges(home, warnings):
+def home_bridges(look, warnings):
     """SwarmBar's three remote bridge files in a home, each {"path",
     "sha256"}, the sha256 null when the file is absent. One there that
     cannot be read adds "unreadable": true and a warning, so the plan can
     replace a current copy, skip an identical one, and never take a file it
     could not read for a missing one."""
-    uid = home_owner(home)[1]
     found = []
     for relative in BRIDGE_PATHS:
-        path = os.path.join(home, relative)
-        state, digest = owned_state(home, path, uid)
+        path = os.path.join(look.home, relative)
+        state, digest = owned_state(look, path)
         entry = {"path": path, "sha256": digest}
         if state == "unreadable":
             entry["unreadable"] = True
@@ -4463,19 +4559,21 @@ def home_bridges(home, warnings):
     return found
 
 
-def home_claude_dirs(home, warnings):
+def home_claude_dirs(look, warnings):
     """Every Claude config dir in use in a home (one with projects/), once
     by realpath, each {"path", "settings": "present" | "missing" |
     "unreadable"}. A profile with no settings.json still needs hooks, and
     only this says where it is."""
-    uid = home_owner(home)[1]
-    foreign = cross_user(home)
-    found = []
+    dirs = []
     seen = set()
-    for directory in claude_config_dirs(home):
-        if not os.path.isdir(os.path.join(directory, "projects")):
+    for directory in look.profiles()[0]:
+        if not look.may_be_directory(os.path.join(directory, "projects")):
             continue
-        if not own_state_dir(home, directory, foreign):
+        real, found = look.lead(directory)
+        if found == UNKNOWN:
+            warnings.append("cannot resolve Claude config dir %s" % directory)
+            continue
+        if not look.owns(directory):
             # A link to another account's profile, reported here, would
             # have setup create that account's settings.json running this
             # home's script as them. Only after this holds is a missing
@@ -4483,74 +4581,42 @@ def home_claude_dirs(home, warnings):
             warnings.append("skipped Claude config dir that leads outside its user's own files: %s"
                             % directory)
             continue
-        try:
-            real = real_path(directory)
-        except OSError:
-            warnings.append("cannot resolve Claude config dir %s" % directory)
-            continue
         if real in seen:
             continue
         seen.add(real)
-        state = owned_state(home, os.path.join(real, "settings.json"), uid)[0]
+        state = owned_state(look, os.path.join(directory, "settings.json"))[0]
         if state == "unreadable":
             warnings.append("cannot read Claude settings in %s" % real)
-        found.append({"path": real, "settings": "missing" if state == "absent" else state})
-    return found
+        dirs.append({"path": real, "settings": "missing" if state == "absent" else state})
+    return dirs
 
 
-def mentions_bridge(home, path, uid):
+def mentions_bridge(look, path):
     """True or False, or None when the file is there but cannot be read, or
-    is not the home owner's own all the way down (owner_only_path). Like
-    the config reads, it refuses rather than reads: one bit is still a
-    read of a file someone else planted."""
-    try:
-        resolved = real_path(path)
-    except OSError:
-        return None
-    state = lookup_state(resolved)
-    if state == "absent":
+    is not the home owner's own all the way down. Like the config reads, it
+    refuses rather than reads: one bit is still a read of a file someone
+    else planted."""
+    where, found = look.lead(path)
+    if found == ABSENT:
         return False
-    if state == "unknown" or not owner_only_path(home, resolved, uid):
-        return None
-    data = read_owned_bytes(resolved, uid, WHOLE_MAX_BYTES)
-    if data is None:
-        return None
-    return BRIDGE_MARK in data
+    held = look.read(where) if is_there(found) else None
+    return held.marked if isinstance(held, Contents) else None
 
 
-def own_state_dir(home, directory, foreign):
-    """Whether a tool's state directory belongs to the home it was found
-    in. In another user's home (`foreign`, from cross_user) it must resolve
-    inside that home to a directory that user owns, the rule claude_roots
-    applies, so a link cannot pass off someone else's profile as theirs and
-    have setup write there in their name. This process's own home is taken
-    as it is."""
-    if foreign is None:
-        return os.path.isdir(directory)
-    try:
-        resolved = real_path(directory)
-        info = os.stat(resolved)
-    except OSError:
-        return False
-    return stat_module.S_ISDIR(info.st_mode) and info.st_uid == foreign \
-        and inside(resolved, resolved_home(home))
-
-
-def home_tools(home):
+def home_tools(look):
     """Which tools have their state directory in a home, in TOOL_ORDER.
-    Each directory counts only where own_state_dir says it is the home's."""
-    foreign = cross_user(home)
+    Each directory counts only where HomeLook.owns says it is the home's."""
     present = set()
-    if any(os.path.isdir(os.path.join(d, "projects")) and own_state_dir(home, d, foreign)
-           for d in claude_config_dirs(home)):
+    if any(look.may_be_directory(os.path.join(d, "projects")) and look.owns(d)
+           for d in look.profiles()[0]):
         present.add("claude")
     for tool, relative in TOOL_STATE_DIRS:
-        if own_state_dir(home, os.path.join(home, relative), foreign):
+        if look.owns(os.path.join(look.home, relative)):
             present.add(tool)
     return [tool for tool in TOOL_ORDER if tool in present]
 
 
-def home_installed(home, warnings):
+def home_installed(look, warnings):
     """(installed, unknown): which tools' remote bridges are in place in a
     home, and which could not be told because a config could not be read
     or the bridge file could not be looked for, each in TOOL_ORDER.
@@ -4558,20 +4624,17 @@ def home_installed(home, warnings):
     Claude counts only when every config dir it is used from names the
     bridge, so a second profile without hooks still reads as not set up."""
     installed, unknown = set(), set()
-    uid = home_owner(home)[1]
     for tool, bridge in BRIDGE_FILES:
         if tool == "claude":
-            used = [d for d in claude_config_dirs(home)
-                    if os.path.isdir(os.path.join(d, "projects"))]
-            found = [mentions_bridge(home, os.path.join(d, "settings.json"), uid)
-                     for d in used]
+            found = [mentions_bridge(look, os.path.join(d, "settings.json"))
+                     for d in look.profiles()[0]
+                     if look.may_be_directory(os.path.join(d, "projects"))]
         else:
             # Only the configs that are there, or may be: a missing
             # opencode.json beside an .jsonc that cannot be read is could
             # not tell, and its False must not decide it.
-            paths = [os.path.join(home, pattern) for name, pattern in CONFIG_TOOLS if name == tool]
-            found = [mentions_bridge(home, path, uid) for path in paths
-                     if resolved_state(path) != "absent"]
+            paths = [os.path.join(look.home, pattern) for name, pattern in CONFIG_TOOLS if name == tool]
+            found = [mentions_bridge(look, path) for path in paths if look.lead(path)[1] != ABSENT]
             # One OpenCode config naming the bridge is enough, and one that
             # cannot be read leaves the rest unable to say no.
             if True in found:
@@ -4583,63 +4646,52 @@ def home_installed(home, warnings):
         # The configs name the bridge, or may. Whether the file they name
         # is there decides it, and a directory that cannot be searched
         # leaves that unknown rather than missing.
-        bridge_path = os.path.join(home, bridge)
-        state = lookup_state(bridge_path)
-        if state == "absent" or (state == "present" and not os.path.isfile(bridge_path)):
+        path = os.path.join(look.home, bridge)
+        there = look.lead(path)[1]
+        if there == ABSENT or (is_there(there) and not stat_module.S_ISREG(there.st_mode)):
             continue
-        if state == "unknown":
+        if not is_there(there):
             unknown.add(tool)
             warnings.append("cannot tell whether %s is set up in %s: cannot look for %s"
-                            % (tool, home, bridge_path))
+                            % (tool, look.home, path))
         elif None in found:
             unknown.add(tool)
             warnings.append("cannot tell whether %s is set up in %s: a config cannot be read "
-                            "or is not the home owner's own" % (tool, home))
+                            "or is not the home owner's own" % (tool, look.home))
         else:
             installed.add(tool)
     return ([tool for tool in TOOL_ORDER if tool in installed],
             [tool for tool in TOOL_ORDER if tool in unknown])
 
 
-def resolved_state(path):
-    """lookup_state of where `path` resolves; "unknown" when it cannot be
-    resolved, which is never absent."""
-    try:
-        return lookup_state(real_path(path))
-    except OSError:
-        return "unknown"
-
-
-def installed_helpers(homes):
-    """{"path", "sha256"} for each installed helper. sha256 is None when the
-    file is there but cannot be read, as the root helper (root's, mode 700)
-    cannot be by anyone else, or is not its owner's own regular file, or
-    is larger than any helper. A user's copy is opened as the snapshot
-    opens files in that home (shipped_opener), so in another user's home a
-    link out of it, to a file that never ends, is never read. Hashed in
-    bounded blocks."""
+def installed_helpers():
+    """{"path", "sha256"} for each helper installed for every user. sha256
+    is None when the file is there but cannot be read, as root's (mode 700)
+    cannot be by anyone else, or is not root's, or is larger than any
+    helper."""
+    def opener(name, flags):
+        return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
     found = []
-    candidates = [(path, None, 0) for path in HELPER_PATHS]
-    for home in homes:
-        candidates.append((os.path.join(home, USER_HELPER), home, home_owner(home)[1]))
-    for path, home, uid in candidates:
+    for path in HELPER_PATHS:
         try:
-            info = os.lstat(path)
+            if stat_module.S_ISREG(os.lstat(path).st_mode):
+                found.append({"path": path, "sha256": file_digest(path, opener, 0)})
         except OSError:
             continue
-        if stat_module.S_ISDIR(info.st_mode):
-            continue
-        if home is None:
-            if not stat_module.S_ISREG(info.st_mode):
-                continue
-
-            def opener(name, flags):
-                return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
-        else:
-            opener = shipped_opener(home)
-        digest = file_digest(path, opener=opener, uid=uid) if uid is not None else None
-        found.append({"path": path, "sha256": digest[0] if digest else None})
     return found
+
+
+def home_helper(look):
+    """The same, in a list, for the copy in a home, or [] when there is
+    none. Opened as the snapshot opens files in that home (HomeWalk.opener),
+    so in another user's home a link out of it, to a file that never ends, is
+    never read."""
+    path = os.path.join(look.home, USER_HELPER)
+    found = look.itself(path)
+    if found in (ABSENT, UNKNOWN) or (is_there(found) and stat_module.S_ISDIR(found.st_mode)):
+        return []
+    digest = file_digest(path, look.walk.opener, look.uid) if look.uid is not None else None
+    return [{"path": path, "sha256": digest}]
 
 
 def own_digest():
@@ -4648,8 +4700,7 @@ def own_digest():
     path = globals().get("__file__")
     if not path or not os.path.isfile(path):
         return None
-    digest = file_digest(path)
-    return digest[0] if digest else None
+    return file_digest(path)
 
 
 def sudo_ok():
@@ -4680,7 +4731,7 @@ def probe():
     except (ImportError, KeyError):
         user = ""
     installed, unknown, configs, bridges, claude_dirs, tools = {}, {}, {}, {}, {}, {}
-    sizes = {}
+    copies, sizes = {}, {}
     for path in list(paths):
         # Every name read here is the home owner's to choose, so whatever
         # the look raises costs that home, left out of the reply with a
@@ -4688,12 +4739,14 @@ def probe():
         # every other home's view.
         noted = []
         try:
-            installed[path], unknown[path] = home_installed(path, noted)
-            configs[path] = home_configs(path, noted)
-            bridges[path] = home_bridges(path, noted)
-            claude_dirs[path] = home_claude_dirs(path, noted)
-            tools[path] = home_tools(path)
-            if not claude_profiles(path)[1]:
+            with contextlib.closing(HomeLook(path)) as look:
+                installed[path], unknown[path] = home_installed(look, noted)
+                configs[path] = home_configs(look, noted)
+                bridges[path] = home_bridges(look, noted)
+                claude_dirs[path] = home_claude_dirs(look, noted)
+                tools[path] = home_tools(look)
+                copies[path] = home_helper(look)
+            if not look.profiles()[1]:
                 # The profiles not looked at may lack the hooks the ones
                 # listed have, so installed is not known.
                 noted.insert(0, "Claude profiles in %s only partly looked at: more than %d"
@@ -4708,7 +4761,7 @@ def probe():
                              % (cut, path))
         except Exception as error:
             noted = ["home %s not looked at: %s" % (path, type(error).__name__)]
-            for table in (installed, unknown, configs, bridges, claude_dirs, tools, sizes):
+            for table in (installed, unknown, configs, bridges, claude_dirs, tools, copies, sizes):
                 table.pop(path, None)
             paths.remove(path)
             homes = [home for home in homes if home["path"] != path]
@@ -4750,7 +4803,7 @@ def probe():
         # by these, since a home can be spelled through a link (Darwin's
         # /var/root is /private/var/root).
         "real_homes": dict((path, resolved_home(path)) for path in paths),
-        "helper": installed_helpers(paths),
+        "helper": installed_helpers() + [copy for path in paths for copy in copies[path]],
         "self_sha256": own_digest(),
         "warnings": warnings,
     }

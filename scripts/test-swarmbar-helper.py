@@ -182,6 +182,13 @@ class Touched(object):
                 if path == directory or path.startswith(directory + "/")]
 
 
+def look_at(test, home):
+    """What the probe looks at `home` with, closed when `test` ends."""
+    look = helper.HomeLook(home)
+    test.addCleanup(look.close)
+    return look
+
+
 def stop_the_clock(test):
     """No time passes for the helper while `test` runs. Each home's look has
     a share of the time, and a test about something else must not depend on
@@ -3155,9 +3162,9 @@ class CrossUserReadTests(unittest.TestCase):
         os.symlink(os.path.join(self.b, ".claude-work"), os.path.join(self.a, ".claude-work"))
         warnings = []
         with self.foreign():
-            self.assertEqual(helper.home_claude_dirs(self.a, warnings), [])
-            self.assertNotIn("claude", helper.home_tools(self.a))
-            self.assertEqual(helper.home_claude_dirs(self.b, []),
+            self.assertEqual(helper.home_claude_dirs(look_at(self, self.a), warnings), [])
+            self.assertNotIn("claude", helper.home_tools(look_at(self, self.a)))
+            self.assertEqual(helper.home_claude_dirs(look_at(self, self.b), []),
                              [{"path": os.path.join(self.b, ".claude-work"), "settings": "missing"}])
         self.assertTrue(warnings)
 
@@ -3165,22 +3172,22 @@ class CrossUserReadTests(unittest.TestCase):
         os.makedirs(os.path.join(self.b, ".kimi-code"))
         os.symlink(os.path.join(self.b, ".kimi-code"), os.path.join(self.a, ".kimi-code"))
         with self.foreign():
-            self.assertNotIn("kimi", helper.home_tools(self.a))
-            self.assertIn("kimi", helper.home_tools(self.b))
+            self.assertNotIn("kimi", helper.home_tools(look_at(self, self.a)))
+            self.assertIn("kimi", helper.home_tools(look_at(self, self.b)))
 
     def test_probe_claude_dir_its_user_does_not_own_is_not_reported(self):
         os.makedirs(os.path.join(self.a, ".claude", "projects"))
         with self.foreign(self.owner + 1):
-            self.assertEqual(helper.home_claude_dirs(self.a, []), [])
-            self.assertEqual(helper.home_tools(self.a), [])
+            self.assertEqual(helper.home_claude_dirs(look_at(self, self.a), []), [])
+            self.assertEqual(helper.home_tools(look_at(self, self.a)), [])
 
     def test_probe_claude_dir_linked_within_its_home_counts(self):
         real = os.path.join(self.a, "dotfiles", "claude")
         os.makedirs(os.path.join(real, "projects"))
         os.symlink(real, os.path.join(self.a, ".claude"))
         with self.foreign():
-            self.assertEqual(helper.home_claude_dirs(self.a, []), [{"path": real, "settings": "missing"}])
-            self.assertIn("claude", helper.home_tools(self.a))
+            self.assertEqual(helper.home_claude_dirs(look_at(self, self.a), []), [{"path": real, "settings": "missing"}])
+            self.assertIn("claude", helper.home_tools(look_at(self, self.a)))
 
     def test_claude_root_in_its_own_home_by_link_counts(self):
         real = os.path.join(self.a, "dotfiles", "claude", "projects")
@@ -9795,7 +9802,7 @@ class ProbeTests(unittest.TestCase):
         result = []
         with mock.patch.object(helper, "cross_user", return_value=os.geteuid()):
             reader = threading.Thread(target=lambda: result.append(
-                helper.installed_helpers([self.home])))
+                helper.home_helper(look_at(self, self.home))))
             reader.daemon = True
             reader.start()
             reader.join(5)
@@ -9900,6 +9907,48 @@ class ProbeTests(unittest.TestCase):
         with mock.patch.object(helper, "PROBE_TEXT_PER_HOME", 4):
             self.assertEqual(reported(), (None, None, True))
         self.assertEqual(reported(), ("{}\n", "{}\n", None))
+
+    def test_each_file_is_read_once_whatever_is_asked_about_it(self):
+        # Whether a profile has its hooks, what its settings say and whether
+        # it has any were three questions that each read the file whole, up
+        # to 16 MB of it, and any number of accounts can have 32 profiles.
+        self.populate()
+        os.makedirs(os.path.join(self.home, ".claude-work", "projects"))
+        os.symlink(os.path.join(self.home, ".claude", "settings.json"),
+                   os.path.join(self.home, ".claude-work", "settings.json"))
+        self.put(".bearcode/config.toml", 'command = "swarmbar-remote-kimi-hook.sh"\n')
+        self.put(".config/opencode/opencode.json", '{"plugin": ["swarmbar-remote.js"]}\n')
+        self.put(".config/opencode/opencode.jsonc", "{}\n")
+        self.put(".swarmbar/swarmbar-remote-kimi-hook.sh", "#!/bin/sh\n")
+        configs = (".claude/settings.json",) + helper.ALLOWED[1:5]
+        for relative in configs:
+            self.put(relative + helper.BACKUP_SUFFIX, "{}\n")
+        files = dict((os.stat(os.path.join(self.home, relative)).st_ino, relative)
+                     for relative in configs + tuple(relative + helper.BACKUP_SUFFIX for relative in configs)
+                     + helper.BRIDGE_PATHS + (helper.USER_HELPER,))
+        read, real = collections.Counter(), helper.bounded_digest
+
+        def reading(handle, *rest):
+            read[files.get(os.fstat(handle.fileno()).st_ino)] += 1
+            return real(handle, *rest)
+        with mock.patch.object(helper, "bounded_digest", reading):
+            result = self.probe()
+        # Beside them the helper that is running, which is no home's.
+        self.assertEqual(read, dict((relative, 1) for relative in list(files.values()) + [None]))
+        self.assertEqual(result["installed"][self.home], ["claude", "bearcode", "opencode"])
+        self.assertEqual(len([c for c in result["configs"][self.home] if c["backup_text"]]), len(configs))
+
+    def test_a_mark_is_found_wherever_it_lies(self):
+        # A config is gone through in blocks, and the end of one may be
+        # where the name of the bridge is.
+        self.put(".swarmbar/swarmbar-remote-kimi-hook.sh", "#!/bin/sh\n")
+        mark = helper.BRIDGE_MARK.decode()
+        with mock.patch.object(helper, "PROBE_READ_BLOCK", 64):
+            for before in list(range(40, 70)) + [0, 191, 1000]:
+                self.put(".kimi-code/config.toml", "x" * before + mark + "y" * 90)
+                self.assertEqual(self.probe()["installed"][self.home], ["kimi"], before)
+            self.put(".kimi-code/config.toml", "x" * 64 + mark[:-1] + "x" * 60 + mark[1:])
+            self.assertEqual(self.probe()["installed"][self.home], [])
 
     def test_probe_skips_backup_claude_roots(self):
         self.put(".claude/settings.json", "{}\n")
@@ -10274,17 +10323,19 @@ class ProbeTests(unittest.TestCase):
             handle.write("PLANTED-BYTES\n")
         os.makedirs(os.path.join(self.home, ".config", "opencode"))
         os.symlink(outside, os.path.join(self.home, ".config", "opencode", "opencode.json"))
-        theirs = os.path.realpath(self.put(".bearcode/config.toml", "PLANTED-BYTES\n"))
-        real_lstat = os.lstat
+        theirs = os.lstat(self.put(".bearcode/config.toml", "PLANTED-BYTES\n")).st_ino
 
-        def owned_by_another(path, *args, **kwargs):
-            info = real_lstat(path, *args, **kwargs)
-            if path != theirs:
-                return info
-            values = list(tuple(info))
-            values[4] = info.st_uid + 1
-            return os.stat_result(values)
-        with mock.patch.object(os, "lstat", owned_by_another):
+        def owned_by_another(look):
+            def call(*args, **kwargs):
+                info = look(*args, **kwargs)
+                if info.st_ino != theirs:
+                    return info
+                values = list(tuple(info))
+                values[4] = info.st_uid + 1
+                return os.stat_result(values)
+            return call
+        with mock.patch.object(os, "lstat", owned_by_another(os.lstat)), \
+                mock.patch.object(os, "fstat", owned_by_another(os.fstat)):
             result = self.probe()
         by_tool = dict((c["tool"], c) for c in result["configs"][self.home])
         for tool in ("kimi", "opencode", "bearcode"):
@@ -10325,6 +10376,78 @@ class ProbeTests(unittest.TestCase):
             ".swarmbar/swarmbar-remote-hook.sh",
             ".swarmbar/swarmbar-remote-kimi-hook.sh",
         ))
+
+
+class OthersProbeTests(ProbeTests):
+    """All of it again for a home that is another user's, where the same is
+    found out by descriptor and never past the home."""
+
+    def setUp(self):
+        ProbeTests.setUp(self)
+        others = mock.patch.object(helper, "cross_user", return_value=os.geteuid())
+        others.start()
+        self.addCleanup(others.stop)
+        self.real = os.path.realpath(self.home)
+
+    def linked_out(self, outside):
+        """The home with a link out of it wherever the probe looks, and all
+        but its own names in `outside`."""
+        for name, target in ((".claude", ""), (".claude-a/projects", "projects"), (".kimi-code", "./"),
+                             (".claude-a/settings.json" + helper.BACKUP_SUFFIX, "settings.json"),
+                             (".claude-b/settings.json", "b.json"), (".bearcode/config.toml", "bear.toml"),
+                             (".config", ""), (".local/share", ""), (".codex", ""), (".grok", "x"),
+                             (".gemini/antigravity-cli", ""), (".swarmbar", "")):
+            link = os.path.join(self.home, name)
+            os.makedirs(os.path.dirname(link), exist_ok=True)
+            os.symlink(os.path.join(outside, target), link)
+        os.makedirs(os.path.join(self.home, ".claude-b", "projects"))
+        self.put(".claude-a/settings.json", "swarmbar-remote\n")
+
+    def fill(self, outside):
+        for name in ("projects", "opencode/plugins"):
+            os.makedirs(os.path.join(outside, name))
+        for name in ("settings.json", "b.json", "config.toml", "bear.toml", "opencode/opencode.json",
+                     "opencode/plugins/swarmbar-remote.js", "swarmbar-helper", "swarmbar-remote-hook.sh",
+                     "swarmbar-remote-kimi-hook.sh"):
+            with open(os.path.join(outside, name), "w") as handle:
+                handle.write("swarmbar-remote\n")
+
+    def test_nothing_that_a_link_leads_out_to_is_touched(self):
+        # A mount that has stalled, say: root waited there, and the host
+        # could be neither set up nor checked.
+        outside = os.path.join(os.path.realpath(self.root), "outside")
+        self.fill(outside)
+        self.linked_out(outside)
+        with Touched() as touched:
+            result = self.probe()
+        self.assertEqual(touched.under(outside), [])
+        # The Mac tells by its path that a config is not this home's, and
+        # that is where the link says.
+        self.assertEqual([(c["tool"], os.path.relpath(c["path"], outside), c["sha256"], c["ino"])
+                          for c in result["configs"][self.home] if not c["path"].startswith(self.real)],
+                         [("claude", "settings.json", None, None), ("claude", "b.json", None, None),
+                          ("kimi", "config.toml", None, None), ("bearcode", "bear.toml", None, None),
+                          ("opencode", "opencode/opencode.json", None, None),
+                          ("opencode", "opencode/opencode.jsonc", None, None)])
+        self.assertEqual(result["claude_dirs"][self.home], [
+            {"path": os.path.join(self.real, ".claude-a"), "settings": "present"},
+            {"path": os.path.join(self.real, ".claude-b"), "settings": "unreadable"}])
+
+    def test_what_a_link_leads_out_to_reads_the_same_whatever_it_is(self):
+        outside = os.path.join(self.root, "outside")
+        self.linked_out(outside)
+        replies = []
+        for step in (lambda: None, lambda: self.fill(outside), lambda: shutil.rmtree(outside),
+                     lambda: open(outside, "w").close()):
+            step()
+            replies.append(self.probe())
+        for reply in replies[1:]:
+            self.assertEqual(reply, replies[0])
+        # Could not tell, and never that there is nothing there.
+        self.assertEqual(replies[0]["installed"][self.home], [])
+        self.assertEqual(replies[0]["installed_unknown"][self.home], ["claude", "kimi", "bearcode", "opencode"])
+        self.assertTrue(all(b.get("unreadable") for b in replies[0]["bridges"][self.home]))
+        self.assertEqual(replies[0]["tools"][self.home], ["claude", "bearcode"])
 
 
 def sha(text):
@@ -10411,7 +10534,7 @@ class OwnerWritableTests(unittest.TestCase):
                     mock.patch.dict(os.environ, {"SWARMBAR_HELPER_HOMES": home}):
                 self.assertEqual(helper.owned_home(home), ok)
                 warnings = []
-                configs = helper.home_configs(home, warnings)
+                configs = helper.home_configs(look_at(self, home), warnings)
                 self.assertEqual(configs[0]["sha256"] is not None, ok, warnings)
                 result = helper.write_file({"path": config, "content_b64": encoded("new\n"),
                                             "expect_sha256": sha("old\n"), "mode": 0o644})
