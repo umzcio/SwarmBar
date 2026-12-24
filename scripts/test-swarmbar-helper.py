@@ -5165,10 +5165,13 @@ class TmuxCommandTests(unittest.TestCase):
                    '{"ts":"t","type":"permission_requested","tool_name":"run_terminal_command"}\n')
 
     def grok_events(self, text=GROK_PROMPT, shipped=True):
+        return self.state_file((".grok", "sessions", "cwd", "sess", "events.jsonl"), text, shipped)
+
+    def state_file(self, parts, text, shipped=True):
+        """A file in a home, as this process has shipped it or not, and its size."""
         home = os.path.join(self.root, "home")
-        session = os.path.join(home, ".grok", "sessions", "cwd", "sess")
-        os.makedirs(session)
-        path = os.path.join(session, "events.jsonl")
+        path = os.path.join(home, *parts)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w") as handle:
             handle.write(text)
         homes = mock.patch.dict(os.environ, {"SWARMBAR_HELPER_HOMES": home})
@@ -5284,6 +5287,74 @@ class TmuxCommandTests(unittest.TestCase):
                              "expect": [bad]}, rec)
             self.assertEqual(out, {"ok": False, "error": "bad keys"}, bad)
             self.assertEqual(rec.sent(), [])
+
+    # Codex draws neither the folder a command runs in nor a tab in it, so
+    # its next prompt can look just like the one the Mac read. It writes down
+    # what the call before came to, and the next call, before it asks about
+    # that, and nothing while it only waits.
+    CODEX_SCREEN = "  $ make\n\n\u203a 1. Yes, proceed (y)\n\n  Press enter to confirm or esc to cancel"
+    CODEX_ROLLOUT = (".codex", "sessions", "2026", "08", "01", "rollout-2026-08-01T10-00-00-x.jsonl")
+    CODEX_CALL = '{"type":"response_item","payload":{"type":"function_call","call_id":"call_1"}}\n'
+
+    def codex_keys(self, path, size, screen=CODEX_SCREEN):
+        """Whether `y` goes, and that nothing does otherwise."""
+        rec = TmuxRecorder(screen=screen)
+        out = self.call({"cmd": "keys", "pane": self.pane, "keys": ["y"], "expect": [
+            {"prompt": {"rows": self.CODEX_SCREEN.split("\n"), "not_above": [], "once": []}},
+            {"codex_rollout": {"path": path, "size": size}}]}, rec)
+        self.assertEqual(out, {"sent": True} if rec.sent() else {"sent": False, "reason": "changed"})
+        self.assertEqual(len(rec.sent()), 1 if out["sent"] else 0)
+        return out["sent"]
+
+    def test_a_codex_rollout_as_it_was_read_presses(self):
+        path, size = self.state_file(self.CODEX_ROLLOUT, self.CODEX_CALL)
+        self.assertTrue(self.codex_keys(path, size))
+        # It says nothing of the screen, which is held to the prompt as ever.
+        self.assertFalse(self.codex_keys(path, size, screen="u@devbox:~/proj$ "))
+
+    def test_a_codex_rollout_written_to_since_sends_nothing(self):
+        for written in ('{"type":"response_item","payload":{"type":"function_call_output","call_id":"call_1"}}\n',
+                        # Whatever it is, and however much of it is there.
+                        '{"type":"event_msg","payload":{"type":"token_count"}}\n', '{"type":"resp', "\n"):
+            path, size = self.state_file(self.CODEX_ROLLOUT, self.CODEX_CALL + written)
+            self.assertFalse(self.codex_keys(path, len(self.CODEX_CALL)), written)
+            self.assertTrue(self.codex_keys(path, size), written)
+            # Shorter, so not the file the Mac read.
+            self.assertFalse(self.codex_keys(path, size + 1), written)
+        os.remove(path)
+        self.assertFalse(self.codex_keys(path, size))
+
+    def test_a_codex_rollout_of_another_users_home_sends_nothing(self):
+        path, size = self.state_file(self.CODEX_ROLLOUT, self.CODEX_CALL)
+        me = os.geteuid()
+        with mock.patch.object(helper, "cross_user", return_value=None):
+            for uid, sent in ((me + 1, False), (None, False), (me, True)):
+                with mock.patch.object(helper, "home_owner", return_value=("someone", uid, uid)):
+                    self.assertEqual(self.codex_keys(path, size), sent)
+
+    def test_only_a_shipped_codex_rollout_is_one(self):
+        path, size = self.state_file(self.CODEX_ROLLOUT, self.CODEX_CALL, shipped=False)
+        self.assertFalse(self.codex_keys(path, size))
+        for parts in ((".codex", "sessions", "notes.jsonl"), (".codex", "sessions", "rollout-x.json"),
+                      (".codex", "rollout-x.jsonl"), ("sessions", "rollout-x.jsonl"),
+                      (".grok", "sessions", "cwd", "sess", "events.jsonl")):
+            path, size = self.state_file(parts, self.CODEX_CALL)
+            self.assertFalse(self.codex_keys(path, size), parts)
+        # Nor is one in another user's home that a link there leads out of.
+        path, size = self.state_file(self.CODEX_ROLLOUT, self.CODEX_CALL)
+        with mock.patch.object(helper, "cross_user", return_value=os.geteuid()):
+            self.assertTrue(self.codex_keys(path, size))
+            os.rename(path, os.path.join(self.root, "elsewhere"))
+            os.symlink(os.path.join(self.root, "elsewhere"), path)
+            self.assertFalse(self.codex_keys(path, size))
+
+    def test_a_malformed_codex_rollout_is_bad_keys(self):
+        good = {"path": "/x/rollout-x.jsonl", "size": 0}
+        self.assertTrue(helper.valid_expect([{"codex_rollout": good}]))
+        for bad in ({"path": 3, "size": 0}, {"path": "", "size": 0}, dict(good, size=-1), dict(good, size=True),
+                    dict(good, size=1.0), dict(good, more=1), {"path": "/x"}, "/x", None):
+            self.assertFalse(helper.valid_expect([{"codex_rollout": bad}]), bad)
+        self.assertFalse(helper.valid_expect([{"codex_rollout": good, "once": "x"}]))
 
     def test_expect_more_needs_the_count_to_rise(self):
         # "ok" was on screen twice before the paste. Twice is not enough.

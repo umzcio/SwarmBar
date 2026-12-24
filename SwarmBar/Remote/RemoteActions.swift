@@ -379,7 +379,7 @@ extension RemoteMonitorSupervisor: RemoteActing {
         _ session: AgentSession, shown: ApprovalPrompt, allow: Bool
     ) async throws(NothingSent) -> AnswerOutcome {
         guard let connection = answerTarget(for: session)?.connection else { throw .rowMovedOn }
-        let (call, events) = try await waitingCall(of: session, showing: shown, on: connection)
+        let (call, before) = try await waitingCall(of: session, showing: shown, on: connection)
         if case .codex(let request)? = call.asked {
             switch try await askCodexServer(request, for: session, allow: allow, on: connection) {
             case .answered: return .confirmed
@@ -408,12 +408,16 @@ extension RemoteMonitorSupervisor: RemoteActing {
         guard await freshState(connection, session.tool) else {
             throw refusal(session, RemoteAnswerMessage.unread, "no poll since its screen was read")
         }
-        guard try await waitingCall(of: session, showing: shown, on: connection).call == call else {
+        let (again, after) = try await waitingCall(of: session, showing: shown, on: connection)
+        guard again == call else {
             throw refusal(session, RemoteAnswerMessage.moved, "its files moved on while the screen was read")
         }
         // Grok's events as they were before the screen. The same command
-        // asked for again since then reads the same everywhere else.
-        return try await press(.prompt(answer, events: events), for: session, in: target)
+        // asked for again since then reads the same everywhere else. Codex's
+        // rollout as it is now: it can have grown, by what a call beside the
+        // waiting one came to.
+        return try await press(
+            .prompt(answer, events: before.events, rollout: after.rollout), for: session, in: target)
     }
 
     /// Whether the row is there and still asks what the click was on. When
@@ -422,16 +426,18 @@ extension RemoteMonitorSupervisor: RemoteActing {
         store.sessions.contains { $0.id == session.id } && store.isStillAsking(session)
     }
 
+    /// What a press is held to of the files that a request was read from.
+    typealias PressAnchors = (events: RemoteEventsAnchor?, rollout: RemoteRolloutAnchor?)
+
     /// The request that the session's own files on its host have waiting, as
-    /// the newest snapshot left them, when it is what the row showed. For
-    /// Grok also the events it was read from. Read off the main actor: that
-    /// waits while a snapshot is written.
+    /// the newest snapshot left them, when it is what the row showed. Read
+    /// off the main actor: that waits while a snapshot is written.
     ///
     /// Only the row's own home is looked in. The mirror waits for whoever
     /// reads it, and another account's files can take seconds to go through.
     private func waitingCall(
         of session: AgentSession, showing shown: ApprovalPrompt, on connection: RemoteHostConnection
-    ) async throws(NothingSent) -> (call: WaitingCall, events: RemoteEventsAnchor?) {
+    ) async throws(NothingSent) -> (call: WaitingCall, anchors: PressAnchors) {
         let mirror = connection.mirror, hostID = connection.host.id, id = session.id, tool = session.tool
         let homes = session.remoteHome.map { [$0] } ?? connection.lastSnapshot?.homes.map(\.path) ?? []
         let found = await Task.detached {
@@ -450,7 +456,7 @@ extension RemoteMonitorSupervisor: RemoteActing {
             }
             throw refusal(session, why, "its files do not name the request the row showed")
         }
-        return (call, found.events)
+        return (call, found.anchors)
     }
 
     /// What the files of a Codex, Grok or Antigravity row say it has waiting:
@@ -461,26 +467,34 @@ extension RemoteMonitorSupervisor: RemoteActing {
     nonisolated static func waiting(
         inRow id: UUID, of tool: AgentTool, hostID: UUID, homes: [String], mirror: RemoteMirror,
         uptime: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
-    ) -> (call: WaitingCall?, events: RemoteEventsAnchor?)? {
-        let call: WaitingCall?, hadTime: Bool
+    ) -> (call: WaitingCall?, anchors: PressAnchors)? {
+        func stateFile() -> (path: String, size: Int)? {
+            RemoteStateVouch.stateFile(ofRow: id, tool: tool, hostID: hostID, homes: homes, mirror: mirror)
+        }
         switch tool {
         case .codex:
+            // Its size before what is in it. A snapshot that lands between
+            // the two then makes the press refuse, where the other way round
+            // the size would take in a request that nobody looked at.
+            guard let rollout = stateFile() else { return nil }
             let budget = CodexCellLedger.Budget(uptime: uptime)
-            call = CodexAnswerCheck.remoteWaiting(
+            let call = CodexAnswerCheck.remoteWaiting(
                 sessionID: id, hostID: hostID, homes: homes, mirror: mirror, budget: budget)
-            hadTime = budget.hasTime
+            guard call != nil || budget.hasTime else { return nil }
+            return (call, (nil, RemoteRolloutAnchor(path: rollout.path, size: rollout.size)))
         case .grokBuild:
             return GrokAnswerCheck.remoteWaiting(sessionID: id, hostID: hostID, homes: homes, mirror: mirror)
+                .map { ($0.call, ($0.events, nil)) }
         case .antigravity:
             let began = uptime()
-            call = AntigravityAnswerCheck.remoteWaiting(sessionID: id, hostID: hostID, homes: homes, mirror: mirror)
-            hadTime = uptime() - began < SQLiteSnapshot.pressTimeBudget
+            let call = AntigravityAnswerCheck.remoteWaiting(
+                sessionID: id, hostID: hostID, homes: homes, mirror: mirror)
+            guard call != nil || uptime() - began < SQLiteSnapshot.pressTimeBudget && stateFile() != nil
+            else { return nil }
+            return (call, (nil, nil))
         case .claudeCode, .kimiCode, .bearCode, .openCode:
             return nil
         }
-        if let call { return (call, nil) }
-        let wasRead = RemoteStateVouch.stateFile(ofRow: id, tool: tool, hostID: hostID, homes: homes, mirror: mirror) != nil
-        return hadTime && wasRead ? (nil, nil) : nil
     }
 
     /// Hands the answer to Codex's own server for the session's home on its

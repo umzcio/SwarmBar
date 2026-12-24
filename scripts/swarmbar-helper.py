@@ -4581,20 +4581,22 @@ def valid_expect(entries):
     a Kimi-family prompt panel that must be the last on screen
     (kimi_block_at_bottom; valid_kimi_block bounds it), or {"prompt":
     {"rows": [str], "not_above": [str], "once": [str]}}, a whole prompt that
-    the screen must still end in (prompt_still_shown; valid_prompt).
+    the screen must still end in (prompt_still_shown; valid_prompt), or
+    {"codex_rollout": {"path": str, "size": int}}, a Codex session's rollout
+    as the Mac read it (codex_rollout_as_read).
 
     Helpers older than the "once" form require every item to be a string
     and answer "bad keys" to anything else, so a Mac that sends "once" to
     one gets nothing pressed rather than a weaker check. The same holds for
-    "grok_events", "option", "no_selector", "kimi_block" and "prompt" on a
-    helper from before them."""
+    "grok_events", "option", "no_selector", "kimi_block", "prompt" and
+    "codex_rollout" on a helper from before them."""
     if not isinstance(entries, list):
         return False
     for entry in entries:
         if isinstance(entry, str):
             continue
-        if isinstance(entry, dict) and set(entry) == {"grok_events"}:
-            if not valid_grok_events(entry["grok_events"]):
+        if isinstance(entry, dict) and set(entry) in ({"grok_events"}, {"codex_rollout"}):
+            if not all(valid_anchor(anchor) for anchor in entry.values()):
                 return False
             continue
         if isinstance(entry, dict) and set(entry) == {"option"}:
@@ -4622,8 +4624,9 @@ def valid_expect(entries):
     return True
 
 
-def valid_grok_events(anchor):
-    """Whether `anchor` is {"path": non-empty str, "size": int of at least 0}."""
+def valid_anchor(anchor):
+    """Whether `anchor` is {"path": non-empty str, "size": int of at least
+    0}: a file, and how much of it the Mac has read."""
     if not isinstance(anchor, dict) or set(anchor) != {"path", "size"}:
         return False
     path, size = anchor["path"], anchor["size"]
@@ -4855,8 +4858,8 @@ def shows_selector(screen, typed=""):
 
 def expectations_hold(screen, expect, expect_more):
     """Whether the press-time screen still shows what the Mac read.
-    "grok_events" items are not about the screen; grok_events_quiet checks
-    them."""
+    "grok_events" and "codex_rollout" items are not about the screen;
+    grok_events_quiet and codex_rollout_as_read check them."""
     for entry in expect:
         if isinstance(entry, str):
             if entry not in screen:
@@ -4877,6 +4880,21 @@ def expectations_hold(screen, expect, expect_more):
     return not any(screen.count(m["text"]) <= m["before"] for m in expect_more)
 
 
+def shipped_file(path, uid):
+    """(home, parts) of a file this process has shipped from a home of
+    `uid`'s: that home, and the names that lead to the file from there. None
+    for any other path. The Mac names the file and the keys go to a pid in a
+    pane, so without the owner a row carried with a stale pid could aim at
+    another user's agent while its own file stayed as it was."""
+    if path not in SHIPPED:
+        return None
+    home = next((h for h in home_dirs() if inside(path, h)), None)
+    if home is None or home_owner(home)[1] != uid:
+        return None
+    parts = path[len(home.rstrip("/")) + 1:].split("/")
+    return None if any(part in ("", ".", "..") for part in parts) else (home, parts)
+
+
 def grok_events_quiet(anchor, uid):
     """Whether nothing written to a Grok session's events.jsonl since the
     Mac read it records a permission prompt opening or closing, or a phase
@@ -4890,23 +4908,15 @@ def grok_events_quiet(anchor, uid):
 
     Only a path this process shipped as a Grok session's events.jsonl is
     read, through the same opener as the snapshot reads, and only in a home
-    owned by `uid`, the user whose server the keys go to (the press-time
-    target check holds the pid to that same user). The keys name a pid and
-    pane and the anchor a file, so without it a row carried with a stale
-    pid could aim at another user's agent while its own file stayed quiet.
-    Anything that cannot be vouched for reads as changed: a file that
-    shrank, more growth than one tail, a record still being written, a
-    line that does not parse or has no type.
+    owned by `uid`, the user whose server the keys go to (shipped_file; the
+    press-time target check holds the pid to that same user). Anything that
+    cannot be vouched for reads as changed: a file that shrank, more growth
+    than one tail, a record still being written, a line that does not parse
+    or has no type.
     """
     path, size = anchor["path"], anchor["size"]
-    if path not in SHIPPED:
-        return False
-    home = next((h for h in home_dirs() if inside(path, h)), None)
-    if home is None or home_owner(home)[1] != uid:
-        return False
-    parts = path[len(home.rstrip("/")) + 1:].split("/")
-    if len(parts) != 5 or parts[:2] != [".grok", "sessions"] or parts[4] != "events.jsonl" \
-            or any(part in ("", ".", "..") for part in parts):
+    home, parts = shipped_file(path, uid) or (None, [])
+    if len(parts) != 5 or parts[:2] != [".grok", "sessions"] or parts[4] != "events.jsonl":
         return False
     try:
         with open(path, "rb", opener=shipped_opener(home)) as handle:
@@ -4930,6 +4940,30 @@ def grok_events_quiet(anchor, uid):
         if not isinstance(kind, str) or kind == "phase_changed" or "permission" in kind:
             return False
     return True
+
+
+def codex_rollout_as_read(anchor, uid):
+    """Whether a Codex session's rollout is as long as it was when the Mac
+    read from it the request that waits.
+
+    Codex draws neither the folder a command runs in nor a tab in it, so the
+    prompt that follows one answered at the terminal can look just like it.
+    What the first came to is written down before Codex asks about the next,
+    and so is the next call. A rollout is only ever added to, and while its
+    prompt waits nothing of the turn is, but for what a call beside it came
+    to, and then the person is asked to look again.
+
+    Read by the same rules as grok_events_quiet, of which files and whose.
+    """
+    home, parts = shipped_file(anchor["path"], uid) or (None, [])
+    if len(parts) < 3 or parts[:2] != [".codex", "sessions"] \
+            or not (parts[-1].startswith("rollout-") and parts[-1].endswith(".jsonl")):
+        return False
+    try:
+        with open(anchor["path"], "rb", opener=shipped_opener(home)) as handle:
+            return os.fstat(handle.fileno()).st_size == anchor["size"]
+    except OSError:
+        return False
 
 
 def tmux_key_args(key):
@@ -5499,7 +5533,10 @@ def handle_tmux(request):
     int}}: a Grok answer presses only while nothing written to that
     session's events.jsonl past `size` opens or closes a prompt, and only
     when that session's home belongs to the pane's server owner
-    (grok_events_quiet), and answers "changed" otherwise.
+    (grok_events_quiet), and answers "changed" otherwise. Or it may be
+    {"codex_rollout": {"path": str, "size": int}}: a Codex answer presses only
+    while that session's rollout, in such a home, is no longer than `size`
+    (codex_rollout_as_read), and answers "changed" otherwise.
 
     An `expect` item may also be {"option": {"number": int, "label": str}}: a digit
     answer presses only while the bottom-most line drawn as that option
@@ -5603,9 +5640,10 @@ def handle_tmux(request):
         if not expectations_hold(screen, expect, expect_more):
             return {"sent": False, "reason": "changed"}
         # Read after the screen, so the last thing checked before the keys
-        # is Grok's own record of which prompt is open.
-        if not all(grok_events_quiet(entry["grok_events"], pane["uid"]) for entry in expect
-                   if isinstance(entry, dict) and "grok_events" in entry):
+        # is the tool's own record of which prompt is open.
+        records = {"grok_events": grok_events_quiet, "codex_rollout": codex_rollout_as_read}
+        if not all(records[name](entry[name], pane["uid"]) for entry in expect if isinstance(entry, dict)
+                   for name in records if name in entry):
             return {"sent": False, "reason": "changed"}
     for index, key in enumerate(keys):
         if index:

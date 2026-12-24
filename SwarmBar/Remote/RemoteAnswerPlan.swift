@@ -12,8 +12,8 @@ enum RemoteKeyCommand: Equatable, Sendable {
     /// reader has found to draw the very request the row showed. The screen
     /// must still end in it (PromptScreen.stillShows). For Grok also the
     /// events.jsonl the request was read from, and how much of it was read
-    /// (GrokAnswerCheck.remoteWaiting).
-    case prompt(PromptAnswer, events: RemoteEventsAnchor? = nil)
+    /// (GrokAnswerCheck.remoteWaiting), and for Codex the rollout.
+    case prompt(PromptAnswer, events: RemoteEventsAnchor? = nil, rollout: RemoteRolloutAnchor? = nil)
     /// For the Kimi family: an option's own number, on the bottom-most line
     /// that opens "N." once cursor markers and box edges are trimmed, with
     /// that very label, as TerminalFocuser.optionLineHandlers reads it on
@@ -26,7 +26,7 @@ enum RemoteKeyCommand: Equatable, Sendable {
 
     var keys: [String] {
         switch self {
-        case .prompt(let answer, _): answer.keys
+        case .prompt(let answer, _, _): answer.keys
         case .digit(let option, _): ["\(option.number)"]
         }
     }
@@ -36,13 +36,17 @@ enum RemoteKeyCommand: Equatable, Sendable {
     /// mixed install presses nothing rather than checking less.
     var expectJSON: JSONValue {
         func texts(_ list: [String]) -> JSONValue { .array(list.map(JSONValue.string)) }
+        func anchor(_ name: String, _ path: String, _ size: Int) -> JSONValue {
+            .object([name: .object(["path": .string(path), "size": .int(size)])])
+        }
         switch self {
-        case .prompt(let answer, let events):
+        case .prompt(let answer, let events, let rollout):
             return .array([.object(["prompt": .object([
                 "rows": texts(answer.rows), "not_above": texts(answer.notAbove), "once": texts(answer.once),
-            ])])] + (events.map { [.object(["grok_events": .object([
-                "path": .string($0.path), "size": .int($0.size),
-            ])])] } ?? []))
+            ])])] + [
+                events.map { anchor("grok_events", $0.path, $0.size) },
+                rollout.map { anchor("codex_rollout", $0.path, $0.size) },
+            ].compactMap(\.self))
         case .digit(let option, let panel):
             return .array([
                 .object(["option": .object(["number": .int(option.number), "label": .string(option.label)])]),
@@ -60,6 +64,17 @@ enum RemoteKeyCommand: Equatable, Sendable {
 /// the row was drawn, or another gated in its place, leaves its mark there
 /// even when the selector reads the same.
 struct RemoteEventsAnchor: Equatable, Sendable {
+    var path: String
+    var size: Int
+}
+
+/// The same for a Codex session: its rollout, which Codex only ever adds to.
+/// It writes down what one call came to, and the next call, before it asks
+/// about that, and while it waits next to nothing. So the helper presses only
+/// while the rollout is no longer than this. Codex draws neither the folder a
+/// command runs in nor a tab in it, and a prompt that came in the place of
+/// the row's could look just like it.
+struct RemoteRolloutAnchor: Equatable, Sendable {
     var path: String
     var size: Int
 }

@@ -88,6 +88,16 @@ struct AskingHost {
     }
     private var state: String { "\(homes[0].path)/.gemini/antigravity-cli" }
 
+    /// How much there is of the file that a press is held to, for the two
+    /// tools that have one.
+    func pressAnchors() throws -> (events: RemoteEventsAnchor?, rollout: RemoteRolloutAnchor?) {
+        switch tool {
+        case .codex: (nil, RemoteRolloutAnchor(path: rollout, size: try files()[0].size))
+        case .grokBuild: (RemoteEventsAnchor(path: grok.path(.events), size: grok.events.count), nil)
+        default: (nil, nil)
+        }
+    }
+
     private func files() throws -> [RemoteFileRecord] {
         func whole(_ path: String, _ data: Data) -> RemoteFileRecord {
             RemoteFileRecord(
@@ -339,9 +349,9 @@ struct RemoteCallAnswerTests {
         // read that presses.
         let call = try #require(await waiting(asking, on: rig))
         let answer = try call.answer(allow: allow, screen: asking.screen, columns: 80).get()
-        let events = tool == .grokBuild
-            ? RemoteEventsAnchor(path: asking.grok.path(.events), size: asking.grok.events.count) : nil
-        #expect(press["expect"] == RemoteKeyCommand.prompt(answer, events: events).expectJSON)
+        let anchors = try asking.pressAnchors()
+        #expect(press["expect"] == RemoteKeyCommand.prompt(
+            answer, events: anchors.events, rollout: anchors.rollout).expectJSON)
         #expect(answer.rows.contains { $0.contains(asking.command) })
 
         // Said to be sent, not done, and never offered again for this one.
@@ -545,7 +555,7 @@ struct RemoteCallAnswerTests {
         asking.settled = true
         let rig = Rig(), mirror = try #require(rig.connection).mirror
         try mirror.apply(try asking.snapshot())
-        func waiting(_ uptime: @escaping @Sendable () -> TimeInterval) -> (call: WaitingCall?, events: RemoteEventsAnchor?)? {
+        func waiting(_ uptime: @escaping @Sendable () -> TimeInterval) -> (call: WaitingCall?, anchors: RemoteMonitorSupervisor.PressAnchors)? {
             RemoteMonitorSupervisor.waiting(
                 inRow: asking.id(on: rig.host.id), of: tool, hostID: rig.host.id, homes: [AskingHost.home],
                 mirror: mirror, uptime: uptime)
@@ -660,6 +670,29 @@ struct RemoteCallAnswerTests {
         #expect(again.grok.events.count > asking.grok.events.count)
         #expect(expect.last == .object(["grok_events": .object([
             "path": .string(asking.grok.path(.events)), "size": .int(asking.grok.events.count),
+        ])]))
+    }
+
+    /// Codex can still write down what a call beside the waiting one came to,
+    /// so its rollout is held to the size it had for the poll after the screen.
+    /// Whatever it writes from then on may belong to the next request.
+    @Test func aCodexPressIsHeldToTheRolloutAsItWasReadLast() async throws {
+        let asking = AskingHost(.codex)
+        var grown = asking
+        grown.later = [CodexLines.line("event_msg", #"{"type":"token_count"}"#)]
+        let rig = Rig(replies: Self.replies(asking.screen))
+        let row = try rig.read(asking), mirror = try #require(rig.connection).mirror
+        let after = try grown.snapshot()
+        rig.onFreshState { try mirror.apply(after) }
+        #expect(await rig.supervisor.performAnswer(row, allow: true))
+        guard case .array(let expect)? = await rig.helper.calls.last?.arguments["expect"] else {
+            Issue.record("nothing was expected of the press")
+            return
+        }
+        let rollout = try #require(try grown.pressAnchors().rollout)
+        #expect(try rollout.size > #require(try asking.pressAnchors().rollout).size)
+        #expect(expect.count == 2 && expect.last == .object(["codex_rollout": .object([
+            "path": .string(rollout.path), "size": .int(rollout.size),
         ])]))
     }
 

@@ -147,6 +147,11 @@ struct RemoteAnswerTests {
         #expect(RemoteKeyCommand.prompt(answer, events: events).expectJSON == .array([
             prompt, .object(["grok_events": .object(["path": .string(events.path), "size": .int(12)])]),
         ]))
+        // And for Codex the rollout that its request was read from.
+        let rollout = RemoteRolloutAnchor(path: "/home/u/.codex/sessions/rollout-a.jsonl", size: 34)
+        #expect(RemoteKeyCommand.prompt(answer, rollout: rollout).expectJSON == .array([
+            prompt, .object(["codex_rollout": .object(["path": .string(rollout.path), "size": .int(34)])]),
+        ]))
         // Every part of the check is there, however little is in it.
         #expect(RemoteKeyCommand.prompt(PromptAnswer(rows: ["$ make"], keys: ["y"])).expectJSON == .array([
             .object(["prompt": .object([
