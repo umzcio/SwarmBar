@@ -8012,6 +8012,26 @@ class KimiEventsTests(unittest.TestCase):
         self.assertTrue(result["error"])
         self.assert_untouched(directory, path)
 
+    def test_a_link_put_there_after_the_look_is_not_opened(self):
+        # The new directory is seen to be empty, and then it is not. The
+        # config is made in it, never opened, so nothing is written through
+        # what is there by then.
+        directory, path = self.victim()
+        real, planted = os.listdir, []
+
+        def listdir(where="."):
+            names = real(where)
+            if isinstance(where, int) and not names:
+                os.symlink(path, "config.toml", dir_fd=where)
+                planted.append(where)
+            return names
+        with mock.patch.object(helper.os, "listdir", listdir):
+            result = self.swapped(lambda made: None)
+        self.assertEqual(len(planted), 1)
+        self.assertIsNone(result["events"])
+        self.assertTrue(result["error"])
+        self.assert_untouched(directory, path)
+
     def test_a_probe_directory_swapped_late_never_reaches_doctor(self):
         directory, path = self.victim()
         real = os.fchmod
@@ -8579,6 +8599,39 @@ class UnreapedChildTests(unittest.TestCase):
         steps.ended, steps.stuck = True, ()
         self.assertEqual(relay.refresh(), [])
         self.assertEqual(sorted(relay.hubs), [self.a, self.b])
+
+    def test_a_step_that_answers_and_then_stays_is_left_behind(self):
+        # Its work is done and its answer counts. Its end is still its
+        # user's to hold up, and was waited for on the same thread.
+        class Stays(StandInStep):
+            def poll(self):
+                return None
+
+            def wait(self, timeout=None):
+                if timeout is None:
+                    raise WaitedForever()
+                raise subprocess.TimeoutExpired("step", timeout)
+        owner, directory = helper.home_owner(self.a), self.a + "/.swarmbar"
+
+        def prepare(sock):
+            fds = helper.STEP_BY_KIND["prepare"](directory, helper._UMASK_LOCK)
+            socket.send_fds(sock, [b"ok"], fds)
+            for fd in fds:
+                os.close(fd)
+
+        def write(sock):
+            while sock.recv(65536):
+                pass
+            sock.sendall(b'{"ok": true, "written": true, "backup": null}')
+        with mock.patch.object(helper, "spawn_step", Stays(prepare)):
+            fds = helper.run_as_user(owner, "prepare", directory)
+        for fd in fds:
+            os.close(fd)
+        self.assertEqual(len(fds), 2)
+        with mock.patch.object(helper, "spawn_step", Stays(write)):
+            self.assertEqual(helper.run_file_step(owner, "write", {"target": self.a + "/x"}),
+                             {"ok": True, "written": True, "backup": None})
+        self.assertEqual(helper.unreaped((owner[1], helper.STEP_NAME)), 2)
 
     def test_a_stuck_file_step_is_an_error_for_its_home_only(self):
         # A file job's child is told no directory, so these go by the owner.
