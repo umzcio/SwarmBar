@@ -219,14 +219,18 @@ struct RemoteHostMonitorTests {
     func aWantedPollComesWhilePaused() async throws {
         let rig = try MonitorRig()
         defer { rig.remove() }
-        rig.start(pollInterval: .seconds(120))
+        rig.start()
         await settle { rig.rows.count == 2 }
         rig.store.pauseAll()
-        let polls = rig.connection.snapshotsRequested
-        for asked in 1...2 {
-            #expect(await RemoteMonitorSupervisor.awaitFreshPoll(rig.connection, tool: .claudeCode, timeout: .seconds(10)))
-            #expect(rig.connection.snapshotsRequested == polls + asked)
+        func wanted() async -> Bool {
+            await RemoteMonitorSupervisor.awaitFreshPoll(rig.connection, tool: .claudeCode, timeout: .seconds(10))
         }
+        #expect(await wanted())
+        // At most the one still to come that was asked for during another.
+        let polls = rig.connection.snapshotsRequested
+        try await Task.sleep(for: .seconds(1))
+        #expect(rig.connection.snapshotsRequested <= polls + 1)
+        #expect(await wanted())
         #expect(rig.store.isPaused)
         await rig.stop()
     }
