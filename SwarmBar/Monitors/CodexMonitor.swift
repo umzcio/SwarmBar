@@ -122,7 +122,7 @@ struct CodexMonitor: SessionMonitor {
         let reviewer = reviewerCache.value(
             for: file, size: values?.fileSize ?? 0,
             modified: values?.contentModificationDate ?? .distantPast,
-            compute: { latestReviewer(of: file) ?? "" })
+            compute: { latestReviewer(of: file) })
         guard let reviewer, !reviewer.isEmpty else { return parsed }
         return CodexSessionParser.parseDetails(
             tail: tail, now: now, reviewer: reviewer, fromStart: fromStart) ?? parsed
@@ -139,44 +139,125 @@ struct CodexMonitor: SessionMonitor {
     /// was before the reviewer was read at all.
     nonisolated static let maxReviewerScanBytes = 64 << 20
 
-    /// The reviewer named by the newest turn_context in the file, read
-    /// backwards from the end a megabyte at a time. Only called for a row
-    /// that would otherwise show a Codex prompt, so it stays off the
-    /// common path, and cached while the file does not change, which is
-    /// the whole time a prompt is on screen.
-    nonisolated static func latestReviewer(of file: URL) -> String? {
-        guard let handle = try? FileHandle(forReadingFrom: file) else { return nil }
+    /// The longest turn_context read, far past the few kilobytes one takes
+    /// with a project's instructions in it.
+    private nonisolated static let maxTurnContextBytes = ClaudeCodeMonitor.maxTailBytes
+
+    /// The reviewer named by the newest turn_context in the file: "" when it
+    /// was looked for and is not known, nil when the pass's budget ran out
+    /// first, which says nothing either way.
+    ///
+    /// Read backwards from the end a chunk at a time, forwards within each
+    /// chunk, and all that is kept between chunks is where the line reaching
+    /// back out of the last one ends and whether the marker is in it. So
+    /// each byte is read once, and a line that both spans chunks and holds
+    /// the marker once more. The scan used to join each chunk to everything
+    /// read since the last newline and split it all again, so a file with no
+    /// newline cost the square of its length: a sparse one, which costs its
+    /// maker nothing, took five seconds and two gigabytes, and one home full
+    /// of them held the poll for every user of its host.
+    ///
+    /// A NUL ends it. No rollout holds one, so it is a hole in a remote
+    /// mirror, and what the hole hides may be a newer turn_context than any
+    /// before it. Nor does it go back past what CodexCellLedger has read,
+    /// which noted the reviewer on its way through: once the ledger has
+    /// caught up, only what the file grew by is looked at.
+    nonisolated static func latestReviewer(
+        of file: URL, budget: CodexCellLedger.Budget = CodexCellLedger.Budget(), chunkBytes: Int = 1 << 20
+    ) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: file) else { return "" }
         defer { try? handle.close() }
-        guard var offset = try? handle.seekToEnd() else { return nil }
-        let marker = Data("\"turn_context\"".utf8)
-        let chunk: UInt64 = 1 << 20
-        var carry = Data()
-        var scanned = 0
-        while offset > 0, scanned < maxReviewerScanBytes {
-            let start = offset > chunk ? offset - chunk : 0
-            try? handle.seek(toOffset: start)
-            guard let read = try? handle.read(upToCount: Int(offset - start)), !read.isEmpty
-            else { return nil }
-            scanned += read.count
-            offset = start
-            let buffer = read + carry
-            // Everything before the first newline may be the end of a line
-            // that starts in the next chunk back, unless this is the file's
-            // start.
-            var lines = buffer.split(separator: UInt8(ascii: "\n"), omittingEmptySubsequences: false)
-            if offset > 0 {
-                carry = Data(lines.removeFirst())
-            } else {
-                carry = Data()
+        let fd = handle.fileDescriptor
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size > 0 else { return "" }
+        let size = Int(info.st_size)
+        let known = CodexCellLedger.reviewerSoFar(in: file, fd: fd, info: info)
+        // The ledger stops where a line starts; the scan's reach may not.
+        let floor = max(size - maxReviewerScanBytes, known?.unreadFrom ?? 0, 0)
+        let floorStartsALine = floor == (known?.unreadFrom ?? 0)
+
+        var open = OpenLine(end: size)
+        var end = size
+        while end > floor {
+            let start = max(end - chunkBytes, floor)
+            // A marker cut by the end of this chunk is found with the first
+            // bytes of the one after it.
+            let count = end - start
+            let held = min(count + CodexCellLedger.turnContextMarker.count - 1, size - start)
+            guard budget.take(held) else { return nil }
+            guard let chunk = CodexCellLedger.bytes(fd, at: UInt64(start), count: held) else { return "" }
+            let (lines, hole) = chunk.withUnsafeBytes {
+                markedLines(in: $0, count: count, at: start, startsALine: start == floor && floorStartsALine, open: &open)
             }
-            for line in lines.reversed() where line.range(of: marker) != nil {
-                let text = String(decoding: line, as: UTF8.self)
-                if let reviewer = CodexSessionParser.reviewer(inTurnContext: Substring(text)) {
+            for line in lines.reversed() {
+                // Too long to be one, or to say what it is.
+                guard line.count <= maxTurnContextBytes else { return "" }
+                let text: [UInt8]
+                if line.upperBound <= start + held {
+                    text = Array(chunk[line.lowerBound - start..<line.upperBound - start])
+                } else {
+                    guard budget.take(line.count) else { return nil }
+                    guard let whole = CodexCellLedger.bytes(fd, at: UInt64(line.lowerBound), count: line.count)
+                    else { return "" }
+                    text = whole
+                }
+                if let reviewer = CodexSessionParser.reviewer(inTurnContext: Substring(String(decoding: text, as: UTF8.self))) {
                     return reviewer
                 }
             }
+            if hole { return "" }
+            end = start
         }
-        return nil
+        return floorStartsALine ? known?.reviewer ?? "" : ""
+    }
+
+    /// The line `latestReviewer` has seen the end of and not the start.
+    private struct OpenLine {
+        /// Where it ends in the file.
+        var end: Int
+        /// Whether the marker is in the part of it seen.
+        var marked = false
+    }
+
+    /// The lines holding the marker that start in one chunk, by where they
+    /// stand in the file, oldest first, and whether a hole ends the look
+    /// there. `raw` is the chunk at `start`, `count` bytes of it and the few
+    /// after them that a marker could run into. `open` comes in as the line
+    /// that reaches back into this chunk and goes out as the one that
+    /// reaches back out of it.
+    private nonisolated static func markedLines(
+        in raw: UnsafeRawBufferPointer, count: Int, at start: Int, startsALine: Bool, open: inout OpenLine
+    ) -> (lines: [Range<Int>], hole: Bool) {
+        func isMarked(_ range: Range<Int>) -> Bool {
+            CodexCellLedger.contains(CodexCellLedger.turnContextMarker, in: UnsafeRawBufferPointer(rebasing: raw[range]))
+        }
+        func newline(from index: Int) -> Int? {
+            CodexCellLedger.index(of: UInt8(ascii: "\n"), in: raw, from: index).flatMap { $0 < count ? $0 : nil }
+        }
+        // Only what follows the last NUL counts, and it starts mid-line.
+        var low = 0
+        if let nul = CodexCellLedger.index(of: 0, in: raw, from: 0), nul < count {
+            low = count
+            while raw[low - 1] != 0 { low -= 1 }
+        }
+        let hole = low > 0
+        var at = low
+        if hole || !startsALine {
+            guard let first = newline(from: low) else {
+                open.marked = open.marked || isMarked(low..<raw.count)
+                return ([], hole)
+            }
+            at = first + 1
+        }
+        let reachesBack = OpenLine(end: start + at - 1, marked: at > 0 && isMarked(low..<at))
+        var lines: [Range<Int>] = []
+        while let next = newline(from: at) {
+            if isMarked(at..<next) { lines.append(start + at..<start + next) }
+            at = next + 1
+        }
+        if open.marked || isMarked(at..<raw.count) { lines.append(start + at..<open.end) }
+        open = reachesBack
+        return (lines, hole)
     }
 
     nonisolated static func discover(
