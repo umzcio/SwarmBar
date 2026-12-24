@@ -35,75 +35,186 @@ enum StrictJSONObject {
         in text: String, from start: String.Index, checkingKeys: Bool = true, ignoringCase: Bool = false
     ) -> (object: [String: Any], end: String.Index)? {
         let scalars = text.unicodeScalars
-        var index = start
-        while index < scalars.endIndex, scalars[index].properties.isWhitespace {
-            index = scalars.index(after: index)
-        }
-        guard index < scalars.endIndex, scalars[index] == "{" else { return nil }
-        let open = index
-        var inString = false
-        var escaped = false
-        var stringStart = index
-        var stringHasEscape = false
+        guard let open = scalars[start...].firstIndex(where: { !$0.properties.isWhitespace }),
+              scalars[open] == "{",
+              let end = scan(
+                scalars[open...], maxDepth: maxDepth, checkingKeys: checkingKeys, ignoringCase: ignoringCase),
+              let object = read(scalars[open..<end]) as? [String: Any]
+        else { return nil }
+        return (object, end)
+    }
+
+    /// JSON text that an agent, or an account on a watched host, wrote, as
+    /// JSONSerialization reads it. Nil for text that is not JSON, and for
+    /// text that would cost far more than its size to parse or to use
+    /// (`scan`).
+    nonisolated static func parsed(_ data: Data) -> Any? {
+        String(data: data, encoding: .utf8).flatMap { parsed($0[...]) }
+    }
+
+    nonisolated static func parsed(_ text: Substring) -> Any? {
+        guard scan(text.unicodeScalars, maxDepth: maxParsedDepth, checkingKeys: false) != nil else { return nil }
+        return read(text.unicodeScalars)
+    }
+
+    /// One pass over an object or a list, before anything is built from it:
+    /// where it ends, or nil where a name in it breaks the key rules or it
+    /// is not safe to parse. Text written to do harm, a few KB of it, once
+    /// ended the app, or held up everyone whose sessions are read after it:
+    ///
+    /// - Nested deep enough, text ran the parser out of stack. It recurses
+    ///   and gives up only past 512 levels, but the 512 KB that a dispatch
+    ///   queue or a task has are gone some 40 levels before that, and the
+    ///   app with them.
+    /// - A long run of combining marks, in a name or a value. Swift puts a
+    ///   String in its normal form to hash or compare it, which sorts each
+    ///   run at a cost that grows with its square: half a megabyte of marks
+    ///   on one letter took half a minute.
+    /// - Many names in one object. The parser's dictionary hashes a name by
+    ///   at most 96 of its characters, the same way in every process, so
+    ///   names can be made that all collide, and each is compared with
+    ///   every one before it.
+    ///
+    /// Nothing an agent or a tool writes comes near any of these limits.
+    private nonisolated static func scan(
+        _ scalars: Substring.UnicodeScalarView, maxDepth: Int, checkingKeys: Bool, ignoringCase: Bool = false
+    ) -> String.Index? {
         // The names met so far in each object and list still open, outermost
         // first. Compared as Strings, which match by canonical equivalence:
         // a superset of scalar equality, so two keys that differ only in
         // normalization are refused too rather than left to the bridge
         // into a Swift dictionary to pick between.
-        var names: [Set<String>] = []
+        var names: [(count: Int, seen: Set<String>)] = []
+        // The string being read, or the last one that was: its text runs
+        // from just past the quote that opened it to the one that closed it.
+        var inString = false
+        var hasEscape = false
+        var stringStart = scalars.startIndex
+        var stringEnd = stringStart
+        var marks = 0
+        var index = scalars.startIndex
         while index < scalars.endIndex {
-            let scalar = scalars[index]
+            let here = index
+            let scalar = scalars[here]
+            index = scalars.index(after: here)
+            // Never in JSON, and how text in another encoding shows, which
+            // the parser would take and this would read as something else.
+            guard scalar != "\0" else { return nil }
             if inString {
-                if escaped {
-                    escaped = false
-                } else if scalar == "\\" {
-                    escaped = true
-                    stringHasEscape = true
-                } else if scalar == "\"" {
+                guard scalar != "\"" else {
                     inString = false
-                    if checkingKeys {
-                        // A string followed by a colon is a key.
-                        var next = scalars.index(after: index)
-                        while next < scalars.endIndex, scalars[next].properties.isWhitespace {
-                            next = scalars.index(after: next)
-                        }
-                        if next < scalars.endIndex, scalars[next] == ":" {
-                            let written = String(scalars[scalars.index(after: stringStart)..<index])
-                            guard !stringHasEscape || names.count > 1,
-                                  let key = stringHasEscape ? unescaped(written) : written,
-                                  key != "__proto__",
-                                  names[names.count - 1].insert(ignoringCase ? caseFolded(key) : key).inserted
-                            else { return nil }
-                        }
-                    }
+                    stringEnd = here
+                    continue
                 }
-            } else if scalar == "\"" {
-                inString = true
-                stringStart = index
-                stringHasEscape = false
-            } else if scalar == "{" || scalar == "[" {
-                guard names.count < maxDepth else { return nil }
-                names.append([])
-            } else if scalar == "}" || scalar == "]" {
-                names.removeLast()
-                if names.isEmpty {
-                    let end = scalars.index(after: index)
-                    let data = Data(String(scalars[open..<end]).utf8)
-                    guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-                    else { return nil }
-                    return (object, end)
+                var said = scalar
+                if scalar == "\\" {
+                    guard let escaped = escaped(in: scalars, at: &index) else { return nil }
+                    said = escaped
+                    hasEscape = true
                 }
+                marks = isMark(said) ? marks + 1 : 0
+                guard marks <= maxMarks else { return nil }
+                continue
             }
-            index = scalars.index(after: index)
+            switch scalar {
+            case "\"":
+                inString = true
+                hasEscape = false
+                stringStart = index
+                marks = 0
+            case "{", "[":
+                guard names.count < maxDepth else { return nil }
+                names.append((0, []))
+            case "}", "]":
+                guard names.popLast() != nil else { return nil }
+                if names.isEmpty { return index }
+            case ":":
+                // The string before a colon is a name.
+                guard let last = names.indices.last, names[last].count < maxNames else { return nil }
+                names[last].count += 1
+                guard checkingKeys else { continue }
+                let written = scalars[stringStart..<stringEnd]
+                guard !hasEscape || names.count > 1,
+                      let key = hasEscape ? unescaped(written) : String(written),
+                      key != "__proto__",
+                      names[last].seen.insert(ignoringCase ? caseFolded(key) : key).inserted
+                else { return nil }
+            default:
+                continue
+            }
         }
         return nil
     }
 
-    /// What a key written with escapes reads as, or nil when JSON allows no
+    private nonisolated static func read(_ scalars: Substring.UnicodeScalarView) -> Any? {
+        try? JSONSerialization.jsonObject(with: Data(Substring(scalars).utf8))
+    }
+
+    /// What a string written with escapes says, or nil when JSON allows no
     /// such string.
-    private nonisolated static func unescaped(_ written: String) -> String? {
-        let list = try? JSONSerialization.jsonObject(with: Data("[\"\(written)\"]".utf8))
-        return (list as? [String])?.first
+    private nonisolated static func unescaped(_ written: Substring.UnicodeScalarView) -> String? {
+        var said = String.UnicodeScalarView()
+        var index = written.startIndex
+        while index < written.endIndex {
+            let scalar = written[index]
+            index = written.index(after: index)
+            guard let next = scalar == "\\" ? escaped(in: written, at: &index) : scalar else { return nil }
+            said.append(next)
+        }
+        return String(said)
+    }
+
+    /// What an escape stands for, its backslash just before `index`, which
+    /// moves past it. Nil for one JSON does not allow, half of a surrogate
+    /// pair among them.
+    private nonisolated static func escaped(
+        in scalars: Substring.UnicodeScalarView, at index: inout String.Index
+    ) -> Unicode.Scalar? {
+        func next() -> Unicode.Scalar? {
+            guard index < scalars.endIndex else { return nil }
+            defer { index = scalars.index(after: index) }
+            return scalars[index]
+        }
+        func codeUnit() -> UInt32? {
+            var unit: UInt32 = 0
+            for _ in 0..<4 {
+                guard let digit = next() else { return nil }
+                switch digit {
+                case "0"..."9": unit = unit << 4 | (digit.value - 0x30)
+                case "a"..."f": unit = unit << 4 | (digit.value - 0x57)
+                case "A"..."F": unit = unit << 4 | (digit.value - 0x37)
+                default: return nil
+                }
+            }
+            return unit
+        }
+        switch next() {
+        case "\"": return "\""
+        case "\\": return "\\"
+        case "/": return "/"
+        case "b": return "\u{8}"
+        case "f": return "\u{C}"
+        case "n": return "\n"
+        case "r": return "\r"
+        case "t": return "\t"
+        case "u":
+            guard let unit = codeUnit() else { return nil }
+            guard (0xD800...0xDBFF).contains(unit) else { return Unicode.Scalar(unit) }
+            guard next() == "\\", next() == "u", let low = codeUnit(), (0xDC00...0xDFFF).contains(low)
+            else { return nil }
+            return Unicode.Scalar(0x10000 + (unit - 0xD800) << 10 + (low - 0xDC00))
+        default: return nil
+        }
+    }
+
+    /// Whether a scalar is a combining mark. By category, not by combining
+    /// class: a few marks have no class and become two that do.
+    private nonisolated static func isMark(_ scalar: Unicode.Scalar) -> Bool {
+        guard scalar.value >= 0x300 else { return false }
+        switch scalar.properties.generalCategory {
+        case .nonspacingMark, .spacingMark, .enclosingMark: return true
+        default: return false
+        }
     }
 
     /// A name in the form every spelling of it in another letter case
@@ -123,8 +234,20 @@ enum StrictJSONObject {
     /// overflowed it and took the whole app down.
     nonisolated static let maxDepth = 64
 
-    /// A tool call's arguments out of something JSONSerialization parsed,
-    /// for an approval row to show, or nil when they cannot be shown whole:
+    /// The deepest any text may nest and be parsed at all. Past `maxDepth`,
+    /// so a call a little too deep to show still gets a row that says so.
+    nonisolated static let maxParsedDepth = 128
+
+    /// The most combining marks in a row, in any string. Real text has a few
+    /// to a letter, and text written to look broken a few dozen.
+    nonisolated static let maxMarks = 100
+
+    /// The most names in one object, so that eight megabytes of names made
+    /// to collide take about a second and not most of a minute.
+    nonisolated static let maxNames = 2_000
+
+    /// A tool call's arguments out of something `parsed` gave back, for an
+    /// approval row to show, or nil when they cannot be shown whole:
     /// they are not an object, they nest past `maxDepth`, or two names of
     /// one object in them are the same key to a Swift dictionary.
     ///
@@ -144,7 +267,7 @@ enum StrictJSONObject {
     /// both.
     nonisolated static func arguments(_ parsed: Any?) -> [String: Any]? {
         guard let arguments = parsed as? NSDictionary else { return nil }
-        // A loop, for the same small stacks: the parser takes 512 levels.
+        // A loop, for the same small stacks.
         var unread: [(value: Any, depth: Int)] = [(arguments, 1)]
         while let (value, depth) = unread.popLast() {
             let object = value as? NSDictionary, list = value as? NSArray

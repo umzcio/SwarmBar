@@ -866,10 +866,12 @@ struct RemoteHookRelayTests {
     @Test func pathLikeIdsAreNoTool() throws {
         let mirror = try makeMirror()
         let home = try #require(mirror.local(self.home))
-        for raw in ["../x", "a/b", ".", "..", "/etc/passwd", ""] {
+        let longest = String(repeating: "a", count: Int(NAME_MAX))
+        for raw in ["../x", "a/b", ".", "..", "/etc/passwd", "", longest + "a"] {
             #expect(HookServer.originTool(rawSessionID: raw, home: home) == nil, "\(raw)")
         }
         #expect(HookServer.originTool(rawSessionID: UUID().uuidString, home: home) == .claudeCode)
+        #expect(HookServer.originTool(rawSessionID: longest, home: home) == .claudeCode)
 
         let (store, server) = rig()
         var answers: [Data] = []

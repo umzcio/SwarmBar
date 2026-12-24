@@ -622,12 +622,15 @@ final class HookServer: ApprovalResponding {
     /// onto a directory, and a relayed id is the remote host's to choose,
     /// so one holding a slash or a dot component could reach outside the
     /// mirror. Such an id is no tool's, and above all not Claude's, so it is
-    /// never held.
+    /// never held. Neither is one longer than any file's name: looking for
+    /// a quarter of a megabyte of near matches in an index the same account
+    /// wrote kept every other hook from that host waiting for minutes.
     nonisolated static func originTool(
         rawSessionID: String,
         home: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> AgentTool? {
-        guard !rawSessionID.isEmpty, !rawSessionID.contains("/"), !rawSessionID.contains("\0"),
+        guard !rawSessionID.isEmpty, rawSessionID.utf8.count <= Int(NAME_MAX),
+              !rawSessionID.contains("/"), !rawSessionID.contains("\0"),
               rawSessionID != ".", rawSessionID != ".."
         else { return nil }
         if rawSessionID.hasPrefix("session_") {
@@ -649,7 +652,7 @@ final class HookServer: ApprovalResponding {
         let grokRoot = home.appendingPathComponent(".grok")
         let active = grokRoot.appendingPathComponent("active_sessions.json")
         if let data = BoundedRead.data(of: active),
-           let entries = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]],
+           let entries = StrictJSONObject.parsed(data) as? [[String: Any]],
            entries.contains(where: { ($0["session_id"] as? String) == rawSessionID }) {
             return .grokBuild
         }
