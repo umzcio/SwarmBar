@@ -1779,9 +1779,9 @@ class HeldRolloutTests(unittest.TestCase):
         fresh, _ = self.rollout(23, 60)
         idle = [self.rollout(day, self.OLD) for day in range(1, 6)]
         size = os.path.getsize(fresh)
-        # A walk lists each directory for its directories and then for its
-        # rollouts, and 36 entries reach into the newest day and no other.
-        for name, limit in (("HOME_BYTES_BUDGET", 3 * size), ("MAX_WALK_ENTRIES", 36)):
+        # A walk lists each directory for its rollouts and then for its
+        # directories, and 24 entries reach into the newest day and no other.
+        for name, limit in (("HOME_BYTES_BUDGET", 3 * size), ("MAX_WALK_ENTRIES", 24)):
             forget_snapshots()
             with mock.patch.object(helper, name, limit):
                 snap = self.snapshot((self.user, "codex", [real for _, real in idle]))
@@ -1893,8 +1893,80 @@ class SnapshotTimeTests(unittest.TestCase):
         self.assertLess(helper.FILE_BUDGET_SECONDS, self.MAC_SECONDS / 2)
         self.assertIn("time", self.reason(snap, slow))
         self.assertEqual(self.listed(snap, other), whole)
-        # What was reached is listed, so the home gets further each time.
+        # What was reached is listed.
         self.assertTrue([item for item in snap["files"] if item["path"].startswith(slow + "/")])
+
+    def test_a_tool_with_more_than_fits_never_keeps_the_others_out(self):
+        # The tools were looked through one after the other, always from the
+        # first. Whatever came after the one that used the home's time up
+        # was left out, and it was the same tools every time: a home with
+        # years of transcripts on a slow disk never listed its Codex or its
+        # Grok sessions at all.
+        for tool, step, crowd in (
+                ("claude", "stat_or_note", lambda home, index: self.put(
+                    os.path.join(home, ".claude", "projects", "p", "t%03d.jsonl" % index))),
+                # Directories with nothing in them, so no path to look at
+                # ever comes of the time they take.
+                ("codex", "matching", lambda home, index: os.makedirs(
+                    os.path.join(home, ".codex", "sessions", "2025", "%03d" % index))),
+                ("grok", "matching", lambda home, index: os.makedirs(
+                    os.path.join(home, ".grok", "sessions", "w", "s%03d" % index)))):
+            home, other = self.homes(tool, tool + "-other")
+            self.put(os.path.join(home, ".gemini", "antigravity-cli", "history.jsonl"))
+            for index in range(100):
+                crowd(home, index)
+            small = [".claude/projects/p/s.jsonl", ".codex/sessions/2026/12/23/rollout-x.jsonl",
+                     ".grok/active_sessions.json", ".gemini/antigravity-cli/history.jsonl"]
+            with self.slowed(step, [os.path.join(home, "." + tool)], 0.05):
+                for turn in range(3):
+                    snap, took = self.snapshot()
+                    self.assertIn("time", self.reason(snap, home))
+                    self.assertLessEqual(took, helper.FILE_SECONDS_PER_HOME + 0.1, tool)
+                    listed = [item["path"] for item in snap["files"]]
+                    for relative in small:
+                        self.assertIn(os.path.join(home, relative), listed, (tool, turn))
+
+    def test_a_database_and_its_wal_are_read_one_after_the_other(self):
+        # However long the database takes: what is written between the two
+        # reads is missing from the pair.
+        home, _ = self.homes("a", "b")
+        for name in ("opencode.db", "opencode.db-wal"):
+            self.put(os.path.join(home, ".local", "share", "opencode", name))
+        read, real = [], helper.file_chunks
+
+        def reading(spec, path, *rest):
+            read.append(os.path.basename(path))
+            # Well past the tool's part of the time, and well inside the
+            # home's.
+            self.now[0] += 1 if read[-1] == "opencode.db" else 0
+            return real(spec, path, *rest)
+        with mock.patch.object(helper, "file_chunks", reading):
+            snap, _ = self.snapshot()
+        self.assertIsNone(self.reason(snap, home))
+        self.assertEqual(read[read.index("opencode.db") + 1], "opencode.db-wal")
+
+    def test_a_home_slow_to_ship_is_whole_after_a_few_snapshots(self):
+        # Each file once: what one snapshot listed the next lists again. A
+        # file that goes unlisted is forgotten and ships whole again later,
+        # so a home whose snapshots each left out what the last one had
+        # reached would ship the same files over and over.
+        home, _ = self.homes("a", "b")
+        for index in range(20):
+            for relative in (".claude/projects/p/t%02d.jsonl", ".grok/sessions/w/s%02d/events.jsonl",
+                             ".codex/sessions/2026/12/22/rollout-%02d.jsonl"):
+                self.put(os.path.join(home, relative % index))
+        ships, snapshots = collections.Counter(), 0
+        with self.slowed("tail_window", [home], 0.2):
+            while snapshots == 0 or self.reason(snap, home):
+                snap, _ = self.snapshot()
+                snapshots += 1
+                self.assertLess(snapshots, 10)
+                ships.update(item["path"] for item in snap["files"]
+                             if item["chunks"] and item["path"].startswith(home + "/"))
+        # Two at the least for each second and a half of shipping.
+        self.assertLessEqual(snapshots, 7)
+        self.assertEqual(len(ships), 63)
+        self.assertEqual(set(ships.values()), {1})
 
     def test_every_kind_of_look_draws_on_the_share(self):
         slow, other = self.homes("a", "b")

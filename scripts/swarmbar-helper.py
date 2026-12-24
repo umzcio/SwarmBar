@@ -1396,68 +1396,73 @@ def subdirectories(directory, walk):
     entered, so it reads as not looked at rather than as empty. The base
     itself is listed as `walk` allows, so in another user's home a linked
     base leading out of it walks nothing."""
-    found = []
     pending = [(directory, 0)]
     while pending and walk.going():
         current, depth = pending.pop()
-        found.append(current)
+        yield current
         children = matching(current, "*", walk, directories=True)
         if children and depth >= MAX_WALK_DEPTH:
             walk.unreadable[current] = "deeper than %d levels, not walked" % MAX_WALK_DEPTH
             continue
         pending.extend((path, depth + 1) for path in children)
-    return found
 
 
 def expand_pattern(base, pattern, walk):
-    """Candidate paths for a glob pattern under `base`.
+    """Candidate paths for a glob pattern under `base`, each as it is
+    found, so a walk stopped on the way has given the first of them.
 
     glob.glob would do, except that it reads a directory it may not open
     as an empty one, and "found nothing" must never look like "could not
     look". This records such directories in the walk's `unreadable`
     instead. Literal components are joined without a check; the caller
-    decides, after its own check of where the path leads. A walk stopped
-    on the way has no candidates.
+    decides, after its own check of where the path leads.
+
+    None comes after the last of each directory listed, since one may take
+    its time and hold nothing that matches: whoever goes through these can
+    turn to something else there too (candidates).
     """
-    paths = [base]
-    for part in pattern.split("/"):
-        following = []
-        for current in paths:
-            if not walk.going():
-                return []
-            if part == "**":
-                following.extend(subdirectories(current, walk))
-            elif has_magic(part):
-                following.extend(matching(current, part, walk))
-            else:
-                following.append(os.path.join(current, part))
-        paths = following
-    return paths
+    part, _, rest = pattern.partition("/")
+    if part == "**":
+        found = subdirectories(base, walk)
+    elif has_magic(part):
+        found = matching(base, part, walk)
+    else:
+        found = [os.path.join(base, part)]
+    for path in found:
+        if not walk.going():
+            return
+        if rest:
+            yield from expand_pattern(path, rest, walk)
+        else:
+            yield path
+    if has_magic(part):
+        yield None
 
 
-def expand(spec, walk, claude_dirs):
-    """Every candidate of one spec in one home, in a stable order, as its
-    `walk` may look. `claude_dirs` are the home's Claude config dirs.
+def expand(specs, walk, claude_dirs):
+    """(spec, path) for every candidate of one tool's `specs` in one home,
+    in a stable order, as its `walk` may look, None among the paths as in
+    expand_pattern. `claude_dirs` are the home's Claude config dirs.
 
     The expansion runs here, inside the privileged process, never in a
     calling shell that cannot read the homes it names.
     """
-    if spec.pattern.startswith(CLAUDE_PREFIX):
-        rest = spec.pattern[len(CLAUDE_PREFIX):]
-        bases = claude_dirs
-    else:
-        rest = spec.pattern
-        bases = [walk.home]
-    for base in bases:
-        # Anything a hostile tree can make the walk raise costs this base
-        # this one pattern, reported as not looked at, never the snapshot.
-        try:
-            paths = expand_pattern(base, rest, walk)
-        except Exception as error:
-            walk.unreadable[base] = "cannot expand %s: %s" % (rest, type(error).__name__)
-            continue
-        for path in paths:
-            yield path
+    for spec in specs:
+        if spec.pattern.startswith(CLAUDE_PREFIX):
+            rest = spec.pattern[len(CLAUDE_PREFIX):]
+            bases = claude_dirs
+        else:
+            rest = spec.pattern
+            bases = [walk.home]
+        for base in bases:
+            # Anything a hostile tree can make the walk raise costs this
+            # base the rest of this one pattern, reported as not looked at,
+            # never the snapshot.
+            try:
+                for path in expand_pattern(base, rest, walk):
+                    yield spec, path
+            except Exception as error:
+                walk.unreadable[base] = "cannot expand %s: %s" % (rest, type(error).__name__)
 
 
 def in_turn(homes):
@@ -1484,16 +1489,37 @@ def candidates(walks, claude_dirs, deadline):
     time, each for as long as its share of the time lasts and none past
     `deadline`. The share is there for the other homes, whose keys and
     replies wait as well, so a host with one home gives it all there is.
-    `claude_dirs` maps each home to its own."""
+    `claude_dirs` maps each home to its own.
+
+    Of a home's time every tool has an even part, and one with more to look
+    at than fits in it goes on when the others have had theirs. Gone
+    through one after the other, whatever came after a tool that was slow
+    to look through was left out, and the same tools every time. Nor can
+    they take turns from one snapshot to the next: a file not listed is
+    forgotten and ships whole again, so a home that is slow to ship would
+    never have shipped everything."""
     share = FILE_SECONDS_PER_HOME if len(walks) > 1 else FILE_BUDGET_SECONDS
+    tools = collections.OrderedDict()
+    for spec in SPECS:
+        tools.setdefault(spec.tool, []).append(spec)
     for home in in_turn(walks):
         walk = walks[home]
         with walk.turn(min(share, deadline - time.monotonic()), share):
-            for spec in SPECS:
-                for path in expand(spec, walk, claude_dirs.get(home, ())):
-                    if not walk.going():
-                        break
-                    yield spec, home, path
+            waiting = [expand(specs, walk, claude_dirs.get(home, ())) for specs in tools.values()]
+            while waiting:
+                looking, waiting = waiting, []
+                for index, found in enumerate(looking):
+                    began = time.monotonic()
+                    part = (walk.until - began) / (len(looking) - index)
+                    for spec, path in found:
+                        if path is not None:
+                            yield spec, home, path
+                        # Not after a path the pattern names outright, which
+                        # may be a database with its WAL to come: the further
+                        # apart the two are read, the less they match.
+                        if has_magic(spec.pattern) and time.monotonic() - began >= part:
+                            waiting.append(found)
+                            break
 
 
 def stat_or_note(path, walk):
