@@ -678,10 +678,13 @@ class NotShipped(OSError):
 
 
 class LeadsOutside(NotShipped):
-    """A path in another user's home that a link takes out of it."""
+    """A path in another user's home that a link takes out of it. `where` is
+    the path it goes on to, from the words of the link alone: nothing there
+    was looked at."""
 
-    def __init__(self, code=errno.EPERM, reason="leads outside its home"):
+    def __init__(self, code=errno.EPERM, reason="leads outside its home", where=None):
         NotShipped.__init__(self, code, reason)
+        self.where = where
 
 
 # What a walk keeps of a directory it could not place: what it takes to raise
@@ -1349,11 +1352,13 @@ class HomeWalk(object):
                 os.close(self.held.pop(0)[1])
         return fd
 
-    def follow(self, place, name):
+    def follow(self, place, name, missing=False):
         """(components below the home, links, names, lstat result) of where
         `name` leads in a directory already placed, the links and names
         counted from the home down. Past LINK_HOPS_MAX links or
-        MAX_RESOLVED_NAMES names it is ELOOP."""
+        MAX_RESOLVED_NAMES names it is ELOOP. With `missing` a name that is
+        not there, or cannot be examined, is taken as it stands, and there
+        may be no lstat result."""
         at, links, names = place
         names += 1
         # How far above the home a ".." has climbed. The way back down is
@@ -1372,12 +1377,18 @@ class HomeWalk(object):
                 continue
             if above:
                 if part != self.real[-above]:
-                    raise LeadsOutside()
+                    raise LeadsOutside(where="/" + "/".join(self.real[:-above] + [part] + pending[::-1]))
                 above -= 1
                 continue
-            info = os.stat(part, dir_fd=self.directory(at), follow_symlinks=False)
+            try:
+                info = os.stat(part, dir_fd=self.directory(at), follow_symlinks=False)
+            except OSError as error:
+                if not missing or isinstance(error, NotShipped):
+                    raise
+                at, info = at + (part,), None
+                continue
             if not stat_module.S_ISLNK(info.st_mode):
-                if pending and not stat_module.S_ISDIR(info.st_mode):
+                if pending and not stat_module.S_ISDIR(info.st_mode) and not missing:
                     raise OSError(errno.ENOTDIR, os.strerror(errno.ENOTDIR))
                 at += (part,)
                 continue
@@ -1395,8 +1406,8 @@ class HomeWalk(object):
                     steps, above = steps[len(self.spelled):], 0
             pending.extend(reversed(steps))
         if above:
-            raise LeadsOutside()
-        if info is None:
+            raise LeadsOutside(where="/" + "/".join(self.real[:-above]))
+        if info is None and not missing:
             info = os.fstat(self.directory(at))
         return at, links, names, info
 
@@ -1449,6 +1460,24 @@ class HomeWalk(object):
         if self.foreign is None:
             return real_path(path)
         return os.path.join(self.real_home, *self.find(path)[0])
+
+    def target(self, path):
+        """Where a path in the home leads, or would: what real_path says,
+        with a name that is missing or cannot be examined taken as it
+        stands. In another user's home it goes no further than `find` does,
+        and says (LeadsOutside.where) where a link out of it goes on to."""
+        if self.foreign is None:
+            return real_path(path)
+        if not inside(path, self.home):
+            raise LeadsOutside(where=path)
+        place, names = ((), 0, 0), path[len(self.home):].split("/")[::-1]
+        while names:
+            try:
+                place = self.follow(place, names.pop(), missing=True)[:3]
+            except LeadsOutside as error:
+                error.where = "/".join([error.where] + names[::-1])
+                raise
+        return os.path.join(self.real_home, *place[0])
 
     def holds(self, path):
         """Whether `path` exists, as `stat` may look."""
@@ -7146,25 +7175,27 @@ def allowed_target(path, patterns=ALLOWED):
     (one profile linked to another) but never out of it. The realpath,
     relative to that home, must match a pattern. home is as home_dirs()
     spells it, matching the probe and the snapshot.
+
+    In another user's home a link that leaves it is not followed to find
+    that out (HomeWalk.target). Its owner chooses where it leads, a mount
+    that has stalled say, and every other home's requests wait for this one.
     """
     if not isinstance(path, str) or not path or "\x00" in path or not os.path.isabs(path):
         return None
     if ".." in path.split("/"):
         return None
-    try:
-        resolved = real_path(path)
-    except OSError:
-        return None
     lexical = os.path.normpath(path)
     for home in home_dirs():
-        real_home = resolved_home(home)
-        spellings = set(h.rstrip("/") + "/" for h in (home, real_home))
-        if not any(lexical.startswith(prefix) for prefix in spellings):
+        named = next((name for name in (home, resolved_home(home)) if inside(lexical, name)), None)
+        if named is None:
             continue
-        inside = real_home.rstrip("/") + "/"
-        if not resolved.startswith(inside):
-            continue
-        if matches_allowed(resolved[len(inside):], patterns):
+        with contextlib.closing(HomeWalk(home)) as walk:
+            try:
+                resolved = walk.target(os.path.join(walk.home, lexical[len(named):].lstrip("/")))
+            except OSError:
+                continue
+        if inside(resolved, walk.real_home) \
+                and matches_allowed(resolved[len(walk.real_home):].lstrip("/"), patterns):
             return home, resolved
     return None
 

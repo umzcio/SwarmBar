@@ -10496,6 +10496,76 @@ class SetupWriteTests(unittest.TestCase):
         self.assertEqual(helper.allowed_target(os.path.join(self.home, ".claude", "settings.json")),
                          (self.home, shared))
 
+    def foreign(self):
+        return mock.patch.object(helper, "cross_user", return_value=os.geteuid())
+
+    def test_what_a_link_leads_to_outside_the_home_is_not_touched(self):
+        # Root looked at all of it before it said no. Where a link leads is
+        # its owner's to choose, and behind a mount that has stalled the
+        # look never ends, for a request that everybody else's wait on.
+        outside = os.path.join(self.root, "outside")
+        os.makedirs(os.path.join(outside, "x"))
+        for name in ("settings.json", "config.toml", "x/swarmbar-remote.js"):
+            with open(os.path.join(outside, name), "w") as handle:
+                handle.write("theirs\n")
+        os.makedirs(os.path.join(self.home, ".config", "opencode"))
+        for name, target in ((".claude", outside), (".claude-up", "../outside"), ("hop", outside),
+                             (".swarmbar", "hop"), (".kimi-code", "hop/../../outside"),
+                             (".bearcode", os.path.join(outside, "nothing")),
+                             (".config/opencode/opencode.json", os.path.join(outside, "settings.json")),
+                             (".config/opencode/plugins", "../../hop/x")):
+            os.symlink(target, os.path.join(self.home, name))
+        for foreign, looks in ((self.foreign(), False), (contextlib.nullcontext(), True)):
+            with foreign, Touched() as touched:
+                for relative in (".claude/settings.json", ".claude-up/settings.json") + helper.ALLOWED[1:]:
+                    path = os.path.join(self.home, relative)
+                    # The one that no link takes out of the home.
+                    if not relative.endswith(".jsonc"):
+                        self.assertIsNone(helper.allowed_target(path))
+                        self.assertEqual(self.write(path, "mine\n", "absent"),
+                                         {"ok": False, "error": "not allowed"})
+                        self.assertEqual(helper.remove_file({"path": path}), {"ok": False, "error": "not allowed"})
+            # The home's own links are its owner's concern alone.
+            self.assertEqual(bool(touched.under(outside)), looks)
+
+    def test_another_users_paths_lead_where_the_homes_own_would(self):
+        # By descriptor and never past the home, or by name: the same answer
+        # for everything that stays in it, what is not there yet included.
+        def linked(name, target):
+            os.makedirs(os.path.dirname(os.path.join(self.home, name)), exist_ok=True)
+            os.symlink(target, os.path.join(self.home, name))
+        alias = os.path.join(self.root, "alias")
+        os.symlink(self.home, alias)
+        self.put("dot/claude/settings.json", "{}\n")
+        self.put("dot/kimi/config.toml", "x\n")
+        self.put(".claude-file", "no directory\n")
+        linked(".claude", "dot/claude")
+        linked(".claude-a", os.path.join(self.home, ".claude-real"))
+        linked(".claude-b/settings.json", "../.claude-gone/settings.json")
+        linked(".claude-c", ".claude-gone/../.claude-d/.")
+        linked(".claude-e", "../" + os.path.basename(self.home) + "/.claude-gone")
+        linked(".claude-f", "dot/../../u//.claude-gone/")
+        linked(".claude-loop", ".claude-loop")
+        linked(".claude-many", "./" * 300 + ".claude-gone")
+        linked(".kimi-code", "dot/kimi")
+        linked(".bearcode/config.toml", "../.kimi-code/config.toml")
+        linked(".config", ".config-real")
+        linked(".swarmbar", ".")
+        names = ["settings.json"] + sorted(name for name in os.listdir(self.home) if name.startswith(".claude"))
+        paths = [os.path.join(home, relative) for home in (self.home, alias) for relative in
+                 [name + "/settings.json" for name in names] + list(helper.ALLOWED[1:])
+                 + [".claude//./settings.json", ".claude-new/settings.json", "dot/claude/settings.json"]]
+        for home in (self.home, alias):
+            with mock.patch.dict(os.environ, {"SWARMBAR_HELPER_HOMES": home}):
+                own = [helper.allowed_target(path) for path in paths]
+                with self.foreign():
+                    self.assertEqual([helper.allowed_target(path) for path in paths], own)
+            allowed = dict((os.path.relpath(found[1], self.home), found[0]) for found in own if found)
+            self.assertEqual(set(allowed), {".claude-gone/settings.json", ".claude-real/settings.json",
+                                            ".claude-d/settings.json", ".claude-file/settings.json",
+                                            ".claude-new/settings.json"})
+            self.assertEqual(set(allowed.values()), {home})
+
     def test_backup_named_claude_root_is_refused(self):
         for name in (".claude-old", ".claude.pre-symlink-backup", ".claude.bak"):
             path = self.put(name + "/settings.json", "{}\n")
