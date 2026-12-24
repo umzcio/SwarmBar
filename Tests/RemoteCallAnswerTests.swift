@@ -458,7 +458,7 @@ struct RemoteCallAnswerTests {
             return from[Int(state >> 33) % from.count]
         }
         let texts = ["", "", " ", "\t", "a", "  a", "a ", "a\t ", "a \u{301}", "caf\u{E9}", "cafe\u{301}", "Run it?", "  Run it? now",
-                     "\tRun it?", "┃", "  ┃ x", "┃\u{301}", "\u{A0}", "a\u{2028}Run it?", "\u{85}", "\u{B}", "👍🏽", "(2"]
+                     "\tRun it?", "┃", "  ┃ x", "┃\u{301}", "\u{A0}", "a\u{2028}Run it?", "\u{85}", "\u{B}", "\u{1F44D}\u{1F3FD}", "(2"]
         let ends = ["\n", "\n", "\n", "\r\n", "\r"], openings = [[], ["Run it?"], ["┃", "("], ["Run it?", "a", "┃"]]
         var cases: [(screen: String, answer: PromptAnswer)] = []
         for _ in 0..<6_000 {

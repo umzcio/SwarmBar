@@ -92,17 +92,16 @@ struct RemoteAnswerTests {
             on: screen, choose: TuiPromptLayout.rejectOption(in:), shown: "ls -la", request: request)
         #expect(deny == .digit(.init(number: 3, label: "Reject"), panel: block))
         #expect(deny?.keys == ["3"])
-        #expect(deny?.expectJSON == .array([
-            .object(["option": .object(["number": .int(3), "label": .string("Reject")])]),
-            .object(["kimi_block": .object(["lines": .array(block.map(JSONValue.string))])]),
-        ]))
-
         // find_014NEdLZp9vYeZ6qwyDT8Yj1: what is confirmed is the label AT
         // that digit, on the line the selector draws for it, never "3.
         // Reject" as a bare substring, which prose or a command echo can
         // hold while option 3 reads otherwise. The helper reads it
         // (option_label_at, tested in test-swarmbar-helper.py), and an
         // older helper refuses the object and presses nothing.
+        #expect(deny?.expectJSON == .array([
+            .object(["option": .object(["number": .int(3), "label": .string("Reject")])]),
+            .object(["kimi_block": .object(["lines": .array(block.map(JSONValue.string))])]),
+        ]))
     }
 
     /// find_013JXAJA3mdej7hYtQdAphKq: every Kimi prompt carries the same
@@ -867,8 +866,8 @@ struct RemoteAnswerTests {
         // or closed no prompt since.
         let rows = gate.split(separator: "\n").map(String.init)
         let first = try #require(rows.firstIndex { $0.contains("┃") })
-        guard case .array(let expect)? = calls[1].arguments["expect"], case .object(let first_)? = expect.first,
-              case .object(let sent)? = first_["prompt"], case .array(let drawn)? = sent["rows"]
+        guard case .array(let expect)? = calls[1].arguments["expect"], case .object(let item)? = expect.first,
+              case .object(let sent)? = item["prompt"], case .array(let drawn)? = sent["rows"]
         else {
             Issue.record("no prompt was sent")
             return
