@@ -7434,6 +7434,8 @@ class HookRelay(object):
                     warnings.append("hook socket for %s: %s" % (home, hub.error))
                 continue
             hub = HookHome(self, home)
+            # Whose steps are being waited for, for refresh_hooks to name.
+            self.setting_up = home
             try:
                 hub.start()
             except Exception as error:
@@ -7441,6 +7443,8 @@ class HookRelay(object):
                 hub.release()
                 warnings.append("hook socket unavailable for %s: %s" % (home, error))
                 continue
+            finally:
+                self.setting_up = None
             with self.lock:
                 if self.closed:
                     hub.close()
@@ -7990,13 +7994,20 @@ def uninstall(relay):
     Mac watching, and it uses every one of these files. The relay is closed
     first and stays closed, so no later snapshot binds a socket again. The
     helper itself keeps serving until its Mac hangs up, so that Mac never
-    sees an early exit to reconnect and reinstall over."""
+    sees an early exit to reconnect and reinstall over.
+
+    The Mac stops watching the host whatever the answer, so one home's
+    owner holding up a step costs only that home its cleanup."""
     others = other_watchers()
     if others is None:
         return {"ok": False, "error": "cannot tell whether another Mac is watching"}
     if others:
         return {"ok": True, "shared": True, "removed": [], "kept": []}
     relay.close()
+    # A refresh may be in the middle of setting one home up. The relay being
+    # closed, it goes on to no other, and takes down what it made there; so
+    # behind the cleanup it could put back only that home's files.
+    unsettled = None if settle_refresh(relay, SETTLE_SECONDS) else getattr(relay, "setting_up", None)
     removed, kept = [], []
     # First, so a login user's ~/.swarmbar, which holds it, can empty.
     path, reason = remove_own_helper()
@@ -8018,6 +8029,9 @@ def uninstall(relay):
             continue
         owner = home_owner(home)
         if only is not None and owner[1] != only:
+            continue
+        if home == unsettled:
+            kept.append({"path": directory, "reason": "its hook sockets are still being set up"})
             continue
         try:
             run_as_user(owner, "clear", directory)
@@ -8194,6 +8208,9 @@ def main(stdin=None, stdout=None):
 # whole wait on every snapshot, so it is short: what is not done by then is
 # done behind it, and the next snapshot says how it went.
 REFRESH_SECONDS = 3
+# How long removing a host waits for it: more than a step that is never
+# answered takes, and well inside the 30 seconds the Mac gives the whole.
+SETTLE_SECONDS = 10
 
 
 def refresh_hooks(relay, seconds=None):
@@ -8201,26 +8218,39 @@ def refresh_hooks(relay, seconds=None):
     (REFRESH_SECONDS unless given), and its warnings. One still running then
     carries on, and the next call waits for that one before it starts
     another, so whatever a home does to its own set-up, requests go on
-    being answered and no two refreshes ever run at once."""
+    being answered and no two refreshes ever run at once.
+
+    What one that outlasted its call had to say is said by the next call
+    that finds it done, and meanwhile the home it is waiting for is named.
+    One owner can make every refresh outlast its call, and would otherwise
+    hide what is wrong in every other home, and that it is theirs."""
     deadline = time.monotonic() + (REFRESH_SECONDS if seconds is None else seconds)
-    unfinished = ["hook sockets are still being set up"]
     if not settle_refresh(relay, deadline - time.monotonic()):
-        return unfinished
-    warnings = []
+        return [still_refreshing(relay)]
+    warnings, said = getattr(relay, "unsaid", []), []
+    relay.unsaid = said
 
     def refresh():
         try:
-            warnings.extend(relay.refresh())
+            said.extend(relay.refresh())
         except Exception as error:
-            warnings.append("hook relay: %s" % error)
+            said.append("hook relay: %s" % error)
     thread = threading.Thread(target=refresh, name="swarmbar-refresh")
     thread.daemon = True
     try:
         thread.start()
     except RuntimeError as error:
-        return ["hook relay: %s" % error]
+        return warnings + ["hook relay: %s" % error]
     relay.refreshing = thread
-    return warnings if settle_refresh(relay, deadline - time.monotonic()) else unfinished
+    if not settle_refresh(relay, deadline - time.monotonic()):
+        return warnings + [still_refreshing(relay)]
+    relay.unsaid = []
+    return warnings + [each for each in said if each not in warnings]
+
+
+def still_refreshing(relay):
+    home = getattr(relay, "setting_up", None)
+    return "hook sockets are still being set up" + (", waiting for %s" % home if home else "")
 
 
 def settle_refresh(relay, seconds):
@@ -8268,12 +8298,7 @@ def serve_requests(stdin, relay):
             elif command == "kimi_events":
                 response = kimi_events(request)
             elif command == "uninstall":
-                # A refresh still running could bind a socket again behind
-                # the cleanup.
-                if settle_refresh(relay, REFRESH_SECONDS):
-                    response = uninstall(relay)
-                else:
-                    response = {"ok": False, "error": "hook sockets are still being set up"}
+                response = uninstall(relay)
             elif command == "echo":
                 # Hands back whatever the request carried, under the
                 # request's own id. It proves on the Mac that concurrent

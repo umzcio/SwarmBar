@@ -8568,6 +8568,135 @@ class UnreapedChildTests(unittest.TestCase):
         self.assertEqual([w for w in replies[4]["warnings"] if "hook" in w], [])
         self.assertEqual(sorted(relay.hubs), self.homes)
 
+    def test_what_a_slow_refresh_had_to_say_is_said_by_the_next_snapshot(self):
+        # One home's owner can make every refresh outlast the snapshot it
+        # began in, by stopping their own step. What went wrong in any other
+        # home, and how many events were lost, went unsaid with it.
+        relay, runs = self.relay(), []
+        said = [["dropped 7 hook events", "no space in /home/b"], ["no space in /home/b"],
+                ["no space in /home/b", "no space in /home/c"], []]
+        gates = [threading.Event() for _ in said]
+        for gate in gates:
+            self.addCleanup(gate.set)
+
+        def refresh():
+            runs.append(1)
+            run = len(runs) - 1
+            gates[run].wait(20)
+            return said[run]
+
+        def ends(run):
+            gates[run].set()
+            self.assertTrue(helper.settle_refresh(relay, 10))
+        with mock.patch.object(relay, "refresh", refresh), \
+                mock.patch.object(helper, "REFRESH_SECONDS", 0.05):
+            self.assertEqual(helper.refresh_hooks(relay), ["hook sockets are still being set up"])
+            # Still at it, so there is nothing yet to say of how it went.
+            self.assertEqual(helper.refresh_hooks(relay), ["hook sockets are still being set up"])
+            ends(0)
+            self.assertEqual(helper.refresh_hooks(relay), said[0] + ["hook sockets are still being set up"])
+            ends(1)
+            gates[2].set()
+            # Each once, though two of them found it, and never again.
+            with mock.patch.object(helper, "REFRESH_SECONDS", 10):
+                self.assertEqual(helper.refresh_hooks(relay), ["no space in /home/b", "no space in /home/c"])
+                gates[3].set()
+                self.assertEqual(helper.refresh_hooks(relay), [])
+        self.assertEqual(len(runs), 4)
+
+    def hold_up(self, home):
+        """Holds up every step of `home` until the gate opens, and fails it
+        then as one that was stopped is. Returns (gate, begun)."""
+        gate, begun, real = threading.Event(), threading.Event(), helper.spawn_step
+        self.addCleanup(gate.set)
+
+        def spawn(owner, kind, directory, child):
+            if directory.startswith(home + "/"):
+                begun.set()
+                gate.wait(20)
+                raise OSError(110, "the step was stopped")
+            return real(owner, kind, directory, child)
+        patch = mock.patch.object(helper, "spawn_step", spawn)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return gate, begun
+
+    def test_the_home_that_is_waited_for_is_named(self):
+        gate, begun = self.hold_up(self.a)
+        relay = self.relay()
+        with mock.patch.object(helper, "USER_STEP_SECONDS", 10):
+            with mock.patch.object(helper, "REFRESH_SECONDS", 0.05):
+                helper.refresh_hooks(relay)
+                self.assertTrue(begun.wait(10))
+                (waiting,) = helper.refresh_hooks(relay)
+                self.assertIn("still being set up", waiting)
+                self.assertIn(self.a, waiting)
+            gate.set()
+            with mock.patch.object(helper, "REFRESH_SECONDS", 10):
+                self.assertEqual([w for w in helper.refresh_hooks(relay) if self.a not in w], [])
+            self.assertEqual(list(relay.hubs), [self.b])
+
+    def uninstall(self, relay):
+        """helper.uninstall, kept off anything outside this test's homes."""
+        with mock.patch.object(helper, "other_watchers", return_value=0), \
+                mock.patch.object(helper, "remove_own_helper", return_value=(None, None)), \
+                mock.patch.object(helper, "remove_sudoers_rule", return_value=("the rule", None)):
+            return self.requests(relay, {"id": 1, "cmd": "uninstall"})[1]
+
+    def test_a_host_is_cleaned_up_while_one_home_is_still_being_set_up(self):
+        # The Mac stops watching whatever the answer is, so a refusal left
+        # every home's files and the sudo rule behind for one home's step.
+        gate, begun = self.hold_up(self.a)
+        relay = self.relay()
+        for home in self.homes:
+            os.unlink(os.path.join(home, ".swarmbar", "swarmbar-remote-hook.sh"))
+        open(os.path.join(self.b, ".swarmbar", "hook.lock"), "w").close()
+        with mock.patch.object(helper, "hook_homes", return_value=self.homes), \
+                mock.patch.object(helper, "USER_STEP_SECONDS", 10), \
+                mock.patch.object(helper, "SETTLE_SECONDS", 0.1):
+            helper.refresh_hooks(relay, 0)
+            self.assertTrue(begun.wait(10))
+            result = self.uninstall(relay)
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["removed"], [self.b + "/.swarmbar", "the rule"])
+            self.assertEqual([kept["path"] for kept in result["kept"]], [self.a + "/.swarmbar"])
+            self.assertIn("still being set up", result["kept"][0]["reason"])
+            # It goes on to no other home once it gets away.
+            gate.set()
+            self.assertTrue(helper.settle_refresh(relay, 10))
+        self.assertEqual(relay.hubs, {})
+        self.assertFalse(os.path.exists(self.b + "/.swarmbar"))
+
+    def test_a_removal_waits_for_the_home_being_set_up(self):
+        # In time it is cleaned up like any other, and what was still being
+        # made there is not left behind the cleanup.
+        relay, real, begun = self.relay(), helper.spawn_step, threading.Event()
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+
+        def spawn(owner, kind, directory, child):
+            if directory.startswith(self.a + "/") and kind == "bind" and not begun.is_set():
+                begun.set()
+                gate.wait(20)
+            return real(owner, kind, directory, child)
+        for home in self.homes:
+            os.unlink(os.path.join(home, ".swarmbar", "swarmbar-remote-hook.sh"))
+        settle = helper.settle_refresh
+
+        def settling(relay, seconds):
+            gate.set()
+            return settle(relay, seconds)
+        with mock.patch.object(helper, "hook_homes", return_value=self.homes), \
+                mock.patch.object(helper, "USER_STEP_SECONDS", 10), \
+                mock.patch.object(helper, "spawn_step", spawn):
+            helper.refresh_hooks(relay, 0)
+            self.assertTrue(begun.wait(10))
+            with mock.patch.object(helper, "settle_refresh", settling):
+                result = self.uninstall(relay)
+        self.assertEqual(result["kept"], [])
+        self.assertEqual(result["removed"], [home + "/.swarmbar" for home in self.homes] + ["the rule"])
+        self.assertEqual([os.path.exists(home + "/.swarmbar") for home in self.homes], [False, False])
+
     def test_no_thread_to_spare_is_an_error_like_any_other(self):
         # One root process serves every user, and what it cannot start for
         # one of them must read as that, never end a request or the helper.
