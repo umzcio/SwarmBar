@@ -4562,13 +4562,15 @@ def valid_expect(entries):
     (option_label_at), or {"no_selector": {"typed": str}}, which the screen
     must not satisfy (shows_selector), or {"kimi_block": {"lines": [str]}},
     a Kimi-family prompt panel that must be the last on screen
-    (kimi_block_at_bottom; valid_kimi_block bounds it).
+    (kimi_block_at_bottom; valid_kimi_block bounds it), or {"prompt":
+    {"rows": [str], "not_above": [str], "once": [str]}}, a whole prompt that
+    the screen must still end in (prompt_still_shown; valid_prompt).
 
     Helpers older than the "once" form require every item to be a string
     and answer "bad keys" to anything else, so a Mac that sends "once" to
     one gets nothing pressed rather than a weaker check. The same holds for
-    "grok_events", "option", "no_selector" and "kimi_block" on a helper
-    from before them."""
+    "grok_events", "option", "no_selector", "kimi_block" and "prompt" on a
+    helper from before them."""
     if not isinstance(entries, list):
         return False
     for entry in entries:
@@ -4584,6 +4586,10 @@ def valid_expect(entries):
             continue
         if isinstance(entry, dict) and set(entry) == {"kimi_block"}:
             if not valid_kimi_block(entry["kimi_block"]):
+                return False
+            continue
+        if isinstance(entry, dict) and set(entry) == {"prompt"}:
+            if not valid_prompt(entry["prompt"]):
                 return False
             continue
         if isinstance(entry, dict) and set(entry) == {"no_selector"}:
@@ -4669,6 +4675,61 @@ def kimi_block_at_bottom(screen, lines):
         if len(text) > 1 and text[0] in "123456789" and text[1] == ".":
             return False
     return True
+
+
+# A prompt can be as tall as the pane it is drawn in, and as wide, since the
+# gate for a new file draws all of it. No pane comes near these.
+PROMPT_MAX_ROWS = 1024
+PROMPT_MAX_ROW = 4096
+PROMPT_MAX_OPENINGS = 16
+
+
+def valid_prompt(spec):
+    """Whether `spec` is {"rows": [str], "not_above": [str], "once": [str]},
+    all three there, in the bounds above and with no line break in any: `rows`
+    as prompt_still_shown compares them, so at least one, none ending in a
+    space or tab and the last not empty, and no opening empty."""
+    if not isinstance(spec, dict) or set(spec) != {"rows", "not_above", "once"}:
+        return False
+    for name, most in (("rows", PROMPT_MAX_ROWS), ("not_above", PROMPT_MAX_OPENINGS), ("once", PROMPT_MAX_OPENINGS)):
+        lines = spec[name]
+        if not isinstance(lines, list) or len(lines) > most:
+            return False
+        for line in lines:
+            if not isinstance(line, str) or len(line) > PROMPT_MAX_ROW or "\n" in line or "\r" in line:
+                return False
+    rows = spec["rows"]
+    return bool(rows) and bool(rows[-1]) and all(row == row.rstrip(" \t") for row in rows) \
+        and all(spec["not_above"]) and all(spec["once"])
+
+
+def prompt_still_shown(screen, prompt):
+    """Whether `screen` still ends in the prompt the Mac read off it: its
+    rows are the last ones that are not blank, the row right above them opens
+    with nothing in `not_above`, and exactly one row of the whole screen opens
+    with something in `once`, when that names anything. Rows are compared
+    right-trimmed of spaces and tabs, character for character, and an opening
+    leaves leading spaces aside.
+
+    Codex, Grok and Antigravity draw the same options in the same places
+    whatever they ask about, so an option's label said nothing of which
+    request the keys would answer. The Mac's readers (CodexPromptScreen,
+    GrokPromptScreen, AgyPromptScreen) have told from these rows that they
+    draw the very request its row shows, and what to press for it. This is
+    PromptScreen.stillShows there, which defines it, and is held to the same
+    cases."""
+    rows = [row.rstrip(" \t") for row in re.split("\r\n|\r|\n", screen)]
+    while rows and not rows[-1]:
+        rows.pop()
+    start = len(rows) - len(prompt["rows"])
+    if start < 0 or rows[start:] != prompt["rows"]:
+        return False
+
+    def opens(row, openings):
+        return row.lstrip(" ").startswith(tuple(openings))
+    if start > 0 and opens(rows[start - 1], prompt["not_above"]):
+        return False
+    return not prompt["once"] or sum(opens(row, prompt["once"]) for row in rows) == 1
 
 
 # What a line of a selector may carry around its "N. Label": cursor markers,
@@ -4792,6 +4853,8 @@ def expectations_hold(screen, expect, expect_more):
             return False
         elif "kimi_block" in entry and not kimi_block_at_bottom(
                 screen, entry["kimi_block"]["lines"]):
+            return False
+        elif "prompt" in entry and not prompt_still_shown(screen, entry["prompt"]):
             return False
     # str.count is non-overlapping, as the Mac counts.
     return not any(screen.count(m["text"]) <= m["before"] for m in expect_more)
@@ -4921,13 +4984,32 @@ def tmux_run(pane, args, input=None, timeout=5):
 
 
 def pane_text(pane, timeout=5):
-    """The VISIBLE screen of a pane, or None when it cannot be read. This is
-    the only pane read in the helper: no -S, so scrollback never counts. A
-    label that lingers in history must not confirm a prompt that has moved."""
+    """The VISIBLE screen of a pane, or None when it cannot be read. No pane
+    read in the helper has a -S, so scrollback never counts. A label that
+    lingers in history must not confirm a prompt that has moved."""
     done = tmux_run(pane, ["capture-pane", "-p", "-t", pane["id"]], timeout=timeout)
     if done is None or done.returncode != 0:
         return None
     return done.stdout.decode("utf-8", "replace")
+
+
+def pane_view(pane):
+    """{"text", "columns", "in_mode"}: a pane's visible screen, how wide the
+    pane is, and whether it is in a mode of tmux's (PANE_IN_MODE). None when
+    it cannot be read.
+
+    The Mac works out from the width how a prompt must have wrapped its
+    command, so it is asked for in the call that reads the screen: tmux does
+    nothing else between the two."""
+    done = tmux_run(pane, ["display-message", "-p", "-t", pane["id"], "#{pane_width} " + PANE_IN_MODE, ";",
+                           "capture-pane", "-p", "-t", pane["id"]])
+    if done is None or done.returncode != 0:
+        return None
+    said, _, text = done.stdout.decode("utf-8", "replace").partition("\n")
+    drawn_in = re.fullmatch("([0-9]{1,5}) ([01])", said)
+    if drawn_in is None:
+        return None
+    return {"text": text, "columns": int(drawn_in.group(1)), "in_mode": drawn_in.group(2) == "1"}
 
 
 # A terminal as tmux names a pane's (#{pane_tty}): Linux's, then Darwin's.
@@ -5372,7 +5454,8 @@ def handle_tmux(request):
     read could otherwise take a keystroke meant for another prompt.
 
     Response shapes the Mac decodes (the request id is added by main):
-      capture: {"text": str}, or {"ok": false, "error": "capture failed"}
+      capture: {"text": str, "columns": int, "in_mode": bool} (pane_view),
+        or {"ok": false, "error": "capture failed"}
       keys and paste: {"sent": true}, or {"sent": false, "reason": r} with r
         "changed" (an expect string was absent, or an expect_more count did
         not rise), "capture failed" (the confirming read failed), "load
@@ -5412,6 +5495,13 @@ def handle_tmux(request):
     (kimi_block_at_bottom), and answers "changed" otherwise. A block outside
     valid_kimi_block's bounds answers "bad keys".
 
+    An `expect` item may also be {"prompt": {"rows": [str], "not_above":
+    [str], "once": [str]}}: an answer to Codex, Grok or Antigravity is
+    pressed only while the screen still ends in that very prompt, drawn whole
+    for the request the row showed (prompt_still_shown), and answers
+    "changed" otherwise. One outside valid_prompt's bounds answers "bad
+    keys".
+
     An `expect` item may also be {"no_selector": {"typed": str}}: a reply's
     Enter is pressed only while the screen shows no selector or permission
     dialog, apart from the reply's own lines (shows_selector), and answers
@@ -5429,10 +5519,7 @@ def handle_tmux(request):
         return {"ok": False, "error": "bad pane"}
     command = request.get("cmd")
     if command == "capture":
-        text = pane_text(pane)
-        if text is None:
-            return {"ok": False, "error": "capture failed"}
-        return {"text": text}
+        return pane_view(pane) or {"ok": False, "error": "capture failed"}
     if command == "paste":
         text = request.get("text")
         if not isinstance(text, str):
