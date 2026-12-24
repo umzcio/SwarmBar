@@ -6904,7 +6904,7 @@ def locate(home, base):
     # and the sessions run in their terminals. A refusal would keep every
     # answer from those. So where nothing is at its end, nor at this home's own
     # place, there is no server.
-    if absent(name, expected) and leads_to_nothing(target, (base, root)):
+    if absent(name, expected) and leads_to_nothing(target, root):
         raise Stop("no_server")
     if target != path:
         raise Stop("misplaced")
@@ -6938,12 +6938,15 @@ def absent(name, around):
 PLACE = re.compile(r"((.+)/codex-daemon-[0-9]+)/([0-9a-f]{64})")
 
 
-def leads_to_nothing(end, roots):
+def leads_to_nothing(end, root):
     """Whether a link ends where Codex puts a socket for some home, user or
     host, and nothing is there. Any other path is not looked up: one that
     somebody else chose can hang on a mount for good."""
     place = PLACE.fullmatch(end)
-    return place is not None and place.group(2) in roots and absent(place.group(3), place.group(1))
+    # The folder goes by its name where the link was made. That is /tmp on
+    # Linux and /private/tmp on macOS, whichever of the two this is.
+    return place is not None and place.group(2) in (root, "/private/tmp", "/tmp") \
+        and absent(place.group(3), place.group(1))
 
 
 def followed(path):

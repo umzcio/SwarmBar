@@ -10096,12 +10096,18 @@ class CodexExchangeTests(unittest.TestCase):
             # As /tmp is a link on macOS, and is none on Linux.
             alias = layout.base + "/alias"
             os.symlink(layout.base, alias)
-            for root in (layout.base, alias):
-                layout.relink("%s/codex-daemon-%d/%s" % (root, uid, self.NAME))
-                self.assertEqual(self.found(layout, alias), "no_server", (root, uid))
+            layout.relink("%s/codex-daemon-%d/%s" % (layout.base, uid, self.NAME))
+            for base in (layout.base, alias):
+                self.assertEqual(self.found(layout, base), "no_server", (base, uid))
             # A host that was restarted since has no folder either.
             os.rmdir(layout.folder)
             self.assertEqual(self.found(layout, alias), "no_server", uid)
+        # As a Mac and a Linux host write it, for a user that is nobody here.
+        # A home copied from the one to the other brings the other's name.
+        layout = self.laid_out()
+        for root in ("/private/tmp", "/tmp"):
+            layout.relink("%s/codex-daemon-4000000000/%s" % (root, self.NAME))
+            self.assertEqual(self.found(layout), "no_server", root)
 
     def test_a_link_that_does_not_fit_is_refused_unless_it_leads_to_nothing(self):
         # With anything at its end there may be a server yet, and for a socket
@@ -10210,6 +10216,12 @@ class CodexExchangeTests(unittest.TestCase):
             os.symlink("%s/link%d" % (layout.base, at + 1), "%s/link%d" % (layout.base, at))
         os.symlink(layout.base + "/link1200", layout.base + "/link1200")
         self.assertEqual(self.found(layout, codex_home=layout.base + "/link0"), "unchecked")
+        # Not even whether Codex's folder is there.
+        layout, closed = self.laid_out(), self.laid_out()
+        layout.relink(closed.folder + "/" + self.NAME)
+        os.chmod(closed.base, 0)
+        self.addCleanup(os.chmod, closed.base, 0o700)
+        self.assertEqual(self.found(layout, closed.base), "misplaced")
 
     def test_a_server_with_no_room_for_another_client_is_not_gone(self):
         # So Linux says that its queue is full. macOS says of that what it
