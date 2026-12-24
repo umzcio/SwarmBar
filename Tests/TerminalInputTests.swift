@@ -152,6 +152,16 @@ struct TerminalInputTests {
         ]
         #expect(!takes(through, 700, .claudeCode))
         #expect(!takes(through, 710, .codex))
+        // Started by its program's own path, which is named for its version.
+        let version = [one(700, "codex", front: 700), one(710, "/x/claude/versions/2.1.233", from: 700, group: 700, front: 700)]
+        #expect(!takes(version, 700, .codex))
+        #expect(!takes(version, 710, .claudeCode))
+        // Which says no less of what it is there for.
+        for (asked, expected) in [("mcp serve", true), ("--model opus -p tidy", true), ("--agent-id a", false)] {
+            let made = [one(700, "codex", front: 700),
+                        one(710, "/x/claude/versions/2.1.233 " + asked, from: 700, group: 700, front: 700, input: "pipe:12")]
+            #expect(takes(made, 700) == expected, "\(asked)")
+        }
         let late = [
             one(700, "claude", front: 700, started: 1000),
             one(710, "claude", from: 700, group: 700, front: 700, started: 1100),
@@ -512,6 +522,9 @@ struct TerminalInputTests {
         #expect(name("/opt/x/bin/claude --resume") == "claude")
         // Named after its version, and called claude by its first argument.
         #expect(name("claude", command: "2.1.233", file: "/x/claude/versions/2.1.233") == "claude")
+        // Or not called anything but that, as one is that another starts.
+        #expect(name("/x/claude/versions/2.1.233 --agent-id a", command: "2.1.233", file: "/x/claude/versions/2.1.233") == "claude")
+        #expect(name("rg --files", command: "2.1.233", file: "/x/claude/versions/2.1.233") == nil)
         #expect(name("renamed by itself", command: "codex") == "codex")
         #expect(name("node /x/bearcode-cli/apps/kimi-code/dist/main.mjs") == "bearcode")
         #expect(name("claude fix bearcode-cli/apps/kimi-code/dist/main.mjs", command: "claude") == "claude")

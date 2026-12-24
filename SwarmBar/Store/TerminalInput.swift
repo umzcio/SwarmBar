@@ -265,12 +265,14 @@ enum TerminalInput {
     /// process that renames itself changes, by the kernel's name for it, or
     /// by its program's file. BearCode may run as a bare node process, told
     /// by its script. Grok's file carries its version, and a link to it may
-    /// go by another name.
+    /// go by another name. A Claude Code that another one starts, by its
+    /// program's own path, is only told by where that is, since the file is
+    /// named for its version. The same file under another name is something
+    /// it does for itself, such as a search.
     ///
-    /// Without its arguments, one that runs a script may be running any, so
-    /// it counts as an agent under its own name. And a Claude Code started
-    /// by its program's own path is only told by where that is, since the
-    /// file is named for its version.
+    /// Without its arguments, the file is all there is to go by, and one
+    /// that runs a script may be running any, so it counts as an agent under
+    /// its own name.
     static func agent(words: [String], commandName: String, file: String?, wasRead: Bool) -> String? {
         let names = [words.first, commandName, file].compactMap { $0.map(lastPart) }
         if let name = names.first(where: agents.contains) { return name }
@@ -278,10 +280,11 @@ enum TerminalInput {
             return KimiMonitor.BearCode.processName
         }
         if let file, lastPart(file).firstMatch(of: #/^grok-[0-9]/#) != nil { return "grok" }
-        if wasRead { return nil }
-        if let file, file.contains("/claude/versions/") { return "claude" }
-        return ["node", "bun"].contains(commandName) ? commandName : nil
+        if let program = wasRead ? words.first : file, isClaudesOwnFile(program) { return "claude" }
+        return !wasRead && ["node", "bun"].contains(commandName) ? commandName : nil
     }
+
+    private static func isClaudesOwnFile(_ path: String) -> Bool { path.contains("/claude/versions/") }
 
     private static func lastPart(_ path: String) -> String { (path as NSString).lastPathComponent }
 
@@ -333,7 +336,7 @@ enum TerminalInput {
     static func isServer(_ row: Row) -> Bool {
         guard let name = row.name,
               let program = row.words.firstIndex(where: {
-                  lastPart($0) == name || $0.hasSuffix(KimiMonitor.BearCode.commandPattern)
+                  lastPart($0) == name || $0.hasSuffix(KimiMonitor.BearCode.commandPattern) || isClaudesOwnFile($0)
               })
         else { return false }
         let known = (serverWords[name] ?? []).map { $0.split(separator: " ").map(String.init) }
