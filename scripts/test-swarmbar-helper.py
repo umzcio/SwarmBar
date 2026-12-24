@@ -21,6 +21,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import linecache
 import os
 import random
 import re
@@ -8876,6 +8877,116 @@ class FollowerRelayTests(unittest.TestCase):
         self.assertEqual(self.sent, [])
 
 
+class LockWatch(object):
+    """Stands in for `threading` in the helper. Its locks go by the name of
+    what holds them, and it knows which ones each thread has. Two threads
+    that could each keep the other waiting need not meet for that to show: it
+    is enough that one took a lock with another held, or waited for something
+    with one held, at any time and however it ended."""
+
+    # The order they may be taken in, and what may be waited for with which.
+    ORDER = ("HookHome.transition", "HookHome.turn", "HookHome.lock", "send_lock",
+             "HookHome.broker_send", "HookRelay.lock")
+    MAY_WAIT = {("HookHome.transition", "a child"), ("HookHome.transition", "a socket"),
+                ("send_lock", "a socket"), ("HookHome.broker_send", "a socket")}
+
+    def __init__(self, test):
+        self.mine = threading.local()
+        self.orders, self.waits, self.endless = set(), set(), set()
+        for name in ("_UMASK_LOCK", "_UNREAPED_LOCK", "_LATE_LOCK"):
+            self.patch(test, helper, name, self.Lock(name))
+        for call in ("accept", "connect", "recv", "recvmsg", "sendall"):
+            self.patch(test, socket.socket, call, self.waiting(getattr(socket.socket, call), "a socket"))
+        self.patch(test, subprocess.Popen, "wait", self.waiting(subprocess.Popen.wait, "a child"))
+        self.patch(test, helper, "threading", self)
+
+    def patch(self, test, *args):
+        patch = mock.patch.object(*args)
+        patch.start()
+        test.addCleanup(patch.stop)
+
+    def __getattr__(self, name):
+        return getattr(threading, name)
+
+    def held(self):
+        if not hasattr(self.mine, "held"):
+            self.mine.held = []
+        return self.mine.held
+
+    def wait(self, what, but=None):
+        """Something is waited for, with every lock this thread has still
+        held but the one that the wait itself lets go of."""
+        for lock in self.held():
+            if lock is not but:
+                self.waits.add((lock.name, what))
+
+    def waiting(self, real, what):
+        def call(*args, **kwargs):
+            self.wait(what)
+            return real(*args, **kwargs)
+        return call
+
+    def Lock(self, name=None):
+        return WatchedLock(self, name or self.name_of_new())
+
+    def name_of_new(self):
+        """What the lock being made is for, from the line that makes it."""
+        frame = sys._getframe(1)
+        while frame.f_globals is not vars(helper):
+            frame = frame.f_back
+        kept_by, name = re.match(r" *(self\.)?(\w+) = ", linecache.getline(
+            helper.__file__, frame.f_lineno)).groups()
+        return "%s.%s" % (type(frame.f_locals["self"]).__name__, name) if kept_by else name
+
+    def Condition(self, lock=None):
+        condition = threading.Condition(lock or self.Lock())
+        wait = condition.wait
+        condition.wait = lambda timeout=None: (self.wait("an event", lock), wait(timeout))[1]
+        return condition
+
+    def Event(self):
+        event = threading.Event()
+        event.wait = self.waiting(event.wait, "an event")
+        return event
+
+    def Thread(self, *args, **kwargs):
+        thread = threading.Thread(*args, **kwargs)
+        join = thread.join
+
+        def joining(timeout=None):
+            self.wait("a thread")
+            if timeout is None:
+                self.endless.add(thread.name)
+            join(timeout)
+        thread.join = joining
+        return thread
+
+
+class WatchedLock(object):
+    def __init__(self, watch, name):
+        self.watch, self.name, self.lock = watch, name, threading.Lock()
+
+    def acquire(self, blocking=True, timeout=-1):
+        if blocking:
+            self.watch.orders.update((held.name, self.name) for held in self.watch.held())
+        got = self.lock.acquire(blocking, timeout)
+        if got:
+            self.watch.held().append(self)
+        return got
+
+    def release(self):
+        self.watch.held().remove(self)
+        self.lock.release()
+
+    def locked(self):
+        return self.lock.locked()
+
+    __enter__ = acquire
+
+    def __exit__(self, *error):
+        self.release()
+
+
 class RelayEndsTests(unittest.TestCase):
     """The end of a helper, or of one of its homes, in the middle of another
     home's beginning. A helper that does not go keeps the lock of every home
@@ -8986,6 +9097,69 @@ class RelayEndsTests(unittest.TestCase):
         self.assertEqual(list(relay.hubs), [self.a])
         self.assertEqual(self.loops(), [])
         self.assert_served_by_the_next(self.homes)
+
+    def test_no_lock_is_held_while_what_may_need_it_is_waited_for(self):
+        # Whatever two threads here could keep each other waiting for, once
+        # they met. All that a home goes through is gone through, with two
+        # Macs, by the children root has do it.
+        watch = LockWatch(self)
+        for patch in (mock.patch.object(helper, "STEP_CHILD", True),
+                      mock.patch.object(helper, "USER_STEP_SECONDS", 20),
+                      mock.patch.object(helper, "peer_chain", return_value=["sh", "claude"]),
+                      mock.patch.object(helper, "_TURN", helper.OutputTurn())):
+            patch.start()
+            self.addCleanup(patch.stop)
+        late = os.path.join(self.b, ".swarmbar", "swarmbar-remote-hook.sh")
+        os.unlink(late)
+        relays, sinks = [], []
+        for _ in range(2):
+            relay, sink = self.relay()
+            relay.write = watch.waiting(relay.write, "the Mac")
+            relay.refresh()
+            relays.append(relay)
+            sinks.append(sink)
+        owner, follower = relays
+        self.assertTrue(wait_until(lambda: owner.hubs[self.a].follower_count() == 1))
+
+        def ask(home, sink):
+            name = os.urandom(8).hex()
+            client = post_hook(home, "PermissionRequest", {"session_id": name})
+            self.addCleanup(client.close)
+            asked = sink.wait_for(lambda e: e.get("held") and e["body"]["session_id"] == name)
+            self.assertIsNotNone(asked)
+            return client, asked["rid"]
+        for relay, sink in zip(relays, sinks):
+            client, rid = ask(self.a, sink)
+            self.assertEqual(relay.handle_reply({"rid": rid, "body": {}}), {"ok": True})
+            read_response(client)
+        # The owner goes with a request held, too suddenly to say so, and
+        # with another home not set up yet, and the follower takes over.
+        _, rid = ask(self.a, sinks[1])
+        owner.hubs[self.a].broadcast = lambda lines, wait=True: None
+        open(late, "w").close()
+        start = helper.HookHome.start
+
+        def outlasting(hub):
+            start(hub)
+            owner.close()
+        with mock.patch.object(helper.HookHome, "start", outlasting):
+            self.comes_back(owner.refresh)
+        self.assertIsNotNone(sinks[1].wait_for(is_resolved(rid)))
+        self.assertTrue(wait_until(lambda: follower.hubs[self.a].role == "owner"))
+        ask(self.a, sinks[1])
+        self.comes_back(follower.close)
+
+        order = watch.ORDER.index
+        wrong = [(held, taken) for held, taken in watch.orders
+                 if held not in watch.ORDER or taken in watch.ORDER and order(held) >= order(taken)]
+        self.assertEqual(wrong, [])
+        self.assertEqual(watch.waits - watch.MAY_WAIT, set())
+        self.assertEqual(watch.endless, set())
+        # And it did see them.
+        self.assertEqual(watch.MAY_WAIT - watch.waits, set())
+        self.assertLessEqual({("HookHome.transition", "HookRelay.lock"), ("HookHome.turn", "HookRelay.lock"),
+                              ("HookHome.transition", "HookHome.lock"), ("HookHome.lock", "send_lock")},
+                             watch.orders)
 
     def test_a_loop_that_does_not_end_keeps_no_other_home(self):
         # A home's sockets are made by a step that runs as its owner, and

@@ -8733,6 +8733,15 @@ class Held(object):
 thread_seconds = time.thread_time
 
 
+# The relay's locks, in the order a thread may take them: a home's
+# `transition`, its `turn`, its `lock`, the send lock of one of its followers
+# or `broker_send`, and last the relay's own. Something is waited for, each
+# time with a limit, with only three of them held: a step with `transition`,
+# and the other end of a connection with the two for sending. Neither a step
+# nor another helper needs any of them. Every other lock is for looking
+# something up, or for parsing, and is let go of before a thread, a socket, a
+# child or the Mac is waited for. What is waited for may need it, and then
+# neither comes back, nor does anybody else who asks for that lock.
 class HookHome(object):
     """The hook socket for one home, as its owner or as a follower."""
 
