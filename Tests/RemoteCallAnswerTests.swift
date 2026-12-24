@@ -636,17 +636,12 @@ struct RemoteCallAnswerTests {
 
         let rig = Rig(replies: Self.replies(asking.screen))
         let row = try rig.read(asking), mirror = try #require(rig.connection).mirror
-        guard case .waitingApproval(let shown) = row.status else {
-            Issue.record("no request on the row")
-            return
-        }
         let after = try both.snapshot()
         rig.onFreshState { try mirror.apply(after) }
         let given = await rig.supervisor.performAnswer(row, allow: allow)
-        // What the record makes of the snapshot from after the screen.
-        let says = try #require(await waiting(both, on: rig))
-        #expect(given == says.isWhat(shown))
-        #expect(await rig.helper.commands == (given ? Self.steps(.grokBuild) : ["capture", "poll"]))
+        #expect(!given)
+        #expect(await rig.helper.commands == ["capture", "poll"])
+        #expect(rig.said == GrokSessions.otherSessionReason)
         // Its own files say what they said, so they are no help.
         #expect(both.grok.events == asking.grok.events && both.grok.updates == asking.grok.updates)
     }
