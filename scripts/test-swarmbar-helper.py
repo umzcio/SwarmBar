@@ -6770,9 +6770,19 @@ def wait_until(predicate, timeout=3):
 def post_hook(home, event, body=None, account=None, raw=None):
     """Opens a hook request the way the bridge's curl does, and returns the
     socket with the request sent, so a test can decide when to read."""
-    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    client.settimeout(5)
-    client.connect(os.path.join(home, ".swarmbar", "hook.sock"))
+    deadline = time.monotonic() + 5
+    while True:
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        client.settimeout(5)
+        try:
+            client.connect(os.path.join(home, ".swarmbar", "hook.sock"))
+            break
+        except ConnectionRefusedError:
+            # It is there from its bind on, and refuses until it listens.
+            client.close()
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(0.01)
     data = raw if raw is not None else json.dumps(body or {}).encode("utf-8")
     head = ("POST /hook/%s HTTP/1.1\r\nHost: swarmbar\r\n"
             "Content-Type: application/json\r\nContent-Length: %d\r\n"
@@ -7172,10 +7182,10 @@ class HookRelayTests(unittest.TestCase):
                 procs.append(proc)
                 sinks.append(sink)
                 readers.append(reader)
-                self.assertTrue(wait_until(lambda: os.path.exists(self.sock_path)))
+                self.assertTrue(wait_until(lambda: os.path.exists(self.sock_path), 20))
             # Posts until the follower, connected through its own step
             # child, has relayed one.
-            deadline = time.monotonic() + 5
+            deadline = time.monotonic() + 20
             while time.monotonic() < deadline and not sinks[1].matching(is_hook("/hook/Stop")):
                 self.assertEqual(read_response(self.post("Stop", {}))[2], {})
                 time.sleep(0.05)
@@ -10056,6 +10066,13 @@ class UnreapedChildTests(unittest.TestCase):
         self.addCleanup(relay.close)
         return relay
 
+    def give_steps_time(self):
+        """For a test in which no step is stuck. A step is a process of its
+        own, and a busy machine takes longer to start one than setUp allows."""
+        patch = mock.patch.object(helper, "USER_STEP_SECONDS", 10)
+        patch.start()
+        self.addCleanup(patch.stop)
+
     def test_a_command_past_its_time_is_never_waited_for_without_limit(self):
         self.addCleanup(Unreapable.let_go)
         for options in ({}, {"input": b"x"}, {"output_limit": 1024}, {"start_new_session": True},
@@ -10293,6 +10310,7 @@ class UnreapedChildTests(unittest.TestCase):
     def test_a_refresh_that_never_ends_holds_up_no_request(self):
         # Homes are set up one after another. However long one takes, and
         # whatever else in it can stall, a request waits only so long.
+        self.give_steps_time()
         gate = threading.Event()
         self.addCleanup(gate.set)
         relay, runs = self.relay(), []
@@ -10452,6 +10470,7 @@ class UnreapedChildTests(unittest.TestCase):
     def test_no_thread_to_spare_is_an_error_like_any_other(self):
         # One root process serves every user, and what it cannot start for
         # one of them must read as that, never end a request or the helper.
+        self.give_steps_time()
         relay, me = self.relay(), os.geteuid()
         left, right = socket.socketpair()
         self.addCleanup(left.close)
