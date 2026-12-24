@@ -2653,7 +2653,9 @@ def tmux_panes(uids=None, only=None, skipped=None, seconds=TMUX_PANES_BUDGET_SEC
 
     `uids`, when given, limits it to servers of those users, the only ones
     pane_for could match, and `only` to the one server at that socket, whose
-    panes then carry the "tty" they are as well.
+    panes then carry the "tty" they are as well, and as "typed" how many
+    panes what is typed there goes to: every one of the window while its
+    synchronize-panes is on.
     Servers are taken a round at a time, each user's first (its "default"
     first) before anyone's second, within the budgets above and `seconds`
     in all, so one user's silent sockets cannot use up the time before
@@ -2673,7 +2675,9 @@ def tmux_panes(uids=None, only=None, skipped=None, seconds=TMUX_PANES_BUDGET_SEC
         by_uid.setdefault(uid, []).append(socket_path)
     for paths in by_uid.values():
         paths.sort(key=lambda path: (os.path.basename(path) != "default", path))
-    asked = ["#{pane_id}", "#{pane_pid}"] + (["#{pane_tty}"] if only is not None else [])
+    asked = ["#{pane_id}", "#{pane_pid}"]
+    if only is not None:
+        asked += ["#{pane_tty}", "#{?pane_synchronized,#{window_panes},1}"]
     panes = {}
     deadline = time.monotonic() + seconds
     rounds = max([len(paths) for paths in by_uid.values()] or [0])
@@ -2702,7 +2706,7 @@ def tmux_panes(uids=None, only=None, skipped=None, seconds=TMUX_PANES_BUDGET_SEC
                     continue
                 pane = {"socket": socket_path, "id": fields[0]}
                 if only is not None:
-                    pane["tty"] = fields[2]
+                    pane.update(tty=fields[2], typed=fields[3])
                 # The first server to claim a pid keeps it.
                 panes.setdefault(key, pane)
     return panes
@@ -4679,16 +4683,19 @@ def target_still_there(pid, comm, pane):
     key for one then answers the other's prompt, which nobody was shown. So
     the target must be running, in the foreground group of the pane's own
     terminal, reading that terminal, and alone among agents there but for
-    the ones proved to take no keys (is_no_rival). Any doubt, a failed ps
+    the ones proved to take no keys (is_no_rival). And what is typed into
+    the pane must go to no other pane as well. Any doubt, a failed ps
     included, reads as changed.
     """
     uid, deadline = pane.get("uid"), time.monotonic() + TERMINAL_SECONDS
     # Only the pane's own server can confirm it, so only it is contacted.
     panes = tmux_panes(uids={uid}, only=pane.get("socket", ""))
-    terminals = set(entry["tty"] for entry in panes.values() if entry["id"] == pane.get("id"))
-    if len(terminals) != 1:
+    ways = set((entry["tty"], entry["typed"]) for entry in panes.values() if entry["id"] == pane.get("id"))
+    if len(ways) != 1:
         return False
-    terminal = terminals.pop()
+    terminal, typed = ways.pop()
+    if typed != "1":
+        return False
     rows = on_terminal(terminal, uid, deadline - time.monotonic())
     if not rows:
         return False

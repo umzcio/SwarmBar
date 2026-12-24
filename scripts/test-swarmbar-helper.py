@@ -3063,14 +3063,17 @@ class ProcessTableTests(unittest.TestCase):
 
 
 def with_terminals(text, table, argv):
-    """`list-panes` output, each pane's terminal added when it is asked for:
-    the one the process the pane started is on."""
-    if "#{pane_tty}" not in argv[-1]:
-        return text
+    """`list-panes` output, with what else is asked for of each pane: how
+    many panes what is typed into it goes to, 1 unless a third word says
+    otherwise, and its terminal, the one the process it started is on."""
     lines = []
     for line in text.splitlines():
-        row = table.find(line.split()[1])
-        lines.append("%s %s\n" % (line, "/dev/" + row["tty"] if row else ""))
+        words = line.split()
+        row = table.find(words[1])
+        fields = {"#{pane_id}": words[0], "#{pane_pid}": words[1],
+                  "#{?pane_synchronized,#{window_panes},1}": words[2] if len(words) > 2 else "1",
+                  "#{pane_tty}": "/dev/" + row["tty"] if row else ""}
+        lines.append(" ".join(fields[each] for each in argv[-1].split()) + "\n")
     return "".join(lines)
 
 
@@ -3863,13 +3866,13 @@ class PaneInputTests(unittest.TestCase):
     def agent(self, pid, name, args=None, ppid=610):
         return "  %d %d %d a pts/2 %s %s\n" % (pid, ppid, self.ME, name, args or name)
 
-    def press(self, table, facts=None, target=(700, "codex"), started=None):
+    def press(self, table, facts=None, target=(700, "codex"), started=None, pane="%3 610\n"):
         """Whether keys, and a reply, go to `target`: the same for both, and
         on both systems, or this fails."""
         table, answers = self.SHELL + table, []
         for system, patched in on_each_system(FakeTable(table, facts)):
             for request in ({"cmd": "keys", "keys": ["y"], "expect": []}, {"cmd": "paste", "text": "hi"}):
-                recorder = TmuxRecorder(ps=table, panes={self.SOCKET: "%3 610\n"}, facts=facts)
+                recorder = TmuxRecorder(ps=table, panes={self.SOCKET: pane}, facts=facts)
                 with self.subTest(system=system, cmd=request["cmd"]), patched, \
                         mock.patch.object(helper, "run_command", recorder), \
                         mock.patch.object(helper, "valid_pane", return_value={
@@ -3896,6 +3899,13 @@ class PaneInputTests(unittest.TestCase):
         # Whatever a process waiting for its input is called on each system.
         for state in ("S+", "Ss+", "R+", "I+", "D+", "U+", "Sl+"):
             self.assertTrue(self.press(self.agent(700, "codex"), {700: {"stat": state}}), state)
+
+    def test_a_pane_typed_into_together_with_others_takes_no_keys(self):
+        # tmux's synchronize-panes hands what is typed into one pane of a
+        # window to all of them, and the next pane may hold another agent at
+        # its own prompt. It says nothing in a window with only one.
+        for panes, expected in ((1, True), (2, False), (4, False)):
+            self.assertIs(self.press(self.agent(700, "codex"), pane="%%3 610 %d\n%%4 999\n" % panes), expected)
 
     def test_an_agent_suspended_behind_another_neither_takes_keys(self):
         table = self.agent(700, "codex") + self.agent(710, "claude")
@@ -4357,11 +4367,16 @@ class PaneInputTests(unittest.TestCase):
                         lambda argv, answer: completed(argv, 1, "x") if argv[0] == "ps" else answer,
                         # The pane has no terminal, or names something else.
                         lambda argv, answer: completed(argv, 0, "%3 610\n") if argv[0] == "tmux" else answer,
-                        lambda argv, answer: completed(argv, 0, "%3 610 /etc/passwd\n")
+                        lambda argv, answer: completed(argv, 0, "%3 610 /etc/passwd 1\n")
                         if argv[0] == "tmux" else answer,
-                        lambda argv, answer: completed(argv, 0, "%3 610 /dev/pts/2\n%3 611 /dev/pts/3\n")
+                        lambda argv, answer: completed(argv, 0, "%3 610 /dev/pts/2 1\n%3 611 /dev/pts/3 1\n")
+                        if argv[0] == "tmux" else answer,
+                        lambda argv, answer: completed(argv, 0, "%3 610 /dev/pts/2\n")
                         if argv[0] == "tmux" else answer):
                     self.assertFalse(pressed(system, patched, spoil))
+                # The words those leave out or spoil are all it takes.
+                self.assertTrue(pressed(system, patched, lambda argv, answer: completed(
+                    argv, 0, "%3 610 /dev/pts/2 1\n") if argv[0] == "tmux" else answer))
         with on_darwin():
             self.assertFalse(pressed("Darwin", Together(), lambda argv, answer: fails(argv, answer)
                                      if argv[0] == "lsof" else answer))
@@ -4449,7 +4464,7 @@ class RealPaneTests(unittest.TestCase):
 
     def takes_keys(self, name):
         pane = {"socket": "/tmp/tmux-x/default", "id": "%3", "uid": os.geteuid()}
-        entry = {"socket": pane["socket"], "id": "%3", "tty": self.terminal}
+        entry = {"socket": pane["socket"], "id": "%3", "tty": self.terminal, "typed": "1"}
         with mock.patch.object(helper, "tmux_panes",
                                return_value={(self.pids["shell"], os.geteuid()): entry}):
             return helper.target_still_there(self.pids[name], name, pane)
