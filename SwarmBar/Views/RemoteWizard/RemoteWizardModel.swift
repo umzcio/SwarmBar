@@ -224,6 +224,10 @@ final class RemoteWizardModel {
     @ObservationIgnored private let services: any RemoteWizardServices
     @ObservationIgnored private let registry: RemoteHostRegistry
     @ObservationIgnored private var inputs: [String: HostAssessmentInput] = [:]
+    /// Who runs what on each, from the same look: once, and not at every
+    /// draw, since how many accounts there are and what they are called is
+    /// for the host to say.
+    @ObservationIgnored private var contexts: [String: WatchContext] = [:]
     /// Hosts this run has put in the registry, so a later pick updates them.
     @ObservationIgnored private var registered: Set<String> = []
     /// The path last chosen for a host by default, so a replan may change
@@ -609,7 +613,10 @@ final class RemoteWizardModel {
     }
 
     func watchContext(for alias: String) -> WatchContext? {
-        guard let user = inputs[alias]?.user else { return nil }
+        contexts[alias]
+    }
+
+    private static func watchContext(of user: ProbeResult) -> WatchContext {
         guard !user.processesFailed else {
             return WatchContext(loginUser: user.user, sudoOK: user.sudoOK, otherSessions: nil,
                                 otherUsers: [], otherSummary: "")
@@ -866,6 +873,7 @@ final class RemoteWizardModel {
         seed { watchAs = [:] }
         rows = []
         inputs = [:]
+        contexts = [:]
         setPlans([:])
         path = [:]
         defaultPaths = [:]
@@ -915,6 +923,7 @@ final class RemoteWizardModel {
     /// and it lands exactly as a pick would, short of a second probe.
     private func record(_ alias: String, _ outcome: HostAssessmentInput, setDefaultCheck: Bool) {
         inputs[alias] = outcome
+        contexts[alias] = outcome.user.map(Self.watchContext(of:))
         // A fresh answer replaces whatever the last one led to. Only an
         // unusable name outlives it; step 3 plans again and says anew.
         setRow(alias) { row in

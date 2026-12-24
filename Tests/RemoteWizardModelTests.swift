@@ -1712,6 +1712,31 @@ struct RemoteWizardModelTests {
         #expect(model.watchContext(for: "nobody") == nil)
     }
 
+    /// Step 3 says it at every draw, and draws again for each change it
+    /// makes. How many accounts there are and what they are called is for the
+    /// host to say, and putting 45,000 long names in order took the main
+    /// actor a third of a second each time.
+    @Test func whoRunsWhatIsWorkedOutOnceALook() async throws {
+        let many = (1...4_000).map { Self.process("claude", user: String(repeating: "\u{E9}", count: 200) + "\($0)") }
+        services.outcomes = ["devbox": [
+            (Self.probe("devbox", processes: many), nil, nil),
+            (Self.probe("devbox", processes: [Self.process("codex", user: "root")]), nil, nil),
+        ]]
+        let (model, registry) = model()
+        registry.upsert(RemoteHost(alias: "devbox", watchAs: .loginUser))
+        await model.startSetUp(alias: "devbox")
+        #expect(model.watchContext(for: "devbox")?.otherUsers.count == 4_000)
+        let took = processorSeconds {
+            for _ in 0..<200 { #expect(model.watchContext(for: "devbox")?.otherSessions == 4_000) }
+        }
+        #expect(took < 0.5, "\(took)")
+
+        // Another look says it anew, and no host is told of another's.
+        await model.confirmPastedOrRan()
+        #expect(model.watchContext(for: "devbox")?.otherUsers == ["root"])
+        #expect(model.watchContext(for: "alpha") == nil)
+    }
+
     @Test func copyCountsReadNaturally() {
         let two = RemoteWizardModel.WatchContext(loginUser: "u", sudoOK: true, otherSessions: 2,
                                                  otherUsers: ["root"], otherSummary: "2 Codex")
