@@ -313,6 +313,8 @@ import Testing
 
     /// A home the plan has no room for is left out whole, the order of its
     /// OpenCode rules included, and is offered that along with the rest.
+    /// The same when undoing: a config changed since a sort is offered its
+    /// order there too, but not in a home the undo doesn't get to.
     @Test func aHomeLeftOutForRoomIsNotOfferedItsOrder() throws {
         let home = "/home/last"
         let config = "\(home)/.config/opencode/opencode.json"
@@ -321,9 +323,9 @@ import Testing
             probe.homes.append(RemoteHome(path: home, user: "last"))
             probe.tools[home] = ["claude", "opencode"]
             probe.claudeDirs?[home] = Self.missing("\(home)/.claude-a", "\(home)/.claude-b", "\(home)/.claude-c")
-            probe.configs[home] = [Self.config(
-                "opencode", config, try ReorderedOpenCodeConfig.rewritten(plugins: [SetupPlanner.pluginSpec(home: home)]),
-                backup: ReorderedOpenCodeConfig.original)]
+            let sorted = try ReorderedOpenCodeConfig.rewritten(plugins: [SetupPlanner.pluginSpec(home: home)])
+                .replacingOccurrences(of: "\"provider\" : {", with: "\"model\" : \"m\",\n  \"provider\" : {")
+            probe.configs[home] = [Self.config("opencode", config, sorted, backup: ReorderedOpenCodeConfig.original)]
             return probe
         }
         let full = try Self.planFromRoot(add(to: Self.manyHomes(SetupPlanner.maxChanges / 4 - 1)))
@@ -331,6 +333,17 @@ import Testing
         #expect(full.changes.count == SetupPlanner.maxChanges - 4)
         #expect(full.orderRestores.isEmpty && full.ordersByHand.isEmpty)
         #expect(try Self.planFromRoot(add(to: Self.manyHomes(1))).orderRestores.map(\.path) == [config])
+
+        // An undo takes two bridge files out of each of these homes, and
+        // three changes in the last one.
+        func undo(_ homes: Int) throws -> SetupPlan {
+            try SetupPlanner.undoPlan(probe: add(to: Self.manyHomes(homes)), watchAs: .everyUser)
+        }
+        let crowded = try undo(SetupPlanner.maxChanges / 2 - 1)
+        #expect(crowded.homesLeftOut)
+        #expect(crowded.changes.count == SetupPlanner.maxChanges - 2)
+        #expect(crowded.sortedConfigs.isEmpty)
+        #expect(try undo(1).orderRestores.map(\.path) == [config])
     }
 
     /// One home may list tens of thousands of configs, and its owner decides
