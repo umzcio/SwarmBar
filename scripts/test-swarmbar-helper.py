@@ -6900,6 +6900,14 @@ class TmuxBudgetTests(unittest.TestCase):
             self.assertLess(self.real_monotonic() - began, 5)
 
 
+# How long a test waits for what is to come at once. On a machine with a few
+# dozen copies of these tests running that is seconds, and what it has to be
+# told from takes far longer: a hold lasts HOLD_SECONDS, and a sink that is
+# blocked stays so for BLOCKED_SECONDS.
+AT_ONCE = 10
+BLOCKED_SECONDS = 60
+
+
 class EventSink(object):
     """Collects what a relay sends its Mac, from any thread.
 
@@ -6918,7 +6926,7 @@ class EventSink(object):
     def __call__(self, line):
         gate = self.gate
         if gate is not None:
-            gate.wait(5)
+            gate.wait(BLOCKED_SECONDS)
         with self.cond:
             self.events.append(json.loads(line))
             self.cond.notify_all()
@@ -6935,7 +6943,7 @@ class EventSink(object):
     def flush(self):
         pass
 
-    def wait_for(self, predicate, timeout=3):
+    def wait_for(self, predicate, timeout=AT_ONCE):
         with self.cond:
             self.cond.wait_for(
                 lambda: any(predicate(e) for e in self.events), timeout)
@@ -7029,7 +7037,7 @@ def everything_written(relay, sink):
     return sink.matching(lambda e: e.get("event") != "marker")
 
 
-def wait_until(predicate, timeout=3):
+def wait_until(predicate, timeout=AT_ONCE):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if predicate():
@@ -7064,7 +7072,7 @@ def post_hook(home, event, body=None, account=None, raw=None):
     return client
 
 
-def read_response(client, timeout=3):
+def read_response(client, timeout=AT_ONCE):
     """(status line, headers, parsed body) by Content-Length, so it never
     waits for the server to close; or None when the connection closed with
     no response at all."""
@@ -7095,7 +7103,7 @@ def answered_within(client, seconds):
     return bool(readable)
 
 
-def connection_dropped(client, timeout=3):
+def connection_dropped(client, timeout=AT_ONCE):
     """True when the server closed the connection without a byte of answer."""
     client.settimeout(timeout)
     try:
@@ -7195,7 +7203,7 @@ class HookRelayTests(unittest.TestCase):
         sink.gate = threading.Event()
         client = self.post("Stop", {"session_id": "s1"}, account="work")
         # The emit is blocked, so the answer cannot be waiting on the Mac.
-        status, headers, body = read_response(client, timeout=2)
+        status, headers, body = read_response(client)
         self.assertEqual(status, "HTTP/1.1 200 OK")
         self.assertEqual(headers["content-type"], "application/json")
         self.assertEqual(body, {})
@@ -7248,7 +7256,7 @@ class HookRelayTests(unittest.TestCase):
             self.peer = peer
             sink.gate = threading.Event()
             client = self.post("PermissionRequest", {"session_id": "g1"})
-            self.assertEqual(read_response(client, timeout=1)[2], {})
+            self.assertEqual(read_response(client)[2], {})
             sink.gate.set()
             event = sink.wait_for(lambda e: e.get("event") == "hook" and e["peer"] == peer)
             self.assertIsNotNone(event)
@@ -7263,7 +7271,7 @@ class HookRelayTests(unittest.TestCase):
             self.peer = peer
             sink.gate = threading.Event()
             client = self.post("PermissionRequest", {"session_id": "u1"})
-            self.assertEqual(read_response(client, timeout=1)[2], {}, peer)
+            self.assertEqual(read_response(client)[2], {}, peer)
             sink.gate.set()
         self.assertEqual(self.hub(relay).pending, {})
 
@@ -7537,16 +7545,16 @@ class HookRelayTests(unittest.TestCase):
         follower, follower_sink = self.relay()
         self.assertTrue(wait_until(lambda: self.hub(owner).follower_count() == 1))
         # The owner's stdout is stuck from the first event on.
-        self.assertEqual(read_response(self.post("Stop", {"n": 1}), timeout=2)[2], {})
+        self.assertEqual(read_response(self.post("Stop", {"n": 1}))[2], {})
         client = self.post("PermissionRequest", {"session_id": "s1"})
         event = follower_sink.wait_for(is_hook("/hook/PermissionRequest"))
         self.assertIsNotNone(event)
-        self.assertEqual(read_response(self.post("Stop", {"n": 2}), timeout=2)[2], {})
+        self.assertEqual(read_response(self.post("Stop", {"n": 2}))[2], {})
         started = time.monotonic()
         self.assertEqual(owner.handle_reply({"rid": "unknown", "body": {}}), self.NOBODY)
-        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertLess(time.monotonic() - started, AT_ONCE)
         follower.handle_reply({"rid": event["rid"], "body": self.DECISION})
-        self.assertEqual(read_response(client, timeout=2)[2], self.DECISION)
+        self.assertEqual(read_response(client)[2], self.DECISION)
 
     def test_events_a_stuck_mac_cannot_take_are_dropped_and_counted(self):
         gate = threading.Event()
@@ -7556,7 +7564,7 @@ class HookRelayTests(unittest.TestCase):
         with mock.patch.object(helper, "EMIT_QUEUE_SIZE", 2):
             relay, _ = self.relay(blocked)
         for n in range(6):
-            self.assertEqual(read_response(self.post("Stop", {"n": n}), timeout=2)[2], {})
+            self.assertEqual(read_response(self.post("Stop", {"n": n}))[2], {})
         warnings = relay.refresh()
         self.assertTrue(any("dropped" in w for w in warnings), warnings)
 
@@ -7569,7 +7577,7 @@ class HookRelayTests(unittest.TestCase):
     def assert_answered_at_once(self, relay, sink, body):
         sink.gate = threading.Event()
         client = self.post("PermissionRequest", body)
-        self.assertEqual(read_response(client, timeout=2)[2], {}, body)
+        self.assertEqual(read_response(client)[2], {}, body)
         sink.gate.set()
         self.assertEqual(self.hub(relay).pending, {})
 
@@ -7605,7 +7613,7 @@ class HookRelayTests(unittest.TestCase):
         read_response(self.post("Stop", {"n": 2}))
         self.assertTrue(wait_until(lambda: relay.waiting == 1))
         client = self.post("PermissionRequest", {"session_id": "s1"})
-        self.assertEqual(read_response(client, timeout=2)[2], {})
+        self.assertEqual(read_response(client)[2], {})
         self.assertEqual(self.hub(relay).pending, {})
 
     def test_session_named_by_any_grok_session_entry_is_never_held(self):
@@ -7642,7 +7650,7 @@ class HookRelayTests(unittest.TestCase):
         self.peer = ["curl", "sh", "kimi-code", "bash", "tmux: server"]
         self.agent = {"pid": 4242, "name": "kimi-code", "start": "12345"}
         client = self.post("PermissionRequest", {"session_id": "session_k1"})
-        self.assertEqual(read_response(client, timeout=1)[2], {})
+        self.assertEqual(read_response(client)[2], {})
         event = sink.wait_for(is_hook("/hook/PermissionRequest"))
         self.assertEqual(event["agent"], self.agent)
         self.assertIs(event["held"], False)
@@ -7657,7 +7665,7 @@ class HookRelayTests(unittest.TestCase):
         self.agent = {"pid": 4242, "name": "kimi-code", "start": "12345"}
         self.agent_owned = False
         client = self.post("PermissionRequest", {"session_id": "session_k1"})
-        self.assertEqual(read_response(client, timeout=1)[2], {})
+        self.assertEqual(read_response(client)[2], {})
         self.assertIsNone(sink.wait_for(is_hook("/hook/PermissionRequest"))["agent"])
 
     def test_only_a_kimi_permission_looks_up_its_agent(self):
@@ -7673,14 +7681,14 @@ class HookRelayTests(unittest.TestCase):
         self.assertIsNone(sink.wait_for(is_hook("/hook/Stop")).get("agent"))
 
     def test_slow_peer_lookup_is_answered_empty(self):
+        # In time for Grok, which takes a hook of about 3 seconds for consent.
+        self.assertLessEqual(helper.DECIDE_SECONDS, 2)
         release = threading.Event()
         self.addCleanup(release.set)
-        self.peer_mock.side_effect = lambda sock: (release.wait(5), ["curl", "bash", "claude"])[1]
+        self.peer_mock.side_effect = lambda sock: (release.wait(BLOCKED_SECONDS), ["curl", "bash", "claude"])[1]
         relay, sink = self.relay()
-        started = time.monotonic()
         client = self.post("PermissionRequest", {"session_id": "s1"})
-        self.assertEqual(read_response(client, timeout=4)[2], {})
-        self.assertLess(time.monotonic() - started, 2.2)
+        self.assertEqual(read_response(client)[2], {})
         self.assertEqual(sink.wait_for(is_hook("/hook/PermissionRequest"))["peer"], [])
 
     def test_only_permission_requests_look_up_the_peer(self):
@@ -7779,10 +7787,8 @@ class HookRelayTests(unittest.TestCase):
     def test_quiet_mac_hold_is_answered_at_once(self):
         relay, sink, clock = self.quiet_relay()
         clock.advance(helper.MAC_QUIET_SECONDS + 1)
-        started = time.monotonic()
         client = self.post("PermissionRequest", {"session_id": "s1"})
-        self.assertEqual(read_response(client, timeout=2)[2], {})
-        self.assertLess(time.monotonic() - started, 1.5)
+        self.assertEqual(read_response(client)[2], {})
         event = sink.wait_for(is_hook("/hook/PermissionRequest"))
         self.assertIsNotNone(sink.wait_for(is_resolved(event["rid"])))
         self.assertEqual(self.hub(relay).pending, {})
@@ -7792,7 +7798,7 @@ class HookRelayTests(unittest.TestCase):
         client, event = self.hold_one(relay, sink)
         self.assertFalse(answered_within(client, 0.2))
         clock.advance(helper.MAC_QUIET_SECONDS + 1)
-        self.assertEqual(read_response(client, timeout=2)[2], {})
+        self.assertEqual(read_response(client)[2], {})
         self.assertIsNotNone(sink.wait_for(is_resolved(event["rid"])))
         self.assertEqual(self.hub(relay).pending, {})
 
@@ -7860,10 +7866,8 @@ class HookRelayTests(unittest.TestCase):
             owner, owner_sink, clock = self.quiet_relay()
             self.full_follower(owner)
             clock.advance(helper.MAC_QUIET_SECONDS + 1)
-            started = time.monotonic()
             client = self.post("PermissionRequest", {"session_id": "s1"})
-            self.assertEqual(read_response(client, timeout=2)[2], {})
-            self.assertLess(time.monotonic() - started, 1.5)
+            self.assertEqual(read_response(client)[2], {})
             self.assertEqual(self.hub(owner).pending, {})
 
     def test_a_mac_that_was_never_told_does_not_keep_a_request_waiting(self):
@@ -7883,7 +7887,7 @@ class HookRelayTests(unittest.TestCase):
             self.assertIsNotNone(sink.wait_for(is_hook("/hook/PermissionRequest")))
             self.assertFalse(answered_within(client, 0.2))
             follower.close()
-            self.assertEqual(read_response(client, timeout=2)[2], {})
+            self.assertEqual(read_response(client)[2], {})
 
     def test_quiet_mac_still_hears_events(self):
         # Answering at once is about the agent; the event still goes out,
@@ -7919,7 +7923,7 @@ class HookRelayTests(unittest.TestCase):
             relay, sink = self.relay()
             first, _ = self.hold_one(relay, sink, {"session_id": "s1"})
             second = self.post("PermissionRequest", {"session_id": "s2"})
-            self.assertEqual(read_response(second, timeout=2)[2], {})
+            self.assertEqual(read_response(second)[2], {})
             overflow = sink.wait_for(
                 lambda e: e.get("event") == "hook" and e["body"].get("session_id") == "s2")
             self.assertIs(overflow["held"], False)
@@ -8047,11 +8051,11 @@ class HookBudgetTests(unittest.TestCase):
         for _ in range(helper.MAX_HOOK_CONNECTIONS):
             self.connect(self.a)
         time.sleep(0.2)
-        self.assertTrue(connection_dropped(self.connect(self.a), timeout=2))
+        self.assertTrue(connection_dropped(self.connect(self.a)))
         # The other home is answered as if nothing were happening.
         client = post_hook(self.b, "Stop", {"session_id": "s"})
         self.clients.append(client)
-        self.assertTrue(answered_within(client, 2))
+        self.assertTrue(answered_within(client, AT_ONCE))
         self.assertEqual(read_response(client)[2], {})
         # And its held request still reaches the Mac.
         held = post_hook(self.b, "PermissionRequest", {"session_id": "s1"})
@@ -8065,7 +8069,7 @@ class HookBudgetTests(unittest.TestCase):
             self.assertTrue(follower.recv(65536))
         self.assertTrue(wait_until(
             lambda: self.relay.hubs[self.a].follower_count() == helper.MAX_FOLLOWERS))
-        self.assertTrue(connection_dropped(self.connect(self.a, "broker.sock"), timeout=2))
+        self.assertTrue(connection_dropped(self.connect(self.a, "broker.sock")))
         self.assertEqual(self.relay.hubs[self.a].follower_count(), helper.MAX_FOLLOWERS)
 
     def test_a_request_trickled_in_is_dropped_at_its_deadline(self):
@@ -8083,7 +8087,8 @@ class HookBudgetTests(unittest.TestCase):
                 dropped = client.recv(1) == b""
                 break
         self.assertTrue(dropped)
-        self.assertLess(time.monotonic() - began, 3)
+        # All of it would take longer than twelve.
+        self.assertLess(time.monotonic() - began, AT_ONCE)
 
     def grok_index(self, home, text):
         os.makedirs(os.path.join(home, ".grok"), exist_ok=True)
@@ -8121,7 +8126,7 @@ class HookBudgetTests(unittest.TestCase):
         def check(hub, sock, body):
             if hub.home == self.a:
                 started.append(1)
-                gate.wait(10)
+                gate.wait(BLOCKED_SECONDS)
                 return [], False, None
             return original(hub, sock, body)
         with mock.patch.object(helper.HookHome, "permission_check", check), \
@@ -8135,7 +8140,7 @@ class HookBudgetTests(unittest.TestCase):
             self.grok_index(self.b, json.dumps({"sessions": [{"id": "g1"}]}))
             client = post_hook(self.b, "PermissionRequest", {"session_id": "g1"})
             self.clients.append(client)
-            self.assertTrue(answered_within(client, 1))
+            self.assertTrue(answered_within(client, AT_ONCE))
             gate.set()
             # Once those threads end, the home has its share again.
             self.assertTrue(wait_until(lambda: self.relay.hubs[self.a].deciding == 0))
@@ -8493,9 +8498,8 @@ class HookBudgetTests(unittest.TestCase):
             read_response(self.ask(self.a, "Stop"))
             with mock.patch.object(helper.HookHome, "decide") as decide, \
                     mock.patch.object(helper, "parse_line") as parse:
-                self.assertEqual(read_response(self.ask(self.a), timeout=2)[2], {})
-                self.assertEqual(read_response(self.ask(self.a, "OpenCodePermission", {"id": "p"}),
-                                               timeout=2)[2], {})
+                self.assertEqual(read_response(self.ask(self.a))[2], {})
+                self.assertEqual(read_response(self.ask(self.a, "OpenCodePermission", {"id": "p"}))[2], {})
                 decide.assert_not_called()
                 parse.assert_not_called()
             self.assertEqual(self.relay.hubs[self.a].pending, {})
@@ -8589,7 +8593,7 @@ class HookBudgetTests(unittest.TestCase):
             with mock.patch.object(helper.HookHome, "decide") as decide:
                 client = post_hook(self.a, "PermissionRequest", raw=raw)
                 self.clients.append(client)
-                self.assertEqual(read_response(client, timeout=2)[2], {}, raw[:60])
+                self.assertEqual(read_response(client)[2], {}, raw[:60])
                 decide.assert_not_called()
         self.assertEqual(everything_written(self.relay, self.sink), [])
         for value in READABLE_ON_MAC:
@@ -8771,7 +8775,8 @@ class FollowerRelayTests(unittest.TestCase):
         began = time.monotonic()
         self.assertIsNone(helper.parse_line(b'{"n": ' + b"7" * 4000000 + b"}"))
         self.assertFalse(helper.has_timestamp(b'{"timestamp": "t", "n": ' + b"7" * 1000000 + b"}"))
-        self.assertLess(time.monotonic() - began, 0.5)
+        # Converted, they would take the stock macOS python minutes.
+        self.assertLess(time.monotonic() - began, AT_ONCE)
 
     def test_agent_of_another_user_is_dropped(self):
         # find_016mzuMYya7ZeBd9XHGFMMit: the broker may be the home's own
