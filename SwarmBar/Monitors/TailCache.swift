@@ -30,18 +30,18 @@ final class TailCache<Value>: @unchecked Sendable {
 
     /// Returns the cached value for this file version, or computes and
     /// stores it. It takes the place of any other version's, so the cache
-    /// does not grow with edits. Nothing is stored when `compute` gives nil,
-    /// and the next call tries again.
+    /// does not grow with edits. Nothing is stored when `compute` gives nil
+    /// or throws, and the next call tries again.
     func value(
-        for file: URL, size: Int, modified: Date, compute: () -> Value?
-    ) -> Value? {
+        for file: URL, size: Int, modified: Date, compute: () throws -> Value?
+    ) rethrows -> Value? {
         let path = file.path
         lock.lock()
         let kept = storage[path]
         lock.unlock()
         if let kept, kept.size == size, kept.modified == modified { return kept.value }
 
-        guard let fresh = compute() else { return nil }
+        guard let fresh = try compute() else { return nil }
 
         lock.lock()
         storage[path] = Entry(size: size, modified: modified, value: fresh)

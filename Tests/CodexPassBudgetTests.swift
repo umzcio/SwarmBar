@@ -264,6 +264,47 @@ struct CodexPassBudgetTests {
         }
     }
 
+    /// A file that cannot be opened for a moment (no descriptors left, say)
+    /// has not been read. It was remembered as one with no record in reach,
+    /// and since a rollout does not change while its prompt waits, the row
+    /// that asked went and did not come back.
+    @Test func aReadThatFailedIsTriedAgain() throws {
+        try inHome({ dir in
+            try rollout(dir, Self.session, CodexOpenRolloutTests.parent)
+            try rollout(dir, Self.child, CodexOpenRolloutTests.asking() + [CodexLines.ended])
+        }) { home in
+            let files = [Self.session, Self.child].map {
+                home.appendingPathComponent(".codex/sessions/2026/08/01/" + CodexOpenRolloutTests.name($0))
+            }
+            func passUnreadable() -> [UUID: AgentSession] {
+                for file in files { chmod(file.path, 0) }
+                defer { for file in files { chmod(file.path, 0o644) } }
+                return pass(home, Budget(uptime: Self.still))
+            }
+            #expect(passUnreadable().isEmpty)
+            let read = pass(home, Budget(uptime: Self.still))
+            #expect(Set(read.keys) == [Self.sessionID])
+            #expect(read[Self.sessionID]?.status == .waitingApproval(command: "ls"))
+            #expect(read[Self.sessionID]?.projectName == "demo")
+
+            // Known by then, it keeps its row through the same failure,
+            // with nothing to approve.
+            for file in files {
+                let handle = try FileHandle(forWritingTo: file)
+                try handle.seekToEnd()
+                try handle.write(contentsOf: Data((bulk(4000)[0] + "\n").utf8))
+                try handle.close()
+                try date(file, 0)
+            }
+            let known = passUnreadable()
+            #expect(Set(known.keys) == [Self.sessionID])
+            #expect(known[Self.sessionID]?.projectName == "demo")
+            #expect(known[Self.sessionID]?.status
+                == .waitingApproval(command: .unreadable(CodexMonitor.notReadAgainReason)))
+            #expect(pass(home, Budget(uptime: Self.still))[Self.sessionID]?.status == .waitingApproval(command: "ls"))
+        }
+    }
+
     /// Bytes do not bound time: a megabyte of two-byte records takes many
     /// times as long to read as one of real ones. A pass past its time
     /// stops reading, and says so the same way.

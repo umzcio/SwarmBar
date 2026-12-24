@@ -123,22 +123,31 @@ struct ClaudeCodeMonitor: SessionMonitor {
     /// zeros wherever the helper shipped nothing, so reading it from
     /// offset 0 is not reading it from the start. JSON never holds a raw
     /// NUL, which is how a hole is told from the file.
+    nonisolated static func tailText(
+        of file: URL, startingAt start: Int = tailBytes
+    ) -> (text: String, fromStart: Bool)? {
+        try? tailText(of: file, startingAt: start, paying: { _ in })
+    }
+
+    /// `tailText(of:startingAt:)` for a caller that keeps what it finds.
+    /// Nil says the file was read and holds no complete record in reach. One
+    /// that could not be read throws, since that says nothing of it.
     ///
     /// `paying` is asked before each window is read, with its size, by a
-    /// caller whose reads share a budget. A no ends the look with nil.
+    /// caller whose reads share a budget. What it throws ends the look.
     nonisolated static func tailText(
-        of file: URL, startingAt start: Int = tailBytes, paying: (Int) -> Bool = { _ in true }
-    ) -> (text: String, fromStart: Bool)? {
-        guard let handle = try? FileHandle(forReadingFrom: file) else { return nil }
+        of file: URL, startingAt start: Int, paying: (Int) throws -> Void
+    ) throws -> (text: String, fromStart: Bool)? {
+        let handle = try FileHandle(forReadingFrom: file)
         defer { try? handle.close() }
-        guard let size = try? handle.seekToEnd() else { return nil }
+        let size = try handle.seekToEnd()
 
         var window = UInt64(min(start, maxTailBytes))
         while true {
             let offset = size > window ? size - window : 0
-            guard paying(Int(size - offset)) else { return nil }
-            try? handle.seek(toOffset: offset)
-            guard let data = try? handle.readToEnd() else { return nil }
+            try paying(Int(size - offset))
+            try handle.seek(toOffset: offset)
+            guard let data = try handle.readToEnd() else { return nil }
             if offset == 0 { return (String(decoding: data, as: UTF8.self), !data.contains(0)) }
             // The window's first newline marks the end of the partial first
             // line, unless it is the file's own trailing newline, in which

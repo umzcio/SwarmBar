@@ -136,6 +136,18 @@ struct CodexReviewerScanTests {
         }
     }
 
+    /// Nor is a file that could not be read. "Not known" is remembered for
+    /// as long as the rollout does not change, and shows a session that
+    /// Codex's own reviewer answers as one waiting for the person.
+    @Test func aFailedReadIsNoAnswer() throws {
+        try withFile({ try $0.write(contentsOf: Data((context("auto_review") + "\n" + call + "\n").utf8)) }) { file in
+            chmod(file.path, 0)
+            #expect(CodexMonitor.latestReviewer(of: file) == nil)
+            chmod(file.path, 0o644)
+            #expect(CodexMonitor.latestReviewer(of: file) == "auto_review")
+        }
+    }
+
     private func append(_ lines: [String], to file: URL) throws {
         let handle = try FileHandle(forWritingTo: file)
         defer { try? handle.close() }

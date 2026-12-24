@@ -940,6 +940,20 @@ struct TailWindowTests {
         }
     }
 
+    /// A caller that keeps what it finds must be able to tell a file with no
+    /// record in reach from one it could not read.
+    @Test func aFileThatCannotBeReadIsNotOneWithNoRecord() throws {
+        let endless = try writeFile([String(repeating: "x", count: ClaudeCodeMonitor.maxTailBytes + 10)])
+        defer { try? FileManager.default.removeItem(at: endless.deletingLastPathComponent()) }
+        #expect(try ClaudeCodeMonitor.tailText(
+            of: endless, startingAt: ClaudeCodeMonitor.tailBytes, paying: { _ in }) == nil)
+        let missing = endless.appendingPathExtension("gone")
+        #expect(throws: (any Error).self) {
+            try ClaudeCodeMonitor.tailText(of: missing, startingAt: ClaudeCodeMonitor.tailBytes, paying: { _ in })
+        }
+        #expect(ClaudeCodeMonitor.tail(of: missing) == nil)
+    }
+
     @Test func aParserCanStillReadTheGrownTail() throws {
         let huge = String(repeating: "z", count: 100 * 1024)
         let file = try writeFile([
@@ -1066,6 +1080,19 @@ struct TailCacheTests {
             }
         }
         #expect(took < 1, "\(took) s for 8000 stores")
+    }
+
+    /// A read that failed is no value, and the next look must try again.
+    @Test func whatThrowsIsNotKept() throws {
+        struct Failed: Error {}
+        let file = try tempFile("a\n")
+        defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+        let cache = TailCache<String>()
+        let modified = Date()
+        #expect(throws: Failed.self) {
+            try cache.value(for: file, size: 2, modified: modified) { throw Failed() }
+        }
+        #expect(cache.value(for: file, size: 2, modified: modified) { "read" } == "read")
     }
 
     /// What was kept of an earlier version, for a file that cannot be read

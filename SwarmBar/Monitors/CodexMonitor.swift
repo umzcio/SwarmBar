@@ -149,58 +149,63 @@ struct CodexMonitor: SessionMonitor {
     private nonisolated static func text(
         of file: URL, startingAt start: Int, budget: CodexCellLedger.Budget, free: Int = 0
     ) throws -> (text: String, fromStart: Bool)? {
-        var refused = false
-        let read = autoreleasepool {
-            ClaudeCodeMonitor.tailText(of: file, startingAt: start) { bytes in
-                if bytes <= free ? budget.hasTime : budget.take(bytes) { return true }
-                refused = true
-                return false
+        try autoreleasepool {
+            try ClaudeCodeMonitor.tailText(of: file, startingAt: start) { bytes in
+                try pay(bytes, from: budget, free: free)
             }
         }
-        if refused { throw NotRead() }
-        return read
     }
 
-    /// The usual tail as `tailCache` keeps it: `.some(nil)` for a file with
-    /// no complete record in reach, nil (kept by nobody) for one the budget
-    /// ran out on. Its first window is free, since every rollout has one;
-    /// the longer ones that a record bigger than that takes are not, or a
-    /// home of files that are each one endless record would cost 8 MB apiece.
-    fileprivate nonisolated static func tail(of file: URL, budget: CodexCellLedger.Budget) -> String?? {
-        do {
-            return .some(try text(
-                of: file, startingAt: ClaudeCodeMonitor.tailBytes, budget: budget, free: ClaudeCodeMonitor.tailBytes)?.text)
-        } catch {
-            return nil
-        }
+    /// Pays for one window of a read, or throws when the pass has nothing
+    /// left for it. Up to `free` bytes cost only time.
+    private nonisolated static func pay(_ bytes: Int, from budget: CodexCellLedger.Budget, free: Int) throws {
+        guard bytes <= free ? budget.hasTime : budget.take(bytes) else { throw NotRead() }
+    }
+
+    /// The usual tail as `tailCache` keeps it: nil for a file with no
+    /// complete record in reach. One that was not read, for want of budget or
+    /// because it could not be opened, throws and is kept by nobody. Kept as
+    /// a nil it lost the session its row until the file changed, and a
+    /// rollout does not change while its prompt waits.
+    ///
+    /// Its first window is free, since every rollout has one; the longer
+    /// ones that a record bigger than that takes are not, or a home of files
+    /// that are each one endless record would cost 8 MB apiece.
+    fileprivate nonisolated static func tail(of file: URL, budget: CodexCellLedger.Budget) throws -> String? {
+        try text(of: file, startingAt: ClaudeCodeMonitor.tailBytes, budget: budget, free: ClaudeCodeMonitor.tailBytes)?
+            .text
     }
 
     /// Each rollout's state as a pass last read it, by path, for one that
-    /// runs out of budget before it reads it again.
+    /// does not get to read it again.
     private nonisolated static let lastRead = Mutex<[String: ParsedStatus]>([:])
 
-    /// What a row says when the pass had no budget left to read its rollout:
-    /// what it said when it was last read, aged as the parser ages it, but
-    /// with no request to approve, since another may have taken its place.
+    /// What a row says when its rollout was not read, for want of budget or
+    /// because the file could not be: what it said when it was last read,
+    /// aged as the parser ages it, but with no request to approve, since
+    /// another may have taken its place.
     ///
     /// One never read claims nothing. Saying it waits on an approval would
     /// tell the person so for a session Codex's own reviewer answers. Nor is
     /// it left out, which would delete the row and what the store remembers
     /// of its alerts, and of an answer already sent. A later pass reads it.
-    private nonisolated static func unread(_ rollout: Rollout, now: Date) -> ParsedStatus {
-        let last = lastRead.withLock { $0[rollout.file.path] }
+    /// Only a file that cannot be read and never was has no row.
+    private nonisolated static func unread(_ rollout: Rollout, because error: any Error, now: Date) -> ParsedStatus? {
         let stale = now.timeIntervalSince(rollout.modified) > CodexSessionParser.staleAfter
-        switch last?.status {
+        guard let last = lastRead.withLock({ $0[rollout.file.path] }) else {
+            guard error is NotRead else { return nil }
+            return ParsedStatus(status: stale ? .idle : .working(activity: unreadActivity), cwd: nil)
+        }
+        switch last.status {
         case .waitingApproval(let prompt) where prompt.offersApprove:
             return ParsedStatus(
                 status: .waitingApproval(command: .unreadable(notReadAgainReason)),
-                cwd: nil, attentionEventID: last?.attentionEventID)
+                cwd: nil, attentionEventID: last.attentionEventID)
         case .waitingApproval, .done, .idle:
-            break
-        case .working, .runningTool, .waitingInput, nil:
-            if stale { return ParsedStatus(status: .idle, cwd: nil) }
+            return last
+        case .working, .runningTool, .waitingInput:
+            return stale ? ParsedStatus(status: .idle, cwd: nil) : last
         }
-        return last ?? ParsedStatus(status: .working(activity: unreadActivity), cwd: nil)
     }
 
     nonisolated static let unreadActivity = "Still reading this session…"
@@ -249,7 +254,7 @@ struct CodexMonitor: SessionMonitor {
 
     /// The reviewer named by the newest turn_context in the file: "" when it
     /// was looked for and is not known, nil when the pass's budget ran out
-    /// first, which says nothing either way.
+    /// first or the file could not be read, which says nothing either way.
     ///
     /// Read backwards from the end a chunk at a time, forwards within each
     /// chunk, and all that is kept between chunks is where the line reaching
@@ -271,11 +276,12 @@ struct CodexMonitor: SessionMonitor {
     nonisolated static func latestReviewer(
         of file: URL, budget: CodexCellLedger.Budget = CodexCellLedger.Budget(), chunkBytes: Int = 1 << 20
     ) -> String? {
-        guard let handle = try? FileHandle(forReadingFrom: file) else { return "" }
+        guard let handle = try? FileHandle(forReadingFrom: file) else { return nil }
         defer { try? handle.close() }
         let fd = handle.fileDescriptor
         var info = stat()
-        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size > 0 else { return "" }
+        guard fstat(fd, &info) == 0 else { return nil }
+        guard info.st_mode & S_IFMT == S_IFREG, info.st_size > 0 else { return "" }
         let size = Int(info.st_size)
         let known = CodexCellLedger.reviewerSoFar(in: file, fd: fd, info: info)
         // The ledger stops where a line starts; the scan's reach may not.
@@ -291,7 +297,7 @@ struct CodexMonitor: SessionMonitor {
             let count = end - start
             let held = min(count + CodexCellLedger.turnContextMarker.count - 1, size - start)
             guard budget.take(held) else { return nil }
-            guard let chunk = CodexCellLedger.bytes(fd, at: UInt64(start), count: held) else { return "" }
+            guard let chunk = CodexCellLedger.bytes(fd, at: UInt64(start), count: held) else { return nil }
             let (lines, hole) = chunk.withUnsafeBytes {
                 markedLines(in: $0, count: count, at: start, startsALine: start == floor && floorStartsALine, open: &open)
             }
@@ -304,7 +310,7 @@ struct CodexMonitor: SessionMonitor {
                 } else {
                     guard budget.take(line.count) else { return nil }
                     guard let whole = CodexCellLedger.bytes(fd, at: UInt64(line.lowerBound), count: line.count)
-                    else { return "" }
+                    else { return nil }
                     text = whole
                 }
                 if let reviewer = CodexCellLedger.reviewer(in: text) { return reviewer }
@@ -412,7 +418,7 @@ struct CodexMonitor: SessionMonitor {
         func readHead(of rollout: Rollout) -> CachedMeta? {
             let read = cachedMeta(of: rollout.file, size: rollout.size, modified: rollout.modified, budget: budget)
             threads.append(ThreadRollout(file: rollout.file, sessionId: read?.sessionId, tail: {
-                cachedTail(of: rollout, budget: budget) ?? nil
+                try? cachedTail(of: rollout, budget: budget)
             }))
             return read
         }
@@ -434,15 +440,14 @@ struct CodexMonitor: SessionMonitor {
         for (rollout, meta) in rows {
             let parsed: ParsedStatus?
             do {
-                guard let tail = cachedTail(of: rollout, budget: budget) else { throw NotRead() }
                 parsed = try autoreleasepool {
-                    try tail.flatMap {
+                    try cachedTail(of: rollout, budget: budget).flatMap {
                         try textStatus(of: rollout.file, tail: $0, fromStart: false, now: now, budget: budget)
                     }
                 }
                 lastRead.withLock { $0[rollout.file.path] = parsed }
             } catch {
-                parsed = unread(rollout, now: now)
+                parsed = unread(rollout, because: error, now: now)
             }
             if let parsed { found.append((rollout, meta, parsed)) }
         }
@@ -512,19 +517,18 @@ struct CodexMonitor: SessionMonitor {
     private nonisolated static let maxSessionIDBytes = 128
 
     /// A rollout's session_meta, read once per file version, or nil when the
-    /// pass had nothing left to read it with. That says nothing of the
-    /// rollout and is not remembered.
+    /// pass had nothing left to read it with or the file could not be read.
+    /// That says nothing of the rollout and is not remembered.
     private nonisolated static func cachedMeta(
         of file: URL, size: Int, modified: Date, budget: CodexCellLedger.Budget
     ) -> CachedMeta? {
-        headCache.value(
+        try? headCache.value(
             for: file, size: size, modified: modified,
             compute: {
-                autoreleasepool {
-                    guard let head = headText(of: file, paying: { bytes in
-                        bytes <= headBytes ? budget.hasTime : budget.take(bytes)
-                    }) else { return nil }
-                    let raw = CodexSessionParser.meta(head: head)
+                try autoreleasepool {
+                    let raw = CodexSessionParser.meta(head: try headText(of: file) { bytes in
+                        try pay(bytes, from: budget, free: headBytes)
+                    })
                     return CachedMeta(
                         cwd: raw.cwd.flatMap { $0.utf8.count <= maxDirectoryBytes ? $0 : nil },
                         sessionId: raw.sessionId.flatMap { $0.utf8.count <= maxSessionIDBytes ? $0 : nil },
@@ -535,10 +539,12 @@ struct CodexMonitor: SessionMonitor {
     }
 
     /// The usual tail, read once per file version (see `tail(of:budget:)`).
-    private nonisolated static func cachedTail(of rollout: Rollout, budget: CodexCellLedger.Budget) -> String?? {
-        tailCache.value(
+    private nonisolated static func cachedTail(
+        of rollout: Rollout, budget: CodexCellLedger.Budget
+    ) throws -> String? {
+        try tailCache.value(
             for: rollout.file, size: rollout.size, modified: rollout.modified,
-            compute: { tail(of: rollout.file, budget: budget) })
+            compute: { .some(try tail(of: rollout.file, budget: budget)) }) ?? nil
     }
 
     /// The session a rollout's session_meta names: its own id for a thread
@@ -728,20 +734,21 @@ struct CodexMonitor: SessionMonitor {
     private nonisolated static let headBytes = 32 << 10
 
     nonisolated static func headText(of file: URL) -> String {
-        headText(of: file, paying: { _ in true }) ?? ""
+        (try? headText(of: file, paying: { _ in })) ?? ""
     }
 
-    /// `paying` is asked before each window is read, with its size, and a
-    /// no gives nil. A NUL ends the look like a newline: it is a hole in a
-    /// remote mirror, and no record runs through one.
-    private nonisolated static func headText(of file: URL, paying: (Int) -> Bool) -> String? {
-        guard let handle = try? FileHandle(forReadingFrom: file) else { return "" }
+    /// `paying` is asked before each window is read, with its size, and what
+    /// it throws ends the look, as does a file that cannot be read. A NUL
+    /// ends it like a newline: it is a hole in a remote mirror, and no
+    /// record runs through one.
+    private nonisolated static func headText(of file: URL, paying: (Int) throws -> Void) throws -> String {
+        let handle = try FileHandle(forReadingFrom: file)
         defer { try? handle.close() }
         var data = Data()
         var window = headBytes
         while data.count < maxHeadBytes {
-            guard paying(window) else { return nil }
-            guard let chunk = try? handle.read(upToCount: window), !chunk.isEmpty else { break }
+            try paying(window)
+            guard let chunk = try handle.read(upToCount: window), !chunk.isEmpty else { break }
             data.append(chunk)
             if chunk.contains(UInt8(ascii: "\n")) || chunk.contains(0) { break }
             window = min(window * 2, maxHeadBytes - data.count)
@@ -816,7 +823,7 @@ enum CodexAnswerCheck {
         let threads = (found.others + held).map { other in
             CodexMonitor.ThreadRollout(
                 file: other, sessionId: CodexMonitor.sessionID(ofRollout: other, budget: budget),
-                tail: { CodexMonitor.tail(of: other, budget: budget) ?? nil })
+                tail: { try? CodexMonitor.tail(of: other, budget: budget) })
         }
         if CodexMonitor.otherThreadMayBeAsking(
             file: file, sessionId: sessionID.uuidString, among: CodexMonitor.ThreadSet(threads, budget: budget)) {
