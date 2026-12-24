@@ -2027,7 +2027,8 @@ def process_cwd(pid, timeout=5, uid=None):
         ).stdout.decode("utf-8", "replace")
     except (OSError, subprocess.SubprocessError):
         return ""
-    for line in out.splitlines():
+    # As parse_ps: a line ends at a newline and nowhere else.
+    for line in out.split("\n"):
         if line.startswith("n"):
             return line[1:]
     return ""
@@ -2810,7 +2811,8 @@ def held_files(comm, pid, limit=None, timeout=5, uid=None):
         if out.returncode != 0 and not out.stdout.strip():
             return [], "failed", 0
         text = out.stdout.decode("utf-8", "replace")
-        links = [line[1:] for line in text.splitlines() if line.startswith("n")]
+        # As parse_ps: a line ends at a newline and nowhere else.
+        links = [line[1:] for line in text.split("\n") if line.startswith("n")]
     else:
         links = proc_fd_links(pid, limit)
         if links is None:

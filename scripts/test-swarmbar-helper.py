@@ -2516,6 +2516,13 @@ class ProcessTimeShareTests(unittest.TestCase):
     """The real process_cwd, so both of a Darwin look's lsof calls are
     seen, at the real ratio of a user's share to the total."""
 
+    def test_a_directorys_name_puts_no_process_in_another(self):
+        # Which agent a Kimi or OpenCode session is depends on this, and
+        # lsof prints U+2028 as it is.
+        lsof = FakeRunner(lsof="p10\nfcwd\nn/w/a\u2028n/w/b\n")
+        with on_darwin(), mock.patch.object(helper, "run_command", lsof):
+            self.assertEqual(helper.process_cwd(10), "/w/a\u2028n/w/b")
+
     def setUp(self):
         patches = [
             mock.patch.object(helper, "tmux_sockets", return_value=[]),
@@ -2754,6 +2761,20 @@ class ProcessTableTests(unittest.TestCase):
         self.assertEqual(by["codex"]["open"], ["/h/.codex/sessions/2026/a.jsonl"])
         self.assertEqual(by["agy"]["open"], ["/h/presence/x.lock"])
         self.assertEqual(by["claude"]["open"], [])
+
+    def test_lsofs_lines_end_at_a_newline_and_nowhere_else(self):
+        # It escapes a line break in a path, but in a UTF-8 locale prints
+        # U+2028 as it is, where str.splitlines ends a line. A file's name
+        # could then add another to what a process holds, a session's for
+        # one.
+        ps = "  10  1 1000 z ttys001 codex codex\n"
+        lsof = ("p10\nf5\nn/w/x\u2028n/h/.codex/sessions/2026/forged.jsonl\n"
+                "f6\nn/h/.codex/sessions/2026/real.jsonl\n")
+        with mock.patch.object(helper.platform, "system", return_value="Darwin"):
+            table, _ = self.run_table(FakeRunner(ps=ps, lsof=lsof))
+        # The odd one is shipped as what it is, a path outside /h.
+        self.assertEqual(table[0]["open"], ["/w/x\u2028n/h/.codex/sessions/2026/forged.jsonl",
+                                            "/h/.codex/sessions/2026/real.jsonl"])
 
     def test_held_files_read_proc_on_linux(self):
         ps = "  10  1 1000 z pts/1 codex codex\n"
