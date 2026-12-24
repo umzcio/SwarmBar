@@ -104,7 +104,7 @@ enum OpenCodeReader {
         var newestByDirectory: [String: Date] = [:]
         var results: [AgentSession] = []
         for found in listed {
-            let projectPath = found.directory.map { URL(fileURLWithPath: $0) }
+            let projectPath = found.directory.map(URL.workingDirectory)
             var session = AgentSession(
                 id: StableID.uuid(for: found.id),
                 tool: .openCode,

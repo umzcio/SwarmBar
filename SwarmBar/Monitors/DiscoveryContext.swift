@@ -49,6 +49,19 @@ extension pid_t {
     }
 }
 
+extension URL {
+    /// A session's working directory, from the path its tool or its host
+    /// gave. Said to be a directory rather than looked up:
+    /// `URL(fileURLWithPath:)` asks the disk which it is, and a remote
+    /// host's directory is not on this disk. /home is worse than missing,
+    /// since macOS keeps it for an automounter that takes some 25 ms to
+    /// find nothing there, so a Linux host's rows cost a second a poll for
+    /// every forty.
+    nonisolated static func workingDirectory(_ path: String) -> URL {
+        URL(fileURLWithPath: path, isDirectory: true)
+    }
+}
+
 /// This Mac's process table. Each method calls the code discovery called
 /// before the protocol existed, unchanged, so a user with no remote hosts
 /// runs exactly the same pgrep and lsof invocations, with the same flags,

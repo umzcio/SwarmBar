@@ -976,6 +976,10 @@ struct HomeBudgetTests {
         #expect(conversations.filter { $0.status == .working(activity: AntigravityMonitor.notLookedAt) }.count >= 72)
         #expect(!conversations.contains { $0.status == .idle })
 
+        // A host's directory is taken for one, not looked for on this Mac:
+        // under /home that alone cost 25 ms a row.
+        #expect(result.sessions.values.joined().allSatisfy { $0.projectPath?.hasDirectoryPath == true })
+
         #expect(rows(.openCode, "/home/b").map(\.pid) == [200])
         #expect(rows(.kimiCode, "/home/b").map(\.pid) == [201])
         let ask = try #require(rows(.antigravity, "/home/b").first)

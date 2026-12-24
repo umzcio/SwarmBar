@@ -245,7 +245,7 @@ struct AntigravityMonitor: SessionMonitor {
         pid: Int?,
         alive: Bool
     ) -> AgentSession {
-        let path = workspace.map { URL(fileURLWithPath: $0) }
+        let path = workspace.map(URL.workingDirectory)
         return AgentSession(
             id: StableID.uuid(for: id),
             tool: .antigravity,

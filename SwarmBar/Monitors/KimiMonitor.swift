@@ -217,7 +217,7 @@ struct KimiMonitor: SessionMonitor {
             let startedAt = created(found.directory) ?? created(found.wireFile) ?? lastActivity
 
             let workDir = state?.workDir ?? found.entry.workDir
-            let projectPath = workDir.map { URL(fileURLWithPath: $0) }
+            let projectPath = workDir.map(URL.workingDirectory)
             let live = isLive(workDir)
             let fallback: SessionStatus = live && age < activeAfter
                 ? .working(activity: "Working…")
