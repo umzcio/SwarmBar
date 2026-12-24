@@ -47,7 +47,9 @@ enum RemoteDiscovery {
         var frozenHomes: Set<String> = []
         /// Per home, the tools this pass did not look at there: Codex or
         /// Antigravity when a process of the home's user named after it
-        /// holds open files the helper could not list. Those tools keep
+        /// holds open files the helper could not list, and OpenCode or one
+        /// of the Kimi family when its state could not be read in full or
+        /// costs more to read than one home may spend. Those tools keep
         /// that home's previous rows, through carryingFrozenHomes, and
         /// every other home and tool syncs, so one account's unreadable
         /// process freezes only its own rows.
@@ -162,8 +164,12 @@ enum RemoteDiscovery {
     /// each pass evicts only beneath the roots it scanned, so passes for
     /// this Mac and for every remote home run side by side without
     /// disturbing one another. Safe to run detached.
+    ///
+    /// Homes are read one after another, so every other home waits for what
+    /// one costs. `budgetPerHome` makes each its own (DiscoveryContext.budget).
     nonisolated static func discover(
-        snapshot: RemoteSnapshot, mirror: RemoteMirror, hostID: UUID, hostName: String, now: Date
+        snapshot: RemoteSnapshot, mirror: RemoteMirror, hostID: UUID, hostName: String, now: Date,
+        budgetPerHome: () -> SQLiteSnapshot.Budget = { SQLiteSnapshot.Budget() }
     ) -> Result {
         var warnings: [String] = []
         var unverified: Set<AgentTool> = []
@@ -247,8 +253,29 @@ enum RemoteDiscovery {
                     return URL(fileURLWithPath: "/dev/null")
                 },
                 screen: { facts.screen(pid: $0) },
-                resolvesPids: true)
-            for (tool, all) in discoverAll(now: now, context: context) where !unread.contains(tool) {
+                resolvesPids: true,
+                budget: budgetPerHome())
+            let discovered = discoverAll(now: now, context: context)
+            for tool in AgentTool.allCases where discovered[tool] == nil {
+                warnings.append("\(tool.rawValue) sessions in \(DisplayText.line(home.path)) keep their "
+                    + "last reading: they could not be read in full within what one home may spend")
+                frozenTools[home.path, default: []].insert(tool)
+            }
+            // What a reader left out it says itself, since what it hands
+            // over is within every cap already.
+            warnings += context.budget.leftOut.map { "\($0) in \(DisplayText.line(home.path))" }
+            // On the home's clock as well. A row is held against every file
+            // of the snapshot, and the home's owner makes both by the
+            // hundred: with the files named in combining marks this took
+            // half a minute. A row the clock ran out on is not vouched for,
+            // and takes no keystrokes.
+            func vouches(for localID: UUID, tool: AgentTool, sessionOfRollout: (String) -> String?) -> Bool {
+                context.budget.timed {
+                    !context.budget.isSpent && RemoteStateVouch.vouches(
+                        read, home: home.path, tool: tool, localID: localID, sessionOfRollout: sessionOfRollout)
+                }
+            }
+            for (tool, all) in discovered where !unread.contains(tool) {
                 let sessions = capped(all)
                 if sessions.count < all.count {
                     warnings.append("kept the newest \(sessions.count) of \(all.count) "
@@ -262,8 +289,8 @@ enum RemoteDiscovery {
                     let id = RemoteIdentity.sessionID(hostID: hostID, home: home.path, localID: $0.id)
                     let isRead = tool == .grokBuild
                         ? grok.contains($0.id)
-                        : RemoteMonitorSupervisor.needsVouch(tool) && RemoteStateVouch.vouches(
-                            read, home: home.path, tool: tool, localID: $0.id,
+                        : RemoteMonitorSupervisor.needsVouch(tool) && vouches(
+                            for: $0.id, tool: tool,
                             sessionOfRollout: { path in
                                 mirror.local(path).flatMap(CodexMonitor.sessionID(ofRollout:))
                             })
@@ -316,18 +343,24 @@ enum RemoteDiscovery {
         return Array(sessions.sorted { $0.lastActivityAt > $1.lastActivityAt }.prefix(limit))
     }
 
+    /// Every tool's sessions under one home. A tool left out was not
+    /// looked at, which is not the same as having none.
     private nonisolated static func discoverAll(
         now: Date, context: DiscoveryContext
     ) -> [AgentTool: [AgentSession]] {
-        [
+        var found: [AgentTool: [AgentSession]] = [
             .claudeCode: ClaudeCodeMonitor.discover(now: now, context: context),
             .codex: CodexMonitor.discover(now: now, context: context),
-            .kimiCode: KimiMonitor.discover(now: now, context: context, tool: .kimiCode),
-            .bearCode: KimiMonitor.discover(now: now, context: context, tool: .bearCode),
-            .openCode: OpenCodeMonitor.discover(now: now, context: context),
             .grokBuild: GrokBuildMonitor.discover(now: now, context: context),
             .antigravity: AntigravityMonitor.discover(now: now, context: context),
         ]
+        // After Antigravity, which they share the home's budget with. An
+        // Antigravity prompt is only ever found in its database, where
+        // theirs arrive through their hooks and OpenCode's plugin.
+        found[.kimiCode] = KimiMonitor.discover(now: now, context: context, tool: .kimiCode)
+        found[.bearCode] = KimiMonitor.discover(now: now, context: context, tool: .bearCode)
+        found[.openCode] = OpenCodeMonitor.discover(now: now, context: context)
+        return found
     }
 
     /// Paths `locate` refused, collected from inside a `@Sendable` closure.

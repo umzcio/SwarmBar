@@ -40,21 +40,30 @@ enum AntigravityTranscript {
         let toolActions: [String]
     }
 
-    nonisolated static func steps(in text: String) -> [Step] {
-        text.split(separator: "\n")
-            .compactMap { step(fromLine: String($0)) }
-            .sorted { $0.index < $1.index }
+    /// The steps of a transcript, in order. Read from the newest line back
+    /// for as long as `budget` lasts, so a caller whose budget is spent
+    /// afterwards may not have them all.
+    nonisolated static func steps(
+        in text: String, budget: SQLiteSnapshot.Budget = SQLiteSnapshot.Budget()
+    ) -> [Step] {
+        var steps: [Step] = []
+        for record in BoundedRead.Records(Data(text.utf8)) {
+            guard !budget.isSpent else { break }
+            if let step = step(record) { steps.append(step) }
+        }
+        return steps.reversed().sorted { $0.index < $1.index }
     }
 
-    nonisolated static func step(fromLine line: String) -> Step? {
-        guard let data = line.data(using: .utf8),
-              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+    /// One line, or nil for one that is not a step. What is compared in a
+    /// step is held to being a name (BoundedRead.name).
+    private nonisolated static func step(_ line: Data) -> Step? {
+        guard let json = BoundedRead.json(line) as? [String: Any],
               let index = json["step_index"] as? Int,
-              let type = json["type"] as? String
+              let type = BoundedRead.name(json["type"])
         else { return nil }
         return Step(
             index: index,
-            source: json["source"] as? String ?? "",
+            source: BoundedRead.name(json["source"]) ?? "",
             type: type,
             status: json["status"] as? String ?? "",
             createdAt: (json["created_at"] as? String).flatMap(ClaudeSessionParser.date),
@@ -72,14 +81,14 @@ enum AntigravityTranscript {
                 return action
             }
             // Falls back to the tool's own name, which is always present.
-            return (call["name"] as? String).map(humanize)
+            return BoundedRead.name(call["name"]).map(humanize)
         }
     }
 
     /// Every value in `args` is a JSON document encoded as a string, so a
     /// plain string arrives wrapped in its own quotes.
     nonisolated static func unwrapJSONString(_ raw: String) -> String {
-        guard raw.hasPrefix("\""),
+        guard raw.utf8.first == UInt8(ascii: "\""),
               let data = raw.data(using: .utf8),
               let decoded = try? JSONSerialization.jsonObject(
                 with: data, options: [.fragmentsAllowed]) as? String

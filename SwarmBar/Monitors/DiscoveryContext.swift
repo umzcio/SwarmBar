@@ -49,6 +49,19 @@ extension pid_t {
     }
 }
 
+extension URL {
+    /// A session's working directory, from the path its tool or its host
+    /// gave. Said to be a directory rather than looked up:
+    /// `URL(fileURLWithPath:)` asks the disk which it is, and a remote
+    /// host's directory is not on this disk. /home is worse than missing,
+    /// since macOS keeps it for an automounter that takes some 25 ms to
+    /// find nothing there, so a Linux host's rows cost a second a poll for
+    /// every forty.
+    nonisolated static func workingDirectory(_ path: String) -> URL {
+        URL(fileURLWithPath: path, isDirectory: true)
+    }
+}
+
 /// This Mac's process table. Each method calls the code discovery called
 /// before the protocol existed, unchanged, so a user with no remote hosts
 /// runs exactly the same pgrep and lsof invocations, with the same flags,
@@ -116,6 +129,18 @@ struct DiscoveryContext: Sendable {
     /// poll here would only slow the Mac down. A remote host's facts come
     /// from a table already in memory, and remote answering needs the pid.
     var resolvesPids: Bool = false
+    /// What this pass may spend on the home's databases, on what is read
+    /// beside each to make sense of it, and on the Kimi family's files. A
+    /// context is made for one pass over one home, and its copies share
+    /// this, so a home with a thousand databases has no more to spend than a
+    /// home with one.
+    var budget = SQLiteSnapshot.Budget()
+
+    /// What the row of a live session says when a pass did not get to what
+    /// it is doing. That it runs is known and nothing else is, so it must
+    /// not read as ended, as asking or as quiet. Short, because a row gives
+    /// it one line.
+    nonisolated static let notLookedAt = "Not checked. Look at its terminal."
 
     nonisolated static func local() -> DiscoveryContext {
         DiscoveryContext(
