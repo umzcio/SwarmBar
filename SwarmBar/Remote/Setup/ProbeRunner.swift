@@ -134,7 +134,7 @@ actor ProbeRunner {
     static func interpret(_ run: RunResult, alias: String) -> Reply {
         if run.timedOut { return .failed(.timedOut) }
         let stderr = String(decoding: run.stderr, as: UTF8.self)
-        if let line = jsonLine(in: run.stdout) {
+        if let line = jsonLine(in: run.stdout), !hasUnusableName(line) {
             let decoder = JSONDecoder()
             if let envelope = try? decoder.decode(ProbeResult.Envelope.self, from: line), !envelope.ok {
                 // The host's own words, which a row shows as they are.
@@ -189,6 +189,38 @@ actor ProbeRunner {
                 start = end + 1
             }
             return nil
+        }
+    }
+
+    /// Whether a name in the reply is one that can't be looked up
+    /// (String.hasLongRunOfMarks). The decoder puts every name in a table
+    /// before anything here sees it, and 1 MB of marks in one would keep it
+    /// busy for minutes. That is the host's own doing: the only names not
+    /// the helper's own are the paths of its homes. So the reply is not used
+    /// at all.
+    private static func hasUnusableName(_ line: Data) -> Bool {
+        line.withUnsafeBytes { bytes in
+            func quote(from start: Int) -> Int? {
+                guard start < bytes.count, let base = bytes.baseAddress else { return nil }
+                return memchr(base + start, Int32(UInt8(ascii: "\"")), bytes.count - start)
+                    .map { base.distance(to: UnsafeRawPointer($0)) }
+            }
+            var next = quote(from: 0)
+            while let open = next, var end = quote(from: open + 1) {
+                // One after an odd number of backslashes is in the string.
+                while bytes[(open + 1)..<end].reversed().prefix(while: { $0 == UInt8(ascii: "\\") }).count % 2 == 1 {
+                    guard let further = quote(from: end + 1) else { return false }
+                    end = further
+                }
+                next = quote(from: end + 1)
+                // Any shorter, it has no room for a run that is too long.
+                guard end - open > StrictJSONObject.maxMarks,
+                      bytes[(end + 1)...].first(where: { !JSONText.isWhitespace($0) }) == UInt8(ascii: ":")
+                else { continue }
+                let name = try? JSONDecoder().decode(String.self, from: Data(bytes[open...end]))
+                if name?.hasLongRunOfMarks == true { return true }
+            }
+            return false
         }
     }
 

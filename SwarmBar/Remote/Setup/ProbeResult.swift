@@ -34,6 +34,19 @@ struct ProbeResult: Decodable, Sendable, Equatable {
             case backupText = "backup_text"
             case backupUnreadable = "backup_unreadable"
         }
+
+        /// The file without its text or its backup's, or with both, as the
+        /// helper reports one it did not read: a backup that is there still
+        /// says so.
+        fileprivate func keeping(text isKept: Bool, backup isBackupKept: Bool) -> ConfigFile {
+            var file = self
+            if !isKept { file.text = nil }
+            if !isBackupKept, backupText != nil {
+                file.backupText = nil
+                file.backupUnreadable = true
+            }
+            return file
+        }
     }
 
     /// One of SwarmBar's remote bridge files in a home. `sha256` is nil
@@ -114,10 +127,18 @@ struct ProbeResult: Decodable, Sendable, Equatable {
         case realHomes = "real_homes"
     }
 
+    /// Whether a string is short enough to be one of the few words the
+    /// helper has for a tool, a process or a profile's settings. Only then
+    /// is it compared with them: a host can send megabytes for one, and to
+    /// find that they are not "claude" can take minutes
+    /// (String.hasLongRunOfMarks).
+    private static func isWord(_ name: String) -> Bool { name.utf8.count <= 32 }
+
     /// The helper's tool names, as in its SPECS table and the probe's
     /// `tools`, `installed` and `configs`.
     static func tool(named name: String) -> AgentTool? {
-        switch name {
+        guard isWord(name) else { return nil }
+        return switch name {
         case "claude": .claudeCode
         case "codex": .codex
         case "kimi": .kimiCode
@@ -132,7 +153,8 @@ struct ProbeResult: Decodable, Sendable, Equatable {
     /// A process's resolved name, the way discovery maps it: both Kimi
     /// binaries are Kimi Code, and Antigravity's CLI is `agy`.
     static func tool(forProcess comm: String) -> AgentTool? {
-        switch comm {
+        guard isWord(comm) else { return nil }
+        return switch comm {
         case "claude": .claudeCode
         case "codex": .codex
         case "kimi", "kimi-code": .kimiCode
@@ -155,7 +177,8 @@ struct ProbeResult: Decodable, Sendable, Equatable {
         /// warnings, helpers, and each home's tools, configs, bridges and
         /// Claude dirs.
         let records: Int
-        /// Every config's text and backup text, summed.
+        /// Every config's text and backup text, summed. A plan goes through
+        /// as much of a reply within this as weighs no more (`weight`).
         let textBytes: Int
 
         static let standard = Limits(records: 50_000, textBytes: 24 * 1024 * 1024)
@@ -208,7 +231,8 @@ struct ProbeResult: Decodable, Sendable, Equatable {
         }
         var result = self
         result.python = DisplayText.line(python)
-        result.warnings = warnings.map { DisplayText.line($0) }
+        // Far more than the helper sends, and nobody reads that many.
+        result.warnings = warnings.prefix(1_000).map { DisplayText.line($0) }
         result.processes = processes.map(\.forSetup)
         // One that can't be used counts as not reported, which never reads
         // as a helper that is current or in place.
@@ -219,7 +243,71 @@ struct ProbeResult: Decodable, Sendable, Equatable {
         let listed = result.homes.count
         result.homes = result.homes.filter(isUsable)
         if result.homes.count < listed { result.homesLeftOut = true }
+        result.keepTextsThatCanBeRead(limits.textBytes)
         return result
+    }
+
+    /// Leaves out each config text and backup that no plan is to go through,
+    /// as the helper leaves out one past its own limits: the config keeps
+    /// its path and hash, and reads as one that could not be read.
+    ///
+    /// That is a text longer than the helper ever sends (CONFIG_TEXT_MAX),
+    /// or one nothing can compare (String.hasLongRunOfMarks), and then
+    /// whatever there is no room for in `most`. The homes with the least to
+    /// read go first there, as they do at the helper, so one with too much
+    /// is the one that goes without, and costs no other home anything.
+    private mutating func keepTextsThatCanBeRead(_ most: Int) {
+        var weighed: [(home: String, weight: Int, files: [(file: ConfigFile, weight: Int)])] = []
+        for home in homes {
+            guard let files = configs[home.path] else { continue }
+            let each = files.map { file in
+                let text = file.text.flatMap(Self.weight), backup = file.backupText.flatMap(Self.weight)
+                return (file: file.keeping(text: text != nil, backup: backup != nil), weight: (text ?? 0) + (backup ?? 0))
+            }
+            weighed.append((home.path, each.reduce(0) { $0 + $1.weight }, each))
+        }
+        var room = most
+        for (home, _, files) in weighed.sorted(by: { ($0.weight, $0.home) < ($1.weight, $1.home) }) {
+            configs[home] = files.map { file, weight in
+                guard weight <= room else { return file.keeping(text: false, backup: false) }
+                room -= weight
+                return file
+            }
+        }
+    }
+
+    /// What it takes to go through a text, in bytes of a plain one, or nil
+    /// for one that nothing goes through.
+    ///
+    /// Its length alone says little. Every key is put in a table, compared
+    /// and sorted, every value, escape and line is taken on its own, and
+    /// past ASCII each comparison takes several times as long. So 24 MB of
+    /// short keys held up the main actor for seconds, and 24 MB of real
+    /// configs for a tenth of one.
+    private static func weight(_ text: String) -> Int? {
+        guard text.utf8.count <= JSONText.maxBytes, !text.hasLongRunOfMarks else { return nil }
+        var weight = 0
+        // A key is a string before a colon, and goes back to what set it off.
+        var last: UInt8 = 0, sinceSetOff = 0
+        for byte in text.utf8 {
+            sinceSetOff += 1
+            switch byte {
+            case UInt8(ascii: " "), UInt8(ascii: "\t"), UInt8(ascii: "\r"):
+                weight += 1
+                continue
+            case UInt8(ascii: "\n"):
+                weight += 8
+                continue
+            case UInt8(ascii: ","), UInt8(ascii: "{"), UInt8(ascii: "["):
+                weight += 16
+                sinceSetOff = 0
+            case UInt8(ascii: ":"): weight += last == UInt8(ascii: "\"") ? 64 + 2 * sinceSetOff : 1
+            case UInt8(ascii: "\\"): weight += 32
+            default: weight += byte < 0x80 ? 1 : 8
+            }
+            last = byte
+        }
+        return weight
     }
 
     /// Whether everything reported of a home can be used as it came.
@@ -227,21 +315,26 @@ struct ProbeResult: Decodable, Sendable, Equatable {
         let configs = configs[home.path] ?? [], bridges = bridges?[home.path] ?? []
         return home.path.hasPrefix("/")
             && [home.path, realHomes?[home.path] ?? home.path, home.user].allSatisfy(Self.isPlain)
-            && configs.allSatisfy { Self.isPath($0.path) && Self.isHash($0.sha256) }
+            && configs.allSatisfy { Self.isWord($0.tool) && Self.isPath($0.path) && Self.isHash($0.sha256) }
             && bridges.allSatisfy { Self.isPath($0.path) && Self.isHash($0.sha256) }
-            && (claudeDirs?[home.path] ?? []).allSatisfy { Self.isPath($0.path) }
+            && (claudeDirs?[home.path] ?? []).allSatisfy { Self.isPath($0.path) && Self.isWord($0.settings) }
     }
 
     /// A name that is already one short line with nothing hidden in it, so
     /// what is shown is exactly what is matched.
     private static func isPlain(_ name: String) -> Bool {
-        name.utf8.count <= 4 * DisplayText.maxScalars && DisplayText.line(name) == name
+        guard name.utf8.count <= 4 * DisplayText.maxScalars, name.unicodeScalars.count <= DisplayText.maxScalars
+        else { return false }
+        // Printable ASCII is such a line, and asking is most of what reading
+        // a reply with thousands of homes takes.
+        return name.utf8.allSatisfy { (0x20...0x7E).contains($0) } || DisplayText.line(name) == name
     }
 
-    /// Only its length: a path with odd characters in it is planned as a
-    /// hand edit, which shows it escaped (SetupPlanner.proseQuoted).
+    /// Only its length, and that it can be compared: a path with odd
+    /// characters in it is planned as a hand edit, which shows it escaped
+    /// (SetupPlanner.proseQuoted).
     private static func isPath(_ path: String) -> Bool {
-        path.utf8.count <= maxPathBytes
+        path.utf8.count <= maxPathBytes && !path.hasLongRunOfMarks
     }
 
     /// A sha256 in hex, or none reported. A plan puts it in shell lines.
@@ -269,10 +362,15 @@ struct ProbeResult: Decodable, Sendable, Equatable {
         func sameBytes(_ one: String, _ other: String) -> Bool { one.utf8.elementsEqual(other.utf8) }
         // By path first, on its own: every copy of a path has the same one
         // realpath, at whatever length the host gave it. Looked up for each
-        // copy, that made a reply of a few megabytes minutes of work.
+        // copy, that made a reply of a few megabytes minutes of work. And
+        // nothing that is no path is looked up at all.
         var seen: [String: Int] = [:]
         var listed: [(home: RemoteHome, isOne: Bool)] = []
         for home in homes {
+            guard Self.isPath(home.path) else {
+                homesLeftOut = true
+                continue
+            }
             guard let place = seen[home.path] else {
                 seen[home.path] = listed.count
                 listed.append((home, true))
@@ -284,6 +382,10 @@ struct ProbeResult: Decodable, Sendable, Equatable {
         var kept: [(home: RemoteHome?, real: String)] = []
         for (home, isOne) in listed {
             let real = realHomes?[home.path] ?? home.path
+            guard Self.isPath(real) else {
+                homesLeftOut = true
+                continue
+            }
             guard let place = places[real] else {
                 places[real] = kept.count
                 kept.append((isOne ? home : nil, real))

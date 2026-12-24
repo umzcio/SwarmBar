@@ -258,6 +258,9 @@ struct ProbeReplyTests {
         let usual = "/home/v/.claude/settings.json"
         let spoiled: [(String, (inout [String: Any]) -> Void)] = [
             ("config path", { $0["configs"] = ["/home/v": [config(long, hash)]] }),
+            // Short enough, but looking it up costs the square of the run.
+            ("config path of marks", { $0["configs"] = ["/home/v": [config("/home/v/a\(HostileText.marks(101))/settings.json", hash)]] }),
+            ("profile path of marks", { $0["claude_dirs"] = ["/home/v": [["path": "/home/v/a\(HostileText.marks(101))", "settings": "missing"]]] }),
             ("config hash", { $0["configs"] = ["/home/v": [config(usual, hash + "e")]] }),
             ("config hash in shell", { $0["configs"] = ["/home/v": [config(usual, "'; id; '")]] }),
             ("bridge path", { $0["bridges"] = ["/home/v": [["path": long, "sha256": hash]]] }),
@@ -342,6 +345,221 @@ struct ProbeReplyTests {
         #expect(said == .other("\u{241B}[31mConnection<U+202E> closed\u{2407}"))
         let fused = SSHFailure.classify(stderr: "a" + String(repeating: "\u{301}", count: 20_000) + "\n", exitStatus: 255)
         Self.expectShowable([fused.message])
+    }
+
+    // MARK: What of a config is read
+
+    private static func config(_ tool: String, _ path: String, _ text: String, backup: String? = nil) -> [String: Any] {
+        var file: [String: Any] = ["tool": tool, "path": path, "sha256": SetupPlannerTests.sha(text), "text": text]
+        if let backup { file["backup_text"] = backup }
+        return file
+    }
+
+    private static func homes(_ paths: [String]) -> [[String: Any]] {
+        paths.map { ["path": $0, "user": String($0.split(separator: "/").last!)] }
+    }
+
+    /// The helper sends no more of a config than this, and says of a longer
+    /// one that it did not read it. One that comes all the same is taken for
+    /// that, and costs nothing but itself.
+    @Test func aConfigLongerThanTheHelperSendsIsNotRead() throws {
+        func json(_ bytes: Int) -> String { "{\"x\": \"" + String(repeating: "a", count: bytes - 9) + "\"}" }
+        let most = json(JSONText.maxBytes), longer = json(JSONText.maxBytes + 1)
+        let settings = "/home/v/.claude/settings.json", openCode = "/home/v/.config/opencode/opencode.json"
+        let probe = try Self.answered {
+            $0["homes"] = Self.homes(["/home/u", "/home/v"])
+            $0["tools"] = ["/home/u": ["claude"], "/home/v": ["claude", "opencode"]]
+            $0["installed"] = ["/home/v": ["claude"]]
+            $0["configs"] = ["/home/u": [Self.config("claude", "/home/u/.claude/settings.json", most, backup: most)],
+                             "/home/v": [Self.config("claude", settings, longer, backup: most),
+                                         Self.config("opencode", openCode, most, backup: longer)]]
+        }
+        #expect(probe.homes.count == 2 && !probe.homesLeftOut)
+        let u = try #require(probe.configs["/home/u"]?.first), v = try #require(probe.configs["/home/v"])
+        #expect(u.text == most && u.backupText == most && u.backupUnreadable == nil)
+        #expect(v.map { $0.text == nil } == [true, false] && v.map { $0.backupText == nil } == [false, true])
+        // There is a backup, and it was not read, which is not the same as none.
+        #expect(v.map(\.backupUnreadable) == [nil, true])
+        #expect(v.map(\.sha256) == [SetupPlannerTests.sha(longer), SetupPlannerTests.sha(most)])
+
+        let plan = try SetupPlannerTests.plan(probe), undo = try SetupPlanner.undoPlan(probe: probe, watchAs: .everyUser)
+        for change in [plan, undo].map({ SetupPlannerTests.change($0, at: settings) }) {
+            #expect(change?.action == .byHand)
+            #expect(change?.description.hasPrefix("Edit by hand: SwarmBar couldn't read \(settings). ") == true)
+        }
+        #expect(plan.changes.filter(\.isSent).map(\.path).contains("/home/u/.claude/settings.json"))
+        #expect(plan.changes.filter(\.isSent).map(\.path).contains(openCode))
+    }
+
+    /// Settings as people have them, a few KB written over many lines.
+    private static func usual(_ rules: Int) -> String {
+        let allow = (0..<rules).map { "      \"Bash(npm run test:\($0) --workspace packages/thing)\"" }.joined(separator: ",\n")
+        return "{\n  \"env\": { \"EDITOR\": \"vi\", \"PAGER\": \"less\" },\n  \"permissions\": {\n    \"allow\": [\n\(allow)\n"
+            + "    ],\n    \"deny\": []\n  },\n  \"model\": \"m\"\n}\n"
+    }
+
+    /// One account can fill its home with configs that take longer to go
+    /// through than all that a plan may. It goes through so much and no more,
+    /// from the homes with the least to read, so that home goes without the
+    /// rest of its own, the plan says so, and no other goes without anything.
+    @Test func aHomeWithTooMuchToReadGoesWithoutItAlone() throws {
+        let short = HostileText.object((0..<19_000).map { String($0, radix: 36) })
+        try #require(short.utf8.count <= JSONText.maxBytes)
+        let honest = (0..<40).map { "/home/u\($0)" }
+        let probe = try Self.answered {
+            $0["homes"] = Self.homes(["/home/a"] + honest)
+            $0["tools"] = Dictionary(uniqueKeysWithValues: (["/home/a"] + honest).map { ($0, ["claude"]) })
+            var configs = Dictionary(uniqueKeysWithValues: honest.map { home in
+                (home, [Self.config("claude", "\(home)/.claude/settings.json", Self.usual(40), backup: Self.usual(39))])
+            })
+            configs["/home/a"] = (0..<14).map { Self.config("claude", "/home/a/.claude-\($0)/settings.json", short) }
+            $0["configs"] = configs
+        }
+        #expect(probe.homes.count == 41 && !probe.homesLeftOut)
+        for home in honest {
+            let file = try #require(probe.configs[home]?.first)
+            #expect(file.text != nil && file.backupText != nil && file.backupUnreadable == nil, "\(home)")
+        }
+        let read = try #require(probe.configs["/home/a"]).filter { $0.text != nil }.count
+        #expect((1..<14).contains(read))
+        #expect(probe.configs["/home/a"]?.count == 14 && probe.configs["/home/a"]?.allSatisfy { $0.sha256 != nil } == true)
+
+        let plan = try SetupPlannerTests.plan(probe)
+        #expect(!plan.homesLeftOut)
+        #expect(honest.allSatisfy { home in SetupPlannerTests.change(plan, at: "\(home)/.claude/settings.json")?.isSent == true })
+        let theirs = plan.changes.filter { $0.path.hasPrefix("/home/a/.claude-") }
+        #expect(theirs.filter(\.isSent).count == read && theirs.filter { $0.action == .byHand }.count == 14 - read)
+    }
+
+    /// Configs with nothing odd in them come nowhere near that: one of a few
+    /// KB or more counts for at most twice its size, so a host can have
+    /// twelve megabytes of them and still have each one read.
+    @Test func usualConfigsAreReadUpToHalfTheLimitOfAReply() throws {
+        for rules in [30, 400] {
+            let text = Self.usual(rules), homes = (0..<20).map { "/home/u\($0)" }
+            var probe = SetupPlannerTests.probe(
+                homes: Dictionary(uniqueKeysWithValues: homes.map { ($0, String($0.dropFirst(6))) }))
+            for home in homes {
+                probe.configs[home] = [SetupPlannerTests.config("claude", "\(home)/.claude/settings.json", text, backup: text)]
+            }
+            let read = try probe.usable(within: .init(records: 1_000, textBytes: 2 * 40 * text.utf8.count))
+            #expect(read.configs == probe.configs, "\(rules)")
+        }
+    }
+
+    /// Text that is small and once took seconds or minutes: keys that all
+    /// collide, a long line of combining marks, and one that is nested deep.
+    @Test(arguments: ["keys", "marks", "nested"])
+    func whatAConfigHoldsNeverMakesItCostMoreThanItsSize(shape: String) throws {
+        let settings = "/home/u/.claude/settings.json", toml = "/home/u/.kimi-code/config.toml"
+        let openCode = "/home/u/.config/opencode/opencode.json"
+        func reply(hostile: Bool) throws -> ProbeResult {
+            let script = SetupPlanner.claudeScript(home: "/home/u")
+            var texts = [settings: "{}\n", toml: "a = 1\n", openCode: "{}\n"], backups = texts
+            switch shape {
+            case "keys":
+                let keys = hostile ? HostileText.keysOfOneHash(5_000) : HostileText.plainKeys(5_000)
+                let hooks = "{\"Stop\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"bash '\(script)' Stop\"}]}]}"
+                texts[settings] = "{\"env\": \(HostileText.object(keys)), \"hooks\": \(hooks)}"
+                backups[settings] = "{\"env\": \(HostileText.object(keys))}"
+                texts[openCode] = "{\"permission\": \(HostileText.object(keys))}"
+                backups[openCode] = "{\"permission\": \(HostileText.object(keys.reversed()))}"
+            case "marks":
+                // With a letter to each, or all of them in one run.
+                let marks = HostileText.marks(60_000)
+                let lines = hostile ? marks : marks.unicodeScalars.map { String($0) }.joined(separator: "x")
+                texts[toml] = "# >>> SwarmBar remote hooks >>>\n# <<< SwarmBar remote hooks <<<\n[\(lines)\n"
+            default:
+                let around = hostile ? 99 : 3
+                let inside = String(repeating: "1,", count: 100_000) + "1"
+                texts[settings] = "{\"x\": " + String(repeating: "[", count: around) + inside
+                    + String(repeating: "]", count: around) + "}"
+            }
+            return try Self.answered {
+                $0["tools"] = ["/home/u": ["claude", "kimi", "opencode"]]
+                $0["installed"] = ["/home/u": ["claude", "kimi", "opencode"]]
+                $0["configs"] = ["/home/u": [("claude", settings), ("kimi", toml), ("opencode", openCode)].map { tool, path in
+                    Self.config(tool, path, texts[path]!, backup: backups[path])
+                }]
+            }
+        }
+        func cost(_ probe: ProbeResult) throws -> (time: TimeInterval, text: Int) {
+            var written = 0
+            let time = try processorSeconds {
+                for plan in [try SetupPlannerTests.plan(probe), try SetupPlanner.undoPlan(probe: probe, watchAs: .everyUser)] {
+                    #expect(plan.changes.count >= 3)
+                    written += plan.changes.reduce(0) { $0 + (SetupPlannerTests.newText($1)?.utf8.count ?? 0) }
+                }
+            }
+            return (time, written)
+        }
+        let fair = try cost(reply(hostile: false)), took = try cost(reply(hostile: true))
+        #expect(took.time <= fair.time * 2 + 0.2, "\(took.time) against \(fair.time)")
+        #expect(took.text <= fair.text * 2 + (8 << 20), "\(took.text) bytes against \(fair.text)")
+    }
+
+    /// The few words a reply is compared by, and the names and paths it is
+    /// looked up by, are the host's to choose too. A tool "named" 60,000
+    /// combining marks took the main actor half a minute to tell from one
+    /// that SwarmBar knows.
+    @Test(arguments: ["process", "tool", "installed", "config tool", "profile", "table name", "field name", "home", "realpath"])
+    func aWordOrNameOfMarksCostsNothing(what: String) throws {
+        let long = "c" + HostileText.marks(60_000)
+        let line = try Self.line {
+            switch what {
+            case "process":
+                $0["processes"] = [["pid": 7, "ppid": 1, "user": "u", "comm": long, "args": "", "cwd": "", "tty": "", "open": [String]()]]
+            case "tool": $0["tools"] = ["/home/u": [long, "claude"]]
+            case "installed": $0["installed"] = ["/home/u": [long, "claude"]]
+            case "config tool": $0["configs"] = ["/home/u": [Self.config(long, "/home/u/.claude/settings.json", "{}\n")]]
+            case "profile":
+                $0["claude_dirs"] = ["/home/u": (0..<6).map { ["path": "/home/u/.claude-\($0)", "settings": long] }]
+            case "table name": $0["tools"] = ["/home/u": ["claude"], "/home/\(long)": ["claude"]]
+            case "field name": $0[long] = 1
+            case "home": $0["homes"] = [["path": "/home/u", "user": "u"], ["path": "/home/\(long)", "user": "v"]]
+            default:
+                $0["homes"] = Self.homes(["/home/u", "/home/v", "/home/w"])
+                $0["real_homes"] = ["/home/v": "/home/\(long)", "/home/w": "/home/\(long)"]
+            }
+        }
+        var reply: ProbeRunner.Reply?
+        let took = processorSeconds {
+            reply = Self.interpret(line)
+            guard case .answered(let probe)? = reply else { return }
+            _ = HostAssessment.assess(user: probe, root: probe, failure: nil, watchAs: .loginUser)
+            _ = try? SetupPlannerTests.plan(probe, watchAs: .loginUser)
+            _ = try? SetupPlanner.undoPlan(probe: probe, watchAs: .loginUser)
+        }
+        #expect(took < 0.4, "\(took)")
+        switch reply {
+        case .answered(let probe)?:
+            #expect(!what.hasSuffix("name"))
+            // What it says of the rest of the host still counts.
+            #expect(probe.homes == (what == "config tool" || what == "profile" ? [] : [RemoteHome(path: "/home/u", user: "u")]))
+            #expect(probe.homesLeftOut == ["config tool", "profile", "home", "realpath"].contains(what))
+        case .failed(let problem)?:
+            // A name is looked up before anything is known of the reply.
+            #expect(what.hasSuffix("name") && problem == .other("The host's reply couldn't be read"))
+        case nil: Issue.record("nothing was read")
+        }
+    }
+
+    /// Only a name costs that, and only a run that no text has. The scan
+    /// that looks for one knows where a string ends.
+    @Test func otherRepliesAreReadWhateverIsInTheirStrings() throws {
+        let marks = HostileText.marks(60_000)
+        for text in [marks, "\"\(marks)\": 1", "\\\"\(marks)\\\\\": ", "\\", "\\\\", "\"", "a\\\":"] {
+            let probe = try Self.answered { $0["configs"] = ["/home/u": [Self.config("claude", "/home/u/.claude/settings.json", text)]] }
+            #expect(probe.homes.count == 1)
+            #expect((probe.configs["/home/u"]?.first?.text == nil) == text.hasLongRunOfMarks)
+        }
+        // A home whose name takes a mark or two to a letter is a home.
+        let named = "/home/\u{5E9}\u{5C1}\u{5B0}\u{5DC}"
+        let probe = try Self.answered {
+            $0["homes"] = [["path": named, "user": "u"]]
+            $0["tools"] = [named: ["claude"]]
+        }
+        #expect(probe.homes.map(\.path) == [named] && probe.tools[named] == ["claude"])
     }
 
     // MARK: What a reply at the record limit costs
