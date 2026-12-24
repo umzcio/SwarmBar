@@ -471,6 +471,19 @@ import Testing
         #expect(Self.change(plan, at: "/root/.config/opencode/plugins/swarmbar-remote.js") != nil)
     }
 
+    /// Two "plugin" lists in one config: OpenCode takes the last, so an
+    /// edit to either could be the one it ignores.
+    @Test func aConfigWithTwoPluginListsIsLeftForHandEdit() throws {
+        let path = "/root/.config/opencode/opencode.json"
+        let probe = Self.probe(
+            tools: ["/root": ["opencode"]],
+            configs: ["/root": [Self.config("opencode", path, #"{"plugin": ["a"], "plugin": ["b"]}"#)]])
+        let change = try #require(Self.change(try Self.plan(probe), at: path))
+        #expect(change.action == .byHand)
+        #expect(change.description.hasPrefix("Edit by hand: \(path) has comments or a plugin list that isn't "
+            + "plain names, or two plugin lists. Add \"file:///root/"))
+    }
+
     @Test func hardlinkedConfigsArePlannedOnce() throws {
         // Two realpaths, one inode: a second write would find its hash gone.
         let probe = Self.probe(

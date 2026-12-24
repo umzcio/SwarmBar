@@ -137,9 +137,9 @@ enum SetupPlanner {
     static let absent = "absent"
     /// The most changes one plan holds, far above an honest host's.
     static let maxChanges = 4096
-    /// Why an OpenCode config is a hand edit: comments a JSON round trip
-    /// would eat, or a plugin list SwarmBar cannot keep as it is.
-    static let openCodeRefusal = "has comments or a plugin list that isn't plain names"
+    /// Why an OpenCode config is a hand edit: comments, which SwarmBar does
+    /// not read, or a plugin list it cannot be sure to change rightly.
+    static let openCodeRefusal = "has comments or a plugin list that isn't plain names, or two plugin lists"
     /// Agent configs can hold provider keys, so a new one is private.
     static let configMode = 0o600
     static let scriptMode = 0o700
