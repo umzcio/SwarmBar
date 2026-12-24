@@ -632,6 +632,13 @@ final class RemoteWizardModel {
         WizardCopy.orderNotice(plans[alias]?.orderRestores.map(\.path) ?? [])
     }
 
+    /// Whether an OpenCode config here may still have its permission rules
+    /// as an earlier version sorted them, by the last look at the host.
+    func mayBeSorted(_ alias: String) -> Bool {
+        guard let plan = plans[alias] else { return false }
+        return !plan.orderRestores.isEmpty || !plan.ordersByHand.isEmpty
+    }
+
     /// "Restore order": the plan puts those rules back too, listed with its
     /// other changes and made with them.
     func restoreOrder(for alias: String) {

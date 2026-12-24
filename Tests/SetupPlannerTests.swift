@@ -909,9 +909,8 @@ import Testing
     /// with another, the order is theirs to put back: nothing is offered,
     /// setting up or undoing, and the sheet and the prompt both say so.
     @Test func aRuleWrittenSinceIsAHandEdit() throws {
-        let edited = try ReorderedOpenCodeConfig.rewritten(plugins: [Self.openCodeSpec])
-            .replacingOccurrences(of: "\"* --force*\" : \"deny\",", with: "\"* --force*\" : \"deny\",\n      \"git push*\" : \"deny\",")
-        let probe = Self.openCodeProbe(edited, backup: ReorderedOpenCodeConfig.original)
+        let (edited, original) = try ReorderedOpenCodeConfig.withADenyAddedSince(plugins: [Self.openCodeSpec])
+        let probe = Self.openCodeProbe(edited, backup: original)
         for plan in [try Self.plan(probe), try SetupPlanner.undoPlan(probe: probe, watchAs: .everyUser)] {
             #expect(plan.orderRestores.isEmpty)
             #expect(plan.ordersByHand == [Self.openCodePath])

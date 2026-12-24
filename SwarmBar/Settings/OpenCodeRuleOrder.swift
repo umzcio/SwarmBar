@@ -13,7 +13,7 @@ enum OpenCodeRuleOrder: Equatable {
     /// Still the one a sort left. `restored` is the config with its rules
     /// in the backup's order, or nil where only a person can put them back.
     case sorted(restored: String?)
-    /// Anybody's guess: one of the two files can't be read.
+    /// Not known: one of the two files can't be read.
     case unknown
 
     /// Either text is nil for a file that is there and can't be read.

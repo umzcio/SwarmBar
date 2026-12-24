@@ -31,8 +31,8 @@ final class IntegrationManager {
 
     private(set) var states: [AgentTool: InstallState] = [:]
 
-    /// What Settings says when the permission rules in an OpenCode config
-    /// here are not in the order their owner gave them, or nil.
+    /// What Settings says about the order of the permission rules in the
+    /// OpenCode configs here, or nil when it is their owner's.
     private(set) var openCodeOrderNotice: String?
     /// Whether "Restore order" can put any of them back.
     private(set) var canRestoreOpenCodeOrder = false
@@ -219,7 +219,8 @@ final class IntegrationManager {
         }
     }
 
-    /// A config with no backup is one SwarmBar never changed.
+    /// With no backup there was no order before SwarmBar: it never changed
+    /// the file, or it made it.
     private func ruleOrder(_ config: URL) -> OpenCodeRuleOrder {
         let backup = backupURL(for: config)
         guard fm.fileExists(atPath: backup.path) else { return .owners }

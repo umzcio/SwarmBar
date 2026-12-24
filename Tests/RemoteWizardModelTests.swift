@@ -767,15 +767,15 @@ struct RemoteWizardModelTests {
 
     private static let openCode = "/home/u/.config/opencode/opencode.json"
 
-    /// A host whose OpenCode bridge is in place and whose config reads
-    /// `text`, with the order its owner wrote still in the backup.
-    static func openCodeHost(_ host: String, _ text: String) -> HostAssessmentInput {
-        (probe(host, processes: [process("opencode")], tools: ["opencode"], installed: ["opencode"],
+    /// A host whose OpenCode config reads `text`, with the order its owner
+    /// wrote still in the backup, and whose plugin file is there or gone.
+    static func openCodeHost(_ host: String, _ text: String, hasPlugin: Bool = true) -> HostAssessmentInput {
+        (probe(host, processes: [process("opencode")], tools: ["opencode"], installed: hasPlugin ? ["opencode"] : [],
                configs: ["/home/u": [SetupPlannerTests.config(
                    "opencode", openCode, text, backup: ReorderedOpenCodeConfig.original)]],
                bridges: ["/home/u": [.init(
                    path: SetupPlanner.plugin(home: "/home/u"),
-                   sha256: SetupPlannerTests.sha(SetupPlannerTests.bridges.openCodePlugin))]]), nil, nil)
+                   sha256: hasPlugin ? SetupPlannerTests.sha(SetupPlannerTests.bridges.openCodePlugin) : nil)]]), nil, nil)
     }
 
     /// The sheet says a config's rules moved and changes nothing about it
@@ -820,7 +820,9 @@ struct RemoteWizardModelTests {
         let sorted = try ReorderedOpenCodeConfig.rewritten(plugins: [spec])
             .replacingOccurrences(of: "\"provider\" : {", with: "\"model\" : \"m\",\n  \"provider\" : {")
         let undone = try OpenCodeConfigTransform.uninstall(sorted, family: .remote)
-        services.outcomes = ["beta": [Self.openCodeHost("beta", sorted), Self.openCodeHost("beta", undone)]]
+        services.outcomes = ["beta": [
+            Self.openCodeHost("beta", sorted), Self.openCodeHost("beta", undone, hasPlugin: false),
+        ]]
         let (model, registry) = model()
         registry.upsert(RemoteHost(alias: "beta", watchAs: .loginUser))
         await model.startUndo(alias: "beta")
@@ -829,6 +831,30 @@ struct RemoteWizardModelTests {
         await model.makeChanges()
         let texts = services.applied.flatMap(\.plan.changes).compactMap(SetupPlannerTests.newText)
         #expect(texts == [undone])
+        // Done, and it says what was left.
+        #expect(model.step == .done)
+        #expect(model.isUndone("beta") && model.mayBeSorted("beta"))
+        #expect(WizardCopy.undoTitle(name: "beta", undone: true, mayBeSorted: true) == "SwarmBar's changes were removed "
+            + "from beta, except perhaps the order of its OpenCode permission rules.")
+    }
+
+    /// Undone while nobody had touched the config since an earlier version
+    /// sorted it, the host has its owner's own file, and nothing is left.
+    @Test func undoingAnUntouchedOlderInstallLeavesNothing() async throws {
+        let sorted = try ReorderedOpenCodeConfig.rewritten(plugins: [SetupPlanner.pluginSpec(home: "/home/u")])
+        services.outcomes = ["beta": [
+            Self.openCodeHost("beta", sorted),
+            Self.openCodeHost("beta", ReorderedOpenCodeConfig.original, hasPlugin: false),
+        ]]
+        let (model, registry) = model()
+        registry.upsert(RemoteHost(alias: "beta", watchAs: .loginUser))
+        await model.startUndo(alias: "beta")
+        #expect(model.orderNotice(for: "beta") == nil)
+        #expect(model.sentChanges(for: "beta").first.flatMap(SetupPlannerTests.newText)
+            == ReorderedOpenCodeConfig.original)
+        await model.makeChanges()
+        #expect(model.step == .done)
+        #expect(model.isUndone("beta") && !model.mayBeSorted("beta"))
     }
 
     /// Asked for, and then the file changed so that only a person can put

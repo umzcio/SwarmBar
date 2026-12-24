@@ -559,9 +559,7 @@ struct OpenCodeToggleTests {
     /// "Restore order" once moved the allow behind it. Now nothing is
     /// written, and they hear where to find the order they had.
     @Test func aRuleAddedSinceIsLeftToThePerson() throws {
-        let original = #"{"permission": {"bash": {"git *": "allow", "* --force*": "deny", "docker *": "allow"}}}"#
-        let edited = try ReorderedOpenCodeConfig.rewritten(original).replacingOccurrences(
-            of: "\"docker *\" : \"allow\",", with: "\"docker *\" : \"allow\",\n      \"docker run*\" : \"deny\",")
+        let (edited, original) = try ReorderedOpenCodeConfig.withADenyAddedSince()
         #expect(try ReorderedOpenCodeConfig.keys(edited, "permission", "bash")
             == ["* --force*", "docker *", "docker run*", "git *"])
         try Data(edited.utf8).write(to: config)
@@ -689,6 +687,17 @@ enum ReorderedOpenCodeConfig {
         let data = try JSONSerialization.data(
             withJSONObject: root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
         return String(decoding: data, as: UTF8.self) + "\n"
+    }
+
+    /// A sorted config whose owner has since written a deny right under the
+    /// allow it narrows, and the backup.
+    static func withADenyAddedSince(
+        plugins: [String]? = ["file:///x/plugins/swarmbar.js"]
+    ) throws -> (now: String, backup: String) {
+        let backup = #"{"permission": {"bash": {"git *": "allow", "* --force*": "deny", "docker *": "allow"}}}"#
+        let now = try rewritten(backup, plugins: plugins).replacingOccurrences(
+            of: "\"docker *\" : \"allow\",", with: "\"docker *\" : \"allow\",\n      \"docker run*\" : \"deny\",")
+        return (now, backup)
     }
 
     /// The config with its rules in the backup's order, or nil when they
