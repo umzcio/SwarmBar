@@ -1175,7 +1175,8 @@ import Testing
     /// which is SwarmBar's own doing too.
     @Test func undoGivesTheFileBackAfterRestoringTheOrder() throws {
         let sorted = try ReorderedOpenCodeConfig.rewritten(plugins: [Self.openCodeSpec])
-        let asked = try Self.plan(Self.openCodeProbe(sorted, backup: ReorderedOpenCodeConfig.original)).restoringOrder()
+        let asked = try Self.plan(Self.openCodeProbe(sorted, backup: ReorderedOpenCodeConfig.original))
+            .restoringOrder(only: [Self.openCodePath])
         let restored = try #require(Self.text(asked, at: Self.openCodePath))
         let undo = try SetupPlanner.undoPlan(
             probe: Self.openCodeProbe(restored, backup: ReorderedOpenCodeConfig.original), watchAs: .everyUser)
@@ -1250,7 +1251,7 @@ import Testing
         #expect(plan.changes.isEmpty)
         #expect(plan.orderRestores.map(\.path) == [Self.openCodePath])
 
-        let asked = plan.restoringOrder()
+        let asked = plan.restoringOrder(only: [Self.openCodePath])
         #expect(asked.orderRestores.isEmpty)
         let change = try #require(asked.changes.first)
         #expect(asked.changes.count == 1)
@@ -1273,7 +1274,7 @@ import Testing
         let sorted = try ReorderedOpenCodeConfig.rewritten(plugins: nil)
         let setUp = try Self.plan(Self.openCodeProbe(
             sorted, backup: ReorderedOpenCodeConfig.original, plugin: "// an older plugin\n"))
-        let both = setUp.restoringOrder()
+        let both = setUp.restoringOrder(only: [Self.openCodePath])
         #expect(both.changes.map(\.path) == setUp.changes.map(\.path))
         #expect(both.changes.map(\.dependsOn) == setUp.changes.map(\.dependsOn))
         let change = try #require(Self.change(both, at: Self.openCodePath))
@@ -1290,13 +1291,49 @@ import Testing
         let undo = try SetupPlanner.undoPlan(
             probe: Self.openCodeProbe(edited, backup: ReorderedOpenCodeConfig.original), watchAs: .everyUser)
         #expect(undo.orderRestores.map(\.path) == [Self.openCodePath])
-        let undone = undo.restoringOrder()
+        let undone = undo.restoringOrder(only: [Self.openCodePath])
         #expect(undone.changes.map(\.path) == undo.changes.map(\.path))
         #expect(undone.changes.last?.dependsOn == [0])
         let left = try #require(Self.text(undone, at: Self.openCodePath))
         #expect(!OpenCodeConfigTransform.isInstalled(left, family: .remote))
         #expect(left.contains("\"model\""))
         #expect(OpenCodeRuleOrder.of(left, backup: ReorderedOpenCodeConfig.original) == .owners)
+    }
+
+    /// Asked about one config, the plan puts that one in order. Every other
+    /// stays among those there is still to ask about, also one the plan
+    /// writes for another reason, and is written as it was going to be.
+    @Test func theOrderIsPutBackOnlyWhereItWasAskedFor() throws {
+        let homes = ["/root": "root", "/home/a": "a", "/home/b": "b"]
+        func path(_ home: String) -> String { "\(home)/.config/opencode/opencode.json" }
+        let original = ReorderedOpenCodeConfig.original
+        for isSetUp in [true, false] {
+            var view = Self.probe(homes: homes, tools: homes.mapValues { _ in ["opencode"] }, bridges: [:])
+            for home in homes.keys {
+                let text = try ReorderedOpenCodeConfig.rewritten(plugins: isSetUp ? [SetupPlanner.pluginSpec(home: home)] : nil)
+                view.configs[home] = [Self.config("opencode", path(home), text, backup: original)]
+                view.bridges?[home] = [.init(path: SetupPlanner.plugin(home: home), sha256: Self.sha(Self.bridges.openCodePlugin))]
+            }
+            let plan = try Self.plan(view)
+            #expect(Set(plan.orderRestores.map(\.path)) == Set(homes.keys.map(path)))
+            #expect(plan.changes.count == (isSetUp ? 0 : 3))
+
+            let asked = plan.restoringOrder(only: [path("/home/a"), path("/home/gone")])
+            #expect(Set(asked.orderRestores.map(\.path)) == [path("/root"), path("/home/b")])
+            #expect(asked.changes.count == (isSetUp ? 1 : 3))
+            let text = try #require(Self.text(asked, at: path("/home/a")))
+            #expect(OpenCodeRuleOrder.of(text, backup: original) == .owners)
+            for home in ["/root", "/home/b"] {
+                #expect(Self.change(asked, at: path(home)) == Self.change(plan, at: path(home)), "\(home)")
+            }
+            // Asked about the rest as well, all of them are in.
+            let all = asked.restoringOrder(only: [path("/root"), path("/home/b")])
+            #expect(all.orderRestores.isEmpty)
+            #expect(Set(all.changes.map(\.path)) == Set(homes.keys.map(path)))
+            #expect(all.changes.allSatisfy { Self.newText($0).map { OpenCodeRuleOrder.of($0, backup: original) } == .owners })
+            // Nobody asked, and nothing is done.
+            #expect(plan.restoringOrder(only: []) == plan)
+        }
     }
 
     /// The hand edit a plan lists for a config whose rules may be sorted.
@@ -1388,7 +1425,8 @@ import Testing
         #expect(try Self.plan(two).orderRestores.map(\.path) == [Self.openCodePath])
 
         let pair = sorted.replacingOccurrences(of: "\"\(Self.openCodeSpec)\"", with: "[\"other\", {}]")
-        let byHand = try Self.plan(Self.openCodeProbe(pair, backup: ReorderedOpenCodeConfig.original)).restoringOrder()
+        let byHand = try Self.plan(Self.openCodeProbe(pair, backup: ReorderedOpenCodeConfig.original))
+            .restoringOrder(only: [Self.openCodePath])
         #expect(byHand.changes.map(\.isSent) == [false, true])
         #expect(byHand.changes.map(\.path) == [Self.openCodePath, Self.openCodePath])
     }

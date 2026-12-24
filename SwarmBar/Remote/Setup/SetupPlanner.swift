@@ -80,6 +80,11 @@ struct SetupPlan: Equatable, Sendable {
     /// put their rules back.
     var ordersByHand: Set<String> = []
 
+    /// Every config whose permission rules may still be as an earlier version
+    /// sorted them, which the sheet says beside "Restore order" or in a hand
+    /// edit.
+    var sortedConfigs: Set<String> { ordersByHand.union(orderRestores.map(\.path)) }
+
     /// Whether an undo has nothing left to take out, for SwarmBar or for the
     /// person. A config listed only because its rules are theirs to put back
     /// holds nothing up: none of SwarmBar is left in it, and the order may be
@@ -91,14 +96,17 @@ struct SetupPlan: Equatable, Sendable {
         }
     }
 
-    /// This plan with the order put back too. A config it already writes is
-    /// still written once, against one hash, with both in it.
-    func restoringOrder() -> SetupPlan {
+    /// This plan with the order put back too in the configs at these paths,
+    /// which are the ones the person was told of when they asked. Any other
+    /// stays in `orderRestores` until they have been told of it as well: it
+    /// can be root's or another account's policy. A config the plan already
+    /// writes is still written once, against one hash, with both in it.
+    func restoringOrder(only asked: Set<String>) -> SetupPlan {
         var plan = self
-        plan.orderRestores = []
+        plan.orderRestores = orderRestores.filter { !asked.contains($0.path) }
         var sentAt: [String: Int] = [:]
         for (index, change) in changes.enumerated() where change.isSent { sentAt[change.path] = index }
-        for restore in orderRestores {
+        for restore in orderRestores where asked.contains(restore.path) {
             if let index = sentAt[restore.path] {
                 plan.changes[index].action = restore.action
                 plan.changes[index].description = restore.description

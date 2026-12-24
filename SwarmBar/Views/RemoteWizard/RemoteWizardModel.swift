@@ -697,12 +697,11 @@ final class RemoteWizardModel {
     /// Whether an OpenCode config here may still have its permission rules
     /// as an earlier version sorted them, by the last look at the host.
     func mayBeSorted(_ alias: String) -> Bool {
-        guard let plan = plans[alias] else { return false }
-        return !plan.orderRestores.isEmpty || !plan.ordersByHand.isEmpty
+        plans[alias]?.sortedConfigs.isEmpty == false
     }
 
-    /// "Restore order": the plan puts those rules back too, listed with its
-    /// other changes and made with them.
+    /// "Restore order": the plan puts the rules back too in the configs the
+    /// notice is about, listed with its other changes and made with them.
     func restoreOrder(for alias: String) {
         guard !isBusy, let plan = plans[alias] else { return }
         restoringOrder[alias, default: []].formUnion(plan.orderRestores.map(\.path))
@@ -1030,12 +1029,11 @@ final class RemoteWizardModel {
             case .undo:
                 try services.undoPlan(probe: probe, watchAs: chosen, loginEUID: user.euid, loginUser: user.user)
             }
-            // Asked for once, the order stays part of the plan until there
-            // is nothing left to put back, by SwarmBar or by hand.
-            let unsettled = plan.ordersByHand.union(plan.orderRestores.map(\.path))
-            let asked = restoringOrder[alias]?.intersection(unsettled) ?? []
+            // Asked for once, a config's order stays part of the plan until
+            // there is nothing left to put back, by SwarmBar or by hand.
+            let asked = restoringOrder[alias]?.intersection(plan.sortedConfigs) ?? []
             restoringOrder[alias] = asked.isEmpty ? nil : asked
-            setPlan(asked.isEmpty ? plan : plan.restoringOrder(), for: alias)
+            setPlan(plan.restoringOrder(only: asked), for: alias)
         } catch SetupPlanner.PlanError.noHome(let who) {
             let problem = probe.homesLeftOut ? HostAssessment.homesLeftOutReason : Self.noHomeMessage(user: who)
             setRow(alias) { $0.problem = problem }
@@ -1082,10 +1080,20 @@ final class RemoteWizardModel {
     }
 
     private func recheck(_ alias: String, index: Int) async {
+        let told = plans[alias]?.sortedConfigs ?? []
         setRow(alias) { $0.isChecking = true }
         record(alias, await services.probe(alias), setDefaultCheck: false)
         prepare(alias)
-        if isFinished(alias) { advance(from: index) }
+        guard isFinished(alias) else { return }
+        // A sorted config that comes into view only now, as root's do once
+        // the sudo rule is in place, is one nobody has been told of. Step 3
+        // stays to ask about it, though the run left nothing undone.
+        guard plans[alias]?.sortedConfigs.isSubset(of: told) != false else {
+            progress = [:]
+            appliedPlan = nil
+            return
+        }
+        advance(from: index)
     }
 
     /// Setting up is done when the assessment says Ready, which knows
