@@ -72,6 +72,7 @@ import platform
 import queue
 import re
 import select
+import selectors
 import shutil
 import signal
 import socket
@@ -1524,6 +1525,149 @@ def home_owner(home):
     return user, uid, gid
 
 
+# How long a child that was killed is waited for. The kill works at once on
+# any ordinary child, so one still there after this may stay for good.
+REAP_SECONDS = 1
+# Children of one user and one program that may be left behind like that at
+# once. Past it no more are started until one of them has gone.
+MAX_UNREAPED = 2
+# What a child may print on either stream when its caller names no limit.
+CHILD_OUTPUT_MAX = 8 * 1024 * 1024
+
+# The children left behind, by (uid, program).
+_UNREAPED = {}
+_UNREAPED_LOCK = threading.Lock()
+
+
+class ChildrenStuck(subprocess.SubprocessError):
+    """Nothing runs: the child never got as far as its program, or earlier
+    children like it never went away and no more are started."""
+
+
+class OutputTooLarge(subprocess.SubprocessError):
+    pass
+
+
+def unreaped(key):
+    """How many children under `key` were killed and are still there.
+    Whoever's have ended by now are reaped on the way, so each is reaped
+    soon after it can be and nothing ever waits for one."""
+    with _UNREAPED_LOCK:
+        for each in list(_UNREAPED):
+            _UNREAPED[each] = [child for child in _UNREAPED[each] if child.poll() is None]
+            if not _UNREAPED[each]:
+                del _UNREAPED[each]
+        return len(_UNREAPED.get(key, ()))
+
+
+def check_unreaped(key):
+    """Raises ChildrenStuck when `key` has MAX_UNREAPED children left."""
+    if unreaped(key) >= MAX_UNREAPED:
+        raise ChildrenStuck("earlier %s processes for uid %s never ended" % (key[1], key[0]))
+
+
+def kill_child(proc, key, group=False):
+    """Kills a child, with the whole process group when it leads one, and
+    waits REAP_SECONDS for it to be gone.
+
+    SIGKILL is no promise of that. A child that runs as another user is
+    theirs to hold up: one they trace stays a zombie only they can release,
+    and one reading a file off their own FUSE filesystem cannot die before
+    that filesystem answers. A wait with no limit would hand them the
+    thread doing the waiting, and the request loop every user shares with
+    it. So past the limit the child is left to be reaped later (unreaped),
+    and counted, so that retries never pile up."""
+    if group:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=REAP_SECONDS)
+    except subprocess.TimeoutExpired:
+        with _UNREAPED_LOCK:
+            _UNREAPED.setdefault(key, []).append(proc)
+
+
+class LateStart(object):
+    """A child whose start has not come back, kept where children that
+    cannot be reaped are (unreaped): it is gone once the start has ended
+    and so has whatever it started."""
+
+    def __init__(self, child, thread):
+        self.child = child
+        self.thread = thread
+
+    def poll(self):
+        if self.thread.is_alive():
+            return None
+        if not self.child.pid:
+            return -1
+        try:
+            self.child.kill()
+        except OSError:
+            pass
+        return self.child.poll()
+
+
+def start_child(argv, seconds, key, **options):
+    """subprocess.Popen(argv, **options), or ChildrenStuck when the child has
+    not reached its program in `seconds`.
+
+    Popen itself waits, with no limit, until it has. A child started as
+    another user already has their uid by then, so they can stop it on the
+    way, or have the program, or the interpreter its first line names, load
+    from a filesystem of their own that never answers. Such a start
+    therefore runs on a thread. One that is late is killed, which ends it
+    unless it cannot die yet, and then it is left behind like any child
+    that cannot be reaped."""
+    if options.get("user") is None:
+        return subprocess.Popen(argv, **options)
+    # Made before it is started, so its pid can be read while it is.
+    child = subprocess.Popen.__new__(subprocess.Popen)
+    child.pid = None
+    failed = []
+
+    def start():
+        try:
+            child.__init__(argv, **options)
+        except BaseException as error:
+            failed.append(error)
+    thread = threading.Thread(target=start, name="swarmbar-start")
+    thread.daemon = True
+    thread.start()
+    thread.join(max(seconds, 0))
+    late = thread.is_alive()
+    if late:
+        if child.pid:
+            try:
+                os.kill(child.pid, signal.SIGKILL)
+            except OSError:
+                pass
+        thread.join(REAP_SECONDS)
+    if thread.is_alive():
+        with _UNREAPED_LOCK:
+            _UNREAPED.setdefault(key, []).append(LateStart(child, thread))
+    elif failed:
+        raise failed[0]
+    elif late:
+        close_pipes(child)
+        kill_child(child, key)
+    if late:
+        raise ChildrenStuck("%s did not start" % key[1])
+    return child
+
+
+def close_pipes(proc):
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        if stream is not None:
+            stream.close()
+
+
 def run_command(argv, timeout=5, input=None, **options):
     """The one place the helper starts a subprocess (ps, tmux, lsof, kimi
     doctor, visudo).
@@ -1543,128 +1687,109 @@ def run_command(argv, timeout=5, input=None, **options):
     after its own pid is gone.
 
     A grandchild can also leave the group with setsid, as a daemonizing
-    tool does, and killpg never reaches it. With an `env` given, every
-    descendant inherits a marker of this call's own, and whatever still
-    carries it once the call is over is killed, whether the call finished
-    or timed out. Such a grandchild may also hold the output pipes open,
-    so reading what is left after a timeout is bounded too: the call
-    returns either way, never waiting on a process it did not start.
+    tool does, and killpg never reaches it. With start_new_session and an
+    `env` given, every descendant inherits a marker of this call's own, and
+    whatever still carries it once the call is over is killed, whether the
+    call finished or timed out, unless `sweep` is false. Such a grandchild
+    may also hold the output pipes open, so they are closed after a timeout
+    rather than read out: the call returns either way, never waiting on a
+    process it did not start.
 
-    `output_limit` (bytes) is for a child whose output is someone else's to
-    choose, as a tmux client's is its server's: it is killed, and
-    OutputTooLarge raised, once either stream passes it, `input` or not.
+    `output_limit` (bytes, CHILD_OUTPUT_MAX unless given) bounds each output
+    stream, which may be someone else's to choose, as a tmux client's is its
+    server's: past it the child is killed and OutputTooLarge raised.
+
+    A child that was killed and still does not go is not waited for beyond
+    REAP_SECONDS (kill_child), nor one that never reaches its program
+    (start_child), and once MAX_UNREAPED of them are left, ChildrenStuck is
+    raised instead of starting another. They are counted
+    against the user the child runs as, or against `charge`, the uid whose
+    process it was asked about, since that is who can hold it up.
     """
-    limit = options.pop("output_limit", None)
-    if limit is not None and not options.get("start_new_session"):
-        return run_bounded(argv, timeout, limit, options, input)
-    if not options.get("start_new_session"):
-        if input is None:
-            options = dict(options, stdin=subprocess.DEVNULL)
-        return subprocess.run(
-            argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
-            input=input, **options
-        )
+    limit = options.pop("output_limit", CHILD_OUTPUT_MAX)
+    sweep = options.pop("sweep", True)
+    charge = options.pop("charge", None)
+    runs_as = options.get("user", os.geteuid())
+    key = (runs_as if charge is None else charge, os.path.basename(argv[0]))
+    check_unreaped(key)
+    own_group = bool(options.get("start_new_session"))
     marker = None
-    if options.get("env") is not None:
+    if own_group and sweep and options.get("env") is not None:
         marker = os.urandom(8).hex()
-        options = dict(options, env=dict(options["env"], **{RUN_MARKER: marker}))
+        options["env"] = dict(options["env"], **{RUN_MARKER: marker})
+    began = time.monotonic()
+    proc = start_child(argv, timeout, key,
+                       stdin=subprocess.DEVNULL if input is None else subprocess.PIPE,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options)
     try:
-        with subprocess.Popen(argv, stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options) as proc:
-            try:
-                out, err = proc.communicate(input, timeout=timeout)
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except OSError:
-                    proc.kill()
-                if marker is not None:
-                    kill_marked(marker)
-                try:
-                    proc.communicate(timeout=DRAIN_SECONDS)
-                except subprocess.TimeoutExpired:
-                    # Something outside the group still holds a pipe.
-                    for stream in (proc.stdout, proc.stderr):
-                        if stream is not None:
-                            stream.close()
-                    proc.kill()
-                    proc.wait()
-                raise
-            return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+        out, err = read_child(proc, argv, began, timeout, limit, input)
+    except BaseException:
+        kill_child(proc, key, group=own_group)
+        raise
     finally:
+        close_pipes(proc)
         if marker is not None:
-            kill_marked(marker)
+            kill_marked(marker, runs_as)
+    return subprocess.CompletedProcess(argv, proc.returncode, out, err)
 
 
-class OutputTooLarge(subprocess.SubprocessError):
-    pass
-
-
-def run_bounded(argv, timeout, limit, options, input=None):
-    """run_command for a child whose output is not trusted: read as it
-    comes, never more than `limit` bytes a stream, and never past
-    `timeout`. Either one kills the child; nothing is ever buffered
-    beyond the limit, however fast it writes. `input` is written to its
-    stdin alongside, without blocking, so a child that prints instead of
-    reading cannot hold the write up either."""
-    with subprocess.Popen(argv, stdin=subprocess.DEVNULL if input is None else subprocess.PIPE,
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options) as proc:
-        buffers = {proc.stdout: bytearray(), proc.stderr: bytearray()}
-        streams = list(buffers)
-        writers, pending = [], memoryview(input or b"")
-        if input is not None:
-            if pending:
-                os.set_blocking(proc.stdin.fileno(), False)
-                writers.append(proc.stdin)
-            else:
-                proc.stdin.close()
-        deadline = time.monotonic() + timeout
-        try:
-            while streams or writers:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise subprocess.TimeoutExpired(argv, timeout)
-                ready, writable, _ = select.select(streams, writers, [], remaining)
-                if writable:
+def read_child(proc, argv, began, timeout, limit, input):
+    """(stdout, stderr) of a child that is not trusted with either: read as
+    they come, never more than `limit` bytes of one, and never past
+    `timeout` seconds after `began`, by when it must also have ended.
+    `input` is written to its stdin alongside, without blocking, so a child
+    that prints instead of reading cannot hold the write up either."""
+    buffers = {proc.stdout: bytearray(), proc.stderr: bytearray()}
+    pending = memoryview(input or b"")
+    deadline = began + timeout
+    # poll, not select: select fails outright on a descriptor past 1024.
+    with selectors.PollSelector() as streams:
+        for stream in buffers:
+            streams.register(stream, selectors.EVENT_READ)
+        if pending:
+            os.set_blocking(proc.stdin.fileno(), False)
+            streams.register(proc.stdin, selectors.EVENT_WRITE)
+        elif input is not None:
+            proc.stdin.close()
+        while streams.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(argv, timeout)
+            for ready, _ in streams.select(remaining):
+                stream = ready.fileobj
+                if stream is proc.stdin:
                     try:
-                        pending = pending[os.write(proc.stdin.fileno(), pending[:64 * 1024]):]
+                        pending = pending[os.write(stream.fileno(), pending[:64 * 1024]):]
                     except BlockingIOError:
                         pass
                     except BrokenPipeError:
                         # The child stopped reading; what it says decides.
                         pending = pending[:0]
                     if not pending:
-                        proc.stdin.close()
-                        writers = []
-                for stream in ready:
-                    data = os.read(stream.fileno(), 64 * 1024)
-                    if not data:
-                        streams.remove(stream)
-                        continue
-                    buffers[stream].extend(data)
-                    if len(buffers[stream]) > limit:
-                        raise OutputTooLarge("more than %d bytes of output" % limit)
-            proc.wait(timeout=max(deadline - time.monotonic(), 0.01))
-        except BaseException:
-            proc.kill()
-            proc.wait()
-            raise
-        return subprocess.CompletedProcess(argv, proc.returncode, bytes(buffers[proc.stdout]),
-                                           bytes(buffers[proc.stderr]))
+                        streams.unregister(stream)
+                        stream.close()
+                    continue
+                data = os.read(stream.fileno(), 64 * 1024)
+                if not data:
+                    streams.unregister(stream)
+                    continue
+                buffers[stream].extend(data)
+                if len(buffers[stream]) > limit:
+                    raise OutputTooLarge("more than %d bytes of output" % limit)
+    proc.wait(timeout=max(deadline - time.monotonic(), 0.01))
+    return bytes(buffers[proc.stdout]), bytes(buffers[proc.stderr])
 
 
 # The environment variable run_command marks a call's descendants with.
 RUN_MARKER = "SWARMBAR_RUN"
-# How long a timed-out call waits for its output pipes after the kill.
-DRAIN_SECONDS = 2
 
 
-def kill_marked(marker):
-    """SIGKILLs every process whose environment carries this run_command
-    call's marker. The marker is random per call, so only its descendants
-    can carry it. Linux reads it from /proc; elsewhere ps -E is asked,
-    which shows it only where the system lets it, so on Darwin this is a
-    best effort."""
+def kill_marked(marker, uid):
+    """SIGKILLs every process of `uid`, the user a run_command call ran as,
+    whose environment carries that call's marker. The marker is random per
+    call, so only its descendants can carry it. Linux reads it from /proc;
+    elsewhere ps -E is asked, which shows it only where the system lets it,
+    so on Darwin this is a best effort."""
     needle = ("%s=%s" % (RUN_MARKER, marker)).encode("ascii")
     pids = []
     if os.path.isdir("/proc/self"):
@@ -1684,9 +1809,8 @@ def kill_marked(marker):
                 pids.append(int(entry))
     else:
         try:
-            listing = subprocess.run(["ps", "-E", "-ww", "-axo", "pid=,command="],
-                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                     stderr=subprocess.DEVNULL, timeout=5).stdout
+            listing = run_command(["ps", "-x", "-E", "-ww", "-o", "pid=,command=", "-u", str(uid)],
+                                  timeout=5, charge=uid).stdout
         except (OSError, subprocess.SubprocessError):
             listing = b""
         for line in listing.splitlines():
@@ -1702,8 +1826,9 @@ def kill_marked(marker):
             pass
 
 
-def process_cwd(pid, timeout=5):
-    """Portable enough for both fleets. /proc is Linux only."""
+def process_cwd(pid, timeout=5, uid=None):
+    """Portable enough for both fleets. /proc is Linux only. `uid` is the
+    process's own user, whom an lsof that never ends is counted against."""
     if platform.system() != "Darwin":
         try:
             return os.readlink("/proc/%d/cwd" % pid)
@@ -1712,7 +1837,7 @@ def process_cwd(pid, timeout=5):
     try:
         out = run_command(
             ["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"], timeout=timeout,
-            output_limit=LSOF_OUTPUT_MAX,
+            output_limit=LSOF_OUTPUT_MAX, charge=uid,
         ).stdout.decode("utf-8", "replace")
     except (OSError, subprocess.SubprocessError):
         return ""
@@ -2196,11 +2321,12 @@ def proc_fd_links(pid, limit=None):
     return links
 
 
-def held_files(comm, pid, limit=None, timeout=5):
+def held_files(comm, pid, limit=None, timeout=5, uid=None):
     """(paths, status, read) for files a codex or agy process holds open:
     status "read", "failed" when the read itself failed, so a failure never
     reads as "holds nothing", or "over" when the process holds more than
-    `limit` descriptors; `read` is how many descriptors were read.
+    `limit` descriptors; `read` is how many descriptors were read. `uid` is
+    as for process_cwd.
     """
     if comm == "codex":
         def wanted(path):
@@ -2213,7 +2339,7 @@ def held_files(comm, pid, limit=None, timeout=5):
     if platform.system() == "Darwin":
         try:
             out = run_command(["lsof", "-n", "-P", "-a", "-p", str(pid), "-Fn"],
-                              timeout=timeout, output_limit=LSOF_OUTPUT_MAX)
+                              timeout=timeout, output_limit=LSOF_OUTPUT_MAX, charge=uid)
         except OutputTooLarge:
             return [], "over", 0
         except (OSError, subprocess.SubprocessError):
@@ -2464,7 +2590,7 @@ def agent_processes(warnings, screens=True, over=None, owners=None):
             paths, status, read = [], "spent", 0
         else:
             paths, status, read = held_files(row["comm"], pid, limit=max(limit, 0),
-                                             timeout=max(call_timeout(), 0.01))
+                                             timeout=max(call_timeout(), 0.01), uid=uid)
         fds_used[uid] += read
         fds_total[0] += read
         if status == "read":
@@ -2486,7 +2612,7 @@ def agent_processes(warnings, screens=True, over=None, owners=None):
             entry["open_failed"] = True
         timeout = call_timeout()
         entry.update({
-            "cwd": process_cwd(pid, timeout=timeout) if timeout > 0 else "",
+            "cwd": process_cwd(pid, timeout=timeout, uid=uid) if timeout > 0 else "",
             "pane": pane,
             "open": paths,
         })
@@ -5046,18 +5172,22 @@ def supplementary_groups(user, gid):
     return groups[:max(limit, 1)]
 
 
+# What step children are counted as when they cannot be reaped (kill_child).
+STEP_NAME = "step"
+
+
 def spawn_step(owner, kind, directory, child):
     """A step child: STEP_SOURCE run with `kind`, as the owner when this is
     root (uid, gid and the owner's groups, always all three), umask 177, no
     environment to speak of and nothing on stdio. `child` is its end of the
     socketpair."""
+    user, uid, gid = owner
     ids = {}
     if os.geteuid() == 0:
-        user, uid, gid = owner
         ids = {"user": uid, "group": gid, "extra_groups": supplementary_groups(user, gid)}
-    return subprocess.Popen(
+    return start_child(
         [sys.executable, "-I", "-S", "-c", STEP_SOURCE, kind, directory,
-         str(child.fileno())],
+         str(child.fileno())], USER_STEP_SECONDS, (uid, STEP_NAME),
         umask=0o177, cwd="/", env={"PATH": "/usr/bin:/bin"},
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL, pass_fds=(child.fileno(),), close_fds=True,
@@ -5098,6 +5228,15 @@ def step_fds_fit(kind, fds, uid):
     return True
 
 
+def end_step(proc, key):
+    """A step child that has answered has nothing left to do, so it ends by
+    itself or is killed. Neither is waited for without limit."""
+    try:
+        proc.wait(timeout=REAP_SECONDS)
+    except subprocess.TimeoutExpired:
+        kill_child(proc, key)
+
+
 def run_as_user(owner, kind, directory):
     """Runs one step ("prepare", "bind", "connect" or "clear") as the home's owner
     and returns the descriptors it produced.
@@ -5117,6 +5256,11 @@ def run_as_user(owner, kind, directory):
             return STEP_BY_KIND[kind](directory, _UMASK_LOCK)
         except StepError as error:
             raise HookHomeError(str(error))
+    key = (uid, STEP_NAME)
+    try:
+        check_unreaped(key)
+    except ChildrenStuck as error:
+        raise HookHomeError(str(error))
     parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         try:
@@ -5128,17 +5272,14 @@ def run_as_user(owner, kind, directory):
         try:
             parent.settimeout(USER_STEP_SECONDS)
             data, fds, _, _ = socket.recv_fds(parent, 4096, 8)
-        except (socket.timeout, OSError) as error:
-            proc.kill()
-            proc.wait()
+        except BaseException as error:
+            kill_child(proc, key)
+            if not isinstance(error, OSError):
+                raise
             raise HookHomeError("step did not finish: %s" % error_text(error))
     finally:
         parent.close()
-    try:
-        proc.wait(USER_STEP_SECONDS)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
+    end_step(proc, key)
     if data != b"ok" or not step_fds_fit(kind, fds, uid):
         for fd in fds:
             os.close(fd)
@@ -5239,6 +5380,11 @@ def run_file_step(owner, kind, job):
             return _STEPS["FILE_BY_KIND"][kind](job)
         except Exception as error:
             return {"ok": False, "error": error_text(error)}
+    key = (uid, STEP_NAME)
+    try:
+        check_unreaped(key)
+    except ChildrenStuck as error:
+        return {"ok": False, "error": "cannot start a write as the owner: %s" % error}
     parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         try:
@@ -5268,17 +5414,14 @@ def run_file_step(owner, kind, job):
                 if size > FILE_REPLY_MAX:
                     raise OSError(errno.EMSGSIZE, "reply too long")
                 chunks.append(chunk)
-        except (socket.timeout, OSError) as error:
-            proc.kill()
-            proc.wait()
+        except BaseException as error:
+            kill_child(proc, key)
+            if not isinstance(error, OSError):
+                raise
             return {"ok": False, "error": "write did not finish: %s" % error_text(error)}
     finally:
         parent.close()
-    try:
-        proc.wait(FILE_STEP_SECONDS)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
+    end_step(proc, key)
     reply = b"".join(chunks)
     try:
         result = json.loads(reply.decode("utf-8"))
@@ -7062,11 +7205,11 @@ def main(stdin=None, stdout=None):
     _OUT = stdout if stdout is not None else sys.stdout
     hold_watch_lock()
     relay = HookRelay()
-    try:
-        relay.refresh()
-    except Exception:
-        # Hook homes are checked again on every snapshot, which reports why.
-        pass
+    # Started, not waited for: the Mac's first request must not depend on
+    # how long any one home's owner makes setting up their sockets take.
+    # The first snapshot waits for it as every later one does, and reports
+    # what went wrong.
+    refresh_hooks(relay, 0)
     try:
         serve_requests(stdin, relay)
     finally:
@@ -7074,13 +7217,47 @@ def main(stdin=None, stdout=None):
         # the sockets and lock go with them, so the agent falls back to its
         # own prompt and the next helper can take over.
         relay.close()
+        settle_refresh(relay, REAP_SECONDS)
 
 
-def refresh_hooks(relay):
-    try:
-        return relay.refresh()
-    except Exception as error:
-        return ["hook relay: %s" % error]
+# How long a snapshot waits for hook sockets to be set up. Every home's take
+# a moment between them. A home whose owner holds its steps up costs the
+# whole wait on every snapshot, so it is short: what is not done by then is
+# done behind it, and the next snapshot says how it went.
+REFRESH_SECONDS = 3
+
+
+def refresh_hooks(relay, seconds=None):
+    """relay.refresh() on a thread of its own, waited for at most `seconds`
+    (REFRESH_SECONDS unless given), and its warnings. One still running then
+    carries on, and the next call waits for that one before it starts
+    another, so whatever a home does to its own set-up, requests go on
+    being answered and no two refreshes ever run at once."""
+    deadline = time.monotonic() + (REFRESH_SECONDS if seconds is None else seconds)
+    unfinished = ["hook sockets are still being set up"]
+    if not settle_refresh(relay, deadline - time.monotonic()):
+        return unfinished
+    warnings = []
+
+    def refresh():
+        try:
+            warnings.extend(relay.refresh())
+        except Exception as error:
+            warnings.append("hook relay: %s" % error)
+    relay.refreshing = threading.Thread(target=refresh, name="swarmbar-refresh")
+    relay.refreshing.daemon = True
+    relay.refreshing.start()
+    return warnings if settle_refresh(relay, deadline - time.monotonic()) else unfinished
+
+
+def settle_refresh(relay, seconds):
+    """Waits at most `seconds` for a refresh of `relay` that is running.
+    True when none is any longer."""
+    running = getattr(relay, "refreshing", None)
+    if running is None:
+        return True
+    running.join(max(seconds, 0))
+    return not running.is_alive()
 
 
 def serve_requests(stdin, relay):
@@ -7118,7 +7295,12 @@ def serve_requests(stdin, relay):
             elif command == "kimi_events":
                 response = kimi_events(request)
             elif command == "uninstall":
-                response = uninstall(relay)
+                # A refresh still running could bind a socket again behind
+                # the cleanup.
+                if settle_refresh(relay, REFRESH_SECONDS):
+                    response = uninstall(relay)
+                else:
+                    response = {"ok": False, "error": "hook sockets are still being set up"}
             elif command == "echo":
                 # Hands back whatever the request carried, under the
                 # request's own id. It proves on the Mac that concurrent

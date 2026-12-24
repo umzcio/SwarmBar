@@ -6692,6 +6692,368 @@ class StepReplyTests(unittest.TestCase):
         self.assertLess(time.monotonic() - began, 4)
 
 
+class WaitedForever(BaseException):
+    """A wait with no limit for a child that never goes. It would hang the
+    helper, and so the tests; this fails them instead, and no `except
+    Exception` on the way can take it for one home's own error."""
+
+
+class Unreapable(subprocess.Popen):
+    """A real child whose end is never seen. SIGKILL alone does not end the
+    wait for a child: one whose user traces it, or whose files sit on that
+    user's own stopped FUSE filesystem, stays until they let go."""
+
+    started = []
+    held = True
+
+    def __init__(self, *args, **kwargs):
+        super(Unreapable, self).__init__(*args, **kwargs)
+        Unreapable.started.append(self)
+
+    def poll(self):
+        return None if self.held else super(Unreapable, self).poll()
+
+    def wait(self, timeout=None):
+        if not self.held:
+            return super(Unreapable, self).wait(timeout)
+        if timeout is None:
+            raise WaitedForever()
+        raise subprocess.TimeoutExpired(self.args, timeout)
+
+    @classmethod
+    def let_go(cls):
+        """Everyone holding one of them up stops."""
+        for child in cls.started:
+            child.held = False
+            child.kill()
+            child.wait(10)
+        cls.started = []
+
+
+class StoppedBeforeExec(subprocess.Popen):
+    """A real child stopped after the fork and before it runs its program.
+    Between the two it already has its user's uid, so that user may stop it
+    there, and Popen returns only once the program has been reached."""
+
+    made = []
+
+    def __init__(self, *args, **kwargs):
+        StoppedBeforeExec.made.append(self)
+        for name in ("user", "group", "extra_groups"):
+            kwargs.pop(name, None)
+        kwargs["preexec_fn"] = lambda: os.kill(os.getpid(), signal.SIGSTOP)
+        super(StoppedBeforeExec, self).__init__(*args, **kwargs)
+
+    @classmethod
+    def clean_up(cls):
+        for child in cls.made:
+            pid = getattr(child, "pid", None)
+            if pid and child.returncode is None:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+        cls.made = []
+
+
+class NeverStarts(subprocess.Popen):
+    """A child whose start does not come back even once it is killed, as one
+    reading its program off a filesystem that stopped answering."""
+
+    gate = None
+
+    def __init__(self, *args, **kwargs):
+        NeverStarts.gate.wait(30)
+        raise OSError("gone")
+
+
+class StuckStep(object):
+    """Takes the place of spawn_step for the homes in `stuck`: a step child
+    that never answers and, once killed, is never reaped either. A step for
+    any other home is done here, and its child has already ended."""
+
+    def __init__(self, *stuck):
+        self.stuck = stuck
+        self.children = []
+        self.ended = False
+
+    def __call__(self, owner, kind, directory, child):
+        if not any(directory.startswith(home + "/") for home in self.stuck):
+            fds = helper.STEP_BY_KIND[kind](directory, helper._UMASK_LOCK)
+            socket.send_fds(child, [b"ok"], fds)
+            for fd in fds:
+                os.close(fd)
+            return mock.Mock(wait=lambda timeout=None: 0)
+        self.children.append(child.dup())
+        return self
+
+    def close(self):
+        for child in self.children:
+            child.close()
+
+    def kill(self):
+        pass
+
+    def poll(self):
+        return -9 if self.ended else None
+
+    def wait(self, timeout=None):
+        if self.ended:
+            return -9
+        if timeout is None:
+            raise WaitedForever()
+        raise subprocess.TimeoutExpired("step", timeout)
+
+
+class UnreapedChildTests(unittest.TestCase):
+    """A child that runs as another user is that user's to hold up: traced,
+    or reading files off their own stopped filesystem, it cannot be reaped
+    even once it is killed. One root helper serves every user from one
+    request loop, so no wait for a child may be without limit."""
+
+    def setUp(self):
+        self.base = os.path.realpath(tempfile.mkdtemp(dir="/tmp", prefix="sbr-"))
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.homes = []
+        for name in ("a", "b"):
+            home = os.path.join(self.base, name)
+            os.makedirs(os.path.join(home, ".swarmbar"))
+            open(os.path.join(home, ".swarmbar", "swarmbar-remote-hook.sh"), "w").close()
+            self.homes.append(home)
+        self.a, self.b = self.homes
+        for patch in (
+                mock.patch.dict(os.environ, {"SWARMBAR_HELPER_HOMES": ":".join(self.homes)}),
+                mock.patch.object(helper, "STEP_CHILD", True),
+                mock.patch.object(helper, "USER_STEP_SECONDS", 0.2),
+                mock.patch.object(helper, "REAP_SECONDS", 0.05),
+                mock.patch.object(helper, "SERVE_POLL_SECONDS", 0.05),
+                mock.patch.object(helper, "LOCK_RETRY_SECONDS", 0.05),
+                mock.patch.object(helper, "agent_processes", return_value=[]),
+                mock.patch.dict(helper._UNREAPED, clear=True)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def stick(self, *homes):
+        steps = StuckStep(*homes)
+        self.addCleanup(steps.close)
+        spawn = mock.patch.object(helper, "spawn_step", steps)
+        spawn.start()
+        self.addCleanup(spawn.stop)
+        return steps
+
+    def relay(self):
+        relay = helper.HookRelay(emit=EventSink())
+        self.addCleanup(relay.close)
+        return relay
+
+    def test_a_command_past_its_time_is_never_waited_for_without_limit(self):
+        self.addCleanup(Unreapable.let_go)
+        for options in ({}, {"input": b"x"}, {"output_limit": 1024}, {"start_new_session": True},
+                        {"start_new_session": True, "output_limit": 1024},
+                        {"start_new_session": True, "env": {"PATH": "/usr/bin:/bin"}}):
+            helper._UNREAPED.clear()
+            with mock.patch.object(subprocess, "Popen", Unreapable):
+                began = time.monotonic()
+                with self.assertRaises(subprocess.TimeoutExpired, msg=options):
+                    helper.run_command(["/bin/sh", "-c", "sleep 20"], timeout=0.2, **options)
+            self.assertLess(time.monotonic() - began, 10, options)
+
+    def test_a_command_over_its_output_is_never_waited_for_without_limit(self):
+        self.addCleanup(Unreapable.let_go)
+        flood = ["/bin/sh", "-c", "while :; do echo xxxxxxxxxxxxxxxx; done"]
+        for options in ({}, {"start_new_session": True}):
+            helper._UNREAPED.clear()
+            with mock.patch.object(subprocess, "Popen", Unreapable):
+                with self.assertRaises(helper.OutputTooLarge, msg=options):
+                    helper.run_command(flood, timeout=10, output_limit=4096, **options)
+
+    def test_a_command_whose_children_stay_is_refused_not_piled_up(self):
+        self.addCleanup(Unreapable.let_go)
+        with mock.patch.object(subprocess, "Popen", Unreapable):
+            for _ in range(helper.MAX_UNREAPED + 3):
+                with self.assertRaises(subprocess.SubprocessError):
+                    helper.run_command(["/bin/sh", "-c", "sleep 20"], timeout=0.05)
+            self.assertEqual(len(Unreapable.started), helper.MAX_UNREAPED)
+            # Counted by whose child it is and by program: another user's
+            # children, and this user's other programs, still start.
+            for argv, options in ((["/bin/sh", "-c", "sleep 20"], {"charge": 4242}),
+                                  (["/bin/sleep", "20"], {})):
+                before = len(Unreapable.started)
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    helper.run_command(argv, timeout=0.05, **options)
+                self.assertEqual(len(Unreapable.started), before + 1, argv)
+        # Once they are gone they are reaped by whatever starts the next.
+        Unreapable.let_go()
+        self.assertEqual(helper.run_command(["/bin/sh", "-c", "echo hi"], timeout=5).stdout, b"hi\n")
+        self.assertEqual(sum(len(left) for left in helper._UNREAPED.values()), 0)
+
+    def within(self, seconds, work):
+        """What work() raised, once it has come back in `seconds`."""
+        raised = []
+
+        def run():
+            try:
+                work()
+            except BaseException as error:
+                raised.append(error)
+        thread = threading.Thread(target=run)
+        thread.daemon = True
+        thread.start()
+        thread.join(seconds)
+        self.assertFalse(thread.is_alive(), "still waiting for the child to start")
+        return raised[0] if raised else None
+
+    def test_a_child_stopped_before_its_program_is_not_waited_for(self):
+        self.addCleanup(StoppedBeforeExec.clean_up)
+        me = os.geteuid()
+        with mock.patch.object(subprocess, "Popen", StoppedBeforeExec), \
+                mock.patch.object(helper, "USER_STEP_SECONDS", 1), \
+                mock.patch.object(helper, "REAP_SECONDS", 10):
+            error = self.within(20, lambda: helper.run_command(["/bin/echo", "x"], timeout=1, user=me))
+            self.assertIsInstance(error, subprocess.SubprocessError)
+            # A step child too, which only root starts as somebody else.
+            left, right = socket.socketpair()
+            self.addCleanup(left.close)
+            self.addCleanup(right.close)
+            with mock.patch.object(helper.os, "geteuid", return_value=0):
+                error = self.within(20, lambda: helper.spawn_step(("a", me, os.getegid()), "prepare",
+                                                                  self.a + "/.swarmbar", right))
+            self.assertIsInstance(error, subprocess.SubprocessError)
+            # Its message goes to the Mac and must not carry the step's source.
+            self.assertLess(len(str(error)), 200)
+        # Killed, it went, so nothing is left behind.
+        self.assertEqual([child.returncode for child in StoppedBeforeExec.made], [-9, -9])
+        self.assertEqual(helper._UNREAPED, {})
+
+    def test_a_child_that_never_starts_is_counted_as_one_left_behind(self):
+        NeverStarts.gate = threading.Event()
+        self.addCleanup(NeverStarts.gate.set)
+        me, tries = os.geteuid(), []
+
+        def attempt():
+            tries.append(1)
+            helper.run_command(["/bin/echo", "x"], timeout=0.05, user=me)
+        with mock.patch.object(subprocess, "Popen", NeverStarts):
+            for _ in range(helper.MAX_UNREAPED + 2):
+                self.assertIsInstance(self.within(5, attempt), subprocess.SubprocessError)
+        self.assertEqual(helper.unreaped((me, "echo")), helper.MAX_UNREAPED)
+        NeverStarts.gate.set()
+        self.assertTrue(wait_until(lambda: helper.unreaped((me, "echo")) == 0))
+        self.assertEqual(helper.run_command(["/bin/echo", "x"], timeout=5, user=me).stdout, b"x\n")
+
+    def test_a_program_that_cannot_run_as_the_user_is_still_an_oserror(self):
+        with self.assertRaises(FileNotFoundError):
+            helper.run_command([os.path.join(self.base, "missing")], user=os.geteuid())
+
+    def test_one_homes_stuck_step_leaves_every_other_home_served(self):
+        steps = self.stick(self.a)
+        relay = self.relay()
+        warnings = relay.refresh()
+        self.assertEqual(list(relay.hubs), [self.b])
+        self.assertTrue([w for w in warnings if self.a in w and "unavailable" in w], warnings)
+        self.assertFalse([w for w in warnings if self.b in w], warnings)
+        client = post_hook(self.b, "Stop", {"session_id": "s"})
+        self.addCleanup(client.close)
+        self.assertEqual(read_response(client)[2], {})
+        # Every snapshot tries the home again. The children it leaves behind
+        # are bounded, and past the bound none is started.
+        for _ in range(helper.MAX_UNREAPED + 5):
+            warnings = relay.refresh()
+            self.assertTrue([w for w in warnings if self.a in w and "unavailable" in w], warnings)
+        self.assertEqual(len(steps.children), helper.MAX_UNREAPED)
+        # Once its user lets go the home is served again.
+        steps.ended, steps.stuck = True, ()
+        self.assertEqual(relay.refresh(), [])
+        self.assertEqual(sorted(relay.hubs), [self.a, self.b])
+
+    def test_a_stuck_file_step_is_an_error_for_its_home_only(self):
+        # A file job's child is told no directory, so these go by the owner.
+        theirs, real = StuckStep(self.a), helper.spawn_step
+        self.addCleanup(theirs.close)
+
+        def spawn(owner, kind, directory, child):
+            if owner[0] == "a":
+                return theirs(owner, kind, self.a + "/", child)
+            return real(owner, kind, directory, child)
+
+        def write(home):
+            path = os.path.join(home, ".claude", "settings.json")
+            if not os.path.exists(path):
+                os.makedirs(os.path.dirname(path))
+                with open(path, "w") as handle:
+                    handle.write("{}\n")
+            return helper.write_file({"path": path, "content_b64": encoded("x\n"),
+                                      "expect_sha256": sha("{}\n"), "mode": 0o644})
+        with mock.patch.object(helper, "spawn_step", spawn), \
+                mock.patch.object(helper, "home_owner", side_effect=lambda home: (
+                    os.path.basename(home), os.geteuid(), os.getegid())):
+            with mock.patch.object(helper, "FILE_STEP_SECONDS", 0.2):
+                for _ in range(helper.MAX_UNREAPED + 3):
+                    self.assertFalse(write(self.a)["ok"])
+            self.assertEqual(len(theirs.children), helper.MAX_UNREAPED)
+            # Two homes of one owner here; of two owners, each has its own.
+            helper._UNREAPED.clear()
+            self.assertEqual(write(self.b)["written"], True)
+
+    def requests(self, relay, *requests):
+        """The replies serve_requests gives, by id."""
+        out = EventSink()
+        with mock.patch.object(helper, "_OUT", out):
+            helper.serve_requests(io.StringIO("".join(json.dumps(r) + "\n" for r in requests)), relay)
+        return dict((event["id"], event) for event in out.events if "id" in event)
+
+    def test_requests_are_answered_whatever_one_homes_children_do(self):
+        self.stick(self.a)
+        replies = self.requests(self.relay(), {"id": 1, "cmd": "snapshot"}, {"id": 2, "cmd": "ping"},
+                                {"id": 3, "cmd": "snapshot"})
+        self.assertEqual(sorted(replies), [1, 2, 3])
+        for request in (1, 3):
+            self.assertTrue(replies[request]["ok"])
+            self.assertTrue([w for w in replies[request]["warnings"] if self.a in w])
+
+    def test_a_refresh_that_never_ends_holds_up_no_request(self):
+        # Homes are set up one after another. However long one takes, and
+        # whatever else in it can stall, a request waits only so long.
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        relay, runs = self.relay(), []
+        real = relay.refresh
+
+        def refresh():
+            runs.append(1)
+            gate.wait(20)
+            return real()
+        with mock.patch.object(relay, "refresh", refresh), \
+                mock.patch.object(helper, "REFRESH_SECONDS", 0.1):
+            began = time.monotonic()
+            replies = self.requests(relay, {"id": 1, "cmd": "snapshot"}, {"id": 2, "cmd": "ping"},
+                                    {"id": 3, "cmd": "snapshot"})
+            self.assertLess(time.monotonic() - began, 5)
+            self.assertEqual(sorted(replies), [1, 2, 3])
+            for request in (1, 3):
+                self.assertTrue([w for w in replies[request]["warnings"] if "still being set up" in w],
+                                replies[request]["warnings"])
+            # The one already running is waited for, never joined by another.
+            self.assertEqual(len(runs), 1)
+            gate.set()
+        with mock.patch.object(relay, "refresh", real):
+            replies = self.requests(relay, {"id": 4, "cmd": "snapshot"})
+        self.assertEqual([w for w in replies[4]["warnings"] if "hook" in w], [])
+        self.assertEqual(sorted(relay.hubs), self.homes)
+
+    def test_the_first_request_waits_for_no_home(self):
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        out = EventSink()
+        began = time.monotonic()
+        with mock.patch.object(helper.HookRelay, "refresh", lambda relay: gate.wait(20) and [] or []), \
+                mock.patch.object(helper, "_OUT", out), \
+                mock.patch.object(helper, "REAP_SECONDS", 0.05):
+            helper.main(io.StringIO('{"id": 1, "cmd": "ping"}\n'), out)
+        self.assertEqual([event["id"] for event in out.events], [1])
+        self.assertLess(time.monotonic() - began, 5)
+
+
 class ChildStdinTests(unittest.TestCase):
     """The helper's stdin is the Mac's request stream, write_file contents
     and replies included. A tmux client hands its descriptors to its
