@@ -1532,6 +1532,61 @@ import Testing
             configs: [home.path: configs], bridges: bridges.map { [home.path: $0] })
     }
 
+    /// The real helper's probe of `home`, read as an ssh's answer is. It is
+    /// given no PATH, so it finds no ps or sudo and looks at nothing on this
+    /// Mac but that home.
+    private static func look(at home: Home) async throws -> ProbeResult {
+        let run = await ProbeRunner.runProcess(
+            executable: "/usr/bin/env",
+            arguments: ["-i", "HOME=\(home.path)", "PATH=/nonexistent", "SWARMBAR_HELPER_HOMES=\(home.path)",
+                        python, "-B", "-", "probe"],
+            stdin: try #require(HelperInstaller.bundledHelper), deadline: 60)
+        guard case .answered(var result) = ProbeRunner.interpret(run, alias: "devbox") else {
+            Issue.record("the helper's own probe was refused")
+            throw CancellationError()
+        }
+        #expect(result.processesFailed && !result.sudoOK)
+        result.processesFailed = false
+        return result
+    }
+
+    /// The whole way round with the helper this build bundles: what it
+    /// reports is taken, what is planned from it is applied, and the hashes
+    /// it reports then are the ones the app compares with.
+    @MainActor
+    @Test func aHomeSetUpByThisBuildReadsReadyUntilOneOfItsFilesIsOld() async throws {
+        try #require(FileManager.default.isExecutableFile(atPath: Self.python))
+        let home = try Home()
+        defer { try? FileManager.default.removeItem(at: home.url) }
+        _ = try home.put(".claude/projects/x/none", "")
+        _ = try home.put(".kimi-code/config.toml", "[providers]\n")
+        _ = try home.put(".local/share/opencode/none", "")
+        func status() async throws -> HostAssessment.Status {
+            HostAssessment.assess(user: try await Self.look(at: home), root: nil, failure: nil, watchAs: .loginUser).status
+        }
+        func setUp() async throws -> [String] {
+            let plan = try SetupPlanner.plan(probe: try await Self.look(at: home), watchAs: .loginUser,
+                                             bundled: try #require(BundledBridges.inApp), kimiEvents: [:])
+            let outcomes = try await Self.apply(plan, home: home)
+            #expect(outcomes.count == plan.changes.count && outcomes.values.allSatisfy { $0 == .done })
+            return plan.changes.map(\.path)
+        }
+        let tools: [AgentTool] = [.claudeCode, .kimiCode, .openCode]
+        #expect(try await status() == .needsSetup(tools.map(HostAssessment.missingBridgeReason)))
+        #expect(try await setUp().count == 6)
+        #expect(try await status() == .ready)
+
+        for tool in tools {
+            let file = try #require(BundledBridges.path(for: tool, home: home.path))
+            let current = try home.read(file)
+            try (current + "\n").write(toFile: file, atomically: false, encoding: .utf8)
+            #expect(try await status() == .needsSetup([HostAssessment.outdatedBridgeReason(tool)]))
+            #expect(try await setUp() == [file])
+            #expect(try home.read(file) == current)
+            #expect(try await status() == .ready)
+        }
+    }
+
     @MainActor
     @Test func changedFileStopsOnlyThatFile() async throws {
         let home = try Home()

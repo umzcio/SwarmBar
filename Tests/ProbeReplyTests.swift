@@ -89,9 +89,17 @@ struct ProbeReplyTests {
         }
         #expect(real.homes == [RemoteHome(path: "/home/u", user: "u")])
         #expect(real.homesLeftOut)
-        let judged = HostAssessment.assess(user: real, root: nil, failure: nil, watchAs: .loginUser)
+        var user = real
+        user.sudoOK = true
+        let judged = HostAssessment.assess(user: user, root: real, failure: nil, watchAs: .everyUser)
         #expect(judged.status == .needsSetup([HostAssessment.homesLeftOutReason]))
         #expect(HostAssessment.homesLeftOutReason == "SwarmBar couldn't read every home on this host. Check again.")
+        // Watched as one login, another account's home is not looked at in
+        // the first place. Its own is, and is missed.
+        #expect(HostAssessment.assess(user: real, root: nil, failure: nil, watchAs: .loginUser).status == .ready)
+        user.user = "a"
+        #expect(HostAssessment.assess(user: user, root: nil, failure: nil, watchAs: .loginUser).status
+            == .needsSetup([HostAssessment.homesLeftOutReason]))
     }
 
     // MARK: What a host may put on screen

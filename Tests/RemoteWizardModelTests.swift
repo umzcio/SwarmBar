@@ -109,6 +109,8 @@ final class FakeWizardServices: RemoteWizardServices {
                                      loginSudoOK: loginSudoOK, helperSHA256: helperSHA256)
     }
 
+    let bundledBridges: BundledBridges? = SetupPlannerTests.bridges
+
     func undoPlan(probe: ProbeResult, watchAs: WatchAs, loginEUID: Int, loginUser: String) throws -> SetupPlan {
         planCalls.append(PlanCall(probeUser: probe.user, watchAs: watchAs, loginEUID: loginEUID,
                                   loginUser: loginUser, undo: true))
@@ -579,6 +581,33 @@ struct RemoteWizardModelTests {
         await model.confirmPastedOrRan()
         #expect(model.step == .done)
         #expect(try row(model, "devbox").assessment?.status == .ready)
+    }
+
+    /// A host that is set up but has an older version's hook script goes
+    /// through step 3 like any other, and one tap puts the new one there.
+    @Test func anOldBridgeFileIsReplacedByLettingSwarmBarDoIt() async throws {
+        let script = SetupPlanner.claudeScript(home: "/home/u")
+        let wired = try ClaudeHookTransform.install("{}\n", scriptPath: script, family: .remote)
+        func probe(_ sha: String) -> HostAssessmentInput {
+            (Self.probe("alpha", processes: [Self.process("claude")], tools: ["claude"], installed: ["claude"],
+                        configs: ["/home/u": [SetupPlannerTests.config("claude", Self.settings, wired)]],
+                        bridges: ["/home/u": [.init(path: script, sha256: sha)]]), nil, nil)
+        }
+        services.aliases = ["alpha"]
+        services.outcomes = ["alpha": [probe(String(repeating: "e", count: 64)),
+                                       probe(SetupPlannerTests.sha(SetupPlannerTests.bridges.claudeHook))]]
+        let (model, _) = model()
+        await model.lookForHosts()
+        #expect(try row(model, "alpha").assessment?.status == .needsSetup([HostAssessment.outdatedBridgeReason(.claudeCode)]))
+        #expect(model.primaryTitle == "Set up 1 host")
+        await model.continueFromPick()
+        #expect(model.changeGroups(for: "alpha")
+            == [.init(title: "Claude Code", lines: ["Update the Claude Code hook script at \(script)"])])
+        #expect(model.path["alpha"] == .swarmBar)
+        await model.makeChanges()
+        #expect(services.applied.first?.plan.changes.map(\.path) == [script])
+        #expect(model.step == .done)
+        #expect(try row(model, "alpha").assessment?.status == .ready)
     }
 
     @Test func aHostWithNothingToChangeSaysSo() async throws {

@@ -59,6 +59,9 @@ protocol RemoteWizardServices: AnyObject {
     /// root helper is judged by. nil when the app bundle has no helper, so
     /// there is no command to show.
     var helperSHA256: String? { get }
+    /// The bridge files a plan writes, which the ones on a host are judged
+    /// by. nil when the app bundle has none.
+    var bundledBridges: BundledBridges? { get }
 }
 
 /// The remote hosts wizard as a state machine: intro, checking, the pick,
@@ -849,7 +852,7 @@ final class RemoteWizardModel {
     /// never told to run a command that has nothing for it.
     private func assess(_ input: HostAssessmentInput, watchAs: WatchAs?) -> HostAssessment {
         HostAssessment.assess(user: input.user, root: input.root, failure: input.failure, watchAs: watchAs,
-                              helperSHA256: services.helperSHA256)
+                              helperSHA256: services.helperSHA256, bridges: services.bundledBridges)
     }
 
     /// A host in step 3 is replanned whenever what it is judged on changes,
@@ -1018,7 +1021,7 @@ final class LiveRemoteWizardServices: RemoteWizardServices {
     static let helperMissing = HostProblem.other(SetupCommand.Unavailable.helperMissing.reason)
 
     private let runner: ProbeRunner?
-    private let bundled: BundledBridges?
+    let bundledBridges: BundledBridges?
     private let sshDirectory: URL
     private let home: URL
     let helperVersion: String
@@ -1033,7 +1036,7 @@ final class LiveRemoteWizardServices: RemoteWizardServices {
             .flatMap { try? Data(contentsOf: $0) }
         runner = helper.map { ProbeRunner(helperSource: $0) }
         helperSHA256 = helper.map(HelperInstaller.sha256)
-        bundled = BundledBridges.load(from: bundle)
+        bundledBridges = BundledBridges.load(from: bundle)
         helperVersion = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
     }
 
@@ -1142,8 +1145,8 @@ final class LiveRemoteWizardServices: RemoteWizardServices {
     func plan(
         probe: ProbeResult, watchAs: WatchAs, loginEUID: Int, loginUser: String, loginSudoOK: Bool
     ) throws -> SetupPlan {
-        guard let bundled else { throw RemoteWizardError.bridgesMissing }
-        return try SetupPlanner.plan(probe: probe, watchAs: watchAs, bundled: bundled, kimiEvents: [:],
+        guard let bundledBridges else { throw RemoteWizardError.bridgesMissing }
+        return try SetupPlanner.plan(probe: probe, watchAs: watchAs, bundled: bundledBridges, kimiEvents: [:],
                                      loginEUID: loginEUID, loginUser: loginUser, loginSudoOK: loginSudoOK,
                                      helperSHA256: helperSHA256)
     }

@@ -73,6 +73,9 @@ struct BundledBridges: Equatable, Sendable {
     var kimiHook: String
     var openCodePlugin: String
 
+    /// This app's own, read once.
+    static let inApp = load()
+
     static func load(from bundle: Bundle = .main) -> BundledBridges? {
         func text(_ name: String, _ ext: String) -> String? {
             bundle.url(forResource: name, withExtension: ext)
@@ -83,6 +86,27 @@ struct BundledBridges: Equatable, Sendable {
               let plugin = text("swarmbar-remote-opencode", "js")
         else { return nil }
         return BundledBridges(claudeHook: claude, kimiHook: kimi, openCodePlugin: plugin)
+    }
+
+    /// Where a tool's bridge file is in a home, nil for one with none.
+    static func path(for tool: AgentTool, home: String) -> String? {
+        switch tool {
+        case .claudeCode: SetupPlanner.claudeScript(home: home)
+        case .kimiCode, .bearCode: SetupPlanner.kimiScript(home: home)
+        case .openCode: SetupPlanner.plugin(home: home)
+        case .codex, .grokBuild, .antigravity: nil
+        }
+    }
+
+    /// The sha256 that file has once this build has set it up.
+    func sha256(for tool: AgentTool) -> String? {
+        let text: String? = switch tool {
+        case .claudeCode: claudeHook
+        case .kimiCode, .bearCode: kimiHook
+        case .openCode: openCodePlugin
+        case .codex, .grokBuild, .antigravity: nil
+        }
+        return text.map { HelperInstaller.sha256(Data($0.utf8)) }
     }
 }
 
