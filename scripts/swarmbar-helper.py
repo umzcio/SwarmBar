@@ -1204,8 +1204,9 @@ class HomeWalk(object):
 
     def place(self, directory):
         """Where a directory leads, as `places` holds it, each directory
-        on the way worked out the first time it is asked for. One that
-        could not be found fails the same way every time after."""
+        on the way worked out the first time it is asked for. One that is
+        not to be found, or is no directory, fails the same way every time
+        after, and is never opened to find out."""
         if directory != self.home and not inside(directory, self.home):
             raise LeadsOutside()
         beneath = []
@@ -1217,7 +1218,10 @@ class HomeWalk(object):
             name = beneath.pop()
             directory = os.path.join(directory, name)
             try:
-                found = self.follow(found, name)[:3]
+                at, links, names, info = self.follow(found, name)
+                if not stat_module.S_ISDIR(info.st_mode):
+                    raise OSError(errno.ENOTDIR, os.strerror(errno.ENOTDIR))
+                found = at, links, names
             except OSError as error:
                 found = error
             self.places[directory] = found
@@ -1541,23 +1545,22 @@ SNAPSHOT_RECORDS_BUDGET = 131072
 # look at and how slow each look is, while the Mac waits 30 seconds for a
 # snapshot and then kills the helper, and the next one starts the same work
 # over: one home that could use all of that up blinded the whole host. So
-# looking through the homes' files has a total, well short of the timeout
-# with the processes still to come, and each home a share of it: the time
-# below, or an equal part of what is left when that is more. Finding the
-# Claude roots, done for every home before any is walked, has a total and a
-# share of its own within it. Nor does the helper look on in a home where so
+# looking through the homes' files has a total and each home a share of it,
+# or an equal part of what is left when that is more. Finding the Claude
+# roots, done for every home before any is walked, has a smaller total and
+# share within the same time. Nor does the helper look on in a home where so
 # many paths could not be looked at. Past any of these a home is summarised
 # as one over its records is, and in_turn sees that a total does not fall on
 # the same homes every time.
 FILE_BUDGET_SECONDS = 10
-# From the start of the snapshot to the end of its files. The processes are
-# looked at first, within limits of their own, and what they leave of this
-# bounds the files too: the Mac waits for the two together.
-SNAPSHOT_SECONDS = 22
 FILE_SECONDS_PER_HOME = 2.5
 ROOT_BUDGET_SECONDS = 2.5
 ROOT_SECONDS_PER_HOME = 0.5
 MAX_FAILED_LOOKS_PER_HOME = 1024
+# From the start of a snapshot to the end of its files. The processes come
+# first, within limits of their own, and what they leave of this bounds the
+# files as well, since the Mac waits for the two together.
+SNAPSHOT_SECONDS = 22
 # The rest of what the Mac counts is bounded too, since an account sizes
 # each: the names at a home's top level (read for Claude roots), the
 # warnings they raise, agent-named processes (any user may name one so),
@@ -1733,13 +1736,14 @@ def fill_estimate(chunks):
     return fill
 
 
-def manifest(now, warnings, shipped_before, barren=None, places=None, held=None, until=None):
+def manifest(now, warnings, shipped_before, barren=None, turns=None, held=None, until=None):
     """files, dirs, omitted, and the SHIPPED map to commit if the snapshot
     that asked for them completes. It never touches SHIPPED itself. `barren`
-    and `places`, when given, are filled with the BARREN and PLACE_IN_TURN
+    and `turns`, when given, are filled with the BARREN and PLACE_IN_TURN
     to commit beside it. `held` is each home's part of held_rollouts, and
     `until` the time by which the looking must be over, whatever is left of
     its own budget."""
+    held = held or {}
     deadline = time.monotonic() + FILE_BUDGET_SECONDS
     if until is not None:
         deadline = min(deadline, until)
@@ -1820,7 +1824,7 @@ def manifest(now, warnings, shipped_before, barren=None, places=None, held=None,
             if not is_dir and not stat_module.S_ISREG(info.st_mode):
                 continue
             if spec.windowed and now - info.st_mtime >= DISCOVERY_WINDOW_SECONDS \
-                    and not is_held(path, walk, (held or {}).get(home, {})):
+                    and not is_held(path, walk, held.get(home, {})):
                 continue
             # The gate runs on names the home's owner chose, so whatever it
             # raises is that one path's, recorded as not looked at, never
@@ -1922,12 +1926,12 @@ def manifest(now, warnings, shipped_before, barren=None, places=None, held=None,
     # there.
     omitted.extend({"path": home, "reason": walk.stopped}
                    for home, walk in walks.items() if walk.stopped)
-    if places is not None:
+    if turns is not None:
         for home, walk in walks.items():
             most = max([walk.used, records[home] / MAX_RECORDS_PER_HOME,
                         texts[home] / MAX_TEXT_BYTES_PER_HOME]
                        + [used[what][home] / budgets[what][0] for what in budgets])
-            places[home] = next_place(home, most, walk.cut_off)
+            turns[home] = next_place(home, most, walk.cut_off)
     return files, [dirs[path] for path in sorted(dirs)], omitted, shipped
 
 
@@ -3066,9 +3070,9 @@ def snapshot():
     processes = agent_processes(warnings, over=over, owners=owners)
     held = held_rollouts(processes)
     processes = fit_process_text(processes, warnings, over)
-    barren, places = {}, {}
+    barren, turns = {}, {}
     files, dirs, omitted, shipped = manifest(
-        now, warnings, SHIPPED, barren, places,
+        now, warnings, SHIPPED, barren, turns,
         dict((home["path"], held.get(home["user"], {})) for home in homes),
         began + SNAPSHOT_SECONDS)
     # An unlistable home can also surface from the manifest's own walk, so
@@ -3109,7 +3113,7 @@ def snapshot():
     # Last, after everything that can raise. A snapshot that fails never
     # reaches the Mac, so it must not count its chunks as shipped either, or
     # the next one would send growth on top of bytes the mirror never got.
-    for memory, after in ((SHIPPED, shipped), (BARREN, barren), (PLACE_IN_TURN, places)):
+    for memory, after in ((SHIPPED, shipped), (BARREN, barren), (PLACE_IN_TURN, turns)):
         memory.clear()
         memory.update(after)
     return payload

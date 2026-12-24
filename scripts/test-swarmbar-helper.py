@@ -2279,6 +2279,25 @@ class CrossUserReadTests(unittest.TestCase):
                 self.assertRaises(RuntimeError, helper.snapshot)
             self.assertEqual(descriptors(), before)
 
+    def test_only_a_directory_is_ever_opened_as_one(self):
+        # A name where a directory belongs may be anything its owner made,
+        # and opening some of them waits, or does something.
+        os.makedirs(os.path.join(self.a, ".gemini", "antigravity-cli"))
+        for relative in (".grok", ".claude", ".kimi-code", ".gemini/antigravity-cli/presence"):
+            os.mkfifo(os.path.join(self.a, relative))
+        self.put(os.path.join(self.a, ".bearcode"), b"a file")
+        os.symlink(".grok", os.path.join(self.a, ".codex"))
+        opened, real = [], os.open
+
+        def watching(path, flags, *args, **kwargs):
+            opened.append(path)
+            return real(path, flags, *args, **kwargs)
+        with self.foreign(), mock.patch.object(helper.os, "open", watching):
+            snap = helper.snapshot()
+        self.assertEqual((snap["files"], snap["omitted"]), ([], []))
+        self.assertEqual(set(opened) & {".grok", ".claude", ".kimi-code", "presence", ".bearcode"},
+                         set())
+
     def test_a_claude_root_that_cannot_be_resolved_is_not_read_as_gone(self):
         self.chain(os.path.join(self.a, ".claude-x", "projects"))
         os.symlink("nowhere", os.path.join(self.a, ".claude-y"))
