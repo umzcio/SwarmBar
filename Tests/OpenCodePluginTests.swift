@@ -521,8 +521,12 @@ struct OpenCodeCallSessionTests {
     }
 
     /// Not held either, so OpenCode's own prompt is the only one left to
-    /// answer, and the row says what to do about it.
+    /// answer, and the row says what to do about it. On a host the file
+    /// itself is the old one, and a restart alone would load it again.
     @Test func anOlderPluginsRequestIsLetGo() throws {
+        let local = HookServer.openCodePrompt(body(asking: "ses_a", call: nil))
+        #expect(local.fidelity == .unreadable(reason: "OpenCode is still running SwarmBar's older plugin. "
+            + "Review this in the terminal, then restart OpenCode to answer from here."))
         let store = SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
         let server = HookServer(store: store, localHome: URL(fileURLWithPath: "/tmp/sbo-none"))
         var answers: [Data] = []
@@ -538,7 +542,7 @@ struct OpenCodeCallSessionTests {
             Issue.record("row is \(row.status)")
             return
         }
-        #expect(reason == "OpenCode is still running SwarmBar's older plugin. Review this in the terminal, "
-            + "then restart OpenCode to answer from here.")
+        #expect(reason == "This host has SwarmBar's older OpenCode plugin. Review this in the terminal, "
+            + "then set the host up again and restart OpenCode.")
     }
 }
