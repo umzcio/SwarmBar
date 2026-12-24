@@ -201,6 +201,316 @@ struct OpenCodeConfigTransformTests {
                 "// my config\n{\"a\": 1}", pluginSpec: "file:///x/swarmbar.js")
         }
     }
+
+    private static let specs: [(BridgeFamily, String)] = [
+        (.local, "file:///x/plugins/swarmbar.js"), (.remote, "file:///root/plugins/swarmbar-remote.js"),
+    ]
+
+    /// OpenCode follows the last permission rule that matches, so the order
+    /// they are written in is part of the policy. The bridge once went in
+    /// by reading the whole config into a dictionary and writing it back
+    /// with sorted keys, which put a deny in front of the allow it was
+    /// there to override. Now only the plugin list is written: take that
+    /// out again and every byte is the person's own.
+    @Test func onlyThePluginValueChanges() throws {
+        let config = """
+        {
+          "$schema": "https://opencode.ai/config.json",
+          "permission": {
+            "webfetch": "ask",
+            "mcp_*": "allow",
+            "bash": {
+              "git *": "allow",
+              "* --force*": "deny",
+              "*": "ask"
+            },
+            "*_delete": "deny"
+          },
+          "agent": { "review": { "permission": { "edit": "deny", "bash": { "npm *": "allow", "* publish*": "deny" } } } }
+        }
+
+        """
+        for (family, spec) in Self.specs {
+            let installed = try OpenCodeConfigTransform.install(config, pluginSpec: spec, family: family)
+            #expect(OpenCodeConfigTransform.isInstalled(installed, family: family))
+            let added = ",\n  \"plugin\": [\n    \"\(spec)\"\n  ]"
+            #expect(installed.components(separatedBy: added).count == 2)
+            #expect(installed.replacingOccurrences(of: added, with: "") == config)
+            #expect(try OpenCodeConfigTransform.uninstall(installed, family: family) == config)
+            // Already there, and nothing is written again.
+            #expect(try OpenCodeConfigTransform.install(installed, pluginSpec: spec, family: family) == installed)
+        }
+        // Nothing of ours in it, and nothing to take out.
+        #expect(try OpenCodeConfigTransform.uninstall(config) == config)
+    }
+
+    /// Whatever a file looks like, installing and then removing gives back
+    /// its very bytes, and what is installed is a config that says the same.
+    @Test func removingWhatWasInstalledGivesTheFileBack() throws {
+        var originals = [
+            "{}", "{}\n", "{ }", "{\n}\n", "{\n\n}", "  {}  ", "{}\r\n", "\u{FEFF}{}\n",
+            #"{"a":1}"#, #"{"a": 1}"#, #"{ "a": 1 }"#, #"{"a": 1, "b": [1, 2]}"#, #"{"a": 1,"b":2 , "c" :3}"#,
+            "{\n  \"a\": 1\n}", "{\n\t\"a\": 1,\n\t\"b\": {\n\t\t\"c\": []\n\t}\n}\n", "{\r\n    \"a\": 1\r\n}\r\n",
+            "{\n\"a\": 1\n}\n", "{\n  \"a\": 1,\n\n  \"b\": 2,\n}\n", #"{"a": "}\"],{", "b\\": "\u00e9é\\" }"#,
+            "{\n  \"a\" : 1,\n  \"b\" : {\n\n  }\n}\n", #"{"agent": {"plugin": ["x"], "plugin": 2}}"#,
+        ]
+        for list in ["[]", "[ ]", "[\n  ]", #"["x"]"#, #"[ "x" ]"#, #"["x","y"]"#, #"["x", "y",]"#, #"["x" , "y"]"#,
+                     "[\n    \"x\"\n  ]", "[\n    \"x\",\n    \"y\"\n  ]"] {
+            originals += ["{\"plugin\": \(list)}", "{\"plugin\":\(list),\"a\":1}",
+                          "{\n  \"a\": 1,\n  \"plugin\": \(list)\n}\n", "{\n  \"plugin\": \(list),\n  \"a\": 1\n}\n"]
+        }
+        for original in originals {
+            for (family, spec) in Self.specs {
+                let installed = try OpenCodeConfigTransform.install(original, pluginSpec: spec, family: family)
+                let shown = "\(original.debugDescription) became \(installed.debugDescription)"
+                #expect(OpenCodeConfigTransform.isInstalled(installed, family: family), "\(shown)")
+                #expect(try OpenCodeConfigTransform.uninstall(installed, family: family) == original, "\(shown)")
+                #expect(try names(installed) == names(original) + [spec], "\(shown)")
+                #expect(try withoutPlugins(installed).isEqual(withoutPlugins(original)), "\(shown)")
+            }
+        }
+    }
+
+    /// The same over configs nobody thought of, from a fixed seed: nested,
+    /// oddly spaced, with brackets, quotes and escapes inside the strings.
+    @Test func madeUpConfigsGoRoundUnchanged() throws {
+        var random = SeededRandom(state: 20_261_223)
+        for _ in 0..<600 {
+            let original = MadeUpJSON.config(using: &random)
+            let (family, spec) = Self.specs.randomElement(using: &random)!
+            let installed = try OpenCodeConfigTransform.install(original, pluginSpec: spec, family: family)
+            let shown = "\(original.debugDescription) became \(installed.debugDescription)"
+            #expect(try OpenCodeConfigTransform.uninstall(installed, family: family) == original, "\(shown)")
+            #expect(try names(installed) == names(original) + [spec], "\(shown)")
+            #expect(try withoutPlugins(installed).isEqual(withoutPlugins(original)), "\(shown)")
+        }
+    }
+
+    private func object(_ text: String) throws -> [String: Any] {
+        let data = Data(text.trimmingCharacters(in: .whitespacesAndNewlines).utf8)
+        return try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+
+    private func names(_ text: String) throws -> [String] { try object(text)["plugin"] as? [String] ?? [] }
+
+    private func withoutPlugins(_ text: String) throws -> NSDictionary {
+        try object(text).filter { $0.key != "plugin" } as NSDictionary
+    }
+
+    /// The list goes in the way the file is written: its indentation, its
+    /// line endings, its spacing, and on one line when the file is.
+    @Test func theListFollowsTheFilesOwnStyle() throws {
+        let spec = "file:///x/swarmbar.js"
+        for (original, expected) in [
+            ("{}\n", "{\n  \"plugin\": [\n    \"\(spec)\"\n  ]\n}\n"),
+            ("", "{\n  \"plugin\": [\n    \"\(spec)\"\n  ]\n}\n"),
+            (#"{"a":1}"#, #"{"a":1,"plugin":["\#(spec)"]}"#),
+            (#"{ "a": 1 }"#, #"{ "a": 1, "plugin": ["\#(spec)"] }"#),
+            ("{\n\t\"a\": 1\n}", "{\n\t\"a\": 1,\n\t\"plugin\": [\n\t\t\"\(spec)\"\n\t]\n}"),
+            ("{\r\n    \"a\": 1\r\n}", "{\r\n    \"a\": 1,\r\n    \"plugin\": [\r\n        \"\(spec)\"\r\n    ]\r\n}"),
+            // As versions that wrote the whole file back left it.
+            ("{\n  \"a\" : 1\n}\n", "{\n  \"a\" : 1,\n  \"plugin\" : [\n    \"\(spec)\"\n  ]\n}\n"),
+            (#"{"plugin": ["x"]}"#, #"{"plugin": ["x", "\#(spec)"]}"#),
+            (#"{"plugin": ["x","y"]}"#, #"{"plugin": ["x","y","\#(spec)"]}"#),
+            ("{\"plugin\": [\n  \"x\"\n]}", "{\"plugin\": [\n  \"x\",\n  \"\(spec)\"\n]}"),
+        ] {
+            #expect(try OpenCodeConfigTransform.install(original, pluginSpec: spec) == expected)
+        }
+    }
+
+    /// An entry of ours that is out of date is replaced where it stands,
+    /// and any other of ours goes. Everyone else's keep their order.
+    @Test func oursIsReplacedWhereItStands() throws {
+        let old = #"{"plugin": ["a", "file:///old/swarmbar.js", "b", "/older/swarmbar.js", "c"], "z": 1, "a": 2}"#
+        let new = try OpenCodeConfigTransform.install(old, pluginSpec: "file:///new/swarmbar.js")
+        #expect(new == #"{"plugin": ["a", "file:///new/swarmbar.js", "b", "c"], "z": 1, "a": 2}"#)
+        #expect(try OpenCodeConfigTransform.uninstall(old) == #"{"plugin": ["a", "b", "c"], "z": 1, "a": 2}"#)
+        let first = #"{"plugin": ["/x/swarmbar.js", "/y/swarmbar.js", "b"], "z": 1}"#
+        #expect(try OpenCodeConfigTransform.uninstall(first) == #"{"plugin": ["b"], "z": 1}"#)
+    }
+
+    /// Written by a version that sorted the whole file: only the list goes,
+    /// wherever the sort put it.
+    @Test func anOlderInstallIsTakenOutInPlace() throws {
+        let sorted = "{\n  \"model\" : \"m\",\n  \"plugin\" : [\n    \"file:///x/swarmbar.js\"\n  ],\n  \"theme\" : \"t\"\n}\n"
+        #expect(try OpenCodeConfigTransform.uninstall(sorted)
+            == "{\n  \"model\" : \"m\",\n  \"theme\" : \"t\"\n}\n")
+        let only = "{\n  \"plugin\" : [\n    \"file:///x/swarmbar.js\"\n  ]\n}\n"
+        #expect(try OpenCodeConfigTransform.uninstall(only) == "{}\n")
+    }
+
+    /// OpenCode takes the last of two "plugin" lists and other readers the
+    /// first, so an edit to either could be the one that is ignored. A key
+    /// spelled with an escape is the same key.
+    @Test func aRepeatedPluginKeyIsRefused() throws {
+        for repeated in [#"{"plugin": ["a"], "plugin": ["b"]}"#,
+                         #"{"plugin": ["file:///x/swarmbar.js"], "x": 1, "pl\u0075gin": []}"#] {
+            #expect(throws: IntegrationTransformError.self) {
+                _ = try OpenCodeConfigTransform.install(repeated, pluginSpec: "file:///x/swarmbar.js")
+            }
+            #expect(throws: IntegrationTransformError.self) { _ = try OpenCodeConfigTransform.uninstall(repeated) }
+        }
+        let escaped = #"{"pl\u0075gin": ["a"]}"#
+        #expect(try OpenCodeConfigTransform.install(escaped, pluginSpec: "/x/swarmbar.js")
+            == #"{"pl\u0075gin": ["a", "/x/swarmbar.js"]}"#)
+    }
+
+    /// Paths go in as JSON writes them, whatever they hold.
+    @Test func thePathIsEscaped() throws {
+        let spec = "file:///Users/a \"b\"\\c\u{E9}/swarmbar.js"
+        let installed = try OpenCodeConfigTransform.install(#"{"a": 1}"#, pluginSpec: spec)
+        #expect(try names(installed) == [spec])
+        #expect(try OpenCodeConfigTransform.uninstall(installed) == #"{"a": 1}"#)
+    }
+}
+
+/// Repeats the same numbers for the same seed (SplitMix64).
+struct SeededRandom: RandomNumberGenerator {
+    var state: UInt64
+
+    mutating func next() -> UInt64 {
+        state &+= 0x9E37_79B9_7F4A_7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+        return z ^ (z >> 31)
+    }
+}
+
+/// An OpenCode config as text, made up.
+enum MadeUpJSON {
+    private static let spaces = ["", "", " ", "  ", "\n", "\n  ", "\t", "\r\n    "]
+    private static let strings = [
+        #""a""#, #""}""#, #""],{""#, #""\\""#, #""\"plugin\": [""#, #""\u00e9""#, #""é""#, #""* --force*""#, #""""#,
+        #""a: [""#,
+    ]
+
+    static func config(using random: inout SeededRandom) -> String {
+        guard Bool.random(using: &random) else { return object(depth: 3, plugins: nil, &random) }
+        let names = (0..<Int.random(in: 0...3, using: &random)).map { "\"other-\($0)\"" }
+        return object(depth: 3, plugins: sequence(names, "[", "]", &random), &random)
+    }
+
+    private static func object(depth: Int, plugins: String?, _ random: inout SeededRandom) -> String {
+        var members: [String] = []
+        for index in 0..<Int.random(in: 0...4, using: &random) {
+            let key = "\"k\(index)" + strings.randomElement(using: &random)!.dropFirst()
+            members.append(key + space(&random) + ":" + space(&random) + value(depth: depth - 1, &random))
+        }
+        if let plugins {
+            members.insert("\"plugin\":" + space(&random) + plugins,
+                           at: Int.random(in: 0...members.count, using: &random))
+        }
+        return sequence(members, "{", "}", &random)
+    }
+
+    private static func value(depth: Int, _ random: inout SeededRandom) -> String {
+        switch Int.random(in: 0..<(depth > 0 ? 6 : 4), using: &random) {
+        case 0: return ["1", "-2.5e3", "0"].randomElement(using: &random)!
+        case 1: return ["true", "false", "null"].randomElement(using: &random)!
+        case 2, 3: return strings.randomElement(using: &random)!
+        // A "plugin" further in is somebody else's.
+        case 4: return object(depth: depth, plugins: Bool.random(using: &random) ? "7" : nil, &random)
+        default:
+            var elements: [String] = []
+            for _ in 0..<Int.random(in: 0...3, using: &random) { elements.append(value(depth: depth - 1, &random)) }
+            return sequence(elements, "[", "]", &random)
+        }
+    }
+
+    /// Items between brackets, spaced at random, now and then with the
+    /// trailing comma OpenCode allows.
+    private static func sequence(
+        _ items: [String], _ open: String, _ close: String, _ random: inout SeededRandom
+    ) -> String {
+        var text = open + space(&random)
+        for (index, item) in items.enumerated() {
+            text += item + space(&random)
+            if index < items.count - 1 || Int.random(in: 0..<6, using: &random) == 0 {
+                text += "," + space(&random)
+            }
+        }
+        return text + close
+    }
+
+    private static func space(_ random: inout SeededRandom) -> String {
+        spaces.randomElement(using: &random)!
+    }
+}
+
+/// The OpenCode switch on this Mac, from the click to the files, in a home
+/// made for the test.
+@MainActor
+struct OpenCodeToggleTests {
+    private let home: URL
+    private var config: URL { home.appendingPathComponent(".config/opencode/opencode.json") }
+    private var plugin: URL { home.appendingPathComponent(".config/opencode/plugins/swarmbar.js") }
+    private var backup: URL { config.appendingPathExtension("backup-swarmbar") }
+
+    init() throws {
+        home = FileManager.default.temporaryDirectory
+            .appendingPathComponent("opencode-toggle-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: home.appendingPathComponent(".config/opencode"), withIntermediateDirectories: true)
+    }
+
+    private func data(_ url: URL) throws -> Data { try Data(contentsOf: url) }
+    private func exists(_ url: URL) -> Bool { FileManager.default.fileExists(atPath: url.path) }
+
+    /// On and off again leaves the very bytes there were, byte order mark
+    /// and line endings included, and on adds one entry and nothing else.
+    @Test func onAndOffLeavesTheFileAsItWas() throws {
+        let text = "\u{FEFF}{\r\n  \"permission\": {\"bash\": {\"git *\": \"allow\", \"* --force*\": \"deny\"}},"
+            + "\r\n  \"model\": \"m\"\r\n}\r\n"
+        let original = Data(text.utf8)
+        try original.write(to: config)
+        let manager = IntegrationManager(home: home)
+
+        manager.setEnabled(.openCode, true)
+        #expect(manager.states[.openCode] == .installed)
+        #expect(exists(plugin))
+        #expect(try data(backup) == original)
+        let entry = ",\r\n  \"plugin\": [\r\n    \"file://\(plugin.path)\"\r\n  ]"
+        let installed = String(decoding: try data(config), as: UTF8.self)
+        #expect(installed.replacingOccurrences(of: entry, with: "").utf8.elementsEqual(text.utf8))
+
+        manager.setEnabled(.openCode, false)
+        #expect(manager.states[.openCode] == .notInstalled)
+        #expect(try data(config) == original)
+        #expect(!exists(plugin))
+    }
+
+    /// A config this cannot edit is left alone, and so is everything else:
+    /// no plugin file that nothing names, and no backup.
+    @Test func aRefusedConfigChangesNothing() throws {
+        for text in ["{\n  // mine\n}\n", #"{"plugin": [], "plugin": []}"#, #"{"plugin": [["a", {}]]}"#] {
+            try Data(text.utf8).write(to: config)
+            let manager = IntegrationManager(home: home)
+            manager.setEnabled(.openCode, true)
+            guard case .failed(let message)? = manager.states[.openCode] else {
+                Issue.record("\(text) was not refused")
+                continue
+            }
+            #expect(message.hasSuffix("edit it by hand"))
+            #expect(try data(config) == Data(text.utf8))
+            #expect(!exists(plugin))
+            #expect(!exists(backup))
+        }
+    }
+
+    /// With nothing to change, nothing is written: no config where there
+    /// was none, no backup, no new file in place of the old one.
+    @Test func switchingOffWhatIsNotThereWritesNothing() throws {
+        let manager = IntegrationManager(home: home)
+        manager.setEnabled(.openCode, false)
+        #expect(!exists(config))
+
+        try Data("{\"a\": 1}".utf8).write(to: config)
+        let before = try FileManager.default.attributesOfItem(atPath: config.path)[.systemFileNumber] as? Int
+        manager.setEnabled(.openCode, false)
+        #expect(!exists(backup))
+        #expect(try FileManager.default.attributesOfItem(atPath: config.path)[.systemFileNumber] as? Int == before)
+    }
 }
 
 struct BridgeFamilyTransformTests {

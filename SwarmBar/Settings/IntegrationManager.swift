@@ -39,7 +39,12 @@ final class IntegrationManager {
     static let bridgeMarker = "swarmbar-bridge-v3"
 
     private let fm = FileManager.default
-    private var home: URL { fm.homeDirectoryForCurrentUser }
+    /// Whose tools these are. This user's home, except in tests.
+    private let home: URL
+
+    init(home: URL = FileManager.default.homeDirectoryForCurrentUser) {
+        self.home = home
+    }
 
     private var appSupport: URL {
         fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -159,16 +164,18 @@ final class IntegrationManager {
         let config = openCodeConfigURL()
             ?? home.appendingPathComponent(".config/opencode/opencode.json")
         let text = try readOrEmpty(config, fallback: "{}\n")
+        // The config is worked out before anything is written, so one that
+        // is refused leaves no plugin file behind that nothing names.
         if enabled {
+            let updated = try OpenCodeConfigTransform.install(
+                text, pluginSpec: "file://\(plugin.path)")
             try fm.createDirectory(at: pluginDir, withIntermediateDirectories: true)
             let bundled = try bundledResource(named: "swarmbar-opencode.js")
             try bundled.write(to: plugin, atomically: true, encoding: .utf8)
-            let updated = try OpenCodeConfigTransform.install(
-                text, pluginSpec: "file://\(plugin.path)")
-            try writeBackedUp(updated, to: config)
+            if updated != text { try writeBackedUp(updated, to: config) }
         } else {
             let updated = try OpenCodeConfigTransform.uninstall(text)
-            try writeBackedUp(updated, to: config)
+            if updated != text { try writeBackedUp(updated, to: config) }
             try? fm.removeItem(at: plugin)
         }
     }
@@ -278,9 +285,14 @@ final class IntegrationManager {
         return text
     }
 
+    /// The file's text, byte for byte: `String(contentsOf:)` would drop a
+    /// byte order mark, and so take it out of a file written back.
     private func readOrEmpty(_ url: URL, fallback: String) throws -> String {
         guard fm.fileExists(atPath: url.resolvingSymlinksInPath().path) else { return fallback }
-        return try String(contentsOf: url, encoding: .utf8)
+        guard let text = String(validating: try Data(contentsOf: url), as: UTF8.self) else {
+            throw CocoaError(.fileReadInapplicableStringEncoding, userInfo: [NSFilePathErrorKey: url.path])
+        }
+        return text
     }
 
     /// One-time backup beside the original, then write through any

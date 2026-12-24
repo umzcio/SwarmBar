@@ -1,0 +1,209 @@
+import Foundation
+
+/// A JSON object read together with where each value sits in the text and
+/// the order its keys were written in. JSONSerialization gives up both, so
+/// a file read through it can only be written back whole, with its keys in
+/// some other order. This is for changing one value in a file somebody else
+/// wrote and leaving every other byte as it was.
+struct JSONText {
+    struct Node {
+        enum Kind {
+            case object([Member])
+            case array([Node])
+            case string
+            /// A number, true, false or null.
+            case other
+        }
+
+        /// Offsets into `bytes`, as every range here is.
+        let range: Range<Int>
+        let kind: Kind
+    }
+
+    struct Member {
+        /// The key a reader sees, any escapes undone, as UTF-8. Never a
+        /// String: Swift calls two spellings of one accented letter equal,
+        /// and the tools that read these files do not.
+        let key: [UInt8]
+        /// The key as written, quotes included.
+        let keyRange: Range<Int>
+        let value: Node
+
+        var range: Range<Int> { keyRange.lowerBound..<value.range.upperBound }
+    }
+
+    struct Edit {
+        let range: Range<Int>
+        let text: [UInt8]
+
+        init(_ range: Range<Int>, _ text: [UInt8] = []) {
+            self.range = range
+            self.text = text
+        }
+    }
+
+    let bytes: [UInt8]
+    let root: Node
+    /// The root object's members.
+    let members: [Member]
+
+    /// Nil unless the text is one JSON object. JSONSerialization decides
+    /// that, so what counts as JSON is what it always was: no comments, but
+    /// a trailing comma is let by, as OpenCode does. It also refuses
+    /// anything nested past 512 levels, which bounds the recursion here.
+    init?(_ text: String) {
+        let trimmed = Data(text.trimmingCharacters(in: .whitespacesAndNewlines).utf8)
+        guard (try? JSONSerialization.jsonObject(with: trimmed)) is [String: Any] else { return nil }
+        var reader = Reader(bytes: Array(text.utf8))
+        guard let root = reader.object(), case .object(let members) = root.kind else { return nil }
+        bytes = reader.bytes
+        self.root = root
+        self.members = members
+    }
+
+    /// The text with each range replaced and every other byte as it was.
+    /// The ranges never overlap.
+    func replacing(_ edits: [Edit]) -> String {
+        var result: [UInt8] = []
+        var next = 0
+        for edit in edits.sorted(by: { $0.range.lowerBound < $1.range.lowerBound }) {
+            result += bytes[next..<edit.range.lowerBound]
+            result += edit.text
+            next = edit.range.upperBound
+        }
+        result += bytes[next...]
+        return String(decoding: result, as: UTF8.self)
+    }
+
+    /// The whitespace that ends at `index`.
+    func whitespace(before index: Int) -> Range<Int> {
+        var start = index
+        while start > 0, Self.isWhitespace(bytes[start - 1]) { start -= 1 }
+        return start..<index
+    }
+
+    /// What a string literal says.
+    func string(_ node: Node) -> String? {
+        guard case .string = node.kind else { return nil }
+        return Self.decoded(bytes[node.range])
+    }
+
+    /// `value` as a JSON string literal.
+    static func literal(_ value: String) -> [UInt8] {
+        let data = try? JSONSerialization.data(
+            withJSONObject: value, options: [.fragmentsAllowed, .withoutEscapingSlashes])
+        return data.map(Array.init) ?? Array("\"\"".utf8)
+    }
+
+    private static func decoded(_ literal: ArraySlice<UInt8>) -> String? {
+        (try? JSONSerialization.jsonObject(with: Data(literal), options: .fragmentsAllowed)) as? String
+    }
+
+    static func isWhitespace(_ byte: UInt8) -> Bool {
+        byte == UInt8(ascii: " ") || byte == UInt8(ascii: "\n") || byte == UInt8(ascii: "\r")
+            || byte == UInt8(ascii: "\t")
+    }
+
+    /// Finds the values in text JSONSerialization has already accepted, in
+    /// one pass. Anything it does not expect still ends the read, so the two
+    /// have to agree. Every character that matters is ASCII, and no byte of
+    /// a longer UTF-8 sequence is, so bytes are enough.
+    private struct Reader {
+        let bytes: [UInt8]
+        var at = 0
+
+        /// The object that is the whole text, whatever leads up to it.
+        mutating func object() -> Node? {
+            guard let open = bytes.firstIndex(of: UInt8(ascii: "{")) else { return nil }
+            at = open
+            return value()
+        }
+
+        private mutating func value() -> Node? {
+            guard at < bytes.count else { return nil }
+            let start = at
+            switch bytes[at] {
+            case UInt8(ascii: "{"):
+                var members: [Member] = []
+                let closed = items(until: UInt8(ascii: "}")) { reader in
+                    guard let member = reader.member() else { return false }
+                    members.append(member)
+                    return true
+                }
+                return closed ? Node(range: start..<at, kind: .object(members)) : nil
+            case UInt8(ascii: "["):
+                var elements: [Node] = []
+                let closed = items(until: UInt8(ascii: "]")) { reader in
+                    guard let element = reader.value() else { return false }
+                    elements.append(element)
+                    return true
+                }
+                return closed ? Node(range: start..<at, kind: .array(elements)) : nil
+            case UInt8(ascii: "\""):
+                return string().map { Node(range: $0, kind: .string) }
+            default:
+                while at < bytes.count, !JSONText.isWhitespace(bytes[at]), !Self.ends.contains(bytes[at]) { at += 1 }
+                return at > start ? Node(range: start..<at, kind: .other) : nil
+            }
+        }
+
+        private static let ends = Array(",]}".utf8)
+
+        /// A bracket's items and its closing `end`, one comma between each
+        /// and perhaps one after the last.
+        private mutating func items(until end: UInt8, read: (inout Reader) -> Bool) -> Bool {
+            at += 1
+            skipWhitespace()
+            while at < bytes.count, bytes[at] != end {
+                guard read(&self) else { return false }
+                skipWhitespace()
+                guard at < bytes.count, bytes[at] != end else { break }
+                guard bytes[at] == UInt8(ascii: ",") else { return false }
+                at += 1
+                skipWhitespace()
+            }
+            guard at < bytes.count else { return false }
+            at += 1
+            return true
+        }
+
+        private mutating func member() -> Member? {
+            guard bytes[at] == UInt8(ascii: "\""), let keyRange = string() else { return nil }
+            let inside = bytes[(keyRange.lowerBound + 1)..<(keyRange.upperBound - 1)]
+            let key: [UInt8]
+            if inside.contains(UInt8(ascii: "\\")) {
+                guard let decoded = JSONText.decoded(bytes[keyRange]) else { return nil }
+                key = Array(decoded.utf8)
+            } else {
+                key = Array(inside)
+            }
+            skipWhitespace()
+            guard at < bytes.count, bytes[at] == UInt8(ascii: ":") else { return nil }
+            at += 1
+            skipWhitespace()
+            return value().map { Member(key: key, keyRange: keyRange, value: $0) }
+        }
+
+        /// A string literal, quotes included.
+        private mutating func string() -> Range<Int>? {
+            let start = at
+            at += 1
+            while at < bytes.count {
+                switch bytes[at] {
+                case UInt8(ascii: "\\"):
+                    at += 2
+                case UInt8(ascii: "\""):
+                    at += 1
+                    return start..<at
+                default:
+                    at += 1
+                }
+            }
+            return nil
+        }
+
+        private mutating func skipWhitespace() {
+            while at < bytes.count, JSONText.isWhitespace(bytes[at]) { at += 1 }
+        }
+    }
+}
