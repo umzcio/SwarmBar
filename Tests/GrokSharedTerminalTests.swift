@@ -85,6 +85,8 @@ struct GrokTree {
         /// Its subagents by id, with what their meta.json says became of them.
         var subagents: [String: String] = [:]
         var isSubagent = false
+        /// What its summary calls it, where that is not its id.
+        var name: String?
     }
 
     struct Active {
@@ -182,7 +184,7 @@ struct GrokTree {
         for session in sessions {
             let directory = "sessions/\(session.project)/\(session.id)/"
             var summary: [String: Any] = [
-                "info": ["id": session.id, "cwd": "/work/\(session.project)"],
+                "info": ["id": session.name ?? session.id, "cwd": "/work/\(session.project)"],
                 "created_at": GrokLines.stamp(500), "updated_at": ISO8601DateFormatter().string(from: .now),
             ]
             if session.isSubagent { summary["session_kind"] = "subagent" }
@@ -674,6 +676,23 @@ struct GrokSharedTerminalTests {
         let apart = try cost(isShared: false), together = try cost(isShared: true)
         #expect(apart.offered == count && together.offered == count)
         #expect(together.seconds < 3 * apart.seconds + 1, "\(together.seconds) s, against \(apart.seconds) s")
+    }
+
+    /// The id a summary gives its session is looked up at a press, and on a
+    /// host no snapshot lands meanwhile. One too long to be an id is none, as
+    /// it is for the row.
+    @Test func anIdOfAnyLengthIsNotLookedUp() throws {
+        let long = "a" + String(repeating: "\u{0301}\u{0316}", count: 100_000)
+        var tree = GrokTree(sessions: [GrokTree.asking()])
+        tree.sessions[0].name = long
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("grok-name-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try tree.write(to: root)
+        var press: WaitingCall?
+        let seconds = processorSeconds {
+            press = GrokAnswerCheck.waiting(sessionID: StableID.uuid(for: GrokTree.mine), root: root, isLive: { _, _ in true })
+        }
+        #expect(seconds < 1 && press?.prompt == Self.shown, "\(seconds) s")
     }
 
     /// Subagents of each other are none that Grok wrote down, nor is one

@@ -353,7 +353,9 @@ struct GrokBuildMonitor: SessionMonitor {
         session(id: id, among: GrokSessions(root: root, isLive: { _, _ in true }), rowID: mapped)?.dir
     }
 
-    /// The same among sessions already found, with the id its summary names.
+    /// The same among sessions already found, with the id its summary names,
+    /// which is going to be looked up, and so is none when it is longer than
+    /// a name (BoundedRead.name).
     nonisolated static func session(
         id: UUID, among sessions: GrokSessions, rowID mapped: (UUID) -> UUID = { $0 }
     ) -> (dir: URL, id: String?)? {
@@ -361,7 +363,7 @@ struct GrokBuildMonitor: SessionMonitor {
             guard let data = BoundedRead.data(of: dir.appendingPathComponent("summary.json")),
                   let json = BoundedRead.json(data) as? [String: Any]
             else { return nil }
-            let infoID = (json["info"] as? [String: Any])?["id"] as? String
+            let infoID = BoundedRead.name((json["info"] as? [String: Any])?["id"])
             return mapped(rowID(infoID: infoID, dir: dir)) == id ? (dir, infoID) : nil
         }
         return found.count == 1 ? found[0] : nil
