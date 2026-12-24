@@ -336,6 +336,10 @@ final class RemoteMonitorSupervisor {
 
     /// Pure: the helper's uninstall reply. Only an explicit success counts.
     /// The words and paths in it are the host's, and the note shows them.
+    /// Until they are cut for that they may be of any length, so they are
+    /// compared by their bytes, and the names in the reply are left to
+    /// NSDictionary: a megabyte of combining marks would keep a String's
+    /// comparison or hash, and the main actor with it, for twenty seconds.
     ///
     /// `rootFiles` is what is known of root's helper on a host watched as the
     /// login user, from when it was watched as every user. The login user's
@@ -344,24 +348,27 @@ final class RemoteMonitorSupervisor {
     static func cleanup(
         from data: Data, watchAs: WatchAs = .everyUser, rootFiles: RootFiles = .absent
     ) -> Cleanup {
+        func ends(_ path: String, in end: String) -> Bool {
+            path.utf8.suffix(end.utf8.count).elementsEqual(end.utf8)
+        }
         guard data.count <= maxCleanupBytes,
-              let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+              let object = (try? JSONSerialization.jsonObject(with: data)) as? NSDictionary
         else { return .failed("its reply couldn't be read") }
         guard object["ok"] as? Bool == true else {
             return .failed(DisplayText.line(object["error"] as? String ?? "it refused"))
         }
         if object["shared"] as? Bool == true { return .shared }
-        var kept = (object["kept"] as? [[String: Any]] ?? []).compactMap { $0["path"] as? String }
+        var kept = (object["kept"] as? [NSDictionary] ?? []).compactMap { $0["path"] as? String }
         let named = kept + (object["removed"] as? [String] ?? [])
         // The helper that answered runs from the login user's own home, the
         // first it goes through. A root login's deletes the one in
         // /usr/local/lib and not that one, and says only that its folder is
         // still in use.
-        if watchAs == .loginUser, !named.contains(where: { $0.hasSuffix(ownHelper) }),
-           let folder = kept.first(where: { $0.hasSuffix("/.swarmbar") }) {
+        if watchAs == .loginUser, !named.contains(where: { ends($0, in: ownHelper) }),
+           let folder = kept.first(where: { ends($0, in: "/.swarmbar") }) {
             kept.append(folder + "/swarmbar-helper")
         }
-        let isRootNamed = named.contains(HelperLaunch.rootHelperPath)
+        let isRootNamed = named.contains { $0.utf8.elementsEqual(HelperLaunch.rootHelperPath.utf8) }
         if rootFiles == .there && !isRootNamed { kept.append(HelperLaunch.rootHelperPath) }
         return .cleaned(kept: kept.map { DisplayText.line($0) }, rootUnknown: rootFiles == .unknown && !isRootNamed)
     }

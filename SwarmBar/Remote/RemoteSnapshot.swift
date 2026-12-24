@@ -165,6 +165,13 @@ struct RemoteProcessRecord: Sendable, Equatable {
     /// tells accounts apart: a String equals another whose accents are
     /// composed differently, and that is another account's.
     func isRun(by owner: String) -> Bool { user.utf8.elementsEqual(owner.utf8) }
+
+    /// The longest agent's name or start time, and the longest pane, taken
+    /// from a host, in UTF-8 bytes. The main actor compares these at every
+    /// poll and wherever a row is drawn, and to find that half a megabyte of
+    /// combining marks is not "claude" takes it seconds. No agent's name is
+    /// past ten characters, and no socket's path past 108.
+    private static let maxWordBytes = 64, maxPaneBytes = 256
 }
 
 extension RemoteProcessRecord: Decodable {
@@ -195,21 +202,28 @@ extension RemoteProcessRecord: Decodable {
             pid: pid,
             ppid: ppid,
             user: try container.decode(String.self, forKey: .user),
-            comm: try container.decode(String.self, forKey: .comm),
+            // One no agent has is left as no name.
+            comm: Self.short(try container.decode(String.self, forKey: .comm)) ?? "",
             args: try container.decode(String.self, forKey: .args),
             cwd: try container.decode(String.self, forKey: .cwd),
             tty: try container.decode(String.self, forKey: .tty),
-            pane: try container.decodeIfPresent(RemotePane.self, forKey: .pane),
+            pane: try container.decodeIfPresent(RemotePane.self, forKey: .pane).flatMap {
+                $0.socket.utf8.count + $0.id.utf8.count <= Self.maxPaneBytes ? $0 : nil
+            },
             open: try container.decode([String].self, forKey: .open),
             // The helper only sends the key when the read failed.
             openFailed: try container.decodeIfPresent(Bool.self, forKey: .openFailed) ?? false,
             screen: try container.decodeIfPresent(String.self, forKey: .screen),
-            // Anything but a string is no start time, never a failed
+            // Anything but a short string is no start time, never a failed
             // snapshot: it only decides whether keys may be aimed.
-            started: (try? container.decodeIfPresent(String.self, forKey: .started)) ?? nil,
+            started: Self.short((try? container.decodeIfPresent(String.self, forKey: .started)) ?? nil),
             // The same: anything but a finite number is no start time.
             startedAt: ((try? container.decodeIfPresent(Double.self, forKey: .startedAt)) ?? nil)
                 .flatMap { $0.isFinite ? $0 : nil })
+    }
+
+    private static func short(_ word: String?) -> String? {
+        word.flatMap { $0.utf8.count <= maxWordBytes ? $0 : nil }
     }
 }
 
@@ -299,7 +313,25 @@ struct RemoteSnapshot: Decodable, Sendable {
             throw RemoteSnapshotError.tooLarge(
                 "\(chunkBytes) chunk bytes is over the \(limits.chunkBytes) byte limit")
         }
+        // Sixteen characters from every helper there has been, and compared
+        // on the main actor with the last snapshot's.
+        guard snapshot.stream.utf8.count <= 128 else {
+            throw RemoteSnapshotError.tooLarge("a stream name of \(snapshot.stream.utf8.count) bytes is no helper's")
+        }
         return snapshot
+    }
+
+    /// The agents that the owners of the homes listed here run, which leaves
+    /// out everyone else's on a host watched as the login user alone. By the
+    /// names' bytes, as `isRun` tells accounts apart, and only names an
+    /// account could have (RemoteHome.maxOwnerBytes): Settings asks each time
+    /// a host is drawn, and to look up a long enough one stopped the app.
+    var agentsOfHomeOwners: [RemoteProcessRecord] {
+        func name(_ user: String) -> [UInt8]? {
+            user.utf8.count <= RemoteHome.maxOwnerBytes ? Array(user.utf8) : nil
+        }
+        let owners = Set(homes.compactMap { name($0.user) })
+        return processes.filter { name($0.user).map(owners.contains) ?? false }
     }
 }
 

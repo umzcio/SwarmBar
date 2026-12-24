@@ -261,11 +261,12 @@ struct RemoteHostMonitor: SessionMonitor {
         // and those are the host's to choose.
         let now = clock(), hostID = host.id
         let earlier = state.lastByHome, since = state.carriedSince, existing = store.discoveredRows(host: name)
-        let (result, carried) = await Task.detached {
+        let (result, carried, warnings) = await Task.detached {
             let result = RemoteDiscovery.discover(
                 snapshot: snapshot, mirror: mirror, hostID: hostID, hostName: name, now: now)
-            return (result, RemoteDiscovery.carryingFrozenHomes(
-                result, previous: earlier, existing: existing, since: since, now: now))
+            let carried = RemoteDiscovery.carryingFrozenHomes(
+                result, previous: earlier, existing: existing, since: since, now: now)
+            return (result, carried, Self.readable(snapshot.warnings) + mirrorWarnings + result.warnings)
         }.value
         if Task.isCancelled { return pollInterval }
 
@@ -303,7 +304,6 @@ struct RemoteHostMonitor: SessionMonitor {
         // what discovery could not see, including a failed process list.
         // Logged only when the set changes, not every poll while the same
         // condition persists.
-        let warnings = snapshot.warnings + mirrorWarnings + result.warnings
         if !warnings.isEmpty && warnings != state.lastWarnings {
             SwarmLog.log("SwarmBar: \(name) reported warnings: \(warnings)")
         }
@@ -313,6 +313,20 @@ struct RemoteHostMonitor: SessionMonitor {
         // cleared.
         await channel.notePollCompleted()
         return pollInterval
+    }
+
+    /// The most warnings of its own a helper sends (MAX_WARNINGS in
+    /// swarmbar-helper.py).
+    nonisolated static let maxHostWarnings = 1024
+
+    /// A host's own warnings as they are kept for the next poll and logged:
+    /// one bounded line each, and no more than a helper sends. As they came
+    /// they could be every megabyte of a reply, compared and written out on
+    /// the main actor.
+    nonisolated static func readable(_ warnings: [String]) -> [String] {
+        let more = warnings.count - maxHostWarnings
+        return warnings.prefix(maxHostWarnings).map { DisplayText.line($0) }
+            + (more > 0 ? ["\(more) more warnings, not logged"] : [])
     }
 
     private func push(_ host: RemoteHost, _ channel: SSHChannel) async -> InstallOutcome {

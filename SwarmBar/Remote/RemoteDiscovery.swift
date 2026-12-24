@@ -343,6 +343,7 @@ enum RemoteDiscovery {
                     var row = $0.withID(id, host: hostName)
                     row.remoteHome = home.path
                     row.remoteOwner = home.ownerLabel
+                    keepShort(&row)
                     return row
                 }
                 found[tool, default: []] += rekeyed
@@ -382,6 +383,27 @@ enum RemoteDiscovery {
     /// the store and the popover, so without a ceiling a hostile account
     /// decides how large both grow. Far past any honest discovery window.
     nonisolated static let maxSessionsPerToolAndHome = 500
+
+    /// Cuts what a session's own files say of it down to what the store can
+    /// look up on the main actor. At every poll it compares the id of each
+    /// question with those of the last ones announced, and tells the newest
+    /// finished session of each folder by the folder, and Swift takes two
+    /// seconds to compare a quarter of a megabyte of combining marks with
+    /// anything (RemoteProcessRecord). Any account on a host can write that.
+    ///
+    /// An id too long to be one gives way to its hash, which is as good for
+    /// telling questions apart. A folder that no file system could name is
+    /// none.
+    private nonisolated static func keepShort(_ row: inout AgentSession) {
+        if let id = row.attentionEventID, id.utf8.count > 128 {
+            row.attentionEventID = StableID.uuid(for: id).uuidString
+        }
+        if let folder = row.projectPath?.path.utf8,
+           folder.count > BoundedRead.maxPathBytes
+            || folder.split(separator: UInt8(ascii: "/")).contains(where: { $0.count > 3 * Int(NAME_MAX) }) {
+            row.projectPath = nil
+        }
+    }
 
     /// The newest `limit` sessions, by last activity.
     nonisolated static func capped(

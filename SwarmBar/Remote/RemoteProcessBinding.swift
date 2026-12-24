@@ -116,7 +116,7 @@ enum RemoteProcessBinding {
         in processes: [RemoteProcessRecord], homes: [RemoteHome]
     ) -> RemoteProcessRecord? {
         guard let bound = bound(id), bound.hostID == hostID, !bound.gone,
-              let owner = homes.first(where: { $0.path == bound.home })?.user
+              let owner = homes.first(where: { $0.path.utf8.elementsEqual(bound.home.utf8) })?.user
         else { return nil }
         return processes.first {
             $0.pid == bound.agent.pid && names(for: tool).contains($0.comm)
