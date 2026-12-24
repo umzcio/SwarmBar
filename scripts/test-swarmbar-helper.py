@@ -8876,6 +8876,114 @@ class FollowerRelayTests(unittest.TestCase):
         self.assertEqual(self.sent, [])
 
 
+class RelayEndsTests(unittest.TestCase):
+    """The end of a helper, or of one of its homes, in the middle of another
+    home's beginning. A helper that does not go keeps the lock of every home
+    it had yet to let go of, and the one that comes after it can serve none
+    of them: their agents' requests wait for an answer nobody is asked for."""
+
+    # What comes back at all comes back well inside this.
+    COMES_BACK = 20
+
+    def setUp(self):
+        self.base = os.path.realpath(tempfile.mkdtemp(dir="/tmp", prefix="sbe-"))
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.homes = [os.path.join(self.base, name) for name in ("a", "b")]
+        self.a, self.b = self.homes
+        for home in self.homes:
+            os.makedirs(os.path.join(home, ".swarmbar"))
+            open(os.path.join(home, ".swarmbar", "swarmbar-remote-hook.sh"), "w").close()
+        for patch in (
+                mock.patch.dict(os.environ, {"SWARMBAR_HELPER_HOMES": ":".join(self.homes)}),
+                mock.patch.object(helper, "LOCK_RETRY_SECONDS", 0.05),
+                mock.patch.object(helper, "SERVE_POLL_SECONDS", 0.05),
+                mock.patch.object(helper, "HOLD_POLL_SECONDS", 0.05),
+                mock.patch.object(helper, "agent_processes", return_value=[])):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.others = set(threading.enumerate())
+
+    def loops(self):
+        """The loops of this test's relays that are running."""
+        return [thread for thread in threading.enumerate()
+                if thread.name == "swarmbar-hook-server" and thread not in self.others]
+
+    def comes_back(self, work):
+        """work(), on a thread of its own, and what it returned. One that is
+        stuck fails the test instead of stopping it."""
+        result = []
+        thread = threading.Thread(target=lambda: result.append(work()))
+        thread.daemon = True
+        thread.start()
+        thread.join(self.COMES_BACK)
+        self.assertFalse(thread.is_alive(), "still not back")
+        return result[0] if result else None
+
+    def relay(self):
+        sink = EventSink()
+        relay = helper.HookRelay(emit=sink)
+
+        def close():
+            closing = threading.Thread(target=relay.close)
+            closing.daemon = True
+            closing.start()
+            # Not for good, or one that is stuck would stop the tests here.
+            closing.join(5)
+        self.addCleanup(close)
+        return relay, sink
+
+    def connect(self, home, name="hook.sock"):
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(client.close)
+        client.settimeout(5)
+        client.connect(os.path.join(home, ".swarmbar", name))
+        return client
+
+    def assert_served_by_the_next(self, homes):
+        """That a helper which comes now serves `homes` itself, and that what
+        is asked there reaches its Mac."""
+        relay, sink = self.relay()
+        self.assertEqual(self.comes_back(relay.refresh), [])
+        for home in homes:
+            self.assertEqual(relay.hubs[home].role, "owner")
+            client = post_hook(home, "Stop", {"session_id": "next"})
+            self.addCleanup(client.close)
+            self.assertEqual(read_response(client)[2], {})
+            self.assertIsNotNone(sink.wait_for(
+                lambda e: e.get("home") == home and e["body"] == {"session_id": "next"}))
+        return relay, sink
+
+    def test_a_home_whose_set_up_outlasts_the_relay_is_taken_down(self):
+        # Its accept loop asks the relay about each connection, and taking it
+        # down waits for the loop. Done with the relay's lock held, that was
+        # the end of everything here, the loop that reads the Mac's requests
+        # included, for whoever made a connection in that moment.
+        relay, _ = self.relay()
+        start, refuses, asked = helper.HookHome.start, helper.HookHome.refuses, threading.Event()
+
+        def outlasting(hub):
+            start(hub)
+            if hub.home == self.b:
+                # The Mac has gone meanwhile, and somebody connects.
+                relay.close()
+                self.connect(hub.home)
+                self.assertTrue(asked.wait(10))
+
+        def asking(hub):
+            if hub.home == self.b:
+                asked.set()
+                hub.stopped.wait(10)
+            return refuses(hub)
+        with mock.patch.object(helper.HookHome, "start", outlasting), \
+                mock.patch.object(helper.HookHome, "refuses", asking), \
+                mock.patch.object(helper, "STOP_SECONDS", 60, create=True):
+            self.assertEqual(self.comes_back(relay.refresh), [])
+        self.comes_back(relay.heard)
+        self.assertEqual(list(relay.hubs), [self.a])
+        self.assertEqual(self.loops(), [])
+        self.assert_served_by_the_next(self.homes)
+
+
 class BridgeScriptTests(unittest.TestCase):
     """swarmbar-remote-hook.sh itself, with ps and curl replaced on PATH.
 

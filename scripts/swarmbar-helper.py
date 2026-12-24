@@ -9601,10 +9601,15 @@ class HookRelay(object):
             finally:
                 self.setting_up = None
             with self.lock:
-                if self.closed:
-                    hub.close()
-                    return warnings
-                self.hubs[home] = hub
+                late = self.closed
+                if not late:
+                    self.hubs[home] = hub
+            if late:
+                # The Mac has gone meanwhile. Not under the lock: taking a
+                # home down waits for its accept loops, and those ask the
+                # relay about every connection.
+                hub.close()
+                return warnings
         return warnings
 
     def handle_reply(self, request):
