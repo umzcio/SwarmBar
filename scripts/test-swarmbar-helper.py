@@ -9526,18 +9526,21 @@ class BridgeScriptTests(unittest.TestCase):
     def test_a_stalled_helper_leaves_grok_at_its_own_prompt(self):
         # The helper's socket accepts and never answers, as a stalled helper
         # does. Grok hears nothing well inside its 3 seconds, so it shows
-        # its own prompt.
+        # its own prompt: curl is given two and keeps to them. The rest is
+        # what this machine takes to start it all.
         directory = os.path.join(self.base, ".swarmbar")
         os.mkdir(directory, 0o700)
         server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.addCleanup(server.close)
         server.bind(os.path.join(directory, "hook.sock"))
         server.listen(8)
-        self.tool("curl", 'exec "%s" "$@"\n' % shutil.which("curl"))
+        self.tool("curl", 'printf "%%s\\n" "$@" > "%s"\nexec "%s" "$@"\n' % (self.args, shutil.which("curl")))
         done, took = self.run_bridge("PermissionRequest", ["sh", "grok"], real_curl=True)
         self.assertEqual(done.stdout, b"")
         self.assertEqual(done.returncode, 0)
-        self.assertLess(took, 2.8)
+        self.assertEqual(self.wait(), "2")
+        self.assertLess(took, AT_ONCE)
+
 
 class HomeAgentTests(unittest.TestCase):
     """home_agent: a relayed agent stands only as a process this helper
