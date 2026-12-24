@@ -2099,6 +2099,7 @@ MAX_ROWS_PER_USER = 16384
 MAX_ROWS = 131072
 
 # One process: its place in the listing, and what the table says of it.
+# `comm` is Linux's; Darwin's table has none (process_table).
 Listed = collections.namedtuple("Listed", "at pid ppid uid tty comm")
 
 
@@ -2123,19 +2124,24 @@ class ProcessTable(object):
 
 
 def process_table():
-    """Every process on the host, from one ps that asks for no arguments.
+    """Every process on the host, from one ps that asks for no arguments,
+    nor for anything else its user may write that ps prints as it is.
     Raises TableUnread.
 
-    comm goes last, where a space in it cannot shift another field. On
-    Darwin it is argv[0], as long as its process makes it, so the kernel's
-    own short name (ucomm) is asked for in its place; that names the file
-    that runs, which for an agent may be a version number, so agents are
-    told by their arguments there (agent_rows)."""
+    Linux's comm is short and printed with its control characters replaced.
+    It goes last, where a space in it cannot shift another field. On Darwin
+    comm is argv[0], as long as its process makes it, and ucomm the name of
+    the file that runs, printed with any line break in it: a program named
+    for the purpose got a second row, which could give anybody's process
+    another parent or user. So no name is asked for there. Agents are told
+    by their arguments (agent_rows), and what else needs a name asks for it
+    apart from all this (pids_named)."""
     columns = "pid=,ppid=,uid=,ruid=,user=,tty="
-    # -axo is portable; GNU long flags are not, nor is its user:64= width.
-    name = "ucomm=" if platform.system() == "Darwin" else "comm="
+    if platform.system() != "Darwin":
+        columns += ",comm="
     try:
-        done = run_command(["ps", "-axo", "%s,%s" % (columns, name)], timeout=TABLE_SECONDS,
+        # -axo is portable; GNU long flags are not, nor is its user:64= width.
+        done = run_command(["ps", "-axo", columns], timeout=TABLE_SECONDS,
                            line_limit=TABLE_LINE_MAX, output_limit=TABLE_BYTES_MAX)
     except (OSError, subprocess.SubprocessError) as error:
         raise TableUnread("ps failed: %s" % error)
@@ -2167,6 +2173,29 @@ def process_table():
         # failure, not "no agents".
         raise TableUnread("ps output could not be parsed")
     return table
+
+
+def pids_named(table, wanted, seconds):
+    """The pids whose program goes by a name `wanted` says yes to, by
+    `table` or, on Darwin, by a listing of its own, given `seconds`. None
+    when that could not be read.
+
+    Darwin's names are their users' to choose, line breaks and all (see
+    process_table), so one may claim a name for any pid. What is found is
+    therefore only where to look, or how many there seem to be, and a pid
+    is left out only when no row gives it a wanted name."""
+    if platform.system() != "Darwin":
+        return set(each.pid for listed in table.rows.values() for each in listed if wanted(each.comm))
+    try:
+        done = run_command(["ps", "-axo", "pid=,ucomm="], timeout=max(seconds, 0.01),
+                           line_limit=TABLE_LINE_MAX, output_limit=TABLE_BYTES_MAX)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode != 0:
+        return None
+    rows = [line.split(None, 1) for line in done.stdout.decode("utf-8", "replace").split("\n")]
+    return set(int(row[0]) for row in rows
+               if len(row) == 2 and row[0].isdigit() and wanted(row[1].strip()))
 
 
 # What is read of one process's arguments: its program's path and, for
@@ -2232,11 +2261,7 @@ def agent_rows(uid, user_name, batch, seconds):
     named = []
     for each in batch:
         row = {"pid": each.pid, "ppid": each.ppid, "uid": uid, "tty": each.tty,
-               # On Darwin this is the program file's name, which is not
-               # what a process goes by: Claude Code runs its own file as
-               # "rg" to search.
-               "comm": "" if platform.system() == "Darwin" else each.comm,
-               "args": args.get(each.pid, "")}
+               "comm": each.comm, "args": args.get(each.pid, "")}
         name = agent_name(row)
         if name:
             row.update(comm=name, user=user_name(uid))
@@ -2905,12 +2930,15 @@ def agent_processes(warnings, screens=True, over=None, owners=None, first=()):
     for uid in sorted(table.crowded):
         if not homeless(uid):
             not_listed(uid, "too many processes to look at")
+    # Only to count those that are not looked at, so names will do.
+    named = pids_named(table, lambda name: name in AGENT_COMMANDS,
+                       min(ARGS_CALL_SECONDS, stop - time.monotonic())) or ()
     own, borrowed, strangers = {}, 0, 0
     for uid, listed in table.rows.items():
-        borrowed += sum(1 for each in listed if each.uid != uid and each.comm in AGENT_COMMANDS)
+        borrowed += sum(1 for each in listed if each.uid != uid and each.pid in named)
         if not homeless(uid):
             own[uid] = [each for each in listed if each.uid == uid]
-        elif any(each.uid == uid and each.comm in AGENT_COMMANDS for each in listed):
+        elif any(each.uid == uid and each.pid in named for each in listed):
             strangers += 1
     by_user, more = find_agents(own, user_name,
                                 min(ARGS_BUDGET_SECONDS, stop - time.monotonic()), first)
@@ -4274,8 +4302,10 @@ def on_terminal(terminal, uid, seconds):
     if not isinstance(terminal, str) or not TERMINAL_PATH.match(terminal):
         return None
     deadline = time.monotonic() + seconds
-    darwin = platform.system() == "Darwin"
-    columns = "pid=,ppid=,uid=,pgid=,tpgid=,sess=,stat=,%s" % ("ucomm=" if darwin else "comm=")
+    columns = "pid=,ppid=,uid=,pgid=,tpgid=,sess=,stat="
+    if platform.system() != "Darwin":
+        # As in process_table: Darwin's could be more than a name.
+        columns += ",comm="
     try:
         done = run_command(["ps", "-o", columns, "-t", terminal], timeout=seconds,
                            line_limit=TABLE_LINE_MAX)
@@ -4294,8 +4324,7 @@ def on_terminal(terminal, uid, seconds):
             return None
         rows[pid] = {"pid": pid, "ppid": ppid, "uid": owner, "pgid": pgid, "tpgid": tpgid,
                      "sess": parts[5], "stat": parts[6],
-                     # As in agent_rows, Darwin's is only the file's name.
-                     "comm": "" if darwin or len(parts) < 8 else parts[7].strip().split("/")[-1]}
+                     "comm": parts[7].strip().split("/")[-1] if len(parts) > 7 else ""}
     if len(rows) > MAX_ON_TERMINAL:
         return None
     pids = sorted(rows)
@@ -7619,22 +7648,28 @@ def other_watchers():
     return max(locked, listed)
 
 
+def may_be_python(name):
+    """Whether a program of this name may be python running a helper. macOS
+    shows a framework build as ".../Python.app/Contents/MacOS/Python"."""
+    return name.lower().startswith("python")
+
+
 def processes_running_a_helper():
-    """The process table half of other_watchers. Only a python's arguments
-    are read. None also when a user who may run a helper, root or anyone
-    with a home here, has processes that could not be looked at."""
+    """The process table half of other_watchers. Only the arguments of what
+    may be python are read. None also when a user who may run a helper,
+    root or anyone with a home here, has processes that could not be looked
+    at."""
     try:
         table = process_table()
     except TableUnread:
         return None
     matter = {0, os.geteuid()} | set(home_owner(home)[1] for home in home_dirs())
-    if table.crowded & matter:
+    named = pids_named(table, may_be_python, TABLE_SECONDS)
+    if named is None or table.crowded & matter:
         return None
     count, deadline = 0, time.monotonic() + ARGS_BUDGET_SECONDS
     for uid, listed in sorted(table.rows.items(), key=lambda item: (item[0] not in matter, len(item[1]))):
-        # macOS shows a framework build as ".../Python.app/Contents/MacOS/Python".
-        pythons = [each.pid for each in listed
-                   if each.comm.lower().startswith("python") and each.pid != os.getpid()]
+        pythons = [each.pid for each in listed if each.pid in named and each.pid != os.getpid()]
         for start in range(0, len(pythons), ARGS_BATCH):
             found = arguments(uid, pythons[start:start + ARGS_BATCH],
                               min(ARGS_SECONDS_PER_USER, deadline - time.monotonic()))

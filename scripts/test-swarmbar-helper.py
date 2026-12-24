@@ -1819,7 +1819,8 @@ class FakeTable(object):
     """A process table, written as `ps -o pid=,ppid=,uid=,user=,tty=,comm=,args=`
     prints one, that answers a `ps` command line, or a read of /proc, with
     just what it asked for. `facts` adds to a pid's row, or replaces, what
-    those columns do not hold: ruid, pgid, tpgid, sess, stat, lstart, stdin.
+    those columns do not hold: ruid, pgid, tpgid, sess, stat, lstart, stdin,
+    ucomm.
     Left out, every process leads its own group, the newest one on a
     terminal is in front, and all of them read their terminal."""
 
@@ -1862,7 +1863,7 @@ class FakeTable(object):
             rows = [row for row in rows if terminal in (row["tty"], "/dev/" + row["tty"])]
         lines = []
         for row in rows:
-            row = dict(row, ucomm=row["comm"].split("/")[-1][:16])
+            row = dict({"ucomm": row["comm"].split("/")[-1][:16]}, **row)
             if columns[-1] != "comm=":
                 row["comm"] = row["comm"][:16]
             lines.append(" ".join("%6s" % row[column[:-1]] for column in columns) + "\n")
@@ -2056,14 +2057,37 @@ class ProcessCostTests(unittest.TestCase):
         self.assertFalse([call for call in runner.calls if "args=" in " ".join(call)])
 
     def test_the_whole_table_is_asked_for_without_arguments(self):
-        # Nor for Darwin's comm, which is argv[0], as long as its user likes.
+        # Nor for Darwin's comm, which is argv[0], as long as its user likes,
+        # nor, with whose a process is and where it runs, for its ucomm.
         for system, patched in on_each_system(FakeTable(self.MINE)):
             runner = FakeRunner(ps=self.MINE)
             with self.subTest(system=system), patched, mock.patch.object(helper, "run_command", runner):
                 self.assertEqual(len(helper.agent_processes([])), 1)
-            (listing,) = [call for call in runner.calls if "-axo" in call]
-            self.assertNotIn("args=", listing[-1])
-            self.assertTrue(listing[-1].endswith(",ucomm=" if system == "Darwin" else ",comm="), listing)
+            listings = [call[-1].split(",") for call in runner.calls if "-axo" in call]
+            self.assertFalse([columns for columns in listings if "args=" in columns], listings)
+            (table,) = [columns for columns in listings if "ppid=" in columns]
+            self.assertEqual([column for column in table if column in ("comm=", "ucomm=")],
+                             [] if system == "Darwin" else ["comm="])
+
+    def test_a_programs_file_name_cannot_add_rows(self):
+        # Darwin prints a line break in that name as it is, and the kernel
+        # keeps 16 bytes of it: enough for a second row that names anybody's
+        # process, with a parent and a user its writer chose.
+        table = ("  610   1 1001 a ttys2 bash bash\n" + self.MINE.replace("pts/2", "ttys2")
+                 + "  900   1 1000 b ? sleep /x/sleep 9\n")
+        panes = {"/tmp/tmux-1001/default": "%3 610\n"}
+        for name in ("\n700 1 0 9 r ?", "\n700 1 1001 1001", "x\n610 1 0 9 r ? q", "\n701 1 1001 1 a"):
+            facts = {900: {"ucomm": name}}
+            over, warnings, runner = [], [], FakeRunner(ps=table, panes=panes, facts=facts)
+            with self.subTest(name=name), on_darwin(), mock.patch.object(helper, "run_command", runner), \
+                    mock.patch.object(helper, "tmux_sockets",
+                                      return_value=[("/tmp/tmux-1001/default", 1001)]), \
+                    mock.patch.object(helper, "tmux_identity", return_value={}):
+                self.assertEqual(sorted(helper.process_table().rows), [1000, 1001])
+                (mine,) = helper.agent_processes(warnings, over=over, owners={1001})
+                self.assertEqual((mine["pid"], mine["ppid"]), (700, 610))
+                self.assertEqual(mine["pane"], {"socket": "/tmp/tmux-1001/default", "id": "%3"})
+            self.assertEqual((over, warnings), ([], []))
 
     def test_an_agent_is_found_whatever_its_program_is_called(self):
         # Renamed by process.title; started by a path; BearCode as a bare
@@ -2196,7 +2220,7 @@ class ProcessCostTests(unittest.TestCase):
 
         def run(argv, timeout=5, **options):
             # Nothing here ever answers in time, except the table, late.
-            if "-axo" in argv:
+            if "-axo" in argv and timeout > helper.TABLE_SECONDS - 1:
                 clock[0] += helper.TABLE_SECONDS - 1
                 return completed(argv, *reversed(FakeTable(table).ps(argv)))
             clock[0] += timeout
@@ -3920,6 +3944,14 @@ class PaneInputTests(unittest.TestCase):
         for stdin in ("pipe:[12]", "socket:[3]", "/dev/null", "/dev/pts/9", "/dev/ttys004", ""):
             self.assertFalse(self.press(self.agent(700, "codex"), {700: {"stdin": stdin}}), stdin)
         self.assertTrue(self.press(self.agent(700, "codex"), {700: {"stdin": "/dev/tty"}}))
+
+    def test_a_programs_file_name_changes_nothing_on_the_terminal(self):
+        # What an agent runs there may be named to make a second row, and a
+        # row can say of any process that it is stopped or behind another.
+        table = self.agent(700, "codex") + "  710 700 %d a pts/2 tool ./tool\n" % self.ME
+        group = {"pgid": "700", "tpgid": "700", "stat": "S+"}
+        for name in ("\n700 1 1 1 1 0 T", "\n711 1 1 1 1 0 S", "x"):
+            self.assertTrue(self.press(table, {700: group, 710: dict(group, ucomm=name)}), name)
 
     def test_an_agent_that_has_ended_is_no_rival(self):
         table = self.agent(700, "codex") + self.agent(710, "claude", ppid=700)
@@ -9285,6 +9317,25 @@ class UninstallTests(unittest.TestCase):
                 self.assertFalse({"4001", "4006"} & set(asked.split(",")), asked)
                 with mock.patch.object(helper, "run_command", failing):
                     self.assertIsNone(helper.other_watchers())
+
+    def test_a_programs_file_name_cannot_hide_a_helper(self):
+        # A name with a line break in it can say anything of any pid.
+        table = ("4002 1 0 root ? Python /x/Python.app/Contents/MacOS/Python -I /usr/local/lib/swarmbar-helper\n"
+                 "4003 1 7777 v ? tool ./tool\n4004 1 7777 v ? tool ./tool\n")
+        facts = {4003: {"ucomm": "\n4002 vim"}, 4004: {"ucomm": "\n4004 Python"}}
+        with mock.patch.object(helper, "run_command", FakeRunner(ps=table, facts=facts)), on_darwin():
+            self.assertEqual(helper.processes_running_a_helper(), 1)
+
+    def test_names_that_cannot_be_read_are_not_taken_for_none(self):
+        table = "4002 1 0 root ? Python Python -I /usr/local/lib/swarmbar-helper\n"
+
+        class NoNames(FakeRunner):
+            def __call__(self, argv, timeout=5, **options):
+                if "ucomm=" in argv[-1]:
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                return FakeRunner.__call__(self, argv, timeout, **options)
+        with mock.patch.object(helper, "run_command", NoNames(ps=table)), on_darwin():
+            self.assertIsNone(helper.processes_running_a_helper())
 
     def test_a_user_who_could_not_be_looked_at_is_not_taken_for_nobody(self):
         # Root's helper, or one of a home here, may be among what was not
