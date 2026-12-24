@@ -747,23 +747,76 @@ import Testing
                                       sha256: Self.sha(plugin ?? Self.bridges.openCodePlugin))]])
     }
 
-    /// Two configs with the same rules in another order are not the same
-    /// config: OpenCode follows the last rule that matches. Undo once took
-    /// the backup for its own result by a comparison that ignores order.
-    @Test func undoTakesTheBackupOnlyWhenItsOrderIsTheSame() throws {
-        let sorted = try ReorderedOpenCodeConfig.rewritten(plugins: [Self.openCodeSpec])
-        let undone = try OpenCodeConfigTransform.uninstall(sorted, family: .remote)
-        let reordered = Self.openCodeProbe(sorted, backup: ReorderedOpenCodeConfig.original)
-        let plan = try SetupPlanner.undoPlan(probe: reordered, watchAs: .everyUser)
-        #expect(Self.text(plan, at: Self.openCodePath) == undone)
+    /// A version before the list was edited in place wrote the whole file
+    /// back sorted, and its Undo gave the owner their own file again. So
+    /// does this one while nobody has touched the file since: it is, to the
+    /// byte, what such a version made of the backup.
+    @Test func undoGivesBackTheFileAnOlderVersionRewrote() throws {
+        for (original, others) in [
+            (ReorderedOpenCodeConfig.original, []),
+            // No rules, so no notice would say that anything had moved.
+            ("{\n  \"theme\": \"dark\",\n  \"model\": \"m\",\n  \"provider\": { \"z\": {}, \"a\": {} }\n}\n", []),
+            // Spacing, escapes and numbers, which the older version lost.
+            ("{ \"temperature\" : 0.7,   \"theme\": \"a\\/\\u00e9\",\r\n \"agent\": {\"z\": 1.0, \"a\": {}} }", []),
+            ("{\"plugin\": [\"x\", \"y\"], \"model\": \"m\"}", ["x", "y"]), ("{\"plugin\": [], \"model\": \"m\"}\n", []),
+            ("{\"plugin\": null}", []), ("{}", []), ("\n", []), ("\u{FEFF}{\"b\": 1, \"a\": 2,}\n", []),
+        ] as [(String, [String])] {
+            let sorted = try ReorderedOpenCodeConfig.rewritten(original, plugins: others + [Self.openCodeSpec])
+            let undo = try SetupPlanner.undoPlan(
+                probe: Self.openCodeProbe(sorted, backup: original), watchAs: .everyUser)
+            let text = try #require(Self.text(undo, at: Self.openCodePath))
+            #expect(text.utf8.elementsEqual(original.utf8), "\(original.debugDescription) came back as \(text.debugDescription)")
+            #expect(undo.orderRestores.isEmpty)
+        }
+    }
 
-        // In the same order it is the person's own file, spacing, escapes
-        // and numbers as they wrote them, which an older version lost.
-        let original = "{ \"agent\": {\"z\": 1.0},\n  \"temperature\" : 0.7,   \"theme\": \"a\\/\\u00e9\" }"
-        let spaced = Self.openCodeProbe(
-            try ReorderedOpenCodeConfig.rewritten(original, plugins: [Self.openCodeSpec]), backup: original)
-        #expect(Self.text(try SetupPlanner.undoPlan(probe: spaced, watchAs: .everyUser), at: Self.openCodePath)
-            == original)
+    /// The same once the person has had the rules put back in their order,
+    /// which is SwarmBar's own doing too.
+    @Test func undoGivesTheFileBackAfterRestoringTheOrder() throws {
+        let sorted = try ReorderedOpenCodeConfig.rewritten(plugins: [Self.openCodeSpec])
+        let asked = try Self.plan(Self.openCodeProbe(sorted, backup: ReorderedOpenCodeConfig.original)).restoringOrder()
+        let restored = try #require(Self.text(asked, at: Self.openCodePath))
+        let undo = try SetupPlanner.undoPlan(
+            probe: Self.openCodeProbe(restored, backup: ReorderedOpenCodeConfig.original), watchAs: .everyUser)
+        #expect(Self.text(undo, at: Self.openCodePath) == ReorderedOpenCodeConfig.original)
+    }
+
+    /// Changed since in any way, the file is the person's as it stands:
+    /// only the entry goes. The backup would take the change back, and a
+    /// comparison that ignores order would call two sets of rules the same
+    /// that OpenCode reads differently.
+    @Test func undoKeepsAnOpenCodeConfigChangedSince() throws {
+        let original = ReorderedOpenCodeConfig.original
+        let sorted = try ReorderedOpenCodeConfig.rewritten(plugins: [Self.openCodeSpec])
+        for (old, new) in [
+            ("\"provider\" : {", "\"model\" : \"m\",\n  \"provider\" : {"),
+            ("\"webfetch\" : \"ask\"", "\"webfetch\" : \"deny\""),
+            ("\"git *\" : \"allow\"", "\"git *\" : \"allow\",\n      \"git push*\" : \"deny\""),
+            ("\"* --force*\" : \"deny\",\n      \"git *\" : \"allow\"", "\"git *\" : \"allow\",\n      \"* --force*\" : \"deny\""),
+            ("\n  ", "\n\t"),
+        ] {
+            let edited = sorted.replacingOccurrences(of: old, with: new)
+            #expect(edited != sorted, "\(old)")
+            let undo = try SetupPlanner.undoPlan(
+                probe: Self.openCodeProbe(edited, backup: original), watchAs: .everyUser)
+            #expect(Self.text(undo, at: Self.openCodePath)
+                == (try OpenCodeConfigTransform.uninstall(edited, family: .remote)), "\(new)")
+        }
+    }
+
+    /// A backup that names the plugin itself, taken when the entry had been
+    /// put in by hand, is no file to give back: the plugin goes with Undo,
+    /// and OpenCode does not start with an entry whose file is gone.
+    @Test func undoNeverGivesBackAConfigThatNamesThePlugin() throws {
+        let original = "{\"plugin\": [\"file:///opt/swarmbar-remote.js\"], \"model\": \"m\"}"
+        for text in [try ReorderedOpenCodeConfig.rewritten(original, plugins: [Self.openCodeSpec]),
+                     try ReorderedOpenCodeConfig.rewritten(
+                        original, plugins: ["file:///opt/swarmbar-remote.js", Self.openCodeSpec])] {
+            let undo = try SetupPlanner.undoPlan(
+                probe: Self.openCodeProbe(text, backup: original), watchAs: .everyUser)
+            #expect(Self.text(undo, at: Self.openCodePath)
+                == (try OpenCodeConfigTransform.uninstall(text, family: .remote)))
+        }
     }
 
     /// Setting a host up and undoing it changes the plugin list and no

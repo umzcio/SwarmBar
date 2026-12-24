@@ -581,7 +581,9 @@ enum ReorderedOpenCodeConfig {
     /// The whole file through a dictionary and back with sorted keys, as
     /// versions before the list was edited in place wrote it.
     static func rewritten(_ text: String = original, plugins: [String]? = ["file:///x/plugins/swarmbar.js"]) throws -> String {
-        var root = try #require(try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let read = try JSONSerialization.jsonObject(with: Data((trimmed.isEmpty ? "{}" : trimmed).utf8))
+        var root = try #require(read as? [String: Any])
         root["plugin"] = plugins
         let data = try JSONSerialization.data(
             withJSONObject: root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])

@@ -368,22 +368,32 @@ enum OpenCodeConfigTransform {
         return edits.isEmpty ? nil : config.replacing(edits)
     }
 
-    /// Whether the text is, to the byte, what earlier versions made of a
-    /// whole config: read into a dictionary and written back with sorted
-    /// keys. Nobody has laid it out since.
-    static func wasRewritten(_ text: String) -> Bool {
-        guard let root = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
-              let written = try? JSONSerialization.data(
-                withJSONObject: root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+    /// Whether `text` is, to the byte, what an earlier version's install
+    /// made of `original`: read into a dictionary, the entry added, and
+    /// written back with sorted keys. If so nobody has touched the file
+    /// since, and undoing that install is giving `original` back. The same
+    /// if all that has happened since is SwarmBar putting the rules back in
+    /// their order.
+    ///
+    /// Byte for byte, because two configs that say the same in another
+    /// order are not the same config to OpenCode. Never for an `original`
+    /// with an entry of the family's in it: the plugin file goes when the
+    /// entry does, and OpenCode does not start with an entry whose file is
+    /// gone.
+    static func isOlderInstall(_ text: String, of original: String, family: BridgeFamily) -> Bool {
+        let trimmed = original.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let others = try? names(original), !others.contains(where: family.owns),
+              let entry = (try? names(text))?.last(where: family.owns),
+              var root = (try? JSONSerialization.jsonObject(
+                with: Data((trimmed.isEmpty ? "{}" : trimmed).utf8))) as? [String: Any]
         else { return false }
-        return Data(text.utf8) == written + Data("\n".utf8)
-    }
-
-    /// Whether two configs mean the same to OpenCode, which takes in the
-    /// order they are written in and leaves out only how they are spaced.
-    static func meansTheSame(_ text: String, _ other: String) -> Bool {
-        guard let config = JSONText(text), let otherConfig = JSONText(other) else { return false }
-        return config.matches(otherConfig)
+        root["plugin"] = others + [entry]
+        guard let data = try? JSONSerialization.data(
+            withJSONObject: root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+        else { return false }
+        let written = String(decoding: data, as: UTF8.self) + "\n"
+        return written.utf8.elementsEqual(text.utf8)
+            || restoringRuleOrder(written, from: original)?.utf8.elementsEqual(text.utf8) == true
     }
 
     /// Where OpenCode reads permission rules from, by the keys that lead
@@ -479,6 +489,13 @@ enum OpenCodeConfigTransform {
                 "opencode config has two \"plugin\" lists; edit it by hand")
         }
         return found.first
+    }
+
+    /// The names in the "plugin" list, none where there is no list.
+    private static func names(_ text: String) throws -> [String] {
+        let config = try parse(text)
+        guard let plugin = try pluginMember(config) else { return [] }
+        return try plainNames(plugin.value, in: config)?.map(\.name) ?? []
     }
 
     /// The "plugin" list, which must be plain names, each with its place.

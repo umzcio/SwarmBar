@@ -814,10 +814,12 @@ struct RemoteWizardModelTests {
     }
 
     /// Not asked for, the order is no reason to keep a host in step 3, and
-    /// an undo takes only SwarmBar's entry out.
+    /// an undo of a file its owner has changed since takes only SwarmBar's
+    /// entry out.
     @Test func theOrderIsLeftAloneUnlessAsked() async throws {
         let spec = SetupPlanner.pluginSpec(home: "/home/u")
         let sorted = try ReorderedOpenCodeConfig.rewritten(plugins: [spec])
+            .replacingOccurrences(of: "\"provider\" : {", with: "\"model\" : \"m\",\n  \"provider\" : {")
         let undone = try OpenCodeConfigTransform.uninstall(sorted, family: .remote)
         services.outcomes = ["beta": [Self.openCodeHost("beta", sorted), Self.openCodeHost("beta", undone)]]
         let (model, registry) = model()

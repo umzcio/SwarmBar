@@ -123,32 +123,6 @@ struct JSONText {
         return text + bytes[next..<node.range.upperBound]
     }
 
-    /// Whether this and `other` say the same thing in the same order,
-    /// however either is spaced, escaped or spells its numbers.
-    func matches(_ other: JSONText) -> Bool {
-        matches(root, other, other.root)
-    }
-
-    private func matches(_ mine: Node, _ other: JSONText, _ theirs: Node) -> Bool {
-        let (raw, otherRaw) = (bytes[mine.range], other.bytes[theirs.range])
-        switch (mine.kind, theirs.kind) {
-        case (.object(let mine), .object(let theirs)):
-            return mine.count == theirs.count && zip(mine, theirs).allSatisfy {
-                $0.key == $1.key && matches($0.value, other, $1.value)
-            }
-        case (.array(let mine), .array(let theirs)):
-            return mine.count == theirs.count && zip(mine, theirs).allSatisfy { matches($0, other, $1) }
-        case (.string, .string):
-            return raw == otherRaw || Self.decoded(raw) == Self.decoded(otherRaw)
-        case (.other, .other):
-            if raw == otherRaw { return true }
-            guard let number = Double(String(decoding: raw, as: UTF8.self)) else { return false }
-            return number == Double(String(decoding: otherRaw, as: UTF8.self))
-        default:
-            return false
-        }
-    }
-
     /// `value` as a JSON string literal.
     static func literal(_ value: String) -> [UInt8] {
         let data = try? JSONSerialization.data(

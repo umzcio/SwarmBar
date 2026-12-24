@@ -408,10 +408,7 @@ enum SetupPlanner {
                     case .openCode: try OpenCodeConfigTransform.uninstall(text, family: .remote)
                     default: TomlHooksTransform.uninstall(text, family: .remote)
                     }
-                    // Any config but one an older version wrote back whole is
-                    // its owner's to the byte once the entry is out.
-                    if tool == .openCode, !OpenCodeConfigTransform.wasRewritten(text) { return undone }
-                    return restoringBackup(undone, backup: file.backupText, tool: tool)
+                    return restoringBackup(undone, of: text, backup: file.backupText, tool: tool)
                 }
                 guard var change else { continue }
                 change.home = home
@@ -780,20 +777,21 @@ enum SetupPlanner {
         return restores
     }
 
-    /// The backup's own bytes when they mean exactly what Undo made, which
-    /// is the usual case: nothing else in the file changed since setup. The
-    /// user then gets their file back as they wrote it, rather than a copy
-    /// re-serialized with sorted keys. If anything else changed, the backup
-    /// would undo that too, so Undo's own result stands.
+    /// The backup's own bytes when they mean exactly what Undo made of
+    /// `text`, which is the usual case: nothing else in the file changed
+    /// since setup. The user then gets their file back as they wrote it,
+    /// rather than a copy re-serialized with sorted keys. If anything else
+    /// changed, the backup would undo that too, so Undo's own result stands.
     ///
     /// The order an OpenCode config is written in is part of what it means,
-    /// so one whose rules moved is not the same, and going back to the
-    /// backup's order is the person's to ask for (`orderRestores`).
-    static func restoringBackup(_ undone: String, backup: String?, tool: AgentTool) -> String {
+    /// so no comparison that ignores order may decide that. Undo's result
+    /// is the owner's own bytes already, unless an older version sorted the
+    /// file, and then only an exact copy of what it wrote is unchanged.
+    static func restoringBackup(_ undone: String, of text: String, backup: String?, tool: AgentTool) -> String {
         guard let backup else { return undone }
         switch tool {
         case .openCode:
-            guard OpenCodeConfigTransform.meansTheSame(undone, backup) else { return undone }
+            guard OpenCodeConfigTransform.isOlderInstall(text, of: backup, family: .remote) else { return undone }
         case .claudeCode:
             guard let mine = jsonObject(undone), let theirs = jsonObject(backup), mine.isEqual(theirs)
             else { return undone }
