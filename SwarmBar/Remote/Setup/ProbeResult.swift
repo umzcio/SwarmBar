@@ -262,20 +262,33 @@ struct ProbeResult: Decodable, Sendable, Equatable {
     /// were decoded into one. Whose they are is lost, so neither is used.
     private mutating func keepEachHomeOnce() {
         func sameBytes(_ one: String, _ other: String) -> Bool { one.utf8.elementsEqual(other.utf8) }
+        // By path first, on its own: every copy of a path has the same one
+        // realpath, at whatever length the host gave it. Looked up for each
+        // copy, that made a reply of a few megabytes minutes of work.
+        var seen: [String: Int] = [:]
+        var listed: [(home: RemoteHome, isOne: Bool)] = []
+        for home in homes {
+            guard let place = seen[home.path] else {
+                seen[home.path] = listed.count
+                listed.append((home, true))
+                continue
+            }
+            if !sameBytes(listed[place].home.path, home.path) { listed[place].isOne = false }
+        }
         var places: [String: Int] = [:]
         var kept: [(home: RemoteHome?, real: String)] = []
-        for home in homes {
+        for (home, isOne) in listed {
             let real = realHomes?[home.path] ?? home.path
             guard let place = places[real] else {
                 places[real] = kept.count
-                kept.append((home, real))
+                kept.append((isOne ? home : nil, real))
+                if !isOne { homesLeftOut = true }
                 continue
             }
-            guard let first = kept[place].home else { continue }
-            if !sameBytes(kept[place].real, real) || (first.path == home.path && !sameBytes(first.path, home.path)) {
+            if !isOne || !sameBytes(kept[place].real, real) {
                 kept[place].home = nil
                 homesLeftOut = true
-            } else if home.path == real && first.path != real {
+            } else if let first = kept[place].home, home.path == real, first.path != real {
                 kept[place].home = home
             }
         }

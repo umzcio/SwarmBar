@@ -64,7 +64,10 @@ actor ProbeRunner {
         self.runner = runner ?? ProbeRunner.sshRunner
     }
 
-    func probe(alias: String) async -> Outcome {
+    /// Not on the actor: a reply is read where it arrives, and one host's is
+    /// as long as that host likes. Read here one after another, it kept
+    /// every other host waiting.
+    nonisolated func probe(alias: String) async -> Outcome {
         // An alias that ssh could read as an option never reaches an argv.
         guard SSHConfigParser.isSafeAlias(alias) else { return (nil, nil, .other("unsafe alias")) }
         let user: ProbeResult
@@ -169,13 +172,22 @@ actor ProbeRunner {
         return (major, minor) >= (3, 9)
     }
 
+    /// The first line that opens with a brace, looked for a line at a time:
+    /// cut up front, 32 MB of one-letter lines were 16 million pieces.
     private static func jsonLine(in data: Data) -> Data? {
-        for line in data.split(separator: UInt8(ascii: "\n")) {
-            if let first = line.first(where: { $0 != UInt8(ascii: " ") }), first == UInt8(ascii: "{") {
-                return Data(line)
+        data.withUnsafeBytes { bytes in
+            guard let base = bytes.baseAddress else { return nil }
+            var start = 0
+            while start < bytes.count {
+                let newline = memchr(base + start, Int32(UInt8(ascii: "\n")), bytes.count - start)
+                let end = newline.map { base.distance(to: UnsafeRawPointer($0)) } ?? bytes.count
+                if bytes[start..<end].first(where: { $0 != UInt8(ascii: " ") }) == UInt8(ascii: "{") {
+                    return Data(bytes: base + start, count: end - start)
+                }
+                start = end + 1
             }
+            return nil
         }
-        return nil
     }
 
     // MARK: The real ssh

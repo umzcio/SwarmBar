@@ -388,6 +388,77 @@ struct ProbeReplyTests {
         return (0..<3).map { _ in clock.measure(work) }.min() ?? .zero
     }
 
+    /// All the copies of a home share the one realpath reported for it, and
+    /// that is as long as the host likes. Looked up again for each copy, a
+    /// reply of 1 MB took minutes to read, and no other host was checked
+    /// meanwhile. Against a reply that spends its bytes on homes instead.
+    @Test(arguments: [(49_000, 1_000), (49_000, 8_192), (300, 1 << 20)])
+    func aRealpathIsLookedUpOnceHoweverOftenItsHomeIsListed(copies: Int, bytes: Int) throws {
+        let honest = try Self.line {
+            let paths = (0..<20_000).map { "/home/u\($0)" }
+            $0["homes"] = paths.map { ["path": $0, "user": "u"] }
+            $0["real_homes"] = Dictionary(uniqueKeysWithValues: paths.map { ($0, $0) })
+        }
+        let hostile = try Self.line {
+            $0["homes"] = Array(repeating: ["path": "/home/v", "user": "v"], count: copies)
+                + [["path": "/home/u", "user": "u"]]
+            $0["real_homes"] = ["/home/v": "/" + String(repeating: "x", count: bytes)]
+        }
+        let clock = ContinuousClock()
+        let fair = clock.measure { _ = Self.interpret(honest) }
+        var reply: ProbeRunner.Reply?
+        let took = clock.measure { reply = Self.interpret(hostile) }
+        #expect(took <= fair + .milliseconds(500), "\(took) against \(fair)")
+        // No path is that long, so that home is left out and no other.
+        guard case .answered(let probe)? = reply else {
+            Issue.record("one home's realpath cost the whole reply")
+            return
+        }
+        #expect(probe.homes == [RemoteHome(path: "/home/u", user: "u")])
+        #expect(probe.homesLeftOut)
+    }
+
+    /// The reply is the first line that opens with a brace, whatever a login
+    /// shell prints around it.
+    @Test func theReplyIsFoundAmongWhatTheShellPrints() throws {
+        let reply = try Self.line()
+        let bare = reply.dropLast()
+        for (before, line, after) in [
+            ("", reply, ""), ("", bare, ""), ("Welcome\n\n{\n", reply, "bye\n{}\n"), ("  a {b}\r\n", bare, "\r\n"),
+            (String(repeating: "a\n", count: 1 << 19), reply, ""), ("", Data("   ".utf8) + bare, "\nx"),
+        ] {
+            let all = Data(before.utf8) + line + Data(after.utf8)
+            let found: Bool = if case .answered = Self.interpret(all) { true } else { false }
+            // A brace alone on a line is where the reply was to be, and is
+            // no reply.
+            #expect(found == !before.contains("\n{"), "\(before.prefix(20).debugDescription)")
+        }
+        for none in ["", "\n", "\n\n  \n", "no reply\n", " [1]\n"] {
+            #expect(Self.interpret(Data(none.utf8)) == .failed(.other("The host's reply couldn't be read")))
+        }
+    }
+
+    /// Hosts are checked side by side, and one that answers with as much as
+    /// it may is only slow for itself.
+    @Test func oneHostsLongReplyHoldsUpNoOther() async throws {
+        let long = try Self.line {
+            $0["processes"] = (1...20_000).map { pid -> [String: Any] in
+                ["pid": pid, "ppid": 1, "user": "\(pid)" + String(repeating: "x", count: 300), "comm": "codex",
+                 "args": "", "cwd": "", "tty": "", "open": [String]()]
+            }
+        }
+        let short = try Self.line()
+        let runner = ProbeRunner(helperSource: Data()) { arguments, _, _ in
+            .init(status: 0, stdout: arguments.contains("slow") ? long : short, stderr: Data(), timedOut: false)
+        }
+        var answered: [String] = []
+        for await (alias, outcome) in runner.probeAll(["slow", "a", "b", "c", "d"]) {
+            #expect(outcome.user != nil)
+            answered.append(alias)
+        }
+        #expect(answered.last == "slow", "\(answered)")
+    }
+
     /// Every table is joined to the list of homes, so a home listed 25,000
     /// times beside 25,000 entries of its own was 600 million steps, each
     /// time a host was assessed, planned, undone or its sheet drawn, all on
