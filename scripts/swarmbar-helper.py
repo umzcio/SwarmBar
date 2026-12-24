@@ -4642,19 +4642,29 @@ HOME_BYTES_PER_SECOND = 1024 * 1024
 # be dear to take, nested lists or a million blank lines above all, and with
 # one home's threads busy a snapshot waits 5 ms for each file it looks at,
 # until the Mac gives up on the helper every home shares. So a home pays for
-# the time its own threads take, whatever took it. One that owes is not
-# refused but read more slowly: its next connection is not accepted, and its
-# broker not read, until it has paid.
+# the time its own threads take, whatever took it, and one that owes is not
+# heard until it has paid. What its broker or a follower sends is left unread
+# meanwhile. Its agents are not kept waiting, since Grok takes a hook that
+# runs past 3 seconds for consent: their connections are closed, or answered
+# {}, at once, and each shows its own prompt.
 #
 # An event costs about a fifth of a millisecond, and one that asks, whose
-# process and all above it are looked up, up to fifteen on macOS, where that
-# is a ps for each. Those 480 are two and a half seconds at the most, and
-# what twenty agents send in an ordinary minute is a small part of one.
-HOME_WORK_BURST = 3
+# process and all above it are looked up, up to twenty-five on macOS, where
+# that is a ps for each. Those 480 are four and a half seconds at the most,
+# and what twenty agents send in an ordinary minute is a small part of one.
+HOME_WORK_BURST = 5
 HOME_WORK_PER_SECOND = 0.2
-# A debt smaller than this many seconds is left to grow, so that a home at
-# its limit waits now and then rather than after every line.
+# A debt smaller than this many seconds is left to grow, so that a broker at
+# its home's limit waits now and then rather than after every line.
 MIN_REST_SECONDS = 0.05
+# Closing a connection takes a little time too, and a home's owner can make
+# them without end. One is closed each this many seconds, which with sixteen
+# waiting to be accepted still keeps none of them long.
+REFUSAL_SECONDS = 0.02
+# How long a request waits for its home's others to be gone through. Past it
+# the request is answered {}, with time left in Grok's 3 seconds for the
+# decision that would have followed.
+TURN_SECONDS = 1
 # Decisions to hold (permission_check) running at once for one home. A
 # decision answered {} at DECIDE_SECONDS cannot be stopped, so its thread
 # runs on, and it counts here until it really ends: past this share a
@@ -5848,7 +5858,8 @@ class _QuietServer(socketserver.ThreadingUnixStreamServer):
     once; one past it is closed as it is accepted, before any thread or
     answer, so a home's owner holding connections open spends only their
     own home's share of this process. The time its threads take is counted
-    against the home too, and none is accepted while the home owes any."""
+    against the home too, and while it owes any, every connection is closed
+    that way."""
     daemon_threads = True
     hub = None
     limit = None
@@ -5858,12 +5869,10 @@ class _QuietServer(socketserver.ThreadingUnixStreamServer):
         self.active = 0
         self.active_lock = threading.Lock()
 
-    def get_request(self):
-        # One is waiting, and stays where it is while its home owes time.
-        self.hub.rest()
-        return socketserver.ThreadingUnixStreamServer.get_request(self)
-
     def verify_request(self, request, client_address):
+        if self.hub.refuses():
+            self.hub.stopped.wait(REFUSAL_SECONDS)
+            return False
         with self.active_lock:
             if self.limit is not None and self.active >= self.limit:
                 return False
@@ -6040,10 +6049,16 @@ class HookHome(object):
         spent, self.counted.seconds = now - getattr(self.counted, "seconds", 0), now
         self.relay.charge(self.home, work=spent)
 
+    def refuses(self):
+        """Whether this home owes time, so that whoever is asking for some
+        goes unheard. Each that does is counted as an event dropped."""
+        self.count()
+        return self.relay.refuses(self.home)
+
     def rest(self, sent=False):
         """Where a thread stops between one thing it takes from this home's
-        sockets and the next, for as long as the home owes time, and with
-        `sent`, events and bytes too. No other home waits with it."""
+        broker or a follower and the next, for as long as the home owes time,
+        and with `sent`, events and bytes too. No other home waits with it."""
         self.count()
         owed = self.relay.owed(self.home, sent)
         while owed > MIN_REST_SECONDS and not self.stopped.wait(min(owed, 1)):
@@ -6429,6 +6444,31 @@ class HookHome(object):
                 self.deciding -= 1
             return refused
 
+    def hear(self, body, size):
+        """The body of a request that took `size` bytes, parsed, or None when
+        it is no JSON object the Mac could read, or its home is not to be
+        heard. A request that is over its home's rate, or whose home owes
+        time, is answered like any that is not forwarded, before it is parsed
+        or anything is looked up for it: no Mac hears of it, so nothing could
+        answer it, and its agent shows its own prompt."""
+        if not self.relay.admit(self.home, size):
+            return None
+        if not self.turn.acquire(timeout=TURN_SECONDS):
+            self.relay.drop(self.home)
+            return None
+        try:
+            # Asked again, since as many as a home may have can all be
+            # accepted before the first of them is counted.
+            if self.refuses():
+                return None
+            payload = parse_line(body)
+            if payload is not None and not mac_can_read(payload):
+                payload = None
+            self.count()
+            return payload
+        finally:
+            self.turn.release()
+
     def handle_post(self, handler):
         match = HOOK_PATH.match(handler.path)
         try:
@@ -6437,20 +6477,7 @@ class HookHome(object):
             body = None
         handler.request_read = True
         account = handler.headers.get("X-Claude-Account", "").strip() or None
-        # Over its home's rate, a request is answered like any that is not
-        # forwarded, before it is parsed or anything is looked up for it: no
-        # Mac hears of it, so nothing could answer it, and its agent shows
-        # its own prompt.
-        payload = None
-        if body is not None and self.relay.admit(self.home, handler.rfile.taken):
-            with self.turn:
-                # Again, since as many as a home may have were accepted
-                # before the first of them was counted.
-                self.rest()
-                payload = parse_line(body)
-                if payload is not None and not mac_can_read(payload):
-                    payload = None
-                self.count()
+        payload = self.hear(body, handler.rfile.taken) if body is not None else None
         # A follower takes no longer account either (followed_hook).
         if match is None or payload is None or self.closing \
                 or (account is not None and len(account) > HOOK_HEADER_MAX):
@@ -6704,6 +6731,23 @@ class HookRelay(object):
             share.hurried += 1
             return False
 
+    def refuses(self, home):
+        """Whether a home owes time and is not to be heard, counting one
+        more event dropped when it does."""
+        with self.lock:
+            share = self.share(home)
+            share.fill(self.clock())
+            if share.work >= 0:
+                return False
+            share.hurried += 1
+            return True
+
+    def drop(self, home):
+        """Counts an event that went nowhere because its home had too much
+        else going."""
+        with self.lock:
+            self.share(home).hurried += 1
+
     def charge(self, home, events=0, size=0, work=0):
         """Counts what a home has had, whether or not it had that much left:
         what it owes is what it waits for (owed)."""
@@ -6716,7 +6760,8 @@ class HookRelay(object):
 
     def owed(self, home, sent=False):
         """Seconds until a home will have paid for the time it has had, and
-        with `sent`, for the events and bytes too. 0 when it owes nothing."""
+        with `sent`, for the events and bytes too: what a thread reading its
+        broker or a follower waits for. 0 when it owes nothing."""
         with self.lock:
             share = self.share(home)
             share.fill(self.clock())

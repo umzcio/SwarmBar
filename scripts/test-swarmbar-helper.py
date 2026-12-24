@@ -5182,37 +5182,35 @@ class HookBudgetTests(unittest.TestCase):
             self.addCleanup(patch.stop)
         return calls
 
-    def test_a_home_past_its_time_waits_and_no_other_does(self):
+    def test_a_home_past_its_time_is_turned_away_at_once_and_no_other_is(self):
         # What a home sends is cheap for it and can be dear to take, and the
         # threads of every home, the request loop's included, run one at a
         # time. Here each request takes a second of the processor.
         calls = self.costly(1)
-        for _ in range(helper.HOME_WORK_BURST):
+        for _ in range(helper.HOME_WORK_BURST + 1):
+            # The last is taken while the home owes nothing yet.
             self.assertEqual(read_response(self.ask(self.a, "Stop"))[2], {})
-        self.assertTrue(wait_until(lambda: self.relay.owed(self.a) == 0
-                                   and self.relay.shares[self.a].work == 0))
-        # It owes nothing yet, so one more is taken, and then none is.
-        self.assertEqual(read_response(self.ask(self.a, "Stop"))[2], {})
-        self.assertTrue(wait_until(lambda: self.relay.owed(self.a) > 0))
-        waiting = [self.ask(self.a, "Stop") for _ in range(3)]
-        self.assertFalse(answered_within(waiting[0], 0.3))
+        self.assertTrue(wait_until(lambda: self.relay.shares[self.a].work == -1))
+        began = time.monotonic()
+        for event in (b"Stop", b"PermissionRequest", b"OpenCodePermission"):
+            self.assertIsNone(self.send(self.a, self.request(event=event)))
+        # Kept waiting instead, a Grok of theirs would take it for consent.
+        self.assertLess(time.monotonic() - began, 2)
         # Meanwhile the other home is served as ever.
         self.assertEqual(read_response(self.ask(self.b, "Stop"))[2], {})
-        # Nothing was refused: one of them is answered, whichever it is, each
-        # time the last is paid for.
-        for n in range(1, 4):
-            self.clock.advance(1 / helper.HOME_WORK_PER_SECOND)
-            self.assertTrue(wait_until(
-                lambda: sum(answered_within(client, 0) for client in waiting) == n, 5))
-        self.assertEqual([read_response(client)[2] for client in waiting], [{}] * 3)
-        self.assertEqual(len(calls), helper.HOME_WORK_BURST + 1 + 3 + 1)
-        slowed = [w for w in self.relay.refresh() if "slowed" in w]
-        self.assertEqual(len(slowed), 1, slowed)
-        self.assertIn(self.a, slowed[0])
+        self.assertEqual(len(calls), helper.HOME_WORK_BURST + 2)
+        # What was turned away is counted, against that home alone.
+        dropped = [w for w in self.relay.refresh() if "dropped" in w]
+        self.assertEqual(len(dropped), 1, dropped)
+        self.assertIn("dropped 3 hook events from %s" % self.a, dropped[0])
+        # Once it has paid, it is heard again.
+        self.clock.advance(1 / helper.HOME_WORK_PER_SECOND)
+        self.assertEqual(read_response(self.ask(self.a, "Stop"))[2], {})
+        self.assertEqual(len(calls), helper.HOME_WORK_BURST + 3)
 
-    def test_requests_accepted_together_wait_for_each_other_to_be_paid_for(self):
+    def test_requests_accepted_together_are_not_all_gone_through(self):
         # As many as a home may have can be in before the first is counted,
-        # and gone through one after another they were many times its share.
+        # and one after another they were many times its share.
         clock, gate, calls, parse = ThreadClock(), threading.Event(), [], helper.parse_line
         self.addCleanup(gate.set)
 
@@ -5227,12 +5225,41 @@ class HookBudgetTests(unittest.TestCase):
             server = self.relay.hubs[self.a].servers[0]
             self.assertTrue(wait_until(lambda: server.active == len(clients)))
             gate.set()
-            for n in range(1, len(clients) + 1):
-                self.assertTrue(wait_until(
-                    lambda: sum(answered_within(client, 0) for client in clients) == n, 5))
-                self.assertFalse(wait_until(lambda: len(calls) > n, 0.2))
-                self.clock.advance(self.relay.owed(self.a))
-            self.assertEqual(len(calls), len(clients))
+            # All are answered at once, and the first alone was looked at.
+            for client in clients:
+                self.assertEqual(read_response(client)[2], {})
+            self.assertEqual(len(calls), 1)
+        self.assertEqual(len(everything_written(self.relay, self.sink)), 1)
+
+    def test_a_request_is_answered_when_its_turn_does_not_come(self):
+        # Behind a queue of the longest bodies there are, a home's own Grok
+        # would wait past the 3 seconds it takes for consent.
+        with mock.patch.object(helper, "TURN_SECONDS", 0.1), \
+                mock.patch.object(helper, "parse_line") as parse, \
+                self.relay.hubs[self.a].turn:
+            for event in (b"PermissionRequest", b"Stop"):
+                self.assertEqual(self.send(self.a, self.request(event=event)), {})
+            parse.assert_not_called()
+        self.assertTrue(any("dropped 2 hook events from %s" % self.a in w for w in self.relay.refresh()))
+        self.assertEqual(everything_written(self.relay, self.sink), [])
+        self.assertLess(helper.TURN_SECONDS + helper.DECIDE_SECONDS, 3)
+
+    def test_turning_a_home_away_takes_next_to_no_time(self):
+        # Whoever makes the connections can do nothing else, and closing them
+        # as fast as they came would be a thread that never rests.
+        self.costly(helper.HOME_WORK_BURST + 1)
+        read_response(self.ask(self.a, "Stop"))
+        hub = self.relay.hubs[self.a]
+        self.assertTrue(wait_until(lambda: self.relay.shares[self.a].work < 0))
+        waits = []
+        stopped, hub.stopped = hub.stopped, mock.Mock()
+        self.addCleanup(setattr, hub, "stopped", stopped)
+        hub.stopped.wait.side_effect = waits.append
+        for _ in range(5):
+            self.assertIsNone(self.send(self.a, self.request()))
+        self.assertEqual(waits, [helper.REFUSAL_SECONDS] * 5)
+        # Sixteen may be waiting to be accepted, each behind the others.
+        self.assertLess(16 * helper.REFUSAL_SECONDS, 1)
 
     def test_the_end_of_a_hold_waits_for_no_turn(self):
         # A row goes on offering Approve until it is out, and what its home
@@ -5688,7 +5715,8 @@ class FollowerRelayTests(unittest.TestCase):
                 parsed = self.read_from_broker(line * 20)
             for n, at in enumerate(parsed):
                 self.assertLessEqual(0.5 * n, helper.HOME_WORK_BURST + helper.HOME_WORK_PER_SECOND * at + 0.6)
-            self.assertGreater(parsed[-1], 25)
+            self.assertGreater(
+                parsed[-1], (0.5 * 18 - helper.HOME_WORK_BURST) / helper.HOME_WORK_PER_SECOND)
 
     def test_a_line_longer_than_an_event_ends_the_brokers_connection_unparsed(self):
         # Parsing one of 8 MB held every thread of this process up for
