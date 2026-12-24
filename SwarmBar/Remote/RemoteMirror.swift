@@ -7,6 +7,7 @@ enum RemoteMirrorError: Error, CustomStringConvertible {
     case overBudget(String)
     case nameRefused(String)
     case conflict(String)
+    case deleted(String)
 
     var description: String {
         switch self {
@@ -15,6 +16,7 @@ enum RemoteMirrorError: Error, CustomStringConvertible {
         case .overBudget(let detail): "refused a snapshot: \(detail)"
         case .nameRefused(let path): "this Mac's file system refuses the name \(path)"
         case .conflict(let path): "another entry stands where \(path) belongs"
+        case .deleted(let path): "the mirror at \(path) was deleted while in use"
         }
     }
 }
@@ -36,6 +38,21 @@ struct RemoteMirror: Sendable {
     /// copy of this mirror, so a volume that refuses every punch is
     /// reported once rather than on every write of every poll.
     private let punchFailureLogged = PunchFailureFlag()
+    /// What the mirror remembers of the stream filling it, from one
+    /// snapshot to the next. Shared by every copy, as the files are.
+    private let notes = StreamNotes()
+
+    /// Files the mirror does not hold as the helper believes, by remote
+    /// path: the newest bytes it shipped for them were left out here, for
+    /// whatever reason. The helper goes on from what it sent, so all that
+    /// follows for such a file, an "unchanged" listing or only what was
+    /// appended since, says nothing about the copy here, and is left out
+    /// too until the file ships whole again (`reset`). RemoteStateVouch
+    /// reads each as omitted, so no row drawn from one takes keys.
+    ///
+    /// Only what the newest snapshot listed. The helper forgets a file it
+    /// did not list, and ships it whole when it comes back.
+    var behind: Set<String> { notes.current.behind }
 
     /// A file whose mirror occupies more than this is trimmed. Growth chunks
     /// append for as long as a session runs, and without a bound one long
@@ -281,6 +298,7 @@ struct RemoteMirror: Sendable {
     /// Discards the whole mirror. The next snapshot from a fresh helper
     /// stream ships every file anew.
     func reset() throws {
+        notes.current = StreamNotes.Notes()
         var info = stat()
         guard lstat(root.path, &info) == 0 else { return }
         try FileManager.default.removeItem(at: root)
@@ -296,6 +314,14 @@ struct RemoteMirror: Sendable {
     @discardableResult
     func apply(_ snapshot: RemoteSnapshot) throws -> [String] {
         let fm = FileManager.default
+        let earlier = notes.current
+        // Every home's files went at once, which is this Mac's doing (a
+        // cleaner emptied Caches) and no home's. What follows on the stream
+        // cannot bring them back, so it has to start over.
+        var rootInfo = stat()
+        if earlier.begun, lstat(root.path, &rootInfo) != 0 {
+            throw RemoteMirrorError.deleted(root.path)
+        }
         // 700 because the mirror holds other users' transcripts when the
         // helper runs as root, and Caches is otherwise readable by anything
         // running as this user with a looser umask.
@@ -318,18 +344,29 @@ struct RemoteMirror: Sendable {
         // would be written once and then outlive every later snapshot. A
         // home is held to the same bounds as a record, since everything
         // below keeps its path and its ancestors.
-        let homeURLs = snapshot.homes.compactMap { home -> URL? in
-            guard let url = mapped(home.path) else { return nil }
+        var homes: [(name: String, url: URL)] = []
+        var homeOf: [String: Int?] = [:]
+        for home in snapshot.homes {
+            guard let url = mapped(home.path) else { continue }
             guard holds(url) else {
                 warnings.append("skipped home \(home.path): \(Self.unheldReason)")
-                return nil
+                continue
             }
-            return url
+            homeOf[url.path] = homes.count
+            homes.append((DisplayText.line(home.path), url))
         }
-        let homes = homeURLs.map { Array($0.path.utf8) }
-        func inHome(_ url: URL) -> Bool {
-            let bytes = Array(url.path.utf8)
-            return homes.contains { bytes == $0 || Self.isBeneath(bytes, $0) }
+        // The home a mirror path lies in, as an index into `homes`: the
+        // innermost one, when one lies in another. Worked out once per
+        // directory, which a home's records share.
+        func home(of path: String) -> Int? {
+            if let known = homeOf[path] { return known }
+            guard path.utf8.count > root.path.utf8.count,
+                  let slash = path.utf8.lastIndex(of: Self.slash)
+            else { return nil }
+            let parent = String(path[..<slash])
+            let found = home(of: parent)
+            homeOf[parent] = found
+            return found
         }
         // A name this Mac cannot hold is that record's omission alone. The
         // name is its home's owner's to choose, and failing the snapshot
@@ -340,37 +377,63 @@ struct RemoteMirror: Sendable {
             oversized.append(url.path)
             return false
         }
-        let colliding = collidingFiles(in: snapshot)
-        let files = snapshot.files.compactMap { record -> (RemoteFileRecord, URL)? in
-            guard let url = mapped(record.path) else { return nil }
-            guard inHome(url) else {
-                warnings.append("skipped \(record.path): not in any home the snapshot lists")
-                return nil
+        // A file whose record is left out is behind from here on when the
+        // record carried bytes, since the helper now counts them as here. A
+        // record that carries none leaves the copy as good as it was.
+        var behind = Set<String>()
+        func leaveOut(_ record: RemoteFileRecord) {
+            if record.reset || !record.chunks.isEmpty || earlier.behind.contains(record.path) {
+                behind.insert(record.path)
             }
-            guard held(record.path, url) else { return nil }
+        }
+        // How many of each home's files wait to be shipped whole, which can
+        // be all of them, so they are counted rather than named.
+        var waiting: [Int: Int] = [:]
+        let colliding = collidingFiles(in: snapshot)
+        var files: [(record: RemoteFileRecord, url: URL, home: Int)] = []
+        for record in snapshot.files {
+            guard let url = mapped(record.path) else { continue }
+            guard let home = home(of: url.path) else {
+                warnings.append("skipped \(record.path): not in any home the snapshot lists")
+                leaveOut(record)
+                continue
+            }
+            guard held(record.path, url) else {
+                leaveOut(record)
+                continue
+            }
             if colliding.contains(record.path) {
                 // An omission too: whatever stands at this path stays.
                 warnings.append("skipped \(record.path): \(Self.collisionReason)")
                 oversized.append(url.path)
-                return nil
+                leaveOut(record)
+                continue
             }
             if let reason = Self.oversizeReason(record) {
                 // An omission: the mirror keeps whatever it held for this
                 // path, and no file of the named size is ever made.
                 warnings.append("skipped \(record.path): \(reason)")
                 oversized.append(url.path)
-                return nil
+                leaveOut(record)
+                continue
             }
-            return (record, url)
+            if !record.reset, earlier.behind.contains(record.path) {
+                oversized.append(url.path)
+                leaveOut(record)
+                waiting[home, default: 0] += 1
+                continue
+            }
+            files.append((record, url, home))
         }
         let dirs = snapshot.dirs.compactMap { record -> (RemoteDirRecord, URL)? in
-            guard let url = mapped(record.path), inHome(url), held(record.path, url) else { return nil }
+            guard let url = mapped(record.path), home(of: url.path) != nil, held(record.path, url)
+            else { return nil }
             return (record, url)
         }
         // An omission this Mac could never hold keeps nothing, since
         // nothing can be at its path; it is refused like a record.
         let omissions = snapshot.omitted.compactMap { omission -> URL? in
-            guard let url = mapped(omission.path), inHome(url) else { return nil }
+            guard let url = mapped(omission.path), home(of: url.path) != nil else { return nil }
             guard holds(url) else {
                 warnings.append("skipped \(omission.path): \(Self.unheldReason)")
                 return nil
@@ -378,9 +441,9 @@ struct RemoteMirror: Sendable {
             return url
         }
         let omitted = Set(omissions.map(\.path) + oversized)
-        let filePaths = Set(files.map(\.1.path))
+        let filePaths = Set(files.map(\.url.path))
 
-        let keep = Kept(files.map(\.1.path) + dirs.map(\.1.path) + omitted + homeURLs.map(\.path))
+        let keep = Kept(files.map(\.url.path) + dirs.map(\.1.path) + omitted + homes.map(\.url.path))
 
         // Sweep first, from the root, so whatever this snapshot does not
         // account for goes wherever it sits, a home no longer listed
@@ -390,11 +453,30 @@ struct RemoteMirror: Sendable {
         // there".
         try sweep(root.path, keep: keep, omitted: omitted, files: filePaths)
 
+        // A growth chunk starts where the helper believes the copy here
+        // ends. Where it does not (the file is gone, or holds something
+        // older), writing it would leave a gap that reads as part of the
+        // file, so it is left out like a ship that never landed.
+        files.removeAll { record, url, home in
+            guard !record.reset, let start = record.chunks.map(\.offset).min() else { return false }
+            var info = stat()
+            if lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, Int(info.st_size) == start {
+                return false
+            }
+            leaveOut(record)
+            waiting[home, default: 0] += 1
+            return true
+        }
+        for (home, count) in waiting.sorted(by: { $0.key < $1.key }) {
+            warnings.append("left \(count) \(count == 1 ? "file" : "files") in \(homes[home].name) "
+                + "as they were until the host ships them whole")
+        }
+
         // The budget is checked against what is left after the sweep, and
         // before anything is written, so an accepted snapshot never takes
         // the mirror past it.
         let before = usage()
-        let cost = Self.estimatedCost(files: files.map(\.0), dirs: dirs.count)
+        let cost = Self.estimatedCost(files: files.map(\.record), dirs: dirs.count)
         if let reason = budget.refusal(bytes: before.bytes + cost.bytes, entries: before.entries + cost.entries) {
             throw RemoteMirrorError.overBudget(reason)
         }
@@ -405,7 +487,7 @@ struct RemoteMirror: Sendable {
         // megabytes at most, since the helper's byte budgets bound the
         // files it ships fresh.
         let fill = files.reduce(0) { total, item in
-            let (record, url) = item
+            let (record, url, _) = item
             var info = stat()
             let end = !record.reset && lstat(url.path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG
                 ? Int(info.st_size) : 0
@@ -442,15 +524,19 @@ struct RemoteMirror: Sendable {
             var info = stat()
             return lstat(url.path, &info) == 0 ? Int(info.st_blocks) * 512 : 0
         }
-        for (record, url) in files {
+        for (record, url, _) in files {
             do {
                 let start = allocated(url)
                 defer { grown += allocated(url) - start }
-                warnings += try write(record, to: url)
+                let skipped = try write(record, to: url)
+                if !skipped.isEmpty { leaveOut(record) }
+                warnings += skipped
             } catch where Self.isNameRefusal(error) {
                 warnings.append("skipped \(record.path): \(Self.unheldReason)")
+                leaveOut(record)
             } catch where Self.isConflict(error) {
                 warnings.append("skipped \(record.path): \(Self.collisionReason)")
+                leaveOut(record)
             }
             if let reason = budget.refusal(bytes: before.bytes + grown, entries: 0) {
                 throw RemoteMirrorError.overBudget(reason)
@@ -477,6 +563,7 @@ struct RemoteMirror: Sendable {
         if let reason = budget.refusal(bytes: after.bytes, entries: after.entries) {
             throw RemoteMirrorError.overBudget(reason)
         }
+        notes.current = StreamNotes.Notes(begun: true, behind: behind)
         return warnings
     }
 
@@ -930,6 +1017,23 @@ struct RemoteMirror: Sendable {
             start = window.index(after: newline)
         }
         return nil
+    }
+}
+
+/// What a mirror remembers between the snapshots of one stream.
+private final class StreamNotes: Sendable {
+    struct Notes {
+        /// Whether a snapshot of this stream has been applied.
+        var begun = false
+        /// See RemoteMirror.behind.
+        var behind: Set<String> = []
+    }
+
+    private let stored = Mutex(Notes())
+
+    var current: Notes {
+        get { stored.withLock { $0 } }
+        set { stored.withLock { $0 = newValue } }
     }
 }
 

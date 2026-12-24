@@ -964,6 +964,150 @@ struct RemoteMirrorTests {
         #expect(try bytes(try #require(mirror.local(other))) == Data("{}\n".utf8))
     }
 
+    // MARK: Files the mirror is behind on
+
+    /// The helper counts a file as shipped once it has sent it. When this
+    /// Mac left that ship out, the next listing says "unchanged" and the
+    /// one after sends only what was appended, neither of which can land on
+    /// a file the mirror never had.
+    @Test("a ship the mirror left out is waited for, never grown over")
+    func aSkippedShipIsNeverGrownOver() throws {
+        let mirror = makeMirror()
+        defer { try? mirror.reset() }
+        let base = "/home/u/.codex/sessions/2026/08/01/"
+        let path = base + "rollout-x.jsonl", twin = base + "rollout-X.jsonl"
+        func apply(_ files: [RemoteFileRecord]) throws -> RemoteStateVouch.Index {
+            let next = snapshot(files: files)
+            try mirror.apply(next)
+            return RemoteStateVouch.index(next, mirror: mirror)
+        }
+        let local = try #require(mirror.local(path))
+
+        // Two names this Mac holds as one, so neither ship is taken.
+        var index = try apply([
+            file(path, size: 4, chunks: [(0, "one\n")]), file(twin, size: 4, chunks: [(0, "ONE\n")]),
+        ])
+        #expect(!exists(local))
+        #expect(index.omitted.contains(path))
+
+        // The twin goes, and the helper has nothing new to say about the
+        // file it believes was taken: no empty file of its size is made.
+        index = try apply([file(path, size: 4, reset: false, chunks: [])])
+        #expect(!exists(local))
+        #expect(index.omitted.contains(path) && !index.listed.contains(path))
+
+        // Nor is what was appended written at its offset over a hole.
+        index = try apply([file(path, size: 8, reset: false, chunks: [(4, "two\n")])])
+        #expect(!exists(local))
+        #expect(index.omitted.contains(path) && !index.listed.contains(path))
+
+        // Shipped whole again, it lands, and grows as any file does.
+        index = try apply([file(path, size: 12, chunks: [(0, "one\ntwo\nsix\n")])])
+        #expect(try bytes(local) == Data("one\ntwo\nsix\n".utf8))
+        #expect(index.listed.contains(path) && !index.omitted.contains(path))
+        index = try apply([file(path, size: 16, reset: false, chunks: [(12, "ten\n")])])
+        #expect(try bytes(local) == Data("one\ntwo\nsix\nten\n".utf8))
+        #expect(index.listed.contains(path))
+    }
+
+    /// The same when the mirror does hold an earlier copy: it stays as it
+    /// was, whatever its size, until a whole ship replaces it.
+    @Test("an earlier copy is kept, unvouched, while the mirror is behind")
+    func anEarlierCopyIsKeptWhileBehind() throws {
+        let mirror = makeMirror()
+        defer { try? mirror.reset() }
+        let path = "/home/u/.codex/sessions/rollout-a.jsonl"
+        let twin = "/home/u/.codex/sessions/rollout-A.jsonl"
+        try mirror.apply(snapshot(files: [file(path, size: 4, chunks: [(0, "one\n")])]))
+        // Rewritten at the same size, and left out: size alone cannot tell
+        // the copy held here from the one the helper shipped.
+        try mirror.apply(snapshot(files: [
+            file(path, size: 4, chunks: [(0, "new\n")]), file(twin, size: 4, chunks: [(0, "ONE\n")]),
+        ]))
+        for record in [file(path, size: 4, reset: false, chunks: []),
+                       file(path, size: 8, reset: false, chunks: [(4, "two\n")])] {
+            let next = snapshot(files: [record])
+            try mirror.apply(next)
+            #expect(try bytes(try #require(mirror.local(path))) == Data("one\n".utf8))
+            #expect(RemoteStateVouch.index(next, mirror: mirror).omitted.contains(path))
+        }
+    }
+
+    @Test("a growth chunk that does not start where the mirror's copy ends is left out")
+    func growthOverAGapIsLeftOut() throws {
+        let mirror = makeMirror()
+        defer { try? mirror.reset() }
+        let absent = "/home/u/.codex/sessions/absent.jsonl"
+        let short = "/home/u/.codex/sessions/short.jsonl"
+        try mirror.apply(snapshot(files: [file(short, size: 4, chunks: [(0, "one\n")])]))
+        let next = snapshot(files: [
+            file(absent, size: 8, reset: false, chunks: [(4, "two\n")]),
+            file(short, size: 12, reset: false, chunks: [(8, "two\n")]),
+        ])
+        let warnings = try mirror.apply(next)
+        #expect(!exists(try #require(mirror.local(absent))))
+        #expect(try bytes(try #require(mirror.local(short))) == Data("one\n".utf8))
+        #expect(RemoteStateVouch.index(next, mirror: mirror).omitted == [absent, short])
+        #expect(warnings.count == 1 && warnings[0].contains("2 files in /home/u"))
+    }
+
+    /// A presence lock is only ever listed, never shipped, so leaving one
+    /// listing out leaves nothing to wait for.
+    @Test("a file that is only listed lands as soon as nothing stands in its way")
+    func onlyListedFileIsNotWaitedFor() throws {
+        let mirror = makeMirror()
+        defer { try? mirror.reset() }
+        let presence = "/home/u/.gemini/antigravity-cli/presence/"
+        let lock = file(presence + "c.lock", size: 0, reset: false, chunks: [])
+        try mirror.apply(snapshot(files: [lock, file(presence + "C.lock", size: 0, reset: false, chunks: [])]))
+        #expect(!exists(try #require(mirror.local(lock.path))))
+        try mirror.apply(snapshot(files: [lock]))
+        #expect(exists(try #require(mirror.local(lock.path))))
+    }
+
+    @Test("what the mirror is behind on is only what the newest snapshot lists")
+    func behindHoldsOnlyWhatIsListed() throws {
+        let mirror = makeMirror()
+        defer { try? mirror.reset() }
+        for poll in 0..<5 {
+            let clash = (0..<10).flatMap { index in
+                ["a", "A"].map { file("/home/u/.codex/\(poll)-\(index)-\($0)", size: 1, chunks: [(0, "x")]) }
+            }
+            try mirror.apply(snapshot(files: clash))
+            #expect(mirror.behind == Set(clash.map(\.path)))
+        }
+        // The helper forgets a file it no longer lists, so it comes back
+        // whole, and is taken.
+        let back = "/home/u/.codex/0-0-a"
+        try mirror.apply(snapshot(files: [file(back, size: 1, chunks: [(0, "x")])]))
+        #expect(mirror.behind.isEmpty)
+        #expect(try bytes(try #require(mirror.local(back))) == Data("x".utf8))
+        // A new stream ships everything whole, so it starts with nothing.
+        try mirror.apply(snapshot(files: [
+            file(back, size: 1, chunks: [(0, "x")]), file("/home/u/.codex/0-0-A", size: 1, chunks: [(0, "x")]),
+        ]))
+        #expect(!mirror.behind.isEmpty)
+        try mirror.reset()
+        #expect(mirror.behind.isEmpty)
+    }
+
+    /// A cache cleaner can empty Caches while the app runs. No growth or
+    /// "unchanged" listing on the stream can bring the files back, so it
+    /// must end, as for a full disk, and not be read as homes gone quiet.
+    @Test("a mirror deleted while its stream runs fails the snapshot, so the stream starts over")
+    func aDeletedMirrorEndsTheStream() throws {
+        let mirror = makeMirror()
+        defer { try? mirror.reset() }
+        let path = "/home/u/.kimi-code/session_index.jsonl"
+        try mirror.apply(snapshot(files: [file(path, size: 3, chunks: [(0, "{}\n")])]))
+        try FileManager.default.removeItem(at: mirror.root)
+        let unchanged = snapshot(files: [file(path, size: 3, reset: false, chunks: [])])
+        #expect(throws: RemoteMirrorError.self) { try mirror.apply(unchanged) }
+        try mirror.reset()
+        try mirror.apply(snapshot(files: [file(path, size: 3, chunks: [(0, "{}\n")])]))
+        #expect(try bytes(try #require(mirror.local(path))) == Data("{}\n".utf8))
+    }
+
     // MARK: What writing a snapshot may cost
 
     private static let megabyte = 1024 * 1024
