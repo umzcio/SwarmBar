@@ -137,10 +137,13 @@ struct CompactSessionRow: View {
             // neither can reach it the row says where to go instead.
             if case .waitingApproval = session.status {
                 if let note = terminalOnlyNote {
+                    // As tall as the buttons it stands in for, so that the
+                    // rows below stay put when those come and go.
                     Text(note)
                         .swarmFont(.meta)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                        .frame(minHeight: 20 * scale)
                 } else if approvesInline {
                     MicroButton(.approve, help: "Approve") { store.approve(session) }
                         .countsOnceStill(session)

@@ -229,8 +229,9 @@ struct ApprovalRowPlacementTests {
                 completion: @escaping @MainActor (SessionStore.ReplyResult) -> Void
             ) {}
         }
-        let remote = session(.waitingApproval(command: "ls"), tool: .codex, host: "example-host")
-        let below = session(.waitingApproval(command: "make"), tool: .codex, host: "example-host")
+        // A name short enough that nothing else makes the row taller.
+        let remote = session(.waitingApproval(command: "ls"), tool: .codex, host: "box")
+        let below = session(.waitingApproval(command: "make"), tool: .codex, host: "box")
         let panes = Panes()
         panes.unreachable = [remote.id]
         let popover = Popover([remote, below], compact: compact)
