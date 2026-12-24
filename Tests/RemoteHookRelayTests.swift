@@ -1059,13 +1059,25 @@ struct RemoteHookRelayTests {
     // MARK: - One user's flood, end to end
 
     /// Posts to a hook socket as a bridge does, `count` times over one after
-    /// another, and prints the last answer.
+    /// another, and prints the last answer. It waits for the socket, which
+    /// a helper that has just started may still be setting up.
     private static let poster = """
-    import json, socket, sys
+    import json, socket, sys, time
     path, event, count, body = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4].encode()
+    deadline = time.monotonic() + 20
+    def connect():
+        while True:
+            client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                client.connect(path)
+                return client
+            except (FileNotFoundError, ConnectionRefusedError):
+                client.close()
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(0.02)
     for _ in range(count):
-        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        client.connect(path)
+        client = connect()
         client.sendall(("POST /hook/%s HTTP/1.1\\r\\nHost: swarmbar\\r\\nContent-Length: %d\\r\\n\\r\\n"
                         % (event, len(body))).encode() + body)
         got = b""
@@ -1113,7 +1125,6 @@ struct RemoteHookRelayTests {
         let channel = SSHChannel(
             launch: .local(python: "/usr/bin/python3", script: script.path, homes: homes), log: { _ in })
         _ = try await channel.request("ping")
-        #expect(homes.allSatisfy { fm.fileExists(atPath: $0 + "/.swarmbar/hook.sock") })
 
         let (flood, _) = try post("Stop", to: homes[0], count: 1_500, body: ["session_id": UUID().uuidString])
         await wait { !flood.isRunning }

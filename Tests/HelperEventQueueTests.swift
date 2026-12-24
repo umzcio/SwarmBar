@@ -13,6 +13,14 @@ struct HelperEventQueueTests {
     private let limits = EventLimits(
         lineBytes: 1_000, queuedEvents: 40, queuedBytes: 20_000, homeEvents: 10, homeBytes: 5_000)
 
+    /// A queue whose clock stands still, so that every event costs the same
+    /// and homes go round in the order they came. Turns follow real time
+    /// otherwise, and no test's order may depend on that.
+    private func stillQueue() -> EventQueue {
+        let now = SuspendingClock.now
+        return EventQueue(limits: limits, now: { now })
+    }
+
     private func hook(_ home: String?, rid: String? = nil, held: Bool = false) -> EventQueue.Arrival {
         .init(name: "hook", home: home, rid: rid, held: held)
     }
@@ -37,7 +45,7 @@ struct HelperEventQueueTests {
 
     @Test("a home past its share loses its own events, and another home's come next")
     func aFloodingHomePaysAlone() async {
-        let queue = EventQueue(limits: limits)
+        let queue = stillQueue()
         for n in 0..<10 {
             #expect(queue.offer(line("a\(n)"), hook("/home/a", rid: "a\(n)"), generation: 1) == .queued)
         }
@@ -144,7 +152,7 @@ struct HelperEventQueueTests {
 
     @Test("a home's share is bounded in bytes too, and one line past the ceiling costs its home only")
     func aHomePaysForItsBytes() {
-        let queue = EventQueue(limits: limits)
+        let queue = stillQueue()
         for _ in 0..<5 {
             #expect(queue.offer(line("a", bytes: 1_000), hook("/home/a"), generation: 1) == .queued)
         }
@@ -159,13 +167,13 @@ struct HelperEventQueueTests {
     /// it is the helper that is broken.
     @Test("events naming no home share one place, and past it the queue overflows")
     func namelessEventsOverflow() {
-        let queue = EventQueue(limits: limits)
+        let queue = stillQueue()
         for _ in 0..<10 {
             #expect(queue.offer(line("x"), hook(nil), generation: 1) == .queued)
         }
         #expect(queue.offer(line("x"), hook(nil), generation: 1) == .overflowed)
         #expect(queue.offer(line("b"), hook("/home/b"), generation: 1) == .queued)
-        #expect(EventQueue(limits: limits).offer(line("x", bytes: 1_001), hook(nil), generation: 1) == .overflowed)
+        #expect(stillQueue().offer(line("x", bytes: 1_001), hook(nil), generation: 1) == .overflowed)
         // A name no home could have is no name: the queue would keep it.
         let long = String(repeating: "x", count: RemoteMirror.maxRemotePathBytes + 1)
         #expect(queue.offer(line("x"), hook(long), generation: 1) == .overflowed)
@@ -173,7 +181,7 @@ struct HelperEventQueueTests {
 
     @Test("more than the queue holds with every home inside its share overflows it")
     func manyHomesOverflow() {
-        let queue = EventQueue(limits: limits)
+        let queue = stillQueue()
         for n in 0..<40 {
             #expect(queue.offer(line("x"), hook("/home/\(n)"), generation: 1) == .queued)
         }
@@ -185,7 +193,7 @@ struct HelperEventQueueTests {
     /// over, so nothing its own home or any other has queued keeps it out.
     @Test("the end of a hold always gets through, behind its request")
     func theEndOfAHoldAlwaysFits() async {
-        let queue = EventQueue(limits: limits)
+        let queue = stillQueue()
         #expect(queue.offer(line("ask"), hook("/home/a", rid: "r1", held: true), generation: 1) == .queued)
         for home in ["/home/a", "/home/b", "/home/c", "/home/d"] {
             for _ in 0..<20 { _ = queue.offer(line("."), hook(home), generation: 1) }
@@ -202,7 +210,7 @@ struct HelperEventQueueTests {
     /// Helpers before this one left the home out of it.
     @Test("an end that names no home counts against the home that asked")
     func anUnnamedEndIsTheAskersOwn() async {
-        let queue = EventQueue(limits: limits)
+        let queue = stillQueue()
         _ = queue.offer(line("a ask"), hook("/home/a", rid: "ra", held: true), generation: 1)
         _ = queue.offer(line("b ask"), hook("/home/b", rid: "rb", held: true), generation: 1)
         _ = queue.offer(line("b more"), hook("/home/b"), generation: 1)
@@ -213,7 +221,7 @@ struct HelperEventQueueTests {
 
     @Test("an end to a request the relay was never told of says nothing and takes no room")
     func aStrayEndIsDropped() {
-        let queue = EventQueue(limits: limits)
+        let queue = stillQueue()
         for n in 0..<500 {
             #expect(queue.offer(line("."), end("r\(n)"), generation: 1) == .ignored)
         }
@@ -245,7 +253,7 @@ struct HelperEventQueueTests {
 
     @Test("a held request nobody could answer is not queued")
     func aHeldRequestNeedsAnID() {
-        let queue = EventQueue(limits: limits)
+        let queue = stillQueue()
         #expect(queue.offer(line("."), hook("/home/a", rid: nil, held: true), generation: 1) == .ignored)
         let long = String(repeating: "r", count: EventQueue.maxRequestIDBytes + 1)
         #expect(queue.offer(line("."), hook("/home/a", rid: long, held: true), generation: 1) == .ignored)
@@ -256,7 +264,7 @@ struct HelperEventQueueTests {
     /// asking once it has.
     @Test("the requests remembered for a home are bounded, the newest kept")
     func rememberedRequestsAreBounded() async {
-        let queue = EventQueue(limits: limits)
+        let queue = stillQueue()
         let asked = EventQueue.maxAskingPerHome + 5
         for n in 0..<asked {
             #expect(queue.offer(line("."), hook("/home/a", rid: "r\(n)", held: true), generation: 1) == .queued)
@@ -265,7 +273,7 @@ struct HelperEventQueueTests {
         #expect(queue.offer(line("."), end("r0"), generation: 1) == .ignored)
         #expect(queue.offer(line("."), end("r\(asked - 1)"), generation: 1) == .queued)
         // Across homes there is a bound as well, which no real host reaches.
-        let many = EventQueue(limits: limits)
+        let many = stillQueue()
         for n in 0..<EventQueue.maxAsking {
             #expect(many.offer(line("."), hook("/home/\(n)", rid: "r", held: true), generation: 1) == .queued)
             _ = await many.next()
@@ -277,7 +285,7 @@ struct HelperEventQueueTests {
     /// the relay hears, and nothing it had queued can change that.
     @Test("an exited helper is the relay's next event, and what it had queued is gone")
     func anExitComesFirst() async {
-        let queue = EventQueue(limits: limits)
+        let queue = stillQueue()
         for n in 0..<10 {
             _ = queue.offer(line("a\(n)"), hook("/home/a", rid: "a\(n)", held: true), generation: 1)
         }
@@ -302,7 +310,7 @@ struct HelperEventQueueTests {
 
     @Test("a reader waits for the next event, and ends with the queue or its own task")
     func aReaderWaits() async {
-        let queue = EventQueue(limits: limits)
+        let queue = stillQueue()
         let reader = Task { await queue.next()?.payload }
         try? await Task.sleep(for: .milliseconds(20))
         _ = queue.offer(line("one"), hook("/home/a"), generation: 1)
@@ -313,7 +321,7 @@ struct HelperEventQueueTests {
         cancelled.cancel()
         #expect(await cancelled.value)
 
-        let other = EventQueue(limits: limits)
+        let other = stillQueue()
         _ = other.offer(line("kept"), hook("/home/a"), generation: 1)
         other.finish()
         // What was queued is still handed over, then the end.
