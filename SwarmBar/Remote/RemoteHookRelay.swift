@@ -139,9 +139,10 @@ final class RemoteHookRelay {
     /// otherwise spend it on the main actor once per event, starving the
     /// popover and every other host. Events are still taken one at a time,
     /// and each home's in order, so a hook_resolved never overtakes its hook.
-    /// The homes take turns, so one whose events are slow to read keeps no
-    /// other waiting for more than one of them, and what comes faster than
-    /// this keeps up is dropped from the home that sends it (EventQueue).
+    /// The homes take turns by the time this spends on them, so one whose
+    /// events are slow to read slows only its own, and what comes faster
+    /// than this keeps up is dropped from the home that sends it
+    /// (EventQueue).
     func run() async {
         for await event in events {
             if Task.isCancelled { break }

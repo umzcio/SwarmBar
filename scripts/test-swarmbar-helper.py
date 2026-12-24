@@ -4997,6 +4997,40 @@ class HookBudgetTests(unittest.TestCase):
         self.assertLessEqual(order.index(self.b), 3)
         self.assertEqual([e["n"] for e in self.sink.events if e["home"] == self.a], list(range(200)))
 
+    def test_turns_on_the_line_follow_what_each_home_sends(self):
+        # One line each in turn would let a home of the longest events hold
+        # another to one of its own for each of those, on a slow link.
+        self.sink.gate = threading.Event()
+        self.addCleanup(self.sink.gate.set)
+        self.assertTrue(self.relay.emit({"event": "hook", "home": "/first"}))
+        self.assertTrue(wait_until(lambda: self.relay.waiting == 0))
+        for n in range(4):
+            self.assertTrue(self.relay.emit({"event": "hook", "home": self.a, "pad": "x" * 500000}))
+        for n in range(200):
+            self.assertTrue(self.relay.emit({"event": "hook", "home": self.b, "n": n}))
+        self.sink.gate.set()
+        self.assertTrue(wait_until(lambda: len(self.sink.events) == 205))
+        order = [e["home"] for e in self.sink.events[1:]]
+        last_of_b = len(order) - 1 - order[::-1].index(self.b)
+        self.assertLessEqual(order[:last_of_b].count(self.a), 1)
+
+    def test_a_quiet_home_is_owed_no_more_than_its_turn(self):
+        long = {"event": "hook", "pad": "x" * 100000}
+        for _ in range(30):
+            self.assertTrue(self.relay.emit(dict(long, home=self.a)))
+        self.assertTrue(wait_until(lambda: len(self.sink.events) == 30))
+        self.sink.gate = threading.Event()
+        self.addCleanup(self.sink.gate.set)
+        self.assertTrue(self.relay.emit({"event": "hook", "home": "/first"}))
+        self.assertTrue(wait_until(lambda: self.relay.waiting == 0))
+        for home in (self.a, self.b):
+            for _ in range(20):
+                self.assertTrue(self.relay.emit(dict(long, home=home)))
+        self.sink.gate.set()
+        self.assertTrue(wait_until(lambda: len(self.sink.events) == 71))
+        order = [e["home"] for e in self.sink.events[31:]]
+        self.assertIn(order[:20].count(self.a), range(8, 13))
+
     def test_what_waits_for_the_mac_is_bounded_in_bytes(self):
         self.sink.gate = threading.Event()
         self.addCleanup(self.sink.gate.set)

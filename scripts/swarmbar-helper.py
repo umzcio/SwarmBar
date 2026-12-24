@@ -4531,8 +4531,9 @@ MAX_BROKER_LINE = 8 * 1024 * 1024
 # (uuid4().hex, with room to spare), an account no longer than http.server
 # lets a header line run, and a whole event line no longer than the most an
 # owner sends for a body at MAX_HOOK_BODY, which python's escaping can grow
-# to six bytes for each one read. The Mac drops its whole channel, every
-# home's holds with it, for one event line past 4 MB.
+# to six bytes for each one read. For one event line past 4 MB the Mac goes
+# without the event, and an older one drops its whole channel, every home's
+# holds with it.
 RELAYED_RID = re.compile(r"^[0-9A-Za-z_-]{1,64}$")
 HOOK_HEADER_MAX = 65536
 MAX_RELAYED_EVENT = 2 * 1024 * 1024
@@ -6361,6 +6362,8 @@ class HomeShare(object):
         # take is what they are counted as.
         self.lines = collections.deque()
         self.lines_bytes = 0
+        # Bytes written for this home, in step with the others' (next_line).
+        self.sent = 0
         self.told = set()
         # Dropped since the last snapshot: over the rate, and for want of
         # room while the Mac was not reading.
@@ -6387,8 +6390,8 @@ class HookRelay(object):
     """Every hook home this helper serves or follows. `emit` takes one line
     for this helper's Mac; it is write_text except in tests. Events wait for
     one writer thread, so a Mac that stops reading never stalls a request or
-    another Mac, and each home has its own share of the wait and its own
-    turn, so one home's events never stand in another's way."""
+    another Mac, and each home has its own share of the wait and of the
+    line, so one home's events never stand in another's way."""
 
     def __init__(self, emit=None, clock=None):
         self.write = emit if emit is not None else write_text
@@ -6400,8 +6403,10 @@ class HookRelay(object):
         self.lock = threading.Lock()
         self.closed = False
         self.shares = {}
-        # The shares with an event waiting, next to be written first.
-        self.turns = collections.deque()
+        # The shares with an event waiting, and where the one written last
+        # stood in bytes (next_line).
+        self.turns = []
+        self.reached = 0
         self.ready = threading.Condition(self.lock)
         # All that waits, in events and in bytes.
         self.waiting = 0
@@ -6470,6 +6475,7 @@ class HookRelay(object):
             elif message.get("held"):
                 share.told.add(rid)
             if not share.lines:
+                share.sent = max(share.sent, self.reached)
                 self.turns.append(share)
             share.lines.append(line)
             share.lines_bytes += size
@@ -6479,10 +6485,17 @@ class HookRelay(object):
         return True
 
     def next_line(self):
-        """The next line to write, from each home with one waiting in turn.
-        The caller holds the lock and knows there is one."""
-        share = self.turns.popleft()
+        """The next line to write: from the home that has had the least
+        written for it, the longest waiting where that is even. One line
+        each in turn would hold a home of short events to one for every long
+        one of another's, on a link slow enough for lines to wait. A home
+        that has been quiet starts level with the rest. The caller holds the
+        lock and knows there is one."""
+        share = min(self.turns, key=lambda share: share.sent)
+        self.turns.remove(share)
+        self.reached = share.sent
         line = share.lines.popleft()
+        share.sent += len(line)
         if share.lines:
             self.turns.append(share)
         share.lines_bytes -= len(line)

@@ -56,6 +56,92 @@ struct HelperEventQueueTests {
         #expect(queue.offer(line("a"), hook("/home/a"), generation: 1) == .queued)
     }
 
+    /// A clock the test moves, for what handling an event took.
+    private final class HandClock: Sendable {
+        private let time = Mutex(SuspendingClock.now)
+        var now: SuspendingClock.Instant { time.withLock { $0 } }
+        func advance(_ duration: Duration) { time.withLock { $0 = $0.advanced(by: duration) } }
+    }
+
+    /// Takes events as the relay does, one after another, each costing what
+    /// its home's do, until `home` has nothing left. Says how many of the
+    /// other homes' were handled on the way.
+    private func drain(
+        _ queue: EventQueue, _ clock: HandClock, until home: String, count: Int, cost: (String) -> Duration,
+        after: (String) -> Void = { _ in }
+    ) async -> Int {
+        var mine = 0, others = 0
+        while mine < count, let event = await queue.next() {
+            let from = String(decoding: event.payload, as: UTF8.self)
+            clock.advance(cost(from))
+            if from == home { mine += 1 } else { others += 1 }
+            after(from)
+        }
+        return others
+    }
+
+    /// The relay reads the sending home's state for every event, in files
+    /// the home sizes. Taking one from each in turn let a home of slow ones
+    /// hold a busy, honest home to a few a second, so that its approvals
+    /// waited behind its own status events and were at last dropped.
+    @Test("homes take turns by the time their events cost, not by their number")
+    func turnsFollowCost() async {
+        let clock = HandClock()
+        let queue = EventQueue(limits: .standard, now: { clock.now })
+        for _ in 0..<200 {
+            _ = queue.offer(line("/slow"), hook("/slow"), generation: 1)
+            _ = queue.offer(line("/busy"), hook("/busy"), generation: 1)
+        }
+        let slow = await drain(queue, clock, until: "/busy", count: 200) {
+            $0 == "/slow" ? .milliseconds(300) : .milliseconds(3)
+        }
+        // 600 ms of the busy home's, so about as much of the slow one's.
+        #expect(slow <= 3, "\(slow) slow events ran first")
+    }
+
+    /// Having nothing queued at the moment is no way out of it: here the
+    /// home comes back only once the relay has moved on to another's event.
+    @Test("a home sending one slow event at a time still pays for the last")
+    func aCostIsRemembered() async {
+        let clock = HandClock()
+        let queue = EventQueue(limits: .standard, now: { clock.now })
+        let queued = Mutex(true)
+        _ = queue.offer(line("/slow"), hook("/slow"), generation: 1)
+        for _ in 0..<200 { _ = queue.offer(line("/busy"), hook("/busy"), generation: 1) }
+        let slow = await drain(
+            queue, clock, until: "/busy", count: 200,
+            cost: { $0 == "/slow" ? .milliseconds(300) : .milliseconds(3) },
+            after: { from in
+                if from == "/slow" {
+                    queued.withLock { $0 = false }
+                } else if queued.withLock({ let was = $0; $0 = true; return !was }) {
+                    _ = queue.offer(line("/slow"), hook("/slow"), generation: 1)
+                }
+            })
+        #expect(slow >= 1 && slow <= 3, "\(slow) slow events ran first")
+    }
+
+    /// Nor does a quiet hour earn a home the right to go first for as long,
+    /// or one event the Mac slept through put its home behind for good.
+    @Test("a home is neither owed for being quiet nor in debt for more than one event")
+    func creditAndDebtAreBounded() async {
+        let clock = HandClock()
+        let queue = EventQueue(limits: .standard, now: { clock.now })
+        for _ in 0..<100 { _ = queue.offer(line("/old"), hook("/old"), generation: 1) }
+        _ = await drain(queue, clock, until: "/old", count: 50, cost: { _ in .milliseconds(10) })
+        for _ in 0..<100 { _ = queue.offer(line("/new"), hook("/new"), generation: 1) }
+        let new = await drain(queue, clock, until: "/old", count: 20, cost: { _ in .milliseconds(10) })
+        #expect(new >= 18 && new <= 22, "\(new) of the newcomer's for 20 of the other's")
+
+        let after = EventQueue(limits: .standard, now: { clock.now })
+        for _ in 0..<2_000 { _ = after.offer(line("/other"), hook("/other"), generation: 1) }
+        _ = after.offer(line("/slept"), hook("/slept"), generation: 1)
+        _ = after.offer(line("/slept"), hook("/slept"), generation: 1)
+        let waited = await drain(
+            after, clock, until: "/slept", count: 2, cost: { $0 == "/slept" ? .seconds(3600) : .milliseconds(10) })
+        #expect(waited <= 1 + Int(EventQueue.maxEventCost / .milliseconds(10)), "waited behind \(waited)")
+    }
+
     @Test("a home's share is bounded in bytes too, and one line past the ceiling costs its home only")
     func aHomePaysForItsBytes() {
         let queue = EventQueue(limits: limits)

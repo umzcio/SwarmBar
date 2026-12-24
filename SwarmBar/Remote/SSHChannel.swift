@@ -181,10 +181,11 @@ final class EventTicket: Sendable {
 
 /// The events of one channel on their way to the relay, across every helper
 /// process it runs. Each home's stay in the order they came, and the homes
-/// take turns: the relay reads the sending home's state for each event, in
-/// files that home sizes, and in one line a home with a few hundred slow
-/// ones queued kept every other home's held request from the screen for
-/// minutes.
+/// take turns by the time their events take. The relay reads the sending
+/// home's state for each one, in files that home sizes, so in a single line
+/// a few hundred slow ones kept every other home's held request from the
+/// screen for minutes, and even turn by turn a home of slow events held a
+/// busy one to a few a second.
 final class EventQueue: Sendable {
     /// What the queue has to know of an event line, read off it by the
     /// channel's reader. A home or an id longer than any real one is none at
@@ -227,6 +228,13 @@ final class EventQueue: Sendable {
     static let maxAsking = 2048
     /// The line that ends one holds its id and its home's path.
     static let maxHoldEndBytes = 16 * 1024
+    /// The most one event is counted as taking. The relay can be kept from
+    /// one by something else entirely, and no home should be put behind the
+    /// rest for longer than this for it.
+    static let maxEventCost = Duration.seconds(1)
+    /// Homes with nothing queued whose last events are still remembered,
+    /// past as many again as have something. More than any host has.
+    static let maxIdleHomes = 1024
 
     let budget: EventBudget
 
@@ -235,32 +243,59 @@ final class EventQueue: Sendable {
         /// to hear of it.
         var exited: HelperEvent?
         var exitedGeneration = 0
-        /// Queued events by home, oldest first, and whose turn is next.
+        /// Queued events by home, oldest first, and the homes that have
+        /// any, in the order they last came or were served.
         var lines: [String?: [HelperEvent]] = [:]
         var turns: [String?] = []
+        /// The time each home's events have taken, and where the home served
+        /// last stood. One with something new to say starts no further back
+        /// than that, so none is owed for having been quiet, and what its
+        /// last event took is remembered while it has nothing queued, so
+        /// sending one at a time is no way around paying for them.
+        var spent: [String?: Duration] = [:]
+        var reached = Duration.zero
+        /// Whose event the relay is on, and since when.
+        var serving: (home: String?, since: SuspendingClock.Instant)?
         /// Held requests the relay was given and not yet the end of, by
         /// home, oldest first.
         var asking: [String: [String]] = [:]
         var finished = false
 
         mutating func append(_ event: HelperEvent, home: String?) {
-            if lines[home] == nil { turns.append(home) }
+            if lines[home] == nil {
+                turns.append(home)
+                spent[home] = max(spent[home] ?? .zero, reached)
+                if spent.count > 2 * lines.count + EventQueue.maxIdleHomes {
+                    spent = spent.filter { lines[$0.key] != nil || $0.key == home }
+                }
+            }
             lines[home, default: []].append(event)
         }
 
-        mutating func next() -> HelperEvent? {
+        /// The relay is back for another event at `now`, done with the last.
+        mutating func next(at now: SuspendingClock.Instant) -> HelperEvent? {
+            if let serving {
+                spent[serving.home, default: reached] += min(
+                    serving.since.duration(to: now), EventQueue.maxEventCost)
+                self.serving = nil
+            }
             if let exited {
                 self.exited = nil
                 return exited
             }
-            guard !turns.isEmpty else { return nil }
-            let home = turns.removeFirst()
+            // The first of those that have had the least, so homes whose
+            // events take the same go round in order.
+            let costs = turns.map { spent[$0] ?? .zero }
+            guard let turn = costs.indices.min(by: { costs[$0] < costs[$1] }) else { return nil }
+            let home = turns.remove(at: turn)
             guard var line = lines.removeValue(forKey: home), !line.isEmpty else { return nil }
             let event = line.removeFirst()
             if !line.isEmpty {
                 lines[home] = line
                 turns.append(home)
             }
+            reached = costs[turn]
+            serving = (home, now)
             return event
         }
 
@@ -292,7 +327,11 @@ final class EventQueue: Sendable {
     private let bell: AsyncStream<Void>
     private let ring: AsyncStream<Void>.Continuation
 
-    init(limits: EventLimits) {
+    /// Stands still while the Mac sleeps, so no home is charged a night.
+    private let now: @Sendable () -> SuspendingClock.Instant
+
+    init(limits: EventLimits, now: @escaping @Sendable () -> SuspendingClock.Instant = { .now }) {
+        self.now = now
         budget = EventBudget(limits: limits)
         (bell, ring) = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
     }
@@ -347,6 +386,9 @@ final class EventQueue: Sendable {
                 name: HelperEvent.helperExited, payload: Data(), generation: state.exitedGeneration)
             state.lines = [:]
             state.turns = []
+            state.spent = [:]
+            state.reached = .zero
+            state.serving = nil
             state.asking = [:]
         }
         ring.yield()
@@ -362,13 +404,14 @@ final class EventQueue: Sendable {
     /// when the task asking is cancelled.
     func next() async -> HelperEvent? {
         while true {
-            let (event, finished) = state.withLock { ($0.next(), $0.finished) }
+            let time = now()
+            let (event, finished) = state.withLock { ($0.next(at: time), $0.finished) }
             if let event { return event }
             if finished { return nil }
             var rings = bell.makeAsyncIterator()
             guard await rings.next() != nil else {
                 // Finished, perhaps with an event queued since the look above.
-                return Task.isCancelled ? nil : state.withLock { $0.next() }
+                return Task.isCancelled ? nil : state.withLock { $0.next(at: time) }
             }
         }
     }
