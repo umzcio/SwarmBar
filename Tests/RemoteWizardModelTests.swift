@@ -553,15 +553,15 @@ struct RemoteWizardModelTests {
             #expect(!model.isUndone("devbox"))
         }
         #expect(model.plan(for: "devbox")?.changes == [])
-        #expect(model.nothingListed(for: "devbox") == "Nothing to change in the homes SwarmBar could read.")
-        #expect(model.undoWarning(for: "devbox") == RemoteWizardModel.homesLeftOutOfUndo)
+        #expect(model.nothingListed(for: "devbox") == "Nothing to change in the homes this plan covers.")
+        #expect(model.planWarning(for: "devbox") == RemoteWizardModel.homesLeftOutOfUndo)
         await model.confirmPastedOrRan()
         expectUnfinished()
         // Looked at in full, that home still has all of it, and the undo is
         // done once a look finds it gone.
         await model.confirmPastedOrRan()
         expectUnfinished()
-        #expect(model.undoWarning(for: "devbox") == nil)
+        #expect(model.planWarning(for: "devbox") == nil)
         #expect(model.sentChanges(for: "devbox").map(\.path) == [Self.vSettings, Self.hook])
         await model.makeChanges()
         #expect(model.step == .done)
@@ -576,14 +576,14 @@ struct RemoteWizardModelTests {
         for outcome in [(sudo, nil, HostProblem.timedOut), (sudo, nil, nil), (narrow, nil, nil)] as [HostAssessmentInput] {
             let model = await undo(outcome)
             #expect(model.plan(for: "devbox")?.changes == [])
-            #expect(model.undoWarning(for: "devbox") == RemoteWizardModel.otherHomesNotUndone)
+            #expect(model.planWarning(for: "devbox") == RemoteWizardModel.otherHomesNotUndone)
             await model.confirmPastedOrRan()
             #expect(model.step == .setup(hostIndex: 0))
             #expect(!model.isUndone("devbox"))
         }
         // A root login sees every home itself.
         let root = await undo((Self.probe("devbox", user: "root", homes: ["/root": "root"]), nil, nil))
-        #expect(root.undoWarning(for: "devbox") == nil)
+        #expect(root.planWarning(for: "devbox") == nil)
         await root.confirmPastedOrRan()
         #expect(root.step == .done)
 
@@ -607,7 +607,7 @@ struct RemoteWizardModelTests {
         for _ in 0..<2 {
             #expect(model.plan(for: "devbox")?.changes == [])
             #expect(model.reasons(for: "devbox") == [HostAssessment.homesLeftOutReason])
-            #expect(model.nothingListed(for: "devbox") == "Nothing to change in the homes SwarmBar could read.")
+            #expect(model.nothingListed(for: "devbox") == "Nothing to change in the homes this plan covers.")
             await model.makeChanges()
             #expect(model.step == .setup(hostIndex: 0))
         }
@@ -615,7 +615,7 @@ struct RemoteWizardModelTests {
         services.outcomes = ["devbox": [(Self.probe("devbox", sudo: true), nil, nil)]]
         await model.startSetUp(alias: "devbox")
         #expect(model.reasons(for: "devbox") == [HostAssessment.rootViewMissingReason])
-        #expect(model.nothingListed(for: "devbox") == "Nothing to change in the homes SwarmBar could read.")
+        #expect(model.nothingListed(for: "devbox") == "Nothing to change in the homes this plan covers.")
         // What an undo is for is no reason to hold it up.
         await model.startUndo(alias: "devbox")
         #expect(model.reasons(for: "devbox") == [])
@@ -703,6 +703,98 @@ struct RemoteWizardModelTests {
         await model.confirmPastedOrRan()
         #expect(model.step == .done)
         #expect(try row(model, "devbox").assessment?.status == .ready)
+    }
+
+    /// The command that replaces root's old helper carries every home's
+    /// changes as well, and there was no command at all once one account's
+    /// home made it too long to paste or the plan too big. That account is
+    /// who the old helper's flaws are open to, and on such a host nothing
+    /// but the command can replace it.
+    @Test(arguments: ["a big config", "4,200 profiles"])
+    func oneAccountsHomeNeverCostsTheHostItsHelperUpdate(shape: String) async throws {
+        let bundled = try #require(services.helperSHA256)
+        let login = Self.probe("devbox", processes: [Self.process("codex", user: "root")],
+                               helper: [.init(path: HelperLaunch.rootHelperPath, sha256: nil)])
+        func rootView(_ digest: String) -> ProbeResult {
+            var view = Self.probe(
+                "devbox", user: "root", homes: ["/root": "root", "/home/v": "v"], tools: ["claude"],
+                configs: ["/root": [SetupPlannerTests.config("claude", "/root/.claude/settings.json", "{}\n")]])
+            if shape == "a big config" {
+                view.configs["/home/v"] = [SetupPlannerTests.config(
+                    "claude", "/home/v/.claude/settings.json", "{\"x\": \"\(SetupPlannerTests.noise(110 * 1024))\"}\n")]
+            } else {
+                view.claudeDirs = ["/home/v": (0..<4_200).map { .init(path: "/home/v/.claude-\($0)", settings: "missing") }]
+            }
+            view.selfSHA256 = digest
+            return view
+        }
+        services.outcomes = ["devbox": [(login, rootView(String(repeating: "2", count: 64)), nil),
+                                        (login, rootView(bundled), nil)]]
+        let (model, registry) = model()
+        registry.upsert(RemoteHost(alias: "devbox", watchAs: .everyUser))
+        await model.startSetUp(alias: "devbox")
+        #expect(!model.canLetSwarmBarDoIt("devbox"))
+        #expect(try row(model, "devbox").problem == nil)
+        #expect(model.path["devbox"] == .command)
+        let command = try #require(try model.command(for: "devbox")?.get())
+        let operations = try SetupPlannerTests.operations(in: command)
+        #expect(operations.first?["op"] as? String == "install_helper")
+        #expect(operations.first?["expect_sha256"] as? String == bundled)
+        // Nor does it cost root its own changes.
+        let paths = operations.compactMap { $0["path"] as? String }
+        #expect(paths.contains("/root/.claude/settings.json"))
+
+        // The sheet lists what the command makes, and says what it doesn't.
+        let install = "Install SwarmBar's helper at \(HelperLaunch.rootHelperPath)"
+        let ofV = "Add 4 hook entries to /home/v/.claude/settings.json"
+        let listed = model.changeGroups(for: "devbox", forCommand: true).flatMap(\.lines)
+        #expect(listed.contains(install) && listed.contains("Add 4 hook entries to /root/.claude/settings.json"))
+        #expect(!listed.contains(ofV))
+        let isBig = shape == "a big config"
+        #expect(model.commandNotice(for: "devbox") == (isBig ? "\(WizardCopy.commandHasNoRoom)\n• \(ofV)" : nil))
+        #expect(model.pasteNotices(for: "devbox")
+            == ["Left out of the prompt. Use the command for these:\n• \(install)"]
+            + (isBig ? ["\(WizardCopy.commandHasNoRoom)\n• \(ofV)"] : []))
+        #expect(model.planWarning(for: "devbox") == (isBig ? nil : RemoteWizardModel.homesLeftOut))
+
+        // Run, it leaves that home to do and nothing about the helper.
+        await model.confirmPastedOrRan()
+        #expect(model.step == .setup(hostIndex: 0))
+        #expect(model.reasons(for: "devbox") == [HostAssessment.missingBridgeReason(.claudeCode)])
+        #expect(model.commandOnlyChanges(for: "devbox").isEmpty)
+        #expect(model.planWarning(for: "devbox") == (isBig ? nil : RemoteWizardModel.homesLeftOut))
+    }
+
+    /// What neither the prompt nor the command has room for, where SwarmBar
+    /// can't do it either, and where it can.
+    @Test func whatNoCommandHoldsIsSaidWithTheWayThatIsLeft() async throws {
+        let big = SetupPlannerTests.config("claude", Self.settings, "{\"x\": \"\(SetupPlannerTests.noise(110 * 1024))\"}\n")
+        let line = "\n• Add 4 hook entries to \(Self.settings)"
+        let script = ProbeResult.BridgeFile(path: SetupPlanner.claudeScript(home: "/home/u"),
+                                            sha256: SetupPlannerTests.sha(SetupPlannerTests.bridges.claudeHook))
+        var root = Self.probe("devbox", user: "root", tools: ["claude"], configs: ["/home/u": [big]],
+                              bridges: ["/home/u": [script]])
+        root.selfSHA256 = services.helperSHA256
+        let login = Self.probe("devbox", helper: [.init(path: HelperLaunch.rootHelperPath, sha256: nil)])
+        var sudo = login
+        sudo.sudoOK = true
+        for (user, lead) in [
+            (login, "Left out of the prompt. Neither other way is available here, so these can't be made from this window:"),
+            (sudo, "Left out of the prompt. Use Let SwarmBar do it for these:"),
+        ] {
+            services.outcomes = ["devbox": [(user, root, nil)]]
+            let (model, registry) = model()
+            registry.upsert(RemoteHost(alias: "devbox", watchAs: .everyUser))
+            await model.startSetUp(alias: "devbox")
+            guard case .failure(let why)? = model.command(for: "devbox") else {
+                Issue.record("a config too big for any command was put in one")
+                return
+            }
+            #expect(why.reason == "The setup command would be too long to paste.")
+            #expect(model.commandNotice(for: "devbox") == nil)
+            #expect(model.path["devbox"] == (user.sudoOK ? .swarmBar : .paste))
+            #expect(model.pasteNotices(for: "devbox") == [lead + line])
+        }
     }
 
     /// A host that is set up but has an older version's hook script goes

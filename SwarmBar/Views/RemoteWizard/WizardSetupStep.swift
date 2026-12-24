@@ -47,7 +47,10 @@ struct WizardSetupStep: View {
             if model.mode == .setUp {
                 watchSection(alias, row)
             }
-            if let warning = model.everyUserWarning(for: alias) ?? model.undoWarning(for: alias) {
+            if let warning = model.everyUserWarning(for: alias) {
+                WizardNotice(text: warning)
+            }
+            if let warning = model.planWarning(for: alias) {
                 WizardNotice(text: warning)
             }
             if let problem = row.problem {
@@ -227,12 +230,7 @@ struct WizardSetupStep: View {
         if let prompt = model.prompt(for: alias) {
             WizardCodeBlock(text: prompt.text, copyLabel: "Copy prompt", maxHeight: 150)
         }
-        let omitted = model.pasteOmissions(for: alias) + model.commandOnlyChanges(for: alias)
-        if !omitted.isEmpty {
-            let command = if case .success = model.command(for: alias) { true } else { false }
-            WizardNotice(text: WizardCopy.omissionsLead(letSwarmBar: model.canLetSwarmBarDoIt(alias), command: command)
-                + "\n" + omitted.map { "• \($0)" }.joined(separator: "\n"))
-        }
+        ForEach(model.pasteNotices(for: alias), id: \.self) { WizardNotice(text: $0) }
         disclosure(alias, "paste", model.changeGroups(for: alias))
     }
 
@@ -244,6 +242,9 @@ struct WizardSetupStep: View {
                  + "\(model.helperVersion)'s helper, checks its checksum, and makes the changes below.")
                 .wizardMuted()
             WizardCodeBlock(text: text, copyLabel: "Copy command")
+        }
+        if let notice = model.commandNotice(for: alias) {
+            WizardNotice(text: notice)
         }
         disclosure(alias, "command", model.changeGroups(for: alias, forCommand: true))
     }

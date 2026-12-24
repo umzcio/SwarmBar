@@ -76,4 +76,12 @@ enum WizardCopy {
         }
         return "Left out of the prompt. Use \(ways.joined(separator: " or ")) for these:"
     }
+
+    /// The lead for changes a setup command would be too long to paste with.
+    static let commandHasNoRoom = "The command has no room for these. Run it, then check again for what's left:"
+
+    /// A lead and the lines it is about, as one notice.
+    static func notice(_ lead: String, _ lines: [String]) -> String {
+        ([lead] + lines.map { "• \($0)" }).joined(separator: "\n")
+    }
 }

@@ -142,9 +142,10 @@ final class RemoteWizardModel {
     static let nothingToInstall = "Nothing to install. Answers are keystrokes in tmux."
     /// ps failed, so which sessions are in tmux is unknown, not none.
     static let tmuxUnknown = "SwarmBar couldn't list the processes on this host, so it can't tell which sessions are in tmux."
-    /// An undo that isn't for every home the host is watched for.
-    static let homesLeftOutOfUndo =
-        "This plan leaves out homes that SwarmBar couldn't read. Its changes may still be in them."
+    /// A plan that isn't for every home the host is watched for.
+    static let homesLeftOut = "This plan leaves out homes that list too much to set up at once."
+    static let homesLeftOutOfUndo = "This plan leaves out homes that SwarmBar couldn't read, or that list too much to "
+        + "undo at once. Its changes may still be in them."
     static let otherHomesNotUndone =
         "SwarmBar can't look at the other users' homes right now. Its changes may still be in them."
     nonisolated static let sudoersPath = "/etc/sudoers.d/swarmbar"
@@ -239,7 +240,7 @@ final class RemoteWizardModel {
     @ObservationIgnored private var generation = 0
 
     private struct Artifacts {
-        var command: Result<String, SetupCommand.Unavailable>
+        var command: Result<SetupCommand.Command, SetupCommand.Unavailable>
         var prompt: SetupCommand.Prompt
     }
 
@@ -506,19 +507,23 @@ final class RemoteWizardModel {
     /// Every change but the hand edits, grouped by tool in AgentTool order,
     /// with a line for each keystroke tool the host has, since those need
     /// nothing installed. The command also installs the helper and the sudo
-    /// rule, which no PlannedChange stands for, so its list says so too.
+    /// rule, which no PlannedChange stands for, so its list says so too, and
+    /// leaves out what it has no room for.
     func changeGroups(for alias: String, forCommand: Bool = false) -> [ChangeGroup] {
         guard let plan = plans[alias] else { return [] }
         let present = presentTools(alias)
+        let noRoom = forCommand ? commandOmitted(alias) : []
+        let changes = plan.changes.indices.filter { plan.changes[$0].action != .byHand && !noRoom.contains($0) }
+            .map { plan.changes[$0] }
         var groups: [ChangeGroup] = []
         for tool in AgentTool.allCases {
-            var lines = plan.changes.filter { $0.tool == tool && $0.action != .byHand }.map(\.description)
+            var lines = changes.filter { $0.tool == tool }.map(\.description)
             if Self.keystrokeTools.contains(tool) && present.contains(tool) {
                 lines.append(Self.nothingToInstall)
             }
             if !lines.isEmpty { groups.append(ChangeGroup(title: tool.label, lines: lines)) }
         }
-        let shared = plan.changes.filter { $0.tool == nil && $0.action != .byHand }.map(\.description)
+        let shared = changes.filter { $0.tool == nil }.map(\.description)
             + (forCommand ? commandOnlyChanges(for: alias) : [])
         if !shared.isEmpty { groups.append(ChangeGroup(title: "Shared", lines: shared)) }
         return groups
@@ -542,7 +547,7 @@ final class RemoteWizardModel {
     func nothingListed(for alias: String) -> String {
         if !commandOnlyChanges(for: alias).isEmpty { return "Nothing for the agent to change." }
         return coversEveryHome(alias)
-            ? "Nothing to change on this host." : "Nothing to change in the homes SwarmBar could read."
+            ? "Nothing to change on this host." : "Nothing to change in the homes this plan covers."
     }
 
     /// Whether the host's plan is for every home it is watched for. For
@@ -563,10 +568,16 @@ final class RemoteWizardModel {
         return reasons
     }
 
-    /// Why an undo with nothing left to remove still isn't done.
-    func undoWarning(for alias: String) -> String? {
-        guard mode == .undo, let plan = plans[alias], !coversEveryHome(alias) else { return nil }
-        return plan.homesLeftOut ? Self.homesLeftOutOfUndo : Self.otherHomesNotUndone
+    /// What the host's plan doesn't cover, where `reasons` doesn't say it.
+    func planWarning(for alias: String) -> String? {
+        guard let plan = plans[alias], !coversEveryHome(alias) else { return nil }
+        switch mode {
+        case .setUp:
+            let isSaid = reasons(for: alias).contains(HostAssessment.homesLeftOutReason)
+            return plan.homesLeftOut && !isSaid ? Self.homesLeftOut : nil
+        case .undo:
+            return plan.homesLeftOut ? Self.homesLeftOutOfUndo : Self.otherHomesNotUndone
+        }
     }
 
     /// The probe a host is judged on as it is watched, and the account
@@ -675,7 +686,39 @@ final class RemoteWizardModel {
 
     /// The setup command, or why there is none. nil before there is a plan.
     func command(for alias: String) -> Result<String, SetupCommand.Unavailable>? {
-        artifacts[alias]?.command
+        artifacts[alias]?.command.map(\.text)
+    }
+
+    /// The changes the setup command has no room for.
+    private func commandOmitted(_ alias: String) -> Set<Int> {
+        guard case .success(let command)? = artifacts[alias]?.command else { return [] }
+        return Set(command.omitted)
+    }
+
+    /// Said beside a setup command that doesn't make every change.
+    func commandNotice(for alias: String) -> String? {
+        guard let plan = plans[alias] else { return nil }
+        let omitted = commandOmitted(alias).sorted().map { plan.changes[$0].description }
+        return omitted.isEmpty ? nil : WizardCopy.notice(WizardCopy.commandHasNoRoom, omitted)
+    }
+
+    /// Said beside the paste prompt: what it leaves out, under the way that
+    /// can make it here. SwarmBar can make all of it where it can make any,
+    /// but not all of it is always in the command.
+    func pasteNotices(for alias: String) -> [String] {
+        guard let plan = plans[alias], let prompt = prompt(for: alias) else { return [] }
+        let command = if case .success = command(for: alias) { true } else { false }
+        let noRoom = commandOmitted(alias).intersection(prompt.omitted)
+        func lines(_ isIncluded: (Int) -> Bool) -> [String] {
+            prompt.omitted.filter(isIncluded).map { plan.changes[$0].description }
+        }
+        let groups = canLetSwarmBarDoIt(alias)
+            ? [(WizardCopy.omissionsLead(letSwarmBar: true, command: command && noRoom.isEmpty),
+                pasteOmissions(for: alias) + commandOnlyChanges(for: alias))]
+            : [(WizardCopy.omissionsLead(letSwarmBar: false, command: command),
+                lines { !noRoom.contains($0) } + commandOnlyChanges(for: alias)),
+               (WizardCopy.commandHasNoRoom, lines(noRoom.contains))]
+        return groups.filter { !$0.1.isEmpty }.map { WizardCopy.notice($0.0, $0.1) }
     }
 
     func prompt(for alias: String) -> SetupCommand.Prompt? {
@@ -979,7 +1022,7 @@ final class RemoteWizardModel {
     private func setPlan(_ plan: SetupPlan?, for alias: String) {
         plans[alias] = plan
         artifacts[alias] = plan.map { plan in
-            let command: Result<String, SetupCommand.Unavailable> = services.helperSHA256.map {
+            let command: Result<SetupCommand.Command, SetupCommand.Unavailable> = services.helperSHA256.map {
                 SetupCommand.command(plan: plan, system: plan.system, version: services.helperVersion,
                                      helperSHA256: $0)
             } ?? .failure(.helperMissing)

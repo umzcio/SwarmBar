@@ -65,9 +65,9 @@ struct SetupPlan: Equatable, Sendable {
     var isPartial: Bool = false
     /// The account that pastes the setup command or the prompt.
     var loginUser: String? = nil
-    /// Nothing is planned for some home that is watched, because what the
-    /// probe said of it can't be used (ProbeResult.homesLeftOut). A plan
-    /// with nothing left to do is then not a host with nothing to do.
+    /// Nothing is planned for some home that is watched: what the probe said
+    /// of it can't be used (ProbeResult.homesLeftOut), or it lists too much.
+    /// A plan with nothing left to do is then not a host with nothing to do.
     var homesLeftOut: Bool = false
 }
 
@@ -124,29 +124,23 @@ enum SetupPlanner {
         /// The probe listed no home to plan for. Could not look, which must
         /// not plan as nothing to do.
         case noHome(user: String)
-        /// More changes than one plan holds. The host decides how many
-        /// homes and profiles it lists, and the plan, its sheet and both
-        /// artifacts are built on the main actor.
-        case tooManyChanges
 
         var errorDescription: String? {
             switch self {
             case .noHome(let user): "SwarmBar found no home to set up for \(user)."
-            case .tooManyChanges:
-                "This host would need more than \(maxChanges) changes, which is more than SwarmBar makes in one setup."
             }
         }
     }
 
     static let absent = "absent"
-    /// The most changes one plan holds, far above an honest host's.
+    /// The most changes one plan holds, far above an honest host's. The host
+    /// decides how many homes and profiles it lists, and the plan, its sheet
+    /// and both artifacts are built on the main actor.
     static let maxChanges = 4096
-
-    /// Asked as the changes are made, not only once they all are: each one
-    /// rewrites a config, and a plan past the ceiling is thrown away.
-    private static func checkCount(_ count: Int) throws {
-        guard count <= maxChanges else { throw PlanError.tooManyChanges }
-    }
+    /// The most configs and profiles a home is planned with, far above an
+    /// honest one: the helper lists at most 32 profiles of a home, though
+    /// one from before that limit lists them all.
+    static let maxHomeEntries = 256
 
     /// Why an OpenCode config is a hand edit: comments a JSON round trip
     /// would eat, or a plugin list SwarmBar cannot keep as it is.
@@ -187,14 +181,15 @@ enum SetupPlanner {
         probe: ProbeResult, watchAs: WatchAs, bundled: BundledBridges, kimiEvents: [String: [String]],
         loginEUID: Int? = nil, loginUser: String? = nil, loginSudoOK: Bool? = nil, helperSHA256: String? = nil
     ) throws -> SetupPlan {
-        let homes = try watchedHomes(probe, watchAs)
-        let owners = fileOwners(probe, homes)
+        let watched = try watchedHomes(probe, watchAs)
+        let homes = homesToPlan(watched, probe)
+        let owners = fileOwners(probe, watched)
         var bridges: [Pending] = []
         var configs: [Pending] = []
         var seen = Seen()
+        var planned = 0
 
         for home in homes {
-            try checkCount(bridges.count + configs.count)
             let firstBridge = bridges.count, firstConfig = configs.count
             defer {
                 for index in firstBridge..<bridges.count { bridges[index].change.home = home }
@@ -236,7 +231,6 @@ enum SetupPlanner {
                     }
                 }
                 for target in targets {
-                    try checkCount(bridges.count + configs.count)
                     let events = ClaudeHookTransform.events.map(\.name)
                     let change = configChange(
                         tool: .claudeCode, file: target.file, path: target.path, relative: target.relative,
@@ -321,13 +315,20 @@ enum SetupPlanner {
                     }
                 }
             }
+            // A whole home or none of it, so no config is left without the
+            // file it names.
+            guard bridges.count + configs.count <= maxChanges else {
+                bridges.removeSubrange(firstBridge...)
+                configs.removeSubrange(firstConfig...)
+                break
+            }
+            planned += 1
         }
 
         // Bridge files first, so no config is written before the file it names.
         var paths = Set<String>()
         let uniqueBridges = bridges.filter { paths.insert($0.change.path).inserted }
         var all = uniqueBridges + configs
-        try checkCount(all.count)
         markUnwritablePaths(&all)
         // Never wire a config to a bridge file SwarmBar could not check.
         // By path, as changes turn into hand edits, so the list is walked
@@ -359,12 +360,12 @@ enum SetupPlanner {
             // helper, and needs no sudo to run apply.
             sudoersUser: narrow && !rootLogin ? login : nil,
             watchAs: watchAs,
-            helperDestination: helperDestination(homes: homes, watchAs: watchAs),
+            helperDestination: helperDestination(homes: watched, watchAs: watchAs),
             system: probe.system,
             useSudo: watchAs == .everyUser && !rootLogin,
             isPartial: narrow && !rootLogin,
             loginUser: login,
-            homesLeftOut: watchAs == .everyUser && probe.homesLeftOut)
+            homesLeftOut: planned < watched.count || (watchAs == .everyUser && probe.homesLeftOut))
     }
 
     /// The `.remote` uninstall for every config that names a remote bridge,
@@ -374,13 +375,16 @@ enum SetupPlanner {
     static func undoPlan(
         probe: ProbeResult, watchAs: WatchAs, loginEUID: Int? = nil, loginUser: String? = nil
     ) throws -> SetupPlan {
-        let homes = try watchedHomes(probe, watchAs)
-        let owners = fileOwners(probe, homes)
+        let watched = try watchedHomes(probe, watchAs)
+        let homes = homesToPlan(watched, probe)
+        let owners = fileOwners(probe, watched)
         var configs: [Pending] = []
         var removals: [Pending] = []
         var seen = Seen()
+        var planned = 0
 
         for home in homes {
+            let firstConfig = configs.count, firstRemoval = removals.count
             let tools = Set(toolList(probe.tools[home.path]))
             let installed = Set(toolList(probe.installed[home.path]))
             let unknown = Set(toolList(probe.installedUnknown[home.path]))
@@ -392,7 +396,6 @@ enum SetupPlanner {
             ]
             let spellings = homeSpellings(home, probe)
             for file in probe.configs[home.path] ?? [] {
-                try checkCount(configs.count + removals.count)
                 if let key = Seen.key(file), owners[key] != home.path { continue }
                 // A config outside this home is another home's, or nobody's
                 // that SwarmBar set up from here.
@@ -454,11 +457,16 @@ enum SetupPlanner {
                     tool: bridge.users.count == 1 ? bridge.users.first : .kimiCode, path: bridge.path,
                     expectSHA256: "", action: .remove, description: "Remove \(bridge.path)", home: home)))
             }
+            guard configs.count + removals.count <= maxChanges else {
+                configs.removeSubrange(firstConfig...)
+                removals.removeSubrange(firstRemoval...)
+                break
+            }
+            planned += 1
         }
         // A bridge file stays while a config that names it needs a hand
         // edit, decided only once every hand edit is known: OpenCode will
         // not start with a plugin entry whose file is gone.
-        try checkCount(configs.count + removals.count)
         markUnwritablePaths(&configs)
         let keep = Set(configs.filter { $0.change.action == .byHand }.compactMap(\.names))
         var paths = Set<String>()
@@ -474,11 +482,11 @@ enum SetupPlanner {
         let rootLogin = (loginEUID ?? probe.euid) == 0
         return SetupPlan(
             changes: linked(configs + kept), installHelper: false, sudoersUser: nil, watchAs: watchAs,
-            helperDestination: helperDestination(homes: homes, watchAs: watchAs), system: probe.system,
+            helperDestination: helperDestination(homes: watched, watchAs: watchAs), system: probe.system,
             useSudo: watchAs == .everyUser && !rootLogin,
             isPartial: watchAs == .everyUser && !probe.sudoOK && !rootLogin && !isOthersView(probe, loginEUID),
             loginUser: loginUser ?? (loginEUID == nil ? probe.user : nil),
-            homesLeftOut: watchAs == .everyUser && probe.homesLeftOut)
+            homesLeftOut: planned < watched.count || (watchAs == .everyUser && probe.homesLeftOut))
     }
 
     /// Whether `probe` is another account's view than the login user's:
@@ -642,6 +650,23 @@ enum SetupPlanner {
         }
         guard !homes.isEmpty else { throw PlanError.noHome(user: probe.user) }
         return homes
+    }
+
+    /// The watched homes a plan is made for, in the order to take them. One
+    /// that lists more than `maxHomeEntries` is left out: its owner chooses
+    /// how many there are, and one account's 4,200 empty profiles once cost
+    /// the host its whole plan, root's helper included. As listed, unless
+    /// they could come to more than a plan holds. Then the smallest go
+    /// first, so that a large one never crowds out the rest, and those there
+    /// was no room for get their turn once these need nothing.
+    private static func homesToPlan(_ watched: [RemoteHome], _ probe: ProbeResult) -> [RemoteHome] {
+        let sized = watched.map { home in
+            (home: home, entries: (probe.configs[home.path]?.count ?? 0) + (probe.claudeDirs?[home.path]?.count ?? 0))
+        }.filter { $0.entries <= maxHomeEntries }
+        // Beside its entries, three bridge files and a config to create for
+        // each of the three tools that have only one.
+        let most = sized.reduce(0) { $0 + $1.entries + 6 }
+        return (most <= maxChanges ? sized : sized.sorted { $0.entries < $1.entries }).map(\.home)
     }
 
     /// For each (dev, ino) the watched homes share, the home to plan it
