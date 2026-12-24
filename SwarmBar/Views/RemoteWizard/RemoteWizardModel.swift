@@ -464,7 +464,29 @@ final class RemoteWizardModel {
         }
         guard generation == run else { return }
         step = .setup(hostIndex: 0)
+        undoForEveryUser(alias)
         prepare(alias)
+    }
+
+    /// Has an undo take in every home of a host that was once set up for
+    /// every user and is watched as the login user now, where they can be
+    /// looked at. Planned for the login's alone, it said that SwarmBar's
+    /// changes were removed while root's configs, and other accounts', still
+    /// ran its hooks. How the host is watched stays as it is.
+    private func undoForEveryUser(_ alias: String) {
+        guard mode == .undo, watchAs[alias] == .loginUser, inputs[alias]?.root != nil, wasForEveryUser(alias)
+        else { return }
+        seed { watchAs[alias] = .everyUser }
+        reassess(alias)
+    }
+
+    /// Whether SwarmBar's changes may be in more homes than the login's own:
+    /// root's helper is on the host, or was, and only setting it up for every
+    /// user puts it there.
+    private func wasForEveryUser(_ alias: String) -> Bool {
+        guard let user = inputs[alias]?.user, user.euid != 0 else { return false }
+        return user.helper.contains { $0.path == HelperLaunch.rootHelperPath }
+            || registry.hosts.first { $0.alias == alias }?.rootHelper == true
     }
 
     // MARK: Step 3
@@ -567,6 +589,7 @@ final class RemoteWizardModel {
     /// planned from any other login's own, the rest were not looked at.
     private func coversEveryHome(_ alias: String) -> Bool {
         guard let plan = plans[alias], let input = inputs[alias], !plan.homesLeftOut else { return false }
+        if mode == .undo, plan.watchAs == .loginUser, wasForEveryUser(alias) { return false }
         return plan.watchAs == .loginUser || input.root != nil || input.user?.euid == 0
     }
 
@@ -936,6 +959,14 @@ final class RemoteWizardModel {
             row.isChecking = false
             if row.problem != Self.unusableAlias { row.problem = nil }
         }
+        // One that was watched before this run has its choice. The suggestion
+        // was written over it once, with no screen that said so, and a host
+        // watched as the login user became every user's, root helper and all.
+        // One that this run put there with no pick yet has none.
+        if watchAs[alias] == nil, !registered.contains(alias),
+           let host = registry.hosts.first(where: { $0.alias == alias }) {
+            seed { watchAs[alias] = host.watchAs }
+        }
         let suggested = watchAs[alias] != nil ? nil : assess(outcome, watchAs: nil).suggestedWatchAs
         if let suggested {
             seed { watchAs[alias] = suggested }
@@ -1098,6 +1129,7 @@ final class RemoteWizardModel {
         let told = plans[alias]?.sortedConfigs ?? []
         setRow(alias) { $0.isChecking = true }
         record(alias, await services.probe(alias), setDefaultCheck: false)
+        undoForEveryUser(alias)
         prepare(alias)
         guard isFinished(alias) else { return }
         // A sorted config that comes into view only now, as root's do once

@@ -232,6 +232,19 @@ struct KimiAnswerCheckTests {
         #expect(block("ls -la", screen, request("ls -la")) == nil)
     }
 
+    /// A host's pane is as wide as whoever owns it likes, and a terminal pads
+    /// its lines. Each space taken off one cost what was left of the line, on
+    /// the main actor: a click on such a row held the app up for minutes.
+    @Test func aLineOfSpacesCostsNoMoreThanItsLength() {
+        let padded = "  $ ls -la" + String(repeating: " ", count: 60_000)
+        let screen = screen(body: ["  cwd: /tmp/example", padded])
+        var found: String?
+        let took = processorSeconds { found = block("ls -la", screen, request("ls -la")) }
+        #expect(found?.contains("\n  $ ls -la\n") == true)
+        #expect(took < 1)
+        #expect(KimiAnswerCheck.normalizedLines(" a \t \r\nb\u{301} \n \u{301} \r\t ") == [" a", "b\u{301}", " \u{301}", ""])
+    }
+
     @Test func aRowWithoutItsOneKnownRequestIsNotPressed() {
         let screen = screen(body: ["  cwd: /tmp/example", "  $ ls -la"])
         #expect(block("ls -la", screen, nil) == nil)

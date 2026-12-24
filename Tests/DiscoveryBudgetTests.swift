@@ -1,5 +1,6 @@
 import Foundation
 import SQLite3
+import Synchronization
 import Testing
 @testable import SwarmBar
 
@@ -1409,5 +1410,97 @@ struct HomeBudgetTests {
         #expect(Set((carried.sessions[.openCode] ?? []).map(\.id))
             == Set([earlier.id] + rows(.openCode, "/home/b").map(\.id)))
         #expect(carried.read[earlier.id] == nil)
+    }
+}
+
+/// One pass over a home's Claude Code transcripts and Grok sessions.
+struct TranscriptPassBudgetTests {
+    private let now = Date.now
+    private static let line = #"{"type":"user","message":{"content":"hi"}}"# + "\n"
+
+    /// A clock that every look at it moves on by a second.
+    private static func hurried(seconds: TimeInterval) -> SQLiteSnapshot.Budget {
+        let clock = Mutex<UInt64>(0)
+        return SQLiteSnapshot.Budget(seconds: seconds, clock: {
+            clock.withLock { $0 += 1_000_000_000; return $0 }
+        })
+    }
+
+    private func context(_ home: URL, _ budget: SQLiteSnapshot.Budget) -> DiscoveryContext {
+        DiscoveryContext(
+            home: home, processes: CodexHolders([]), locate: { URL(fileURLWithPath: $0) }, textBudget: budget)
+    }
+
+    /// Homes are read one after another, and transcripts had no bound at all:
+    /// one account could hold up everybody's rows on its host.
+    @Test func aPassOutOfTimeSaysNothingOfTheHome() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("transcripts-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: home) }
+        let project = home.appendingPathComponent(".claude/projects/-tmp-demo")
+        let session = home.appendingPathComponent(".grok/sessions/%2Ftmp%2Fdemo/\(UUID().uuidString.lowercased())")
+        for folder in [project, session] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        for _ in 0..<3 {
+            try Data(Self.line.utf8).write(to: project.appendingPathComponent("\(UUID().uuidString.lowercased()).jsonl"))
+        }
+        #expect(ClaudeCodeMonitor.read(now: now, context: context(home, Self.hurried(seconds: 4))) == nil)
+        #expect(ClaudeCodeMonitor.read(now: now, context: context(home, .init(seconds: 600)))?.count == 3)
+        #expect(GrokBuildMonitor.read(now: now, context: context(home, Self.hurried(seconds: 1))) == nil)
+        #expect(GrokBuildMonitor.read(now: now, context: context(home, .init(seconds: 600))) == [])
+    }
+
+    /// And then the home keeps the rows it had, rather than losing them.
+    @Test func aHomeThatRanOutOfTimeKeepsItsRows() throws {
+        let asking = AskingHost(.grokBuild), snapshot = try asking.snapshot()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("out-of-time-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let mirror = RemoteMirror(root: root)
+        _ = try mirror.apply(snapshot)
+        func discover(_ seconds: TimeInterval) -> RemoteDiscovery.Result {
+            RemoteDiscovery.discover(
+                snapshot: snapshot, mirror: mirror, hostID: UUID(), hostName: "devbox", now: now,
+                budgetPerHome: { SQLiteSnapshot.Budget(seconds: seconds) })
+        }
+        #expect(discover(0).frozenTools[AskingHost.home]?.contains(.grokBuild) == true)
+        let read = discover(600)
+        #expect(read.frozenTools[AskingHost.home] == nil)
+        #expect(read.sessions[.grokBuild]?.count == 1)
+    }
+
+    /// A row says when Grok asked, by this Mac's clock, which a host's need
+    /// not agree with.
+    @Test func aGrokRowSaysWhenItWasAsked() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("grok-asked-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let id = UUID().uuidString.lowercased(), directory = root.appendingPathComponent("sessions/%2Ftmp%2Fdemo/\(id)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        func time(_ ago: TimeInterval) -> String { now.addingTimeInterval(-ago).ISO8601Format() }
+        func write(_ text: String, _ file: URL) throws { try Data(text.utf8).write(to: file) }
+        try write(#"[{"session_id":"\#(id)","pid":7,"opened_at":"\#(time(60))"}]"#, root.appendingPathComponent("active_sessions.json"))
+        try write(#"{"info":{"id":"\#(id)","cwd":"/tmp/demo"},"created_at":"\#(time(60))","updated_at":"\#(time(5))"}"#,
+                  directory.appendingPathComponent("summary.json"))
+        try write(#"{"ts":"\#(time(5))","type":"permission_requested","tool_name":"run_terminal_command"}"# + "\n",
+                  directory.appendingPathComponent("events.jsonl"))
+        let row = try #require(GrokBuildMonitor.read(
+            root: root, now: now, isLive: { _, _ in true }, isNamed: { _ in true }, budget: .init(seconds: 600),
+            clockOffset: 100)?.first)
+        #expect(row.status.needsAttention)
+        #expect(abs(try #require(row.promptAskedAt).timeIntervalSince(now) - 95) < 1)
+    }
+
+    /// Two bytes a line took the parser as long as a record each, and a long
+    /// run of combining marks took the square of its length to compare.
+    @Test func whatATranscriptHoldsCostsNoMoreThanItsSize() {
+        let marks = #"{"type":"e\#(String(repeating: "\u{301}", count: 150_000))"}"#
+        for text in [String(repeating: "x\n", count: 300_000), marks + "\n"] {
+            let tail = Data((Self.line + text).utf8)
+            var status: SessionStatus?
+            let took = processorSeconds {
+                status = ClaudeSessionParser.parse(tail: tail, now: now, isOver: { false })?.status
+            }
+            #expect(status == .working(activity: "Thinking…"))
+            #expect(took < 1)
+        }
     }
 }

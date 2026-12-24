@@ -1329,7 +1329,7 @@ enum TerminalFocuser {
         let active = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".grok/active_sessions.json")
         guard let data = BoundedRead.data(of: active),
-              let entries = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]]
+              let entries = BoundedRead.json(data) as? [[String: Any]]
         else { return nil }
         for entry in entries {
             guard let sessionId = entry["session_id"] as? String,
@@ -1415,11 +1415,15 @@ enum TerminalFocuser {
     /// and locally holds the pid to being that Claude process
     /// (ProcessIdentity): a record outlives its process, and the pid in it
     /// can belong to anything by the time it is read.
+    ///
+    /// `isOver` says that the pass this belongs to has no time left, and
+    /// what was found by then is all there is.
     nonisolated static func claudePidsBySession(
         home: URL = FileManager.default.homeDirectoryForCurrentUser,
         isLive: (Int, Date?) -> Bool = {
             ProcessIdentity.isProcess($0, names: ProcessIdentity.claudeNames, recordedAt: $1)
-        }
+        },
+        isOver: () -> Bool = { false }
     ) -> [String: Int] {
         let fm = FileManager.default
         var result: [String: Int] = [:]
@@ -1429,9 +1433,10 @@ enum TerminalFocuser {
             let records = (try? fm.contentsOfDirectory(
                 at: sessionsDir, includingPropertiesForKeys: [.creationDateKey])) ?? []
             for record in records where record.pathExtension == "json" {
-                guard let data = BoundedRead.data(of: record),
-                      let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                      let sessionId = (json["sessionId"] as? String)?.lowercased(),
+                guard !isOver() else { return result }
+                guard let data = BoundedRead.data(of: record, limit: maxClaudeRecordBytes),
+                      let json = autoreleasepool(invoking: { BoundedRead.json(data) }) as? [String: Any],
+                      let sessionId = BoundedRead.name(json["sessionId"])?.lowercased(),
                       let pid = json["pid"] as? Int,
                       isLive(pid, claudeRecordTime(json, file: record))
                 else { continue }
@@ -1440,6 +1445,10 @@ enum TerminalFocuser {
         }
         return result
     }
+
+    /// Claude Code's record of a running session is a few hundred bytes. A
+    /// home holds as many as its owner likes, and each is parsed whole.
+    nonisolated static let maxClaudeRecordBytes = 64 * 1024
 
     /// When a Claude session record was written by its process: its own
     /// startedAt (milliseconds since 1970), or the file's creation time for

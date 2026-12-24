@@ -952,7 +952,7 @@ struct RemoteDiscoveryMirrorTests {
         }
         let cached = elsewhere.appendingPathComponent(".claude/projects/-home-x/\(UUID().uuidString).jsonl")
         let modified = Date()
-        _ = ClaudeCodeMonitor.tailCache.value(for: cached, size: 1, modified: modified) { "seeded" }
+        _ = ClaudeCodeMonitor.tailCache.value(for: cached, size: 1, modified: modified) { Data("seeded".utf8) }
 
         try write(
             try fixture("claude-working"),
@@ -962,10 +962,10 @@ struct RemoteDiscoveryMirrorTests {
 
         var recomputed = false
         let value = ClaudeCodeMonitor.tailCache.value(for: cached, size: 1, modified: modified) {
-            recomputed = true; return "again"
+            recomputed = true; return Data("again".utf8)
         }
         #expect(!recomputed)
-        #expect(value == "seeded")
+        #expect(value == Data("seeded".utf8))
     }
 }
 

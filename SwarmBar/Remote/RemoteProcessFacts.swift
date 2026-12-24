@@ -62,6 +62,10 @@ struct RemoteProcessFacts: ProcessFacts {
         processes.contains { $0.pid == pid && names.contains($0.comm) }
     }
 
+    nonisolated func isCodexServer(_ pid: Int) -> Bool {
+        processes.contains { $0.pid == pid && $0.isServer }
+    }
+
     /// Whether the process that ran a row of `tool` when it was last read
     /// has gone. By its pid, or for a tool whose sessions are only matched by
     /// directory, by there being none of it left there. False when nothing

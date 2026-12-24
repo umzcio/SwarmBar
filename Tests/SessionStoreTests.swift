@@ -541,3 +541,35 @@ struct AlertLoopTests {
         #expect(alerts == 2)
     }
 }
+
+/// Grok runs Claude's hooks, and each says "working" for a while. What Grok
+/// asks in that time is only in its own record.
+@MainActor
+struct GrokPromptWithinHookGraceTests {
+    @Test(arguments: [true, false])
+    func aRequestAskedSinceTheHookShowsAtOnce(askedSince: Bool) {
+        let store = SessionStore(defaults: TestPreferences()), id = UUID()
+        var alerts: [UUID] = []
+        store.attentionAlertHandler = { alerts.append($0.id) }
+        func row(_ status: SessionStatus, asked: Date? = nil) -> AgentSession {
+            AgentSession(
+                id: id, tool: .grokBuild, projectName: "proj", status: status, processAlive: true, promptAskedAt: asked)
+        }
+        let working = SessionStatus.working(activity: "Thinking…")
+        let asking = SessionStatus.waitingApproval(command: ApprovalPrompt("make test"))
+        store.sync(tool: .grokBuild, sessions: [row(.idle)])
+        store.applyHookEvent(
+            sessionID: id, tool: .grokBuild, status: working, sticky: false, cwd: nil, accountLabel: nil)
+
+        // One from before the hook has been answered since: a poll that was
+        // on its way already brings it.
+        store.sync(tool: .grokBuild, sessions: [row(asking, asked: .now.addingTimeInterval(askedSince ? 0.5 : -20))])
+        #expect(store.sessions.first?.status == (askedSince ? asking : working))
+        #expect(alerts == (askedSince ? [id] : []))
+        // Whoever says nothing of when it asked is held to the hook, as ever.
+        store.applyHookEvent(
+            sessionID: id, tool: .grokBuild, status: working, sticky: false, cwd: nil, accountLabel: nil)
+        store.sync(tool: .grokBuild, sessions: [row(asking)])
+        #expect(store.sessions.first?.status == working)
+    }
+}

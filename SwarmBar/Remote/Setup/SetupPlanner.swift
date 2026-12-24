@@ -512,14 +512,14 @@ enum SetupPlanner {
                         undone = .failure(error)
                     }
                 } else if !installed.contains(tool) && !unknown.contains(tool)
-                            && !(tool == .claudeCode && file.sha256 != nil && isThere(named)) {
+                            && !(tool == .claudeCode && isThere(named)) {
                     // Unreadable, and nothing says SwarmBar was ever set up
-                    // here. Not so for a Claude Code config with a hash: the
-                    // helper did read that one, and its text was too long to
-                    // send or was left out here (ProbeResult.usable). The
-                    // helper calls Claude Code set up only where every
-                    // profile has the hooks. Where another has none, this
-                    // one may still run the script the undo would delete.
+                    // here. Not so for a Claude Code config while the script
+                    // is there. The helper calls Claude Code set up only
+                    // where every profile has the hooks, and says nothing of
+                    // it where one has none. So this one may still run the
+                    // script the undo would delete, whether its text was too
+                    // long to send or the helper would not read it at all.
                     continue
                 }
                 let (description, instruction, refusal): (String, String, String) = switch tool {

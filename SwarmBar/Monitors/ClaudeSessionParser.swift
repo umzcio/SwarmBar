@@ -6,6 +6,9 @@ struct ParsedStatus: Equatable, Sendable {
     var attentionEventID: String? = nil
     /// The call of a Codex approval, where it is known exactly.
     var codexCall: CodexSessionParser.Call? = nil
+    /// The newest thing a Codex session did is a call that has no answer yet,
+    /// however long ago that was: it runs, or somebody is being asked.
+    var isCallOpen = false
 }
 
 /// Maps the tail of a Claude Code session JSONL to a SessionStatus.
@@ -18,13 +21,26 @@ enum ClaudeSessionParser {
     static let toolStaleAfter: TimeInterval = 10 * 60
 
     static func parse(tail: String, now: Date = .now) -> ParsedStatus? {
+        parse(tail: Data(tail.utf8), now: now, isOver: { false })
+    }
+
+    /// The status a tail describes, or nil when it describes none, or when
+    /// `isOver` said that its pass has no time left.
+    ///
+    /// Read from the end back, and no further than it takes. Any account on
+    /// a watched host can write a transcript. Two million lines that say
+    /// nothing held up everyone's rows there, as did one long run of
+    /// combining marks, and one line nested deep enough ended the app. So
+    /// only what can be a record is parsed, and only what is safe to
+    /// (StrictJSONObject.parsed).
+    static func parse(tail: Data, now: Date = .now, isOver: () -> Bool) -> ParsedStatus? {
         var cwd: String?
-        for raw in tail.split(separator: "\n").reversed() {
-            guard let data = raw.data(using: .utf8),
-                  let line = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                  let type = line["type"] as? String
+        for record in BoundedRead.Records(tail) {
+            guard !isOver() else { return nil }
+            guard let line = autoreleasepool(invoking: { StrictJSONObject.parsed(record) }) as? [String: Any],
+                  let type = BoundedRead.name(line["type"])
             else { continue }
-            if cwd == nil { cwd = line["cwd"] as? String }
+            if cwd == nil { cwd = BoundedRead.path(line["cwd"]) }
             let age = (line["timestamp"] as? String)
                 .flatMap { date($0) }
                 .map { now.timeIntervalSince($0) }
@@ -42,7 +58,7 @@ enum ClaudeSessionParser {
                     status: .finishedTurn(fullText: text, preview: prompt(from: text)),
                     cwd: cwd,
                     attentionEventID: (line["uuid"] as? String)
-                        ?? StableID.uuid(for: String(raw)).uuidString
+                        ?? StableID.uuid(for: String(decoding: record, as: UTF8.self)).uuidString
                 )
             case "user":
                 if let age, age > staleAfter { return ParsedStatus(status: .idle, cwd: cwd) }

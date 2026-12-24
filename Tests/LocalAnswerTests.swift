@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Synchronization
 import Testing
 @testable import SwarmBar
 
@@ -693,5 +694,38 @@ extension TerminalFocuser.SessionLookups {
             tty: { pid in ttys[pid] ?? "ttys002" })
         lookups.boundPid = { _ in bound }
         return lookups
+    }
+}
+
+/// A Deny clicked on this Mac while an Approve is on its way.
+@MainActor
+struct LocalDenyMeanwhileTests {
+    @Test(arguments: [AnswerOutcome.notSent, .sent])
+    func theDenyIsGivenUnlessTheApproveWentOut(approve: AnswerOutcome) async {
+        let store = SessionStore(defaults: TestPreferences())
+        store.approveSettleInterval = 0
+        let gate = Gate(), given = Mutex<[Bool]>([])
+        store.keystrokeAnswerer = { _, _, allow in
+            given.withLock { $0.append(allow) }
+            guard allow else { return .sent }
+            await gate.wait()
+            return approve
+        }
+        let row = AgentSession(
+            tool: .codex, projectName: "proj", projectPath: URL(fileURLWithPath: "/tmp"),
+            status: .waitingApproval(command: ApprovalPrompt("make test")), attentionEventID: "call:1")
+        store.upsert(row)
+        store.approve(row)
+        await gate.held()
+        #expect(store.answersUnderWay == [row.id: true])
+        store.deny(row)
+        #expect(given.withLock { $0 } == [true], "one answer at a time")
+        gate.open()
+        while !store.answersUnderWay.isEmpty || store.sessions.first?.status == row.status { await Task.yield() }
+
+        let went = approve == .sent
+        #expect(given.withLock { $0 } == (went ? [true] : [true, false]))
+        #expect(store.sessions.first?.status == .waitingApproval(command: .unreadable(
+            went ? RemoteAnswerMessage.deniedTooLate : SessionStore.keysSentReason(allow: false, tool: .codex))))
     }
 }

@@ -363,6 +363,46 @@ struct RemoteCallAnswerTests {
         #expect(await rig.helper.calls.count == calls.count)
     }
 
+    /// An Approve takes seconds to reach a host. A Deny clicked meanwhile was
+    /// dropped without a word, and the command ran.
+    @Test(arguments: tools)
+    func aDenyOverrulesAnApproveThatHasNotGoneOut(tool: AgentTool) async throws {
+        let asking = AskingHost(tool)
+        let rig = Rig(replies: Self.replies(asking.screen))
+        let row = try rig.read(asking)
+        var isClicked = false
+        rig.onFreshState {
+            guard !isClicked else { return }
+            isClicked = true
+            #expect(rig.store.answersUnderWay == [row.id: true])
+            rig.store.deny(row)
+        }
+        #expect(await rig.supervisor.performAnswer(row, allow: true), "an answer was given, and it was the Deny")
+        let presses = await rig.helper.calls.filter { $0.command == "keys" }.map { $0.arguments["keys"] }
+        #expect(presses == [.array(AskingHost.keys(tool, allow: false).map(JSONValue.string))])
+        #expect(rig.said == SessionStore.keysSentReason(allow: false, tool: tool))
+        #expect(rig.store.answersUnderWay.isEmpty)
+    }
+
+    /// One that comes when the Approve is out already can't take it back, and
+    /// the row says so.
+    @Test(arguments: [true, false])
+    func aDenyThatComesTooLateSaysSo(inServer: Bool) async throws {
+        var asking = AskingHost(.codex)
+        asking.inServer = inServer
+        let step = inServer ? "codex_answer" : "keys"
+        let rig = Rig(replies: [
+            "codex_answer": inServer ? Self.answered : Self.notServed, "capture": Self.capture(asking.screen), "keys": Self.sent,
+        ])
+        rig.onFreshState()
+        let row = try rig.read(asking)
+        await rig.helper.during(step) { rig.store.deny(row) }
+        #expect(await rig.supervisor.performAnswer(row, allow: true))
+        #expect(await rig.helper.calls.filter { $0.command == step }.count == 1)
+        #expect(rig.said == Message.deniedTooLate)
+        #expect(rig.store.answersUnderWay.isEmpty)
+    }
+
     private func waiting(_ asking: AskingHost, on rig: Rig) async -> WaitingCall? {
         guard let mirror = rig.connection?.mirror else { return nil }
         let id = asking.id(on: rig.host.id), host = rig.host.id, tool = asking.tool, homes = asking.homes.map(\.path)

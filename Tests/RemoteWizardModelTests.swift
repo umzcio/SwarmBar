@@ -476,6 +476,27 @@ struct RemoteWizardModelTests {
         #expect(registry.hosts.count == 1)
     }
 
+    /// "Add hosts…" again wrote its suggestion over the choice of a host that
+    /// is watched already, and no screen said so: "just me" became every
+    /// user, and a root helper was put on the host.
+    @Test(arguments: [WatchAs.loginUser, .everyUser])
+    func aHostThatIsWatchedKeepsItsChoice(watchAs: WatchAs) async throws {
+        let agents = [Self.process("claude"), Self.process("codex", user: "root")]
+        let homes = ["/home/u": "u", "/root": "root"]
+        services.aliases = ["alpha"]
+        services.outcomes = ["alpha": [(
+            Self.probe("alpha", sudo: true, processes: agents),
+            Self.probe("alpha", user: "root", sudo: true, homes: homes, processes: agents), nil)]]
+        let (model, registry) = model()
+        registry.upsert(RemoteHost(alias: "alpha", watchAs: watchAs))
+        await model.lookForHosts()
+        #expect(try row(model, "alpha").assessment?.suggestedWatchAs == .everyUser)
+        #expect(model.watchAs["alpha"] == watchAs)
+        await model.continueFromPick()
+        #expect(registry.hosts.map(\.watchAs) == [watchAs])
+        #expect(services.planCalls.allSatisfy { $0.watchAs == watchAs })
+    }
+
     @Test func startUndoPlansTheUndoAndFinishesWhenNothingIsLeft() async throws {
         let (model, registry) = model()
         registry.upsert(RemoteHost(alias: "beta", watchAs: .loginUser))
@@ -566,6 +587,43 @@ struct RemoteWizardModelTests {
         await model.makeChanges()
         #expect(model.step == .done)
         #expect(model.isUndone("devbox"))
+    }
+
+    private func undoWatchedAsLogin(
+        wasForEveryUser: Bool, _ outcomes: HostAssessmentInput...
+    ) async -> (RemoteWizardModel, RemoteHostRegistry) {
+        services.outcomes = ["devbox": outcomes]
+        let (model, registry) = model()
+        var host = RemoteHost(alias: "devbox", watchAs: .loginUser)
+        if wasForEveryUser { host.rootHelper = true }
+        registry.upsert(host)
+        await model.startUndo(alias: "devbox")
+        return (model, registry)
+    }
+
+    /// A host that was set up for every user and is watched as the login user
+    /// now was undone in the login's home alone, and said to be done, while
+    /// other accounts' configs still ran the hooks.
+    @Test func anUndoTakesInEveryHomeThatWasSetUp() async throws {
+        let login = Self.probe("devbox", sudo: true)
+        let (model, registry) = await undoWatchedAsLogin(
+            wasForEveryUser: true, (login, try Self.everyUser(), nil), (login, try Self.everyUser(setUp: false), nil))
+        #expect(model.sentChanges(for: "devbox").map(\.path) == [Self.vSettings, Self.hook])
+        #expect(model.planWarning(for: "devbox") == nil)
+        await model.makeChanges()
+        #expect(model.isUndone("devbox"))
+        #expect(registry.hosts.map(\.watchAs) == [.loginUser], "how it is watched is not the undo's to change")
+    }
+
+    /// Where the other homes can't be looked at, it says so and is not done.
+    /// One that never was for every user has no others.
+    @Test(arguments: [true, false])
+    func anUndoThatCannotSeeTheOtherHomesSaysSo(wasForEveryUser: Bool) async throws {
+        let (model, _) = await undoWatchedAsLogin(
+            wasForEveryUser: wasForEveryUser, (Self.probe("devbox"), nil, nil))
+        #expect(model.planWarning(for: "devbox") == (wasForEveryUser ? RemoteWizardModel.otherHomesNotUndone : nil))
+        await model.confirmPastedOrRan()
+        #expect(model.isUndone("devbox") == !wasForEveryUser)
     }
 
     /// Nor while every other home went unseen because root's view did not

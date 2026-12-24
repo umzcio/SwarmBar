@@ -18,10 +18,14 @@ enum CodexSessionParser {
     /// `fromStart` says `tail` was read from the rollout's real start. A
     /// suffix (the usual 64 KB tail) can name an approvable prompt only
     /// when it holds the current turn's start; see `pendingRequest`.
+    ///
+    /// `asks` says that Codex itself has the session down as waiting on an
+    /// approval, or will be asked before anything is answered. Then a call
+    /// that carries no word of a prompt can be the one it is about.
     static func parseDetails(
-        tail: String, now: Date = .now, reviewer: String? = nil, fromStart: Bool = false
+        tail: String, now: Date = .now, reviewer: String? = nil, fromStart: Bool = false, asks: Bool = false
     ) -> ParsedStatus? {
-        switch pendingRequest(tail: tail, reviewer: reviewer, fromStart: fromStart) {
+        switch pendingRequest(tail: tail, reviewer: reviewer, fromStart: fromStart, asks: asks) {
         case .waiting(let prompt, let id, let call):
             return ParsedStatus(status: .waitingApproval(command: prompt),
                 cwd: nil, attentionEventID: "call:\(id)", codexCall: call)
@@ -76,7 +80,9 @@ enum CodexSessionParser {
                 switch payload["type"] as? String {
                 case "function_call", "custom_tool_call":
                     let name = payload["name"] as? String ?? "tool"
-                    return result(stale ? .idle : .runningTool(activity: "Running \(name)"))
+                    var open = result(stale ? .idle : .runningTool(activity: "Running \(name)"))
+                    open.isCallOpen = true
+                    return open
                 case "function_call_output", "custom_tool_call_output":
                     return result(stale ? .idle : .working(activity: "Working through tool results…"))
                 default:
@@ -106,8 +112,10 @@ enum CodexSessionParser {
     /// Whether `tail` has an escalation waiting but does not reach back to
     /// the current turn's start, so a longer read could settle which call
     /// is being asked about.
-    static func needsEarlierText(tail: String, reviewer: String? = nil, fromStart: Bool) -> Bool {
-        if case .turnNotRead = pendingRequest(tail: tail, reviewer: reviewer, fromStart: fromStart) {
+    static func needsEarlierText(
+        tail: String, reviewer: String? = nil, fromStart: Bool, asks: Bool = false
+    ) -> Bool {
+        if case .turnNotRead = pendingRequest(tail: tail, reviewer: reviewer, fromStart: fromStart, asks: asks) {
             return true
         }
         return false
@@ -237,7 +245,12 @@ enum CodexSessionParser {
     /// request named from a suffix is exact only for its turn: CodexMonitor
     /// holds it to CodexCellLedger, which reads the whole file for cells,
     /// before the row offers Approve.
-    private static func pendingRequest(tail: String, reviewer: String? = nil, fromStart: Bool) -> PendingState {
+    ///
+    /// Not where Codex says that it asks (`asks`). Then the calls that carry
+    /// no marker are requests like the others.
+    private static func pendingRequest(
+        tail: String, reviewer: String? = nil, fromStart: Bool, asks: Bool
+    ) -> PendingState {
         let scan = scan(tail, reviewer: reviewer, fromStart: fromStart)
         guard scan.reviewer != "auto_review" else { return .none }
         var waiting: [(prompt: ApprovalPrompt, id: String, call: Call?)] = []
@@ -248,7 +261,7 @@ enum CodexSessionParser {
                 unknown += 1
                 continue
             }
-            switch request(in: call) {
+            switch request(in: call, asks: asks) {
             case .nothing, .unknown:
                 unknown += 1
             case .prompt(let prompt, let command, let workdir):
@@ -465,7 +478,7 @@ enum CodexSessionParser {
     }
 
     /// What one unanswered call asks for.
-    private static func request(in latest: [String: Any]) -> Request {
+    private static func request(in latest: [String: Any], asks: Bool) -> Request {
         let input = (latest["input"] as? String) ?? (latest["arguments"] as? String) ?? ""
 
         // The call's arguments, read as data. A function_call's arguments
@@ -498,11 +511,11 @@ enum CodexSessionParser {
         guard let arguments else {
             // Unreadable, but it may still be a prompt. Say so rather than
             // either inventing a command or hiding a prompt that is there.
-            guard mentionsEscalation(input) else { return .unknown }
+            guard asks || mentionsEscalation(input) else { return .unknown }
             return .prompt(.unreadable(
                 "SwarmBar cannot read the exact command Codex is asking to run. Review it in the terminal."))
         }
-        guard isEscalated(arguments) else { return .nothing }
+        guard asks || isEscalated(arguments) else { return .nothing }
         // Code mode is only ever read as its one exec_command call.
         let tool = isFunctionCall ? latest["name"] as? String : "exec_command"
         guard let tool, let command = command(in: arguments, tool: tool),
@@ -540,7 +553,7 @@ enum CodexSessionParser {
         }
         var allowed: [String: (Any) -> Bool] = [
             "workdir": { $0 is String },
-            "sandbox_permissions": { $0 as? String == "require_escalated" },
+            "sandbox_permissions": { ["require_escalated", "use_default"].contains($0 as? String) },
             "with_escalated_permissions": isJSONBool,
             "justification": anyValue,
             "prefix_rule": anyValue,

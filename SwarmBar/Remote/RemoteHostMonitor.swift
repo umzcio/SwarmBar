@@ -97,6 +97,10 @@ struct RemoteHostMonitor: SessionMonitor {
         var lastByHome: [String: [AgentTool: [AgentSession]]] = [:]
         /// Since when each row that was not read last time has been carried.
         var carriedSince: [UUID: Date] = [:]
+        /// When a home was last asked which of its Codex sessions wait, and
+        /// from when on it may be again.
+        var codexAsked: [String: ContinuousClock.Instant] = [:]
+        var codexSilentUntil: [String: ContinuousClock.Instant] = [:]
 
         /// Setup can only be asked of a host that answers. When the ping,
         /// the push or the snapshot itself failed, the host reads
@@ -263,9 +267,18 @@ struct RemoteHostMonitor: SessionMonitor {
         // and those are the host's to choose.
         let now = clock(), hostID = host.id
         let earlier = state.lastByHome, since = state.carriedSince, existing = store.discoveredRows(host: name)
+        // A prompt that a Codex rollout says nothing of is only known to the
+        // server that runs the session. Where one says that something waits,
+        // the same snapshot is read once more, now for what that is.
+        let first = await Task.detached {
+            RemoteDiscovery.discover(snapshot: snapshot, mirror: mirror, hostID: hostID, hostName: name, now: now)
+        }.value
+        if Task.isCancelled { return pollInterval }
+        let waiting = await codexWaiting(among: first.codexStandingStill, state: &state)
+        if Task.isCancelled { return pollInterval }
         let (result, carried, warnings) = await Task.detached {
-            let result = RemoteDiscovery.discover(
-                snapshot: snapshot, mirror: mirror, hostID: hostID, hostName: name, now: now)
+            let result = waiting.isEmpty ? first : RemoteDiscovery.discover(
+                snapshot: snapshot, mirror: mirror, hostID: hostID, hostName: name, now: now, codexWaiting: waiting)
             let carried = RemoteDiscovery.carryingFrozenHomes(
                 result, previous: earlier, existing: existing, since: since, now: now)
             return (result, carried, Self.warnings(from: snapshot.warnings, about: mirrorWarnings + result.warnings))
@@ -315,6 +328,42 @@ struct RemoteHostMonitor: SessionMonitor {
         // cleared.
         await channel.notePollCompleted()
         return pollInterval
+    }
+
+    /// The most homes asked in one poll which of their Codex sessions wait,
+    /// and how long one that did not answer in time is left alone. Each is
+    /// asked through a process of its owner's, which can make every home on
+    /// the host wait for it: once, and not again at every poll.
+    static let maxCodexHomes = 4
+    static let codexSilence: Duration = .seconds(600)
+
+    /// Which of these sessions wait on an approval, by home, as the Codex
+    /// servers that run them say. The homes asked longest ago go first.
+    private func codexWaiting(
+        among sessions: [String: [UUID]], state: inout PollState
+    ) async -> [String: Set<UUID>] {
+        guard !sessions.isEmpty, connection.helperIsCurrent else { return [:] }
+        let now = ContinuousClock.now
+        state.codexAsked = state.codexAsked.filter { sessions[$0.key] != nil }
+        state.codexSilentUntil = state.codexSilentUntil.filter { $0.value > now }
+        let asked = state.codexAsked, silent = state.codexSilentUntil, never = now - .seconds(86_400)
+        let homes = sessions.keys.filter { silent[$0] == nil }
+            .sorted { (asked[$0] ?? never) < (asked[$1] ?? never) }
+        var waiting: [String: Set<UUID>] = [:]
+        for home in homes.prefix(Self.maxCodexHomes) {
+            let asked = Array((sessions[home] ?? []).prefix(RemoteAnswerPlan.maxCodexLook))
+            state.codexAsked[home] = .now
+            let reply = try? await connection.channel.requestIfRunning("codex_waiting", [
+                "home": .string(home), "threads": .array(asked.map { .string($0.uuidString.lowercased()) }),
+            ], timeout: .seconds(15))
+            if Task.isCancelled { return [:] }
+            guard let found = reply.flatMap({ RemoteAnswerPlan.codexWaiting(from: $0, among: asked) }) else {
+                state.codexSilentUntil[home] = .now + Self.codexSilence
+                continue
+            }
+            if !found.isEmpty { waiting[home] = found }
+        }
+        return waiting
     }
 
     /// The most warnings of one poll that are kept, those of a host and

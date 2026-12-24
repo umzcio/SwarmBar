@@ -10527,11 +10527,23 @@ class BridgeScriptTests(unittest.TestCase):
             pid = parent
         return "\n".join(rows) + "\n"
 
+    # A ps that is asked about one process, the last word it is given, as the
+    # script asks, and says nothing of any other.
+    PS = """for pid; do :; done
+printf '%%s\\n' "$*" >> "%s"
+awk -v pid="$pid" '$1 == pid { sub(/^[^ ]+ /, ""); print }' <<'EOF'
+%sEOF
+"""
+
+    def put_ps(self, table):
+        self.asked = os.path.join(self.base, "ps-args")
+        self.tool("ps", self.PS % (self.asked, table))
+
     def run_bridge(self, event, names=None, ps_fails=False, real_curl=False):
         if ps_fails:
             self.tool("ps", "exit 1\n")
         else:
-            self.tool("ps", "cat <<'EOF'\n%sEOF\n" % self.table(names or []))
+            self.put_ps(self.table(names or []))
         if not real_curl:
             self.tool("curl", 'printf "%%s\\n" "$@" > "%s"\nprintf "{}"\n' % self.args)
         env = {"PATH": self.bin + ":/usr/bin:/bin", "HOME": self.base}
@@ -10549,20 +10561,55 @@ class BridgeScriptTests(unittest.TestCase):
         self.run_bridge("PermissionRequest", ["bash", "claude", "zsh"])
         self.assertEqual(self.wait(), "350")
 
+    @unittest.skipIf(sys.platform.startswith("linux"), "Linux says it in /proc")
     def test_grok_permission_request_never_waits_long(self):
         for chain in (["grok"], ["sh", "grok"], ["claude", "grok"], ["bash", "claude", "grok"]):
             self.run_bridge("PermissionRequest", chain)
             self.assertEqual(self.wait(), "2", chain)
 
+    @unittest.skipIf(sys.platform.startswith("linux"), "Linux says it in /proc")
     def test_grok_by_argv0_counts(self):
         # Darwin cuts comm, a full path, to 16 characters.
-        self.tool("ps", "cat <<'EOF'\n%d 90000 /Users/u/.local/ /Users/u/.local/bin/grok\nEOF\n"
-                  % os.getpid())
+        self.put_ps("%d 90000 /Users/u/.local/ /Users/u/.local/bin/grok\n" % os.getpid())
         self.tool("curl", 'printf "%%s\\n" "$@" > "%s"\n' % self.args)
         subprocess.run(["sh", self.SCRIPT, "PermissionRequest"], input=b"{}",
                        env={"PATH": self.bin + ":/usr/bin:/bin", "HOME": self.base},
                        stdout=subprocess.PIPE, timeout=30)
         self.assertEqual(self.wait(), "2")
+
+    def test_only_the_scripts_own_ancestors_are_looked_at(self):
+        # Every process on the machine used to be listed, with its arguments,
+        # and somebody else's few thousand took longer than Grok waits.
+        self.run_bridge("PermissionRequest", ["bash", "claude", "zsh"])
+        self.assertEqual(self.wait(), "350")
+        if sys.platform.startswith("linux"):
+            self.assertFalse(os.path.exists(self.asked), "ps was run")
+            return
+        with open(self.asked) as handle:
+            asked = handle.read().split("\n")[:-1]
+        self.assertEqual(asked, ["-o ppid= -o comm= -o args= -p %d" % pid
+                                 for pid in [os.getpid(), 90000, 90001, 90002]])
+        # Nor is any of them at an event that is never held.
+        os.remove(self.asked)
+        self.run_bridge("Stop", ["bash", "claude"])
+        self.assertFalse(os.path.exists(self.asked))
+
+    def test_grok_is_found_among_real_processes(self):
+        # A shell by the name of grok, with one between it and the script, and
+        # the machine's own ps or /proc to say so.
+        shell = next(each for each in ("/bin/bash", "/usr/bin/bash") if os.path.exists(each))
+        grok = os.path.join(self.bin, "grok")
+        shutil.copy(shell, grok)
+        self.tool("curl", 'printf "%%s\\n" "$@" > "%s"\n' % self.args)
+        env = {"PATH": self.bin + ":/usr/bin:/bin", "HOME": self.base}
+        for argv, expected in (([grok, "-c", 'sh -c \'sh "$0" PermissionRequest; :\' "$0"; :', self.SCRIPT], "2"),
+                               ([shell, "-c", 'sh "$0" PermissionRequest; :', self.SCRIPT], "350")):
+            done = subprocess.run(argv, input=b"{}", env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+            if done.returncode < 0:
+                self.skipTest("this system runs no copy of its shell")
+            self.assertEqual(done.stderr, b"")
+            self.assertEqual(self.wait(), expected, argv[0])
+            os.remove(self.args)
 
     def test_an_unreadable_process_table_keeps_the_long_wait(self):
         # Only Grok seen in the chain shortens a PermissionRequest: anything
@@ -10580,6 +10627,7 @@ class BridgeScriptTests(unittest.TestCase):
         self.assertEqual(done.stdout, b"{}")
         self.assertEqual(done.returncode, 0)
 
+    @unittest.skipIf(sys.platform.startswith("linux"), "Linux says it in /proc")
     @unittest.skipUnless(shutil.which("curl"), "needs curl")
     def test_a_stalled_helper_leaves_grok_at_its_own_prompt(self):
         # The helper's socket accepts and never answers, as a stalled helper
@@ -15375,6 +15423,63 @@ class CodexAnswerTests(unittest.TestCase):
             self.assertEqual(server.answers, [codex_answered(decision)])
             self.assertTrue(server.left)
             server.listener.close()
+
+    def look(self, *threads, **changes):
+        return helper.codex_waiting(changed(
+            {"id": 1, "cmd": "codex_waiting", "home": self.layout.home, "threads": list(threads)}, changes))
+
+    def test_a_look_names_the_sessions_that_wait_and_joins_none(self):
+        other = CODEX_THREAD[:-1] + ("0" if CODEX_THREAD[-1] != "0" else "1")
+        for name, reads, waiting in (
+                ("home-a", [CODEX_WAITING], [CODEX_THREAD]),
+                ("home-b", [codex_session({"type": "idle"})], []),
+                ("home-c", [codex_session({"type": "active", "activeFlags": ["waitingOnUserInput"]})], []),
+                ("home-d", [codex_session({"type": "notLoaded"})], [])):
+            layout = CodexLayout(self.layout.base, name)
+            server = FakeCodex(lambda visitor, reads=reads: visitor.serve(reads=reads), layout)
+            with mock.patch.dict(os.environ, {"SWARMBAR_HELPER_HOMES": layout.home}):
+                # In the case the Mac spells an id, and one the server speaks
+                # of in the other's name.
+                self.assertEqual(self.look(CODEX_THREAD, other, home=layout.home), {"ok": True, "waiting": waiting}, name)
+            server.thread.join(10)
+            self.assertTrue(server.left)
+            self.assertEqual(server.answers, [])
+            self.assertFalse([each for each in server.messages if "thread/resume" in each])
+            server.listener.close()
+
+    def test_a_look_goes_through_the_request_loop(self):
+        server, out = self.serve(lambda visitor: visitor.serve(reads=[CODEX_WAITING])), EventSink()
+        helper.main(io.StringIO(json.dumps(
+            {"id": 4, "cmd": "codex_waiting", "home": self.layout.home, "threads": [CODEX_THREAD]}) + "\n"), out)
+        self.assertEqual(out.events, [{"ok": True, "waiting": [CODEX_THREAD], "id": 4}])
+        self.assertEqual(server.answers, [])
+
+    def test_a_look_without_a_server_finds_nothing_waiting(self):
+        self.assertEqual(self.look(CODEX_THREAD), {"ok": True, "waiting": []})
+
+    def test_a_look_is_refused_what_it_does_not_know(self):
+        malformed = {"ok": False, "error": "malformed request"}
+        for changes in ({"threads": []}, {"threads": CODEX_THREAD}, {"threads": [CODEX_THREAD + "x"]}, {"threads": [7]},
+                        {"threads": [CODEX_THREAD] * (helper.CODEX_LOOK_MAX + 1)}, {"home": 7}, {"allow": True}):
+            self.assertEqual(self.look(CODEX_THREAD, **changes), malformed, changes)
+        self.assertEqual(self.look(CODEX_THREAD, home="/nobody"), {"ok": False, "error": "not allowed"})
+
+    def test_an_owner_whose_child_stalls_holds_a_look_up_only_so_long(self):
+        # What the child says is its owner's to choose, and when.
+        for said in (b"", b"1", b"11\n", b"!answered\n", b"x\n"):
+            children = []
+
+            def spawn(owner, step, target, child, said=said):
+                proc = subprocess.Popen([sys.executable, "-c", (
+                    "import os, sys, time; os.write(int(sys.argv[1]), %r); time.sleep(60)" % said), str(child.fileno())],
+                    pass_fds=[child.fileno()], start_new_session=True)
+                children.append(proc)
+                return proc
+            with mock.patch.object(helper, "spawn_step", spawn), mock.patch.object(helper, "CODEX_LOOK_SECONDS", 0.5):
+                began = time.monotonic()
+                self.assertEqual(self.look(CODEX_THREAD), {"ok": False, "error": "no word from its owner's child"}, said)
+                self.assertLess(time.monotonic() - began, 20)
+            self.assertIsNotNone(children[0].wait(10), "the child was left running")
 
     def test_a_request_is_whole_without_the_end_of_its_stream(self):
         # As a file step's job is: macOS has a reader miss the end now and

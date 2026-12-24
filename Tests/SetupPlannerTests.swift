@@ -1114,6 +1114,31 @@ extension ProbeResult.HomeTable {
             ]])
     }
 
+    /// The helper would not read one profile's settings, and another has no
+    /// hooks, so nothing said that Claude Code was set up here. The script
+    /// went, and the profile nobody had read still ran it.
+    @Test func undoKeepsAScriptThatAnUnreadProfileMayRun() throws {
+        let script = "/root/.swarmbar/swarmbar-remote-hook.sh"
+        let hooked = try ClaudeHookTransform.install("{}\n", scriptPath: script, family: .remote)
+        func plan(scriptIsThere: Bool) throws -> SetupPlan {
+            try SetupPlanner.undoPlan(probe: Self.probe(
+                tools: ["/root": ["claude"]],
+                configs: ["/root": [
+                    Self.config("claude", "/root/.claude/settings.json", hooked),
+                    Self.config("claude", "/root/.claude-b/settings.json", nil),
+                    Self.config("claude", "/root/.claude-c/settings.json", "{}\n"),
+                ]],
+                bridges: ["/root": [.init(path: script, sha256: scriptIsThere ? String(repeating: "e", count: 64) : nil)]]),
+                watchAs: .everyUser)
+        }
+        let undo = try plan(scriptIsThere: true)
+        #expect(undo.changes.map(\.path) == ["/root/.claude/settings.json", "/root/.claude-b/settings.json"])
+        #expect(Self.change(undo, at: "/root/.claude-b/settings.json")?.action == .byHand)
+        #expect(!undo.leavesNothingToRemove)
+        // With no script there is nothing it could run.
+        #expect(try plan(scriptIsThere: false).changes.map(\.path) == ["/root/.claude/settings.json"])
+    }
+
     @Test func undoRemovesOnlyBridgeFilesThatAreThere() throws {
         let probe = Self.probe(
             tools: ["/root": ["claude", "opencode"]],

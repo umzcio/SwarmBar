@@ -15,6 +15,9 @@ protocol ProcessFacts: Sendable {
     /// time to hold its start to. Enough to keep a row alive, never to bind
     /// a session to the pid.
     func isNamedAgent(_ pid: Int, names: Set<String>) -> Bool
+    /// Whether `pid` is Codex's own background server, which has the prompts
+    /// of its sessions in its hands and takes answers to them by itself.
+    func isCodexServer(_ pid: Int) -> Bool
     func directoryCounts(processNames: [String]) -> [String: Int]
     func directoryCounts(processName: String, orCommandPattern: String) -> [String: Int]
     /// The process holding each Codex rollout beneath `sessionsRoot` open,
@@ -38,6 +41,8 @@ extension ProcessFacts {
     /// Nothing weaker than `isAgent` to offer, and `isAgent` already
     /// ignores the record time here.
     nonisolated func isNamedAgent(_ pid: Int, names: Set<String>) -> Bool { false }
+
+    nonisolated func isCodexServer(_ pid: Int) -> Bool { false }
 }
 
 extension pid_t {
@@ -87,6 +92,12 @@ struct LocalProcessFacts: ProcessFacts {
 
     nonisolated func isNamedAgent(_ pid: Int, names: Set<String>) -> Bool {
         ProcessIdentity.isNamedProcess(pid, names: names)
+    }
+
+    nonisolated func isCodexServer(_ pid: Int) -> Bool {
+        TerminalInput.Kernel.live.process(pid).map {
+            $0.name == "codex" && TerminalInput.isServer($0) && $0.words.contains("app-server")
+        } ?? false
     }
 
     nonisolated func directoryCounts(processNames: [String]) -> [String: Int] {
@@ -145,12 +156,22 @@ struct DiscoveryContext: Sendable {
     /// poll here would only slow the Mac down. A remote host's facts come
     /// from a table already in memory, and remote answering needs the pid.
     var resolvesPids: Bool = false
+    /// Which of these sessions wait on an approval, by the word of the Codex
+    /// server that runs them. A rollout does not say so of a prompt that a
+    /// rule or the `untrusted` policy raises. Nil where nobody is asked: on
+    /// this Mac only the app's own pass does, never one made for anything
+    /// else, and a host's are asked by its monitor (RemoteHostMonitor).
+    var codexSessionsWaiting: (@Sendable ([UUID]) -> Set<UUID>)?
     /// What this pass may spend on the home's databases, on what is read
     /// beside each to make sense of it, and on the Kimi family's files. A
     /// context is made for one pass over one home, and its copies share
     /// this, so a home with a thousand databases has no more to spend than a
     /// home with one.
     var budget = SQLiteSnapshot.Budget()
+    /// What the same pass may spend on Claude Code's and Grok's files. Its
+    /// own, so that transcripts, which can be long, never leave the readers
+    /// above without time.
+    var textBudget = SQLiteSnapshot.Budget()
 
     /// What the row of a live session says when a pass did not get to what
     /// it is doing. That it runs is known and nothing else is, so it must

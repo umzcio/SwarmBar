@@ -46,7 +46,12 @@ struct CodexMonitor: SessionMonitor {
         while !Task.isCancelled {
             if !store.isPaused {
                 let now = Date.now
-                let sessions = await Task.detached { Self.discover(now: now) }.value
+                let sessions = await Task.detached {
+                    var context = DiscoveryContext.local()
+                    let codexHome = context.home.appendingPathComponent(".codex")
+                    context.codexSessionsWaiting = { CodexServer.waiting(among: $0, codexHome: codexHome) }
+                    return Self.discover(now: now, context: context)
+                }.value
                 store.sync(tool: .codex, sessions: sessions)
             }
             try? await Task.sleep(for: .seconds(5))
@@ -81,21 +86,30 @@ struct CodexMonitor: SessionMonitor {
     /// CodexCellLedger, which reads the whole file, finds no cell running;
     /// otherwise the row says it cannot tell.
     ///
+    /// `isServed` says that Codex's own server runs the session. An answer to
+    /// it goes to one request, by its number, once the server has said that
+    /// it waits and what it is, so nothing hangs on what else may be asking
+    /// or on what the rollout says is a prompt. A host's long rollout has a
+    /// hole in it here for as long as it is watched, which may hide a cell,
+    /// and its session never got Approve for that.
+    ///
     /// `budget` is what the pass this read belongs to may still read. Nil
     /// when nothing in reach says anything of the session, or the budget ran
     /// out before that was known.
     nonisolated static func parsedStatus(
         of file: URL, tail: String, fromStart: Bool = false, now: Date,
-        budget: CodexCellLedger.Budget = CodexCellLedger.Budget()
+        budget: CodexCellLedger.Budget = CodexCellLedger.Budget(), isServed: Bool = false
     ) -> ParsedStatus? {
         guard let read = try? textStatus(
-            of: file, tail: tail, fromStart: fromStart, now: now, budget: budget).status
+            of: file, tail: tail, fromStart: fromStart, now: now, budget: budget, asks: isServed).status
         else { return nil }
-        return weighingCells(read, of: file, budget: budget)
+        return isServed ? read : weighingCells(read, of: file, budget: budget)
     }
 
+    /// True as well where the part of a rollout that would tell was never
+    /// shipped here.
     nonisolated static let earlierCellReason =
-        "A Codex script started earlier in this session may still be running and asking, and SwarmBar cannot tell which request is on screen. Review it in the terminal."
+        "SwarmBar cannot rule out that a Codex script started earlier in this session is asking too, so it cannot tell which request is on screen. Review it in the terminal."
 
     /// `parsed`, its request no longer exact when a cell of the rollout may
     /// be running.
@@ -118,34 +132,36 @@ struct CodexMonitor: SessionMonitor {
     /// takes was read. A wider read that was needed and not made leaves what
     /// the tail says of a waiting request, which is that it cannot tell.
     private nonisolated static func textStatus(
-        of file: URL, tail: String, fromStart: Bool, now: Date, budget: CodexCellLedger.Budget
+        of file: URL, tail: String, fromStart: Bool, now: Date, budget: CodexCellLedger.Budget, asks: Bool = false
     ) throws -> (status: ParsedStatus?, whole: Bool) {
         guard budget.hasTime else { throw NotRead() }
-        if let parsed = CodexSessionParser.parseDetails(tail: tail, now: now, fromStart: fromStart) {
+        if let parsed = CodexSessionParser.parseDetails(tail: tail, now: now, fromStart: fromStart, asks: asks) {
             var whole = true
             if case .waitingApproval = parsed.status,
-               CodexSessionParser.needsEarlierText(tail: tail, fromStart: fromStart) {
+               CodexSessionParser.needsEarlierText(tail: tail, fromStart: fromStart, asks: asks) {
                 do {
                     if let wider = try text(of: file, startingAt: ClaudeCodeMonitor.maxTailBytes, budget: budget),
                        let widerParsed = CodexSessionParser.parseDetails(
-                           tail: wider.text, now: now, fromStart: wider.fromStart) {
+                           tail: wider.text, now: now, fromStart: wider.fromStart, asks: asks) {
                         return (try reviewed(
                             widerParsed, of: file, tail: wider.text, fromStart: wider.fromStart, now: now,
-                            budget: budget), true)
+                            budget: budget, asks: asks), true)
                     }
                 } catch {
                     whole = false
                 }
             }
-            return (try reviewed(parsed, of: file, tail: tail, fromStart: fromStart, now: now, budget: budget), whole)
+            return (try reviewed(
+                parsed, of: file, tail: tail, fromStart: fromStart, now: now, budget: budget, asks: asks), whole)
         }
         for start in [1 << 20, ClaudeCodeMonitor.maxTailBytes] {
             guard let wider = try text(of: file, startingAt: start, budget: budget),
                   let parsed = CodexSessionParser.parseDetails(
-                      tail: wider.text, now: now, fromStart: wider.fromStart)
+                      tail: wider.text, now: now, fromStart: wider.fromStart, asks: asks)
             else { continue }
             return (try reviewed(
-                parsed, of: file, tail: wider.text, fromStart: wider.fromStart, now: now, budget: budget), true)
+                parsed, of: file, tail: wider.text, fromStart: wider.fromStart, now: now, budget: budget,
+                asks: asks), true)
         }
         return (nil, true)
     }
@@ -302,7 +318,7 @@ struct CodexMonitor: SessionMonitor {
     /// for every one Codex's reviewer approved by itself seconds later.
     private nonisolated static func reviewed(
         _ parsed: ParsedStatus, of file: URL, tail: String, fromStart: Bool, now: Date,
-        budget: CodexCellLedger.Budget
+        budget: CodexCellLedger.Budget, asks: Bool
     ) throws -> ParsedStatus {
         guard case .waitingApproval = parsed.status,
               parsed.attentionEventID?.hasPrefix("call:") == true
@@ -310,16 +326,45 @@ struct CodexMonitor: SessionMonitor {
         // What the text says when nobody is asked. Still a prompt, it names
         // a reviewer of its own, newer than any further back.
         let unasked = CodexSessionParser.parseDetails(
-            tail: tail, now: now, reviewer: "auto_review", fromStart: fromStart) ?? parsed
+            tail: tail, now: now, reviewer: "auto_review", fromStart: fromStart, asks: asks) ?? parsed
         if case .waitingApproval = unasked.status { return parsed }
+        guard let reviewer = reviewer(of: file, budget: budget) else { throw NotRead() }
+        return reviewer == "auto_review" ? unasked : parsed
+    }
+
+    /// `latestReviewer`, looked for once per file version.
+    private nonisolated static func reviewer(of file: URL, budget: CodexCellLedger.Budget) -> String? {
         let values = try? file.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-        let reviewer = reviewerCache.value(
+        return reviewerCache.value(
             for: file, size: values?.fileSize ?? 0,
             modified: values?.contentModificationDate ?? .distantPast,
             compute: { latestReviewer(of: file, budget: budget) })
-        guard let reviewer else { throw NotRead() }
-        return reviewer == "auto_review" ? unasked : parsed
     }
+
+    /// What a session asks that Codex's server says is waiting on an
+    /// approval, where its rollout, read as `read`, does not say so by
+    /// itself. A rule of the person's own, or the `untrusted` policy, asks
+    /// about a call that looks like any other. Under Codex's own reviewer
+    /// nobody is asked, whatever the server waits on.
+    private nonisolated static func asked(
+        in rollout: Rollout, read: ParsedStatus, now: Date, budget: CodexCellLedger.Budget
+    ) -> ParsedStatus {
+        guard let tail = try? cachedTail(of: rollout, budget: budget),
+              let parsed = parsedStatus(of: rollout.file, tail: tail, now: now, budget: budget, isServed: true)
+        else { return read }
+        if case .waitingApproval = parsed.status { return parsed }
+        guard let reviewer = reviewer(of: rollout.file, budget: budget), reviewer != "auto_review" else { return read }
+        // The rollout stands still while Codex waits, so its size tells this
+        // request from the next.
+        return ParsedStatus(
+            status: .waitingApproval(command: .unreadable(unnamedRequestReason)), cwd: read.cwd,
+            attentionEventID: "asks:\(rollout.size)")
+    }
+
+    nonisolated static let unnamedRequestReason =
+        "Codex is asking for an approval, and SwarmBar cannot tell what for. Answer it in the terminal."
+    nonisolated static let subagentAsksReason =
+        "A Codex subagent in this session is asking for an approval. Answer it in the terminal."
 
     /// The reviewer named by the newest turn_context, cached per file
     /// version. "" records that none was found within the scan.
@@ -454,6 +499,20 @@ struct CodexMonitor: SessionMonitor {
         return (lines, hole)
     }
 
+    private nonisolated static let standsStill: TimeInterval = 2
+
+    /// A row of a pass before it is weighed against the others.
+    private struct Found {
+        let rollout: Rollout
+        let meta: CachedMeta?
+        let parsed: ParsedStatus
+        let id: UUID
+        /// The process that has its rollout open.
+        let pid: Int?
+        /// Whether that is Codex's own server (see `parsedStatus`).
+        let isServed: Bool
+    }
+
     nonisolated static func discover(
         now: Date, context: DiscoveryContext = .local(),
         budget: CodexCellLedger.Budget = CodexCellLedger.Budget()
@@ -499,6 +558,7 @@ struct CodexMonitor: SessionMonitor {
         recent.sort { $0.modified > $1.modified }
         var threads: [ThreadRollout] = []
         var rows: [(rollout: Rollout, meta: CachedMeta?)] = []
+        var subagents: [(rollout: Rollout, session: String)] = []
         func readHead(of rollout: Rollout) -> CachedMeta? {
             let read = cachedMeta(of: rollout.file, size: rollout.size, modified: rollout.modified, budget: budget)
             threads.append(ThreadRollout(file: rollout.file, sessionId: read?.sessionId, tail: {
@@ -515,21 +575,61 @@ struct CodexMonitor: SessionMonitor {
             // so one Codex run would otherwise fill the popover with rows
             // that share the project's name. Its prompts are answered in
             // the parent's terminal, which is why the parent's Approve
-            // counts them (otherThreadMayBeAsking).
-            if meta?.isSubagent != true { rows.append((rollout, meta)) }
+            // counts them (otherThreadMayBeAsking) and why the parent's row
+            // speaks for them (askedBelow).
+            if meta?.isSubagent != true {
+                rows.append((rollout, meta))
+            } else if let session = meta?.sessionId, isHeldOpen(rollout.file, by: holders) {
+                subagents.append((rollout, session.lowercased()))
+            }
         }
         for rollout in older { _ = readHead(of: rollout) }
         for file in context.rolloutsLeftOut where budget.hasTime { _ = sessionID(ofRollout: file, budget: budget) }
 
-        let found = rows.compactMap { rollout, meta in
-            status(of: rollout, now: now, budget: budget).map { (rollout: rollout, meta: meta, parsed: $0) }
+        let found = rows.compactMap { rollout, meta -> Found? in
+            guard let parsed = status(of: rollout, now: now, budget: budget) else { return nil }
+            let id = meta?.sessionId.flatMap(UUID.init(uuidString:))
+                ?? fallbackId(for: rollout.file.lastPathComponent)
+            let pid = holders?["\(id.uuidString.lowercased()).jsonl"]
+            return Found(
+                rollout: rollout, meta: meta, parsed: parsed, id: id, pid: pid,
+                isServed: pid.map(context.processes.isCodexServer) ?? false)
         }
+        // What a subagent asks shows in its parent's terminal and nowhere in
+        // the parent's rollout, so nobody heard of it. The parent's row says
+        // so. Only of one whose rollout a process still has open: what a dead
+        // one asked is over.
+        var askedBelow: [String: ParsedStatus] = [:]
+        for (rollout, session) in subagents where askedBelow[session] == nil && budget.hasTime {
+            guard let read = status(of: rollout, now: now, budget: budget), case .waitingApproval = read.status
+            else { continue }
+            askedBelow[session] = ParsedStatus(
+                status: .waitingApproval(command: .unreadable(subagentAsksReason)), cwd: nil,
+                attentionEventID: read.attentionEventID)
+        }
+        // One that waits writes nothing, so only a session that has stood
+        // still is asked about, by the clock that stamped its rollout. For
+        // however long it does: a call left open reads as idle after a while,
+        // and what Codex asks waits as long as nobody answers.
+        let clock = context.hostNow ?? now
+        let busy = found.filter {
+            $0.isServed && ($0.parsed.status.isActive || $0.parsed.isCallOpen)
+                && clock.timeIntervalSince($0.rollout.modified) >= standsStill
+        }.map(\.id)
+        let waiting = busy.isEmpty ? [] : context.codexSessionsWaiting?(busy) ?? []
+
         let others = ThreadSet(threads, budget: budget)
         var sessions: [AgentSession] = []
-        for (rollout, meta, read) in found {
-            let file = rollout.file
-            var parsed = weighingCells(read, of: file, budget: budget)
-            if case .waitingApproval(let prompt) = parsed.status, prompt.offersApprove {
+        for row in found {
+            let rollout = row.rollout, meta = row.meta, file = row.rollout.file
+            var parsed = row.isServed ? row.parsed : weighingCells(row.parsed, of: file, budget: budget)
+            if waiting.contains(row.id) {
+                parsed = asked(in: rollout, read: parsed, now: now, budget: budget)
+            }
+            if case .waitingApproval = parsed.status {} else if let below = askedBelow[row.id.uuidString.lowercased()] {
+                parsed = below
+            }
+            if !row.isServed, case .waitingApproval(let prompt) = parsed.status, prompt.offersApprove {
                 let holdersUnknown = olderNotSeenOpen && !isHeldOpen(file, by: holders)
                 if holdersUnknown || otherThreadMayBeAsking(file: file, sessionId: meta?.sessionId, among: others) {
                     parsed = ParsedStatus(
@@ -538,20 +638,17 @@ struct CodexMonitor: SessionMonitor {
                         cwd: parsed.cwd, attentionEventID: parsed.attentionEventID)
                 }
             }
-            let id = meta?.sessionId.flatMap(UUID.init(uuidString:))
-                ?? fallbackId(for: file.lastPathComponent)
             let projectPath = meta?.cwd.map(URL.workingDirectory)
-            let pid = holders?["\(id.uuidString.lowercased()).jsonl"]
             sessions.append(AgentSession(
-                id: id,
+                id: row.id,
                 tool: .codex,
                 projectName: projectPath?.lastPathComponent ?? "codex session",
                 projectPath: projectPath,
                 status: parsed.status,
                 startedAt: rollout.created ?? rollout.modified,
                 lastActivityAt: rollout.modified,
-                pid: pid.flatMap { pid_t(processID: $0) },
-                processAlive: pid != nil,
+                pid: row.pid.flatMap { pid_t(processID: $0) },
+                processAlive: row.pid != nil,
                 attentionEventID: parsed.attentionEventID
             ))
         }
@@ -891,9 +988,14 @@ enum CodexAnswerCheck {
     /// the same terminal leaves the parent's request unreadable here, as in
     /// discovery (CodexMonitor.otherThreadMayBeAsking). Rollouts older than
     /// the discovery window count while a process has them open, which
-    /// `processes` is asked afresh, and only when there are any. That look
-    /// takes a moment, so nothing found before it is relied on: the rollouts
-    /// are listed again, and the session's own is read, after it. `budget`
+    /// `processes` is asked afresh. That look takes a moment, so nothing
+    /// found before it is relied on: the rollouts are listed, and the
+    /// session's own is read, after it.
+    ///
+    /// None of that where Codex's own server has the session
+    /// (CodexMonitor.parsedStatus). What is named here is then only what
+    /// the row showed, and the server says whether that is what waits. Such
+    /// a session is never typed at. `budget`
     /// is for everything the press reads. `codexHome` is where the session's
     /// own machine keeps `home`'s Codex files, which is not where they are
     /// read when that is a mirror.
@@ -903,21 +1005,27 @@ enum CodexAnswerCheck {
         budget: CodexCellLedger.Budget = CodexCellLedger.Budget()
     ) -> WaitingCall? {
         let root = home.appendingPathComponent(".codex/sessions")
-        guard var found = rollouts(of: sessionID, under: root, now: now) else { return nil }
-        var holders: [String: Int]?
-        if !found.older.isEmpty {
-            holders = processes.codexPidsBySessionSuffix(sessionsRoot: root.path)
-            guard let since = rollouts(of: sessionID, under: root, now: now) else { return nil }
-            found = since
-        }
+        let holders = processes.codexPidsBySessionSuffix(sessionsRoot: root.path)
+        let isServed = holders?["\(sessionID.uuidString.lowercased()).jsonl"].map(processes.isCodexServer) ?? false
+        guard let found = rollouts(of: sessionID, under: root, now: now) else { return nil }
         let file = found.own
         guard let read = try? CodexMonitor.text(
                   of: file, startingAt: ClaudeCodeMonitor.tailBytes, budget: budget, free: ClaudeCodeMonitor.tailBytes),
               let parsed = CodexMonitor.parsedStatus(
-                  of: file, tail: read.text, fromStart: read.fromStart, now: now, budget: budget),
+                  of: file, tail: read.text, fromStart: read.fromStart, now: now, budget: budget,
+                  isServed: isServed),
               case .waitingApproval(let prompt) = parsed.status
         else { return nil }
         guard prompt.offersApprove else { return WaitingCall(prompt: prompt) }
+        let asked = parsed.codexCall.flatMap { call in
+            call.folder.map { folder in
+                WaitingCall.Asked.codex(CodexServer.Request(
+                    codexHome: codexHome ?? home.appendingPathComponent(".codex"),
+                    threadID: sessionID.uuidString, callID: call.callID, command: call.command, directory: folder))
+            }
+        }
+        let call = WaitingCall(prompt: prompt, asked: asked, eventID: parsed.attentionEventID)
+        guard !isServed else { return call }
         let held = found.older.filter { CodexMonitor.isHeldOpen($0, by: holders) }
         guard held.count == found.older.count || CodexMonitor.isHeldOpen(file, by: holders)
         else { return .unreadable(CodexMonitor.holdersUnknownReason) }
@@ -931,14 +1039,7 @@ enum CodexAnswerCheck {
             file: file, sessionId: sessionID.uuidString, among: CodexMonitor.ThreadSet(threads, budget: budget)) {
             return .unreadable(CodexMonitor.otherThreadReason)
         }
-        let asked = parsed.codexCall.flatMap { call in
-            call.folder.map { folder in
-                WaitingCall.Asked.codex(CodexServer.Request(
-                    codexHome: codexHome ?? home.appendingPathComponent(".codex"),
-                    threadID: sessionID.uuidString, callID: call.callID, command: call.command, directory: folder))
-            }
-        }
-        return WaitingCall(prompt: prompt, asked: asked, eventID: parsed.attentionEventID)
+        return call
     }
 
     /// The threads with a rollout in `home`, by the id each file's name ends

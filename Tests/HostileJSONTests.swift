@@ -49,6 +49,53 @@ struct HostileJSONTests {
         return Host(store: store, server: server, relay: relay, replier: replier, mirror: mirror)
     }
 
+    /// Three thousand bytes, nested deep enough to run JSONSerialization out
+    /// of the stack a task has, and not so deep that it gives up before.
+    private static let bottomless = String(repeating: #"{"a":"#, count: 500) + "1" + String(repeating: "}", count: 500)
+
+    @Test func aTranscriptLineNestedDeepDoesNotEndTheApp() async throws {
+        let tail = #"{"type":"user","timestamp":"2026-08-01T10:00:00.000Z","message":{"content":"hi"}}"#
+            + "\n" + Self.bottomless + "\n"
+        let now = try #require(ClaudeSessionParser.date("2026-08-01T10:00:05Z"))
+        let parsed = await Task.detached { ClaudeSessionParser.parse(tail: tail, now: now) }.value
+        #expect(parsed?.status == .working(activity: "Thinking…"))
+    }
+
+    @Test func aSessionRecordNestedDeepDoesNotEndTheApp() async throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("hostile-record-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: home) }
+        let sessions = home.appendingPathComponent(".claude/sessions")
+        try FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: true)
+        let id = UUID().uuidString.lowercased()
+        try Self.bottomless.write(to: sessions.appendingPathComponent("1.json"), atomically: true, encoding: .utf8)
+        try #"{"sessionId":"\#(id)","pid":77}"#
+            .write(to: sessions.appendingPathComponent("2.json"), atomically: true, encoding: .utf8)
+        let found = await Task.detached {
+            TerminalFocuser.claudePidsBySession(home: home, isLive: { _, _ in true })
+        }.value
+        #expect(found == [id: 77])
+    }
+
+    /// Linux says of no file when it was made, so the first lines of every
+    /// transcript there are read for it as the snapshot is written.
+    @Test func aHostsFirstLineNestedDeepDoesNotEndTheApp() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("hostile-head-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let text = Data((Self.bottomless + "\n" + #"{"type":"user","timestamp":"2026-08-01T10:00:00.000Z"}"# + "\n").utf8)
+        let path = "/home/u/.claude/projects/-home-u-demo/\(UUID().uuidString.lowercased()).jsonl"
+        let snapshot = RemoteSnapshot(
+            ok: true, protocolVersion: 3, stream: "s", hostname: "example-host", system: "Linux", now: 0,
+            homes: [RemoteHome(path: "/home/u", user: "u")],
+            files: [RemoteFileRecord(
+                path: path, size: text.count, mtime: Date.now.timeIntervalSince1970, created: nil, reset: true,
+                chunks: [RemoteChunk(offset: 0, data: text)])],
+            dirs: [], omitted: [], warnings: [], processes: [], processesFailed: false)
+        let mirror = RemoteMirror(root: root)
+        _ = try await Task.detached { try mirror.apply(snapshot) }.value
+        let written = try FileManager.default.attributesOfItem(atPath: try #require(mirror.local(path)).path)
+        #expect(written[.creationDate] as? Date == ClaudeSessionParser.date("2026-08-01T10:00:00.000Z"))
+    }
+
     private func relayed(_ body: String, held: Bool = true) -> HelperEvent {
         HelperEvent(name: "hook", payload: Data("""
             {"event":"hook","rid":"r1","home":"/home/a","path":"/hook/PermissionRequest",\

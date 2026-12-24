@@ -22,24 +22,34 @@ EVENT="${1:-Unknown}"
 # refuses to hold, since anything else might be Claude Code waiting on a held
 # approval. Each ancestor is named by its comm, or by argv0 where Darwin cut
 # comm short, at most 8 of them, as the helper walks them.
+#
+# Each is asked about by itself. A list of every process, with its arguments,
+# is as long as whoever else is on this machine makes it, and one long enough
+# took past those 3 seconds by itself.
 WAIT=2
 if [ "$EVENT" = "PermissionRequest" ]; then
   WAIT=350
-  if ps -axo pid=,ppid=,comm=,args= 2>/dev/null | awk -v pid="$PPID" '
-    {
-      parent[$1] = $2
-      n = split($3, part, "/"); comm[$1] = part[n]
-      n = split($4, part, "/"); argv0[$1] = part[n]
-    }
-    END {
-      for (depth = 0; depth < 8 && (pid in parent); depth++) {
-        if (comm[pid] == "grok" || argv0[pid] == "grok") exit 0
-        pid = parent[pid]
-      }
-      exit 1
-    }'; then
-    WAIT=2
-  fi
+  set -f
+  pid="$PPID" depth=0
+  while [ "$depth" -lt 8 ] && [ "${pid:-0}" -gt 1 ] 2>/dev/null; do
+    if [ -r "/proc/$pid/stat" ] && read -r stat < "/proc/$pid/stat"; then
+      # "PID (COMM) STATE PPID ...", where COMM can hold any of those too.
+      comm="${stat#*\(}"
+      comm="${comm%\)*}"
+      argv0="$(head -c 4096 "/proc/$pid/cmdline" 2>/dev/null | tr '\000' '\n' | head -n 1)"
+      set -- ${stat##*\)}
+      parent="$2"
+    else
+      set -- $(ps -o ppid= -o comm= -o args= -p "$pid" 2>/dev/null)
+      parent="$1" comm="$2" argv0="$3"
+    fi
+    if [ "${comm##*/}" = "grok" ] || [ "${argv0##*/}" = "grok" ]; then
+      WAIT=2
+      break
+    fi
+    pid="$parent" depth=$((depth + 1))
+  done
+  set +f
 fi
 curl -s --unix-socket "$HOME/.swarmbar/hook.sock" --connect-timeout 1 -m "$WAIT" \
   -H "X-Claude-Account: ${CLAUDE_ACCOUNT_LABEL:-}" \
