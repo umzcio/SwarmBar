@@ -62,6 +62,27 @@ struct RemoteProcessFacts: ProcessFacts {
         processes.contains { $0.pid == pid && names.contains($0.comm) }
     }
 
+    /// Whether the process that ran `row` when it was last read has gone. By
+    /// its pid, or for a tool whose sessions are only matched by directory,
+    /// by there being none of it left there. False when nothing says.
+    nonisolated func hasEnded(_ row: AgentSession) -> Bool {
+        guard row.processAlive else { return false }
+        let working: [String: Int]
+        switch row.tool {
+        case .claudeCode, .codex, .grokBuild, .antigravity:
+            guard let pid = row.pid else { return false }
+            return !processes.contains { $0.pid == Int(pid) && ProbeResult.tool(forProcess: $0.comm) == row.tool }
+        case .kimiCode:
+            working = directoryCounts(processNames: KimiMonitor.processNames)
+        case .bearCode:
+            working = directoryCounts(
+                processName: KimiMonitor.BearCode.processName, orCommandPattern: KimiMonitor.BearCode.commandPattern)
+        case .openCode:
+            working = directoryCounts(processNames: [OpenCodeMonitor.processName])
+        }
+        return row.projectPath.map { working[$0.path] == nil } ?? false
+    }
+
     nonisolated func directoryCounts(processNames: [String]) -> [String: Int] {
         counts(processes.filter { processNames.contains($0.comm) })
     }

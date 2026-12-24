@@ -448,6 +448,14 @@ struct RemoteMirror: Sendable {
         return RemoteStateVouch.index(snapshot, mirror: self)
     }
 
+    /// What the stream has not shown yet of each home that `snapshot`, the
+    /// one written here last, lists: the paths it left out that nothing here
+    /// stands in for. None for any other snapshot.
+    func unseen(by snapshot: RemoteSnapshot) -> [String: [String]] {
+        let notes = notes.current
+        return notes.whole?.id == snapshot.id ? notes.unseen.filter { !$0.value.isEmpty } : [:]
+    }
+
     /// The processes the newest snapshot listed for the user of `home`, for
     /// what is read in `betweenSnapshots`: they go with the files there. Nil
     /// for a home it did not list, and when it could not list them.
@@ -619,12 +627,14 @@ struct RemoteMirror: Sendable {
         }
         // An omission this Mac could never hold keeps nothing, since
         // nothing can be at its path; it is refused like a record.
+        var leftOut: [Int: [(path: String, url: URL)]] = [:]
         let omissions = snapshot.omitted.compactMap { omission -> URL? in
             guard let url = mapped(omission.path), let home = home(of: omission.path) else { return nil }
             guard holds(url) else {
                 skip(omission.path, Self.unheldReason, of: home)
                 return nil
             }
+            leftOut[home, default: []].append((omission.path, url))
             return url
         }
         let omitted = Set((omissions.map(\.path) + untouched + homes.filter(\.isShared).map(\.url.path))
@@ -810,7 +820,56 @@ struct RemoteMirror: Sendable {
             begun: true, whole: listing, behind: behind, sharedHomes: shared, writers: writers)
         // From the notes just made, which say what is behind.
         notes.current.read = RemoteStateVouch.index(listing, mirror: self)
+        // What this Mac left out is as good as left out by the helper.
+        for path in behind {
+            if let url = mapped(path), let home = home(of: path) { leftOut[home, default: []].append((path, url)) }
+        }
+        var unseen: [String: [String]] = [:]
+        for (index, home) in homes.enumerated() where !home.isShared {
+            unseen[home.path] = self.unseen(leftOut[index] ?? [], of: home.path, before: earlier.unseen[home.path])
+        }
+        notes.current.unseen = unseen
         return warnings
+    }
+
+    /// Which of the paths `leftOut` of a home stand for something that no
+    /// snapshot of this stream has shown.
+    ///
+    /// Later on a stream, what is left out keeps the copy that is here, and
+    /// its rows are read from that. But every stream starts with an empty
+    /// mirror, and there a file left out is one that is nowhere, which reads
+    /// just like one that is gone from the host. So does a file that this Mac
+    /// left out or let go.
+    ///
+    /// Whether all of a directory is here cannot be seen by looking at it: a
+    /// helper that ran out of time has shipped some of it. That takes a
+    /// snapshot that left out nothing in it, once. `before` is what this
+    /// gave the last time, nil when the stream had not listed the home. It is
+    /// told for each directory at the top of the home, one tool's or less,
+    /// so a home that never gets through all of its tools at once is still
+    /// known to have shown each.
+    private func unseen(
+        _ leftOut: [(path: String, url: URL)], of home: String, before: [String]?
+    ) -> [String] {
+        let open = before.map { Set($0.map { Self.top(of: $0, in: home) }) }
+        return leftOut.flatMap { path, url -> [String] in
+            var info = stat()
+            guard lstat(url.path, &info) == 0 else { return [path] }
+            // A file kept as it was is read as it was.
+            guard info.st_mode & S_IFMT == S_IFDIR else { return [] }
+            guard let open, !open.contains("") else { return [path] }
+            let top = Self.top(of: path, in: home)
+            // Of a home left out whole, the parts that never were shown.
+            if top.isEmpty { return open.sorted().map { home + "/" + $0 } }
+            return open.contains(top) ? [path] : []
+        }
+    }
+
+    /// The name at the top of `home` that a remote path is or is in, empty
+    /// for the home itself.
+    private static func top(of path: String, in home: String) -> String {
+        let below = exact(path).dropFirst(exact(home).count + 1)
+        return String(decoding: below.prefix { $0 != slash }, as: UTF8.self)
     }
 
     /// An amount of what the mirror is held to.
@@ -1542,6 +1601,10 @@ private final class StreamNotes: Sendable {
         /// The homes the newest snapshot listed that are not read
         /// (RemoteMirror.sharedHomes).
         var sharedHomes: Set<String> = []
+        /// See RemoteMirror.unseen(by:). Every home the newest snapshot
+        /// listed and that is read has a place here, by its path, though it
+        /// be empty.
+        var unseen: [String: [String]] = [:]
         /// Which home each home directory here was last written for, by the
         /// directory's key.
         var writers: [[UInt8]: Writer] = [:]
