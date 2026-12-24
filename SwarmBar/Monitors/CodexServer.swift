@@ -576,8 +576,18 @@ enum CodexServer {
             throw code == EINVAL ? .refused(Reason.misplaced) : .failed(code)
         }
         let name = SHA256.hash(data: Data(link.utf8)).map { String(format: "%02x", $0) }.joined()
-        let expected = try followed(base) + "/codex-daemon-\(owner.st_uid)"
+        let root = try followed(base)
+        let expected = root + "/codex-daemon-\(owner.st_uid)"
         let path = expected + "/" + name
+        // A server that is killed leaves its link behind. In a home that was
+        // moved since, or copied from another user or Mac, that link does not
+        // fit, and Codex starts no server over it: it tells the person to do
+        // without one, and the sessions run in their terminals. A refusal
+        // would keep every answer from those. So where nothing is at its end,
+        // nor at this home's own place, there is no server.
+        if isAbsent(name, from: expected), leadsToNothing(target[..<length], root: root) {
+            throw .notServed(Reason.noServer)
+        }
         guard target[..<length].elementsEqual(path.utf8) else { throw .refused(Reason.misplaced) }
 
         // Anyone can make a folder of that name in /tmp first. Only the
@@ -591,6 +601,28 @@ enum CodexServer {
             throw .refused(Reason.misplaced)
         }
         return Place(socket: path, owner: owner.st_uid, home: real)
+    }
+
+    /// Whether a look says that nothing called `name` is in `folder`. A folder
+    /// that is a link is not looked into: anyone can make one in /tmp, and
+    /// where it leads can hang.
+    private static func isAbsent(_ name: String, from folder: String) -> Bool {
+        var found = stat()
+        guard lstat(folder, &found) == 0 else { return errno == ENOENT }
+        return found.st_mode & S_IFMT == S_IFDIR && lstat(folder + "/" + name, &found) != 0 && errno == ENOENT
+    }
+
+    /// Whether a link ends where Codex puts a socket for some home, user or
+    /// machine, and nothing is there. Any other path is not looked up: one
+    /// that somebody else chose can hang on a mount for good.
+    private static func leadsToNothing(_ end: ArraySlice<UInt8>, root: String) -> Bool {
+        let shape = #/(?<folder>(?<root>.+)/codex-daemon-[0-9]+)/(?<name>[0-9a-f]{64})/#
+        // The folder goes by its name where the link was made, which on a
+        // Linux host is /tmp.
+        guard let place = String(decoding: end, as: UTF8.self).wholeMatch(of: shape),
+              [root, "/private/tmp", "/tmp"].contains(where: { $0.utf8.elementsEqual(place.root.utf8) })
+        else { return false }
+        return isAbsent(String(place.name), from: String(place.folder))
     }
 
     private static func followed(_ path: String) throws(Stop) -> String {

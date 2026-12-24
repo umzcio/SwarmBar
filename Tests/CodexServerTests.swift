@@ -320,6 +320,12 @@ private struct Layout: Sendable {
 
     func remove() { try? FileManager.default.removeItem(atPath: base) }
 
+    /// Points the home's link somewhere else.
+    func relink(to end: String) throws {
+        try FileManager.default.removeItem(atPath: link)
+        try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: end)
+    }
+
     /// A socket at `path` that listens.
     static func bind(_ path: String) throws -> Int32 {
         var address = sockaddr_un()
@@ -1407,8 +1413,8 @@ struct CodexServerTests {
 
     // MARK: Finding the server
 
-    private func outcome(_ layout: Layout, limits: CodexServer.Limits = .short) -> Outcome {
-        CodexServer.answer(layout.request(), allow: true, limits: limits, base: layout.base)
+    private func outcome(_ layout: Layout, base: String? = nil) -> Outcome {
+        CodexServer.answer(layout.request(), allow: true, limits: .short, base: base ?? layout.base)
     }
 
     /// Nothing there means no server holds the session.
@@ -1416,7 +1422,10 @@ struct CodexServerTests {
         let layout = try Layout()
         defer { layout.remove() }
         let none = Outcome.notServed(Reason.noServer)
-        // The link of a server whose socket is gone, then its folder.
+        // The link of a server whose socket is gone, then its folder. While
+        // it is empty it does not matter whose the folder is, or how open.
+        #expect(outcome(layout) == none)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: layout.folder)
         #expect(outcome(layout) == none)
         try FileManager.default.removeItem(atPath: layout.folder)
         #expect(outcome(layout) == none)
@@ -1429,6 +1438,84 @@ struct CodexServerTests {
         try FileManager.default.removeItem(atPath: layout.home)
         #expect(outcome(layout) == none)
         #expect(CodexServer.answer(layout.request(), allow: false) == none)
+    }
+
+    /// A server that is killed leaves its link behind. In a home that was
+    /// moved since, or copied from another user or Mac, it is not the link
+    /// Codex would make, and Codex starts no server over it. The sessions run
+    /// in their terminals from then on, and to refuse here would keep every
+    /// answer from them for good.
+    @Test func aLeftoverLinkToNothingIsNoServer() throws {
+        let none = Outcome.notServed(Reason.noServer)
+        for folder in ["codex-daemon-\(getuid())", "codex-daemon-\(getuid() + 1)"] {
+            let layout = try Layout()
+            defer { layout.remove() }
+            try layout.relink(to: layout.base + "/" + folder + "/" + Self.name)
+            #expect(outcome(layout) == none, "\(folder)")
+            // A Mac that was restarted since has no folder either.
+            try FileManager.default.removeItem(atPath: layout.folder)
+            #expect(outcome(layout) == none, "\(folder)")
+        }
+        // As a Mac and a Linux host write it, for a user that is nobody here.
+        let layout = try Layout()
+        defer { layout.remove() }
+        for root in ["/private/tmp", "/tmp"] {
+            try layout.relink(to: root + "/codex-daemon-4000000000/" + Self.name)
+            #expect(outcome(layout) == none, "\(root)")
+        }
+    }
+
+    /// The name of some other home's socket.
+    private static let name = String(repeating: "0a", count: 32)
+
+    /// With anything at its end there may be a server yet, and for a socket
+    /// only connecting would tell, to a server that may be another home's. An
+    /// end where Codex puts no socket is not even looked at: a path that
+    /// somebody else chose can hang.
+    @Test func aLinkThatDoesNotFitIsRefusedUnlessItLeadsToNothing() throws {
+        let files = FileManager.default, name = Self.name
+        let other = "codex-daemon-\(getuid() + 1)"
+        let ends: [(String, String, (Layout) throws -> Void)] = [
+            ("a socket nobody listens on any more", "codex-daemon-\(getuid())/\(name)", { layout in
+                close(try Layout.bind(layout.folder + "/" + name))
+            }),
+            ("a file", "codex-daemon-\(getuid())/\(name)", { layout in
+                #expect(files.createFile(atPath: layout.folder + "/" + name, contents: nil))
+            }),
+            ("a folder that cannot be looked into", "\(other)/\(name)", { layout in
+                try files.createDirectory(
+                    atPath: layout.base + "/" + other, withIntermediateDirectories: false, attributes: [.posixPermissions: 0])
+            }),
+            ("a folder that is a link", "\(other)/\(name)", { layout in
+                try files.createSymbolicLink(atPath: layout.base + "/" + other, withDestinationPath: layout.folder)
+            }),
+            ("a folder that is none of Codex's", "elsewhere/\(name)", { _ in }),
+            ("a folder of nobody's", "codex-daemon-me/\(name)", { _ in }),
+            ("a name Codex does not give", "codex-daemon-\(getuid())/app-server.sock", { _ in }),
+            ("a name too long", "codex-daemon-\(getuid())/\(name)0", { _ in }),
+            ("a folder further down", "codex-daemon-\(getuid())/\(other)/\(name)", { _ in }),
+        ]
+        for (what, end, change) in ends {
+            let layout = try Layout()
+            defer { layout.remove() }
+            try layout.relink(to: layout.base + "/" + end)
+            try change(layout)
+            #expect(outcome(layout) == .refused(Reason.misplaced), "\(what)")
+            // So that it can be taken away.
+            chmod(layout.base + "/" + other, 0o700)
+        }
+        let layout = try Layout()
+        defer { layout.remove() }
+        for end in ["../../codex-daemon-\(getuid())/\(name)", "/nowhere/codex-daemon-\(getuid())/\(name)", "/", "x"] {
+            try layout.relink(to: end)
+            #expect(outcome(layout) == .refused(Reason.misplaced), "\(end)")
+        }
+        // Another home's server, with nothing at this home's own place.
+        let codex = try FakeCodex(layout: Layout(home: "other"))
+        let mine = try Layout(base: codex.layout.base, home: "mine")
+        try mine.relink(to: codex.layout.socket)
+        #expect(outcome(mine) == .refused(Reason.misplaced))
+        #expect(!codex.finish().connected)
     }
 
     /// Something unexpected in the server's place says nothing about who
@@ -1484,7 +1571,17 @@ struct CodexServerTests {
         try files.setAttributes([.posixPermissions: 0], ofItemAtPath: codex.layout.home)
         #expect(codex.answer() == .refused(Reason.unchecked))
         try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: codex.layout.home)
+        try files.setAttributes([.posixPermissions: 0], ofItemAtPath: codex.layout.folder)
+        #expect(codex.answer() == .refused(Reason.misplaced))
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: codex.layout.folder)
         #expect(!codex.finish().connected)
+        // Not even whether Codex's folder is there.
+        let mine = try Layout(), closed = try Layout()
+        defer { mine.remove(); closed.remove() }
+        try mine.relink(to: closed.folder + "/" + Self.name)
+        try files.setAttributes([.posixPermissions: 0], ofItemAtPath: closed.base)
+        #expect(outcome(mine, base: closed.base) == .refused(Reason.misplaced))
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: closed.base)
     }
 
     /// The process at the other end must be the home's owner's own.
