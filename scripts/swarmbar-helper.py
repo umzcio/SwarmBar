@@ -112,6 +112,7 @@ import errno
 import fcntl
 import fnmatch
 import hashlib
+import heapq
 import http.server
 import json
 import platform
@@ -1263,6 +1264,11 @@ LSOF_OUTPUT_MAX = 8 * 1024 * 1024
 PROCESS_CALL_SECONDS = 5
 PROCESS_SECONDS_PER_USER = 4
 PROCESS_BUDGET_SECONDS = 8
+# The whole of it together, from the first ps to the last look. Each stage
+# has a budget of its own, which several users could between them spend one
+# after the other, and the Mac waits 30 seconds for a whole snapshot, files
+# included, before it gives the helper up.
+PROCESSES_SECONDS = 15
 # And the bytes all of that takes in the reply line, which the Mac refuses
 # whole past 256 MB. Counting records is not enough: a path is its owner's
 # to name, up to 4096 bytes, and json_line writes each byte that is not
@@ -1751,6 +1757,9 @@ def run_command(argv, timeout=5, input=None, **options):
     `output_limit` (bytes, CHILD_OUTPUT_MAX unless given) bounds each output
     stream, which may be someone else's to choose, as a tmux client's is its
     server's: past it the child is killed and OutputTooLarge raised.
+    `line_limit` (bytes) cuts every line to that as it is read, for a
+    listing whose lines are as long as other people make them, and
+    `output_limit` then bounds what is kept.
 
     A child that was killed and still does not go is not waited for beyond
     REAP_SECONDS (kill_child), nor one that never reaches its program
@@ -1759,7 +1768,7 @@ def run_command(argv, timeout=5, input=None, **options):
     against the user the child runs as, or against `charge`, the uid whose
     process it was asked about, since that is who can hold it up.
     """
-    limit = options.pop("output_limit", CHILD_OUTPUT_MAX)
+    limits = options.pop("output_limit", CHILD_OUTPUT_MAX), options.pop("line_limit", None)
     sweep = options.pop("sweep", True)
     charge = options.pop("charge", None)
     runs_as = options.get("user", os.geteuid())
@@ -1775,7 +1784,7 @@ def run_command(argv, timeout=5, input=None, **options):
                        stdin=subprocess.DEVNULL if input is None else subprocess.PIPE,
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options)
     try:
-        out, err = read_child(proc, argv, began, timeout, limit, input)
+        out, err = read_child(proc, argv, began, timeout, limits, input)
     except BaseException:
         kill_child(proc, key, group=own_group)
         raise
@@ -1786,13 +1795,25 @@ def run_command(argv, timeout=5, input=None, **options):
     return subprocess.CompletedProcess(argv, proc.returncode, out, err)
 
 
-def read_child(proc, argv, began, timeout, limit, input):
+def cut_lines(data, begun, limit):
+    """(kept, begun): `data`, the next bytes of a stream, with every line in
+    it cut to `limit` bytes, and how much of its last line has been kept so
+    far. `begun` is that count for the line `data` carries on."""
+    lines = data.split(b"\n")
+    kept = [lines[0][:max(limit - begun, 0)]] + [line[:limit] for line in lines[1:]]
+    return b"\n".join(kept), len(kept[-1]) + (begun if len(lines) == 1 else 0)
+
+
+def read_child(proc, argv, began, timeout, limits, input):
     """(stdout, stderr) of a child that is not trusted with either: read as
-    they come, never more than `limit` bytes of one, and never past
-    `timeout` seconds after `began`, by when it must also have ended.
-    `input` is written to its stdin alongside, without blocking, so a child
-    that prints instead of reading cannot hold the write up either."""
+    they come, never more kept of one than `limits` allows (run_command's
+    output_limit and line_limit), and never past `timeout` seconds after
+    `began`, by when it must also have ended. `input` is written to its
+    stdin alongside, without blocking, so a child that prints instead of
+    reading cannot hold the write up either."""
+    limit, line_limit = limits
     buffers = {proc.stdout: bytearray(), proc.stderr: bytearray()}
+    begun = dict.fromkeys(buffers, 0)
     pending = memoryview(input or b"")
     deadline = began + timeout
     # poll, not select: select fails outright on a descriptor past 1024.
@@ -1826,6 +1847,8 @@ def read_child(proc, argv, began, timeout, limit, input):
                 if not data:
                     streams.unregister(stream)
                     continue
+                if line_limit is not None:
+                    data, begun[stream] = cut_lines(data, begun[stream], line_limit)
                 buffers[stream].extend(data)
                 if len(buffers[stream]) > limit:
                     raise OutputTooLarge("more than %d bytes of output" % limit)
@@ -1837,36 +1860,30 @@ def read_child(proc, argv, began, timeout, limit, input):
 RUN_MARKER = "SWARMBAR_RUN"
 
 
+# How long looking for a call's leftovers may take, and what is read of one
+# process's environment.
+SWEEP_SECONDS = 5
+ENVIRON_MAX = 1024 * 1024
+
+
 def kill_marked(marker, uid):
     """SIGKILLs every process of `uid`, the user a run_command call ran as,
     whose environment carries that call's marker. The marker is random per
     call, so only its descendants can carry it. Linux reads it from /proc;
     elsewhere ps -E is asked, which shows it only where the system lets it,
-    so on Darwin this is a best effort."""
+    so on Darwin this is a best effort. Only that user's processes are
+    looked at, and whatever they do to the look costs only its time."""
     needle = ("%s=%s" % (RUN_MARKER, marker)).encode("ascii")
     pids = []
     if os.path.isdir("/proc/self"):
-        try:
-            entries = os.listdir("/proc")
-        except OSError:
-            entries = []
-        for entry in entries:
-            if not entry.isdigit():
-                continue
-            try:
-                with open("/proc/%s/environ" % entry, "rb") as handle:
-                    environ = handle.read()
-            except OSError:
-                continue
-            if needle in environ.split(b"\0"):
-                pids.append(int(entry))
+        pids = look_for(uid, lambda: marked_in_proc(needle, uid), SWEEP_SECONDS) or []
     else:
         try:
             listing = run_command(["ps", "-x", "-E", "-ww", "-o", "pid=,command=", "-u", str(uid)],
-                                  timeout=5, charge=uid).stdout
+                                  timeout=SWEEP_SECONDS, charge=uid).stdout
         except (OSError, subprocess.SubprocessError):
             listing = b""
-        for line in listing.splitlines():
+        for line in listing.split(b"\n"):
             fields = line.split()
             if fields and fields[0].isdigit() and needle in fields[1:]:
                 pids.append(int(fields[0]))
@@ -1877,6 +1894,69 @@ def kill_marked(marker, uid):
             os.kill(pid, signal.SIGKILL)
         except OSError:
             pass
+
+
+def marked_in_proc(needle, uid):
+    """The pids of `uid`'s processes whose environment holds `needle`. One
+    that made itself undumpable belongs to root in /proc, so root's are
+    looked at as well."""
+    found = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            if os.stat("/proc/" + entry).st_uid in (uid, 0) \
+                    and needle in proc_bytes(int(entry), "environ", ENVIRON_MAX).split(b"\0"):
+                found.append(int(entry))
+        except OSError:
+            continue
+    return found
+
+
+# Looks still running past their time, by the uid of the processes looked at.
+_LOOKING = {}
+_LOOKING_LOCK = threading.Lock()
+
+
+def look_for(uid, work, seconds):
+    """work(), a read of `uid`'s processes through /proc, or None when it
+    raised, or did not finish in `seconds`.
+
+    A process's arguments and environment are read out of its own memory,
+    which its user can arrange not to have at hand, and unlike a child a
+    read in this process cannot be killed. So it runs on a thread, and
+    while one is stuck no other is started for that user: theirs are
+    processes that could not be looked at, and nobody else waits."""
+    result = []
+
+    def run():
+        try:
+            result.append(work())
+        except Exception:
+            pass
+    with _LOOKING_LOCK:
+        if uid in _LOOKING and _LOOKING[uid].is_alive():
+            return None
+        thread = threading.Thread(target=run, name="swarmbar-look")
+        thread.daemon = True
+        _LOOKING[uid] = thread
+        thread.start()
+    thread.join(max(seconds, 0))
+    return result[0] if result else None
+
+
+def proc_bytes(pid, name, limit):
+    """The first `limit` bytes of /proc/<pid>/<name>. Linux only."""
+    fd = os.open("/proc/%d/%s" % (pid, name), os.O_RDONLY)
+    try:
+        return os.read(fd, limit)
+    finally:
+        os.close(fd)
+
+
+# What reading a process in /proc says when it has ended, or when this user
+# is not shown it (hidepid): there is no such process to be seen.
+NOT_THERE = (errno.ENOENT, errno.ESRCH, errno.EACCES, errno.EPERM)
 
 
 def process_cwd(pid, timeout=5, uid=None):
@@ -1935,19 +2015,23 @@ def user_for(uid, printed):
 
 
 def parse_ps(text):
-    """Rows of `ps -axo pid=,ppid=,uid=,user=,tty=,comm=,args=`, args kept whole.
+    """Rows of `ps -o pid=,ppid=,uid=,user=,tty=,comm=,args=`, args kept whole.
 
     The first six fields never contain whitespace except that comm might
     (a Linux kernel thread name, say), so this splits on the first six runs
     and treats everything after as args. A comm with a space therefore bleeds
     its tail into args; no agent's comm has one. comm may be a full path on
-    Darwin, so only its basename is kept. A tty of ? or ?? means none. The
-    user comes from the uid, and the printed name is only the fallback. The
-    uid is kept for matching a process to a tmux server's owner and is never
-    shipped.
+    Darwin, so only its basename is kept, and what was printed as "raw". A
+    tty of ? or ?? means none. The user comes from the uid, and the printed
+    name is only the fallback. The uid is kept for matching a process to a
+    tmux server's owner and is never shipped.
+
+    Rows end at a newline and nowhere else. str.splitlines also breaks at
+    characters ps prints as they are (U+2028 is one), and a process's user
+    chooses its arguments, so it let anyone write rows of their own.
     """
     rows = []
-    for line in text.splitlines():
+    for line in text.split("\n"):
         parts = line.split(None, 6)
         if len(parts) < 6:
             continue
@@ -1955,23 +2039,226 @@ def parse_ps(text):
             pid, ppid, uid = int(parts[0]), int(parts[1]), int(parts[2])
         except ValueError:
             continue
-        tty = parts[4]
         rows.append({
             "pid": pid, "ppid": ppid, "uid": uid, "user": user_for(uid, parts[3]),
-            "tty": "" if tty in ("?", "??", "-") else tty,
+            "tty": terminal_name(parts[4]), "raw": parts[5],
             "comm": parts[5].split("/")[-1],
             "args": parts[6].strip() if len(parts) > 6 else "",
         })
     return rows
 
 
+def terminal_name(printed):
+    return "" if printed in ("?", "??", "-") else printed
+
+
+# The process table is asked for without anybody's arguments. ps prints
+# every process's, up to 128 KB each on Linux and 1 MB on Darwin, their users
+# choose how long they are, and children share their parent's, so a few
+# thousand idle processes of any local account made every listing cost this
+# process gigabytes. Its rows are short and it is read under limits: a row
+# is cut to TABLE_LINE_MAX, a user is listed up to MAX_ROWS_PER_USER and all
+# of them to MAX_ROWS, the largest left out first.
+TABLE_SECONDS = 10
+TABLE_LINE_MAX = 512
+TABLE_BYTES_MAX = 64 * 1024 * 1024
+MAX_ROWS_PER_USER = 16384
+MAX_ROWS = 131072
+
+# One process: its place in the listing, and what the table says of it.
+Listed = collections.namedtuple("Listed", "at pid ppid uid tty comm")
+
+
+class TableUnread(Exception):
+    """The process table could not be read, with the reason."""
+
+
+class ProcessTable(object):
+    """`rows`: {uid: [Listed]}, by the real uid, the user who started them.
+    `names`: {uid: user name as ps printed it, which may be cut}. `crowded`:
+    the uids with more processes than are listed, none of whose are in
+    `rows`."""
+
+    def __init__(self):
+        self.rows = {}
+        self.names = {}
+        self.crowded = set()
+
+    def leave_out(self, uid):
+        self.crowded.add(uid)
+        return len(self.rows.pop(uid))
+
+
+def process_table():
+    """Every process on the host, from one ps that asks for no arguments.
+    Raises TableUnread.
+
+    comm goes last, where a space in it cannot shift another field. On
+    Darwin it is argv[0], as long as its process makes it, so the kernel's
+    own short name (ucomm) is asked for in its place; that names the file
+    that runs, which for an agent may be a version number, so agents are
+    told by their arguments there (agent_rows)."""
+    columns = "pid=,ppid=,uid=,ruid=,user=,tty="
+    # -axo is portable; GNU long flags are not, nor is its user:64= width.
+    name = "ucomm=" if platform.system() == "Darwin" else "comm="
+    try:
+        done = run_command(["ps", "-axo", "%s,%s" % (columns, name)], timeout=TABLE_SECONDS,
+                           line_limit=TABLE_LINE_MAX, output_limit=TABLE_BYTES_MAX)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise TableUnread("ps failed: %s" % error)
+    if done.returncode != 0:
+        raise TableUnread("ps exited %d: %s" % (
+            done.returncode, done.stderr[:WORDS_MAX].decode("utf-8", "replace").strip()))
+    table, total = ProcessTable(), 0
+    for at, line in enumerate(done.stdout.split(b"\n")):
+        parts = line.decode("utf-8", "replace").split(None, 6)
+        if len(parts) < 6:
+            continue
+        try:
+            pid, ppid, uid, ruid = [int(part) for part in parts[:4]]
+        except ValueError:
+            continue
+        table.names.setdefault(uid, parts[4])
+        if ruid in table.crowded:
+            continue
+        mine = table.rows.setdefault(ruid, [])
+        mine.append(Listed(at, pid, ppid, uid, terminal_name(parts[5]),
+                           parts[6].strip().split("/")[-1] if len(parts) > 6 else ""))
+        total += 1
+        if len(mine) > MAX_ROWS_PER_USER:
+            total -= table.leave_out(ruid)
+        elif total > MAX_ROWS:
+            total -= table.leave_out(max(table.rows, key=lambda each: len(table.rows[each])))
+    if not table.names and done.stdout.strip():
+        # A real ps always lists at least itself. Output nothing parses is a
+        # failure, not "no agents".
+        raise TableUnread("ps output could not be parsed")
+    return table
+
+
+# What is read of one process's arguments: its program's path and, for
+# BearCode, its script's, with room for the options before it. No agent is
+# named by anything further on.
+ARGS_MAX = 4096
+# Processes whose arguments are read at a time, so what is held of them is
+# never more than this many. Not fewer: on Darwin each ps looks through
+# every process on the host, however few it is asked about.
+ARGS_BATCH = 256
+# What reading them may take, at a time, for one user and for all. ps is
+# not what is slow on Darwin: the arguments are, and those are their user's.
+ARGS_CALL_SECONDS = 2
+ARGS_SECONDS_PER_USER = 3
+ARGS_BUDGET_SECONDS = 6
+
+
+def arguments(uid, pids, seconds):
+    """{pid: arguments} for these processes of `uid`, joined by spaces as ps
+    prints them and cut to ARGS_MAX bytes. One that has ended is left out,
+    and None is all of them when they could not be read in `seconds`."""
+    if seconds <= 0:
+        return None
+    if platform.system() != "Darwin":
+        return look_for(uid, lambda: dict((pid, proc_arguments(pid)) for pid in pids), seconds)
+    try:
+        done = run_command(["ps", "-ww", "-o", "pid=,args=", "-p", ",".join(str(pid) for pid in pids)],
+                           timeout=seconds, line_limit=ARGS_MAX, charge=uid)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    # ps exits 1, and says nothing, when none of them is left.
+    if done.returncode != 0 and (done.stdout or done.stderr):
+        return None
+    found = {}
+    for line in done.stdout.split(b"\n"):
+        parts = line.decode("utf-8", "replace").split(None, 1)
+        if parts and parts[0].isdigit():
+            found[int(parts[0])] = parts[1].strip() if len(parts) > 1 else ""
+    return found
+
+
+def proc_arguments(pid):
+    """arguments() for one process, from /proc; "" when it has none."""
+    try:
+        data = proc_bytes(pid, "cmdline", ARGS_MAX)
+    except OSError as error:
+        if error.errno in NOT_THERE:
+            return ""
+        raise
+    return data.rstrip(b"\0").replace(b"\0", b" ").decode("utf-8", "replace").strip()
+
+
+def agent_rows(uid, user_name, batch, seconds):
+    """([(place, row)], left out): the agents among `batch`, some of one
+    user's own processes, and how many more are named like one but were
+    started by another user (real_uids). None when their arguments could not
+    be read in `seconds`. `user_name` is asked only once there is one: an
+    account may have processes under thousands of uids, and looking up a
+    name may be a round trip to another host."""
+    args = arguments(uid, [each.pid for each in batch], seconds)
+    if args is None:
+        return None
+    named = []
+    for each in batch:
+        row = {"pid": each.pid, "ppid": each.ppid, "uid": uid, "tty": each.tty,
+               # On Darwin this is the program file's name, which is not
+               # what a process goes by: Claude Code runs its own file as
+               # "rg" to search.
+               "comm": "" if platform.system() == "Darwin" else each.comm,
+               "args": args.get(each.pid, "")}
+        name = agent_name(row)
+        if name:
+            row.update(comm=name, user=user_name(uid))
+            named.append((each.at, row))
+    started_by = real_uids([row["pid"] for _, row in named])
+    mine = [(at, row) for at, row in named if started_by.get(row["pid"], uid) == uid]
+    return mine, len(named) - len(mine)
+
+
+def find_agents(listed, user_name, seconds, first=()):
+    """({uid: [(place, row)]}, left out) for `listed`, {uid: [Listed]}: the
+    agents among each user's own processes, None for a user whose arguments
+    could not be read in time (`seconds` for everybody), and agent_rows'
+    count of the rest.
+
+    Every process is asked, since an agent may run under any program's name:
+    one that renamed itself, one started by a path, BearCode as a bare node.
+    Only an agent's arguments are kept, and no more agents of a user than
+    one past their share, which is enough to say they are over it.
+
+    A batch at a time, and always the user who has taken the least time so
+    far (those in `first` before anybody else, and then whoever has fewer
+    processes). Arguments that are slow to read so spend their own user's
+    time, and everybody quicker is done before it adds up."""
+    found, borrowed = {}, 0
+    deadline = time.monotonic() + seconds
+    waiting = [(uid not in first, 0.0, len(mine), uid) for uid, mine in listed.items()]
+    heapq.heapify(waiting)
+    read = dict.fromkeys(listed, 0)
+    while waiting:
+        later, spent, size, uid = heapq.heappop(waiting)
+        agents = found.setdefault(uid, [])
+        batch = listed[uid][read[uid]:read[uid] + ARGS_BATCH]
+        if not batch or len(agents) > MAX_AGENT_PROCESSES_PER_USER:
+            continue
+        began = time.monotonic()
+        rows = agent_rows(uid, user_name, batch,
+                          min(ARGS_CALL_SECONDS, ARGS_SECONDS_PER_USER - spent, deadline - began))
+        if rows is None:
+            found[uid] = None
+            continue
+        agents += rows[0]
+        borrowed += rows[1]
+        read[uid] += ARGS_BATCH
+        heapq.heappush(waiting, (later, spent + time.monotonic() - began, size, uid))
+    return found, borrowed
+
+
 def agent_name(row):
     """The agent a ps row is, or None.
 
-    On Darwin `comm` is a full path truncated to 16 characters
-    (/Users/u/.local/), so its basename can be garbage and an agent started by
-    absolute path would silently vanish from the table. When comm's basename
-    is not an agent, argv[0] (the first token of args) is tried instead.
+    On Darwin `comm` is a full path, cut to 16 characters (/Users/u/.local/)
+    unless it is the last column, so its basename can be garbage and an agent
+    started by absolute path would silently vanish. When comm's basename is
+    not an agent, argv[0] (the first token of args) is tried instead.
     BearCode is a bare node process and is recognised by its script path.
     """
     if row["comm"] in AGENT_COMMANDS:
@@ -2270,7 +2557,7 @@ TMUX_OUTPUT_MAX = 1024 * 1024
 PID_DIGITS_MAX = 10
 
 
-def tmux_panes(uids=None, only=None, skipped=None):
+def tmux_panes(uids=None, only=None, skipped=None, seconds=TMUX_PANES_BUDGET_SECONDS):
     """(pane pid, server owner uid) -> {"socket", "id"} across every server
     this process may contact.
 
@@ -2285,12 +2572,13 @@ def tmux_panes(uids=None, only=None, skipped=None):
     processes_failed.
 
     `uids`, when given, limits it to servers of those users, the only ones
-    pane_for could match, and `only` to the one server at that socket.
+    pane_for could match, and `only` to the one server at that socket, whose
+    panes then carry the "tty" they are as well.
     Servers are taken a round at a time, each user's first (its "default"
-    first) before anyone's second, within the budgets above, so one user's
-    silent sockets cannot use up the time before another user's server is
-    reached. A server not contacted is appended to `skipped`, so it reads
-    as not looked at rather than as having no panes.
+    first) before anyone's second, within the budgets above and `seconds`
+    in all, so one user's silent sockets cannot use up the time before
+    another user's server is reached. A server not contacted is appended to
+    `skipped`, so it reads as not looked at rather than as having no panes.
     """
     wanted = os.path.realpath(only) if only is not None else None
     by_uid = collections.OrderedDict()
@@ -2305,8 +2593,9 @@ def tmux_panes(uids=None, only=None, skipped=None):
         by_uid.setdefault(uid, []).append(socket_path)
     for paths in by_uid.values():
         paths.sort(key=lambda path: (os.path.basename(path) != "default", path))
+    asked = ["#{pane_id}", "#{pane_pid}"] + (["#{pane_tty}"] if only is not None else [])
     panes = {}
-    deadline = time.monotonic() + TMUX_PANES_BUDGET_SECONDS
+    deadline = time.monotonic() + seconds
     rounds = max([len(paths) for paths in by_uid.values()] or [0])
     for index in range(rounds):
         for uid, paths in by_uid.items():
@@ -2319,20 +2608,23 @@ def tmux_panes(uids=None, only=None, skipped=None):
                     skipped.append(socket_path)
                 continue
             done = tmux_command(socket_path, uid,
-                                ["list-panes", "-a", "-F", "#{pane_id} #{pane_pid}"],
+                                ["list-panes", "-a", "-F", " ".join(asked)],
                                 timeout=min(TMUX_LIST_SECONDS, remaining))
             if done is None or done.returncode != 0:
                 continue
             for line in done.stdout.decode("utf-8", "replace").splitlines():
                 fields = line.split()
-                if len(fields) != 2 or len(fields[1]) > PID_DIGITS_MAX:
+                if len(fields) != len(asked) or len(fields[1]) > PID_DIGITS_MAX:
                     continue
                 try:
                     key = (int(fields[1]), uid)
                 except ValueError:
                     continue
+                pane = {"socket": socket_path, "id": fields[0]}
+                if only is not None:
+                    pane["tty"] = fields[2]
                 # The first server to claim a pid keeps it.
-                panes.setdefault(key, {"socket": socket_path, "id": fields[0]})
+                panes.setdefault(key, pane)
     return panes
 
 
@@ -2433,8 +2725,7 @@ def process_start(pid):
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return None
     try:
-        with open("/proc/%d/stat" % pid, "rb") as handle:
-            data = handle.read(4096)
+        data = proc_bytes(pid, "stat", 4096)
     except OSError:
         data = None
     if data is not None:
@@ -2504,8 +2795,7 @@ def real_uids(pids):
     if platform.system() != "Darwin":
         for pid in pids:
             try:
-                with open("/proc/%d/status" % pid, "rb") as handle:
-                    status = handle.read(16384)
+                status = proc_bytes(pid, "status", 16384)
             except OSError:
                 continue
             for line in status.split(b"\n"):
@@ -2516,7 +2806,7 @@ def real_uids(pids):
         return found
     try:
         done = run_command(["ps", "-o", "pid=,ruid=", "-p", ",".join(str(pid) for pid in pids)],
-                           timeout=15)
+                           timeout=PROCESS_CALL_SECONDS)
     except (OSError, subprocess.SubprocessError):
         return found
     for line in done.stdout.decode("utf-8", "replace").splitlines():
@@ -2526,8 +2816,8 @@ def real_uids(pids):
     return found
 
 
-def agent_processes(warnings, screens=True, over=None, owners=None):
-    """Live agent processes. `ps -axo` is portable; GNU long flags are not.
+def agent_processes(warnings, screens=True, over=None, owners=None, first=()):
+    """Live agent processes.
 
     `screens` False leaves out the pane captures and the "screen" field,
     which the probe has no use for and which cost a tmux call per agy.
@@ -2539,11 +2829,14 @@ def agent_processes(warnings, screens=True, over=None, owners=None):
     no agent running. Users are fitted smallest first, so one cannot crowd
     out the rest.
 
-    A process is charged to the uid ps prints, which is the effective one,
-    so a process whose real uid differs (a set-uid program, which anyone
-    may start under an agent's name, as often as they like) is not listed
-    at all: charged to root, it pushed root's own agents out. No agent runs
-    set-uid; sudo and su set both.
+    So has a user with more processes of any kind than are looked at
+    (process_table), or whose arguments could not be read in the time they
+    are given: only theirs are left out.
+
+    ps prints the effective user, so a process whose real uid differs (a
+    set-uid program, which anyone may start under an agent's name, as often
+    as they like) is not listed at all: charged to root, it pushed root's
+    own agents out. No agent runs set-uid; sudo and su set both.
 
     `owners`, when given, is the uids owning the snapshot's homes, the only
     users whose processes the Mac reads. Processes under any other uid (an
@@ -2551,78 +2844,75 @@ def agent_processes(warnings, screens=True, over=None, owners=None):
     not looked at or listed: fitted after the owners only by count, they
     still spent the descriptor, open-file, time and byte totals as equals.
     Those other users are counted in one warning rather than named in
-    `over`, which is about homes."""
+    `over`, which is about homes. `first` is for a caller that names no
+    owners, as the probe, which counts everybody's agents: the uids looked
+    at before anyone else."""
+    stop = time.monotonic() + PROCESSES_SECONDS
     try:
-        completed = run_command(
-            # uid= alongside user=: both GNU and BSD ps take it, and GNU's
-            # user:64= width syntax is not portable. parse_ps relies on
-            # this exact field order.
-            ["ps", "-axo", "pid=,ppid=,uid=,user=,tty=,comm=,args="], timeout=15,
-        )
-    except (OSError, subprocess.SubprocessError) as error:
-        warnings.append("ps failed: %s" % error)
+        table = process_table()
+    except TableUnread as error:
+        warnings.append(str(error))
         return None
-    if completed.returncode != 0:
-        warnings.append("ps exited %d: %s" % (
-            completed.returncode,
-            completed.stderr.decode("utf-8", "replace").strip(),
-        ))
-        return None
-
-    text = completed.stdout.decode("utf-8", "replace")
-    rows = parse_ps(text)
-    if not rows and text.strip():
-        # A real ps always lists at least itself. Output nothing parses is a
-        # failure, not "no agents".
-        warnings.append("ps output could not be parsed")
-        return None
-    agents = []
-    for row in rows:
-        name = agent_name(row)
-        if name:
-            row["comm"] = name
-            agents.append(row)
-    started_by = real_uids([row["pid"] for row in agents])
-    borrowed = [row for row in agents if started_by.get(row["pid"], row["uid"]) != row["uid"]]
-    if borrowed:
-        warnings.append("%d agent-named processes not listed: started by another user than "
-                        "the one they run as" % len(borrowed))
-        agents = [row for row in agents if started_by.get(row["pid"], row["uid"]) == row["uid"]]
-    by_user = collections.OrderedDict()
-    for row in agents:
-        by_user.setdefault(row["uid"], []).append(row)
 
     def homeless(uid):
         return owners is not None and uid not in owners
-    fitted, kept, strangers = 0, [], 0
-    for uid, mine in sorted(by_user.items(), key=lambda item: len(item[1])):
-        if homeless(uid):
+
+    names = {}
+
+    def user_name(uid):
+        if uid not in names:
+            names[uid] = user_for(uid, table.names.get(uid, str(uid)))
+        return names[uid]
+
+    def not_listed(uid, why):
+        user = user_name(uid)
+        warnings.append("agent processes of %s not listed: %s" % (user, why))
+        if over is not None:
+            over.append(user)
+    for uid in sorted(table.crowded):
+        if not homeless(uid):
+            not_listed(uid, "too many processes to look at")
+    own, borrowed, strangers = {}, 0, 0
+    for uid, listed in table.rows.items():
+        borrowed += sum(1 for each in listed if each.uid != uid and each.comm in AGENT_COMMANDS)
+        if not homeless(uid):
+            own[uid] = [each for each in listed if each.uid == uid]
+        elif any(each.uid == uid and each.comm in AGENT_COMMANDS for each in listed):
             strangers += 1
-            continue
+    by_user, more = find_agents(own, user_name,
+                                min(ARGS_BUDGET_SECONDS, stop - time.monotonic()), first)
+    borrowed += more
+    for uid in sorted(uid for uid in by_user if by_user[uid] is None):
+        not_listed(uid, "out of time to read their arguments")
+        del by_user[uid]
+    if borrowed:
+        warnings.append("%d agent-named processes not listed: started by another user than "
+                        "the one they run as" % borrowed)
+    fitted, kept = 0, []
+    for uid, mine in sorted(by_user.items(), key=lambda item: (item[0] not in first, len(item[1]))):
         if len(mine) > MAX_AGENT_PROCESSES_PER_USER or fitted + len(mine) > MAX_AGENT_PROCESSES:
-            warnings.append("agent processes of %s not listed: %d is over the budget"
-                            % (mine[0]["user"], len(mine)))
-            if over is not None:
-                over.append(mine[0]["user"])
+            not_listed(uid, "%d is over the budget" % len(mine))
             continue
         fitted += len(mine)
         kept.append(uid)
-    listed_users = set(kept)
-    agents = [row for row in agents if row["uid"] in listed_users]
+    # In the order ps listed them.
+    agents = [row for _, row in sorted((entry for uid in kept for entry in by_user[uid]),
+                                       key=lambda entry: entry[0])]
     skipped = []
-    panes = tmux_panes(uids=set(row["uid"] for row in agents), skipped=skipped) \
+    panes = tmux_panes(uids=set(row["uid"] for row in agents), skipped=skipped,
+                       seconds=min(TMUX_PANES_BUDGET_SECONDS, stop - time.monotonic())) \
         if agents else {}
     if skipped:
         warnings.append("%d tmux servers not contacted (over the per-user or time budget): %s"
                         % (len(skipped), ", ".join(skipped[:5])))
-    parents = dict((row["pid"], row["ppid"]) for row in rows)
+    parents = dict((each.pid, each.ppid) for listed in table.rows.values() for each in listed)
     # The open files listed and the descriptors read, per user and in all.
     # One process may hold any number of descriptors on matching paths, so
     # past a share its list reads as open_failed (unknown), never as
     # holding nothing.
     open_used, fds_used, fds_total = collections.Counter(), collections.Counter(), [0]
     spent = collections.Counter()
-    deadline = time.monotonic() + PROCESS_BUDGET_SECONDS
+    deadline = min(time.monotonic() + PROCESS_BUDGET_SECONDS, stop)
 
     def left(uid, began=None):
         """What `uid` has left, counting the look begun at `began` so far:
@@ -3414,7 +3704,10 @@ def probe():
     warnings = []
     homes = home_entries(warnings)
     paths = [home["path"] for home in homes]
-    processes = agent_processes(warnings, screens=False)
+    # Everybody's, since the login user is told what they would not see, but
+    # those with a home here before any system account's.
+    processes = agent_processes(warnings, screens=False,
+                                first=set(home_owner(path)[1] for path in paths))
     try:
         import pwd
         user = pwd.getpwuid(os.geteuid()).pw_name
@@ -3926,6 +4219,52 @@ def pane_text(pane, timeout=5):
     return done.stdout.decode("utf-8", "replace")
 
 
+# A terminal as tmux names a pane's (#{pane_tty}): Linux's, then Darwin's.
+TERMINAL_PATH = re.compile(r"^/dev/(pts/|ttys)[0-9]{1,7}$")
+# What a press may spend on its terminal's processes, and how many of them
+# there may be. Both are the pane's own user's to use up.
+TERMINAL_SECONDS = 5
+MAX_ON_TERMINAL = 1024
+
+
+def on_terminal(terminal, uid):
+    """{pid: row} for the processes whose controlling terminal this is, each
+    with its pid, ppid, uid, comm and args, or None when they could not be
+    looked at. Nothing else on the host is asked about, so what other users
+    run cannot make a press late. `uid` is the pane's owner, whom reading
+    their arguments is charged to."""
+    if not isinstance(terminal, str) or not TERMINAL_PATH.match(terminal):
+        return None
+    deadline = time.monotonic() + TERMINAL_SECONDS
+    darwin = platform.system() == "Darwin"
+    try:
+        done = run_command(["ps", "-o", "pid=,ppid=,uid=,%s" % ("ucomm=" if darwin else "comm="),
+                            "-t", terminal], timeout=TERMINAL_SECONDS, line_limit=TABLE_LINE_MAX)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode != 0:
+        return None
+    rows = {}
+    for line in done.stdout.split(b"\n"):
+        parts = line.decode("utf-8", "replace").split(None, 3)
+        if len(parts) < 3 or not all(part.isdigit() for part in parts[:3]):
+            continue
+        # As in agent_rows, Darwin's is only the file's name.
+        rows[int(parts[0])] = {"pid": int(parts[0]), "ppid": int(parts[1]), "uid": int(parts[2]),
+                               "comm": "" if darwin or len(parts) < 4
+                               else parts[3].strip().split("/")[-1]}
+    if len(rows) > MAX_ON_TERMINAL:
+        return None
+    pids = sorted(rows)
+    for start in range(0, len(pids), ARGS_BATCH):
+        args = arguments(uid, pids[start:start + ARGS_BATCH], deadline - time.monotonic())
+        if args is None:
+            return None
+        for pid in pids[start:start + ARGS_BATCH]:
+            rows[pid]["args"] = args.get(pid, "")
+    return rows
+
+
 def target_still_there(pid, comm, pane):
     """Whether `pid` is still the agent `comm`, running in `pane`.
 
@@ -3935,30 +4274,19 @@ def target_still_there(pid, comm, pane):
     been reused. Any doubt, a failed ps included, reads as changed, so a key
     only ever lands where the Mac believes it does.
     """
-    try:
-        completed = run_command(
-            ["ps", "-axo", "pid=,ppid=,uid=,user=,tty=,comm=,args="], timeout=15,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    if completed.returncode != 0:
-        return False
-    rows = parse_ps(completed.stdout.decode("utf-8", "replace"))
-    row = None
-    for candidate in rows:
-        if candidate["pid"] == pid:
-            row = candidate
-            break
+    uid = pane.get("uid")
+    # Only the pane's own server can confirm it, so only it is contacted.
+    panes = tmux_panes(uids={uid}, only=pane.get("socket", ""))
+    terminals = set(entry["tty"] for entry in panes.values() if entry["id"] == pane.get("id"))
+    rows = on_terminal(terminals.pop(), uid) if len(terminals) == 1 else None
+    row = rows.get(pid) if rows else None
     if row is None or agent_name(row) != comm:
         return False
     # The pane's server must be the agent's own user's, the same rule the
     # snapshot applies, or another user's server could take its keys.
-    if row["uid"] != pane.get("uid"):
+    if row["uid"] != uid:
         return False
-    parents = dict((r["pid"], r["ppid"]) for r in rows)
-    # Only the pane's own server can confirm it, so only it is contacted.
-    found = pane_for(pid, parents,
-                     tmux_panes(uids={row["uid"]}, only=pane.get("socket", "")), row["uid"])
+    found = pane_for(pid, dict((each["pid"], each["ppid"]) for each in rows.values()), panes, uid)
     if found is None or found.get("id") != pane.get("id"):
         return False
     return os.path.realpath(found.get("socket", "")) == os.path.realpath(pane.get("socket", ""))
@@ -5033,9 +5361,8 @@ def peer_chain(sock):
 
     Each name is resolved the way the process table resolves one, so an
     agent started by absolute path on Darwin, whose comm is truncated, still
-    reads as the agent. Anything else keeps its raw comm. One ps lists the
-    whole table, so the walk costs one subprocess however deep it goes. Any
-    failure is an empty list, which is never held. Tests replace this.
+    reads as the agent. Anything else keeps its raw comm. Any failure is an
+    empty list, which is never held. Tests replace this.
     """
     return [process_label(row) for _, row in peer_walk(sock)]
 
@@ -5095,15 +5422,10 @@ def home_agent(agent, uid):
     if agent is None or isinstance(uid, bool) or not isinstance(uid, int):
         return None
     try:
-        done = run_command(["ps", "-o", "pid=,ppid=,uid=,user=,tty=,comm=,args=",
-                            "-p", str(agent["pid"])], timeout=PEER_PS_TIMEOUT)
+        row = process_row(agent["pid"], PEER_PS_TIMEOUT, uid)
     except (OSError, subprocess.SubprocessError):
         return None
-    if done.returncode != 0:
-        return None
-    rows = [row for row in parse_ps(done.stdout.decode("utf-8", "replace"))
-            if row["pid"] == agent["pid"]]
-    if len(rows) != 1 or rows[0]["uid"] != uid or agent_name(rows[0]) != agent["name"]:
+    if row is None or row["uid"] != uid or agent_name(row) != agent["name"]:
         return None
     if process_start(agent["pid"]) != agent["start"]:
         return None
@@ -5112,38 +5434,57 @@ def home_agent(agent, uid):
 
 def peer_walk(sock):
     """[(pid, row)] for the peer of a Unix socket and its ancestors, nearest
-    first and at most PEER_DEPTH of them, each row as `ps` printed it
-    (ppid, raw comm, comm basename, args). One ps lists the whole table.
-    Any failure is an empty list."""
+    first and at most PEER_DEPTH of them, each a process_row. Only these are
+    asked for, one after another, so how many processes the host runs, and
+    how long anybody makes their arguments, cannot make a decision late.
+    An empty list when any of them could not be looked at: a chain cut
+    short could leave out the Grok further up, which must never be held."""
     pid = peer_pid(sock)
     if not pid:
         return []
+    deadline = time.monotonic() + PEER_PS_TIMEOUT
+    walk, seen, uid = [], set(), peer_uid(sock)
     try:
-        done = run_command(["ps", "-axo", "pid=,ppid=,comm=,args="],
-                           timeout=PEER_PS_TIMEOUT)
+        while pid > 0 and pid not in seen and len(walk) < PEER_DEPTH:
+            row = process_row(pid, deadline - time.monotonic(), uid)
+            if row is None:
+                break
+            seen.add(pid)
+            walk.append((pid, row))
+            pid = row["ppid"]
     except (OSError, subprocess.SubprocessError):
         return []
-    if done.returncode != 0:
-        return []
-    table = {}
-    for line in done.stdout.decode("utf-8", "replace").splitlines():
-        parts = line.split(None, 3)
-        if len(parts) < 3:
-            continue
-        try:
-            row_pid, ppid = int(parts[0]), int(parts[1])
-        except ValueError:
-            continue
-        table[row_pid] = {"ppid": ppid, "raw": parts[2], "comm": parts[2].split("/")[-1],
-                          "args": parts[3].strip() if len(parts) > 3 else ""}
-    walk = []
-    seen = set()
-    current = pid
-    while current in table and current not in seen and len(walk) < PEER_DEPTH:
-        seen.add(current)
-        walk.append((current, table[current]))
-        current = table[current]["ppid"]
     return walk
+
+
+def process_row(pid, seconds, charge):
+    """One process as parse_ps gives it (pid, ppid, uid, raw, comm, args cut
+    to ARGS_MAX), or None when there is no such process to be seen. Raises
+    OSError or SubprocessError when it could not be looked at in `seconds`.
+    `charge` is the user a ps that never ends is counted against."""
+    if seconds <= 0:
+        raise subprocess.TimeoutExpired("ps", seconds)
+    if platform.system() != "Darwin":
+        try:
+            stat = proc_bytes(pid, "stat", 4096)
+            status = proc_bytes(pid, "status", 16384)
+        except OSError as error:
+            if error.errno in NOT_THERE:
+                return None
+            raise
+        # comm sits in parentheses and may hold spaces or a ")" itself.
+        raw = stat[stat.find(b"(") + 1:stat.rfind(b")")].decode("utf-8", "replace")
+        uids = [line.split() for line in status.split(b"\n") if line.startswith(b"Uid:")]
+        return {"pid": pid, "ppid": int(stat[stat.rfind(b")") + 1:].split()[1]),
+                # The effective one, as ps prints: real, effective, saved, fs.
+                "uid": int(uids[0][2]), "raw": raw, "comm": raw.split("/")[-1],
+                "args": proc_arguments(pid)}
+    done = run_command(["ps", "-ww", "-o", "pid=,ppid=,uid=,user=,tty=,comm=,args=", "-p", str(pid)],
+                       timeout=seconds, line_limit=ARGS_MAX, charge=charge)
+    rows = [row for row in parse_ps(done.stdout.decode("utf-8", "replace")) if row["pid"] == pid]
+    if done.returncode != 0 and (done.stdout or done.stderr) or len(rows) > 1:
+        raise subprocess.SubprocessError("ps did not describe process %d" % pid)
+    return rows[0] if rows else None
 
 
 def process_label(row):
@@ -7080,32 +7421,40 @@ def other_watchers():
 
 
 def processes_running_a_helper():
-    """The process table half of other_watchers."""
+    """The process table half of other_watchers. Only a python's arguments
+    are read. None also when a user who may run a helper, root or anyone
+    with a home here, has processes that could not be looked at."""
     try:
-        done = run_command(["ps", "-axo", "pid=,args="], timeout=15)
-    except (OSError, subprocess.SubprocessError):
+        table = process_table()
+    except TableUnread:
         return None
-    if done.returncode != 0:
+    matter = {0, os.geteuid()} | set(home_owner(home)[1] for home in home_dirs())
+    if table.crowded & matter:
         return None
-    count = 0
-    for line in done.stdout.decode("utf-8", "replace").splitlines():
-        parts = line.split()
-        if len(parts) < 2:
-            continue
-        try:
-            pid = int(parts[0])
-        except ValueError:
-            continue
-        args = parts[1:]
+    count, deadline = 0, time.monotonic() + ARGS_BUDGET_SECONDS
+    for uid, listed in sorted(table.rows.items(), key=lambda item: (item[0] not in matter, len(item[1]))):
         # macOS shows a framework build as ".../Python.app/Contents/MacOS/Python".
-        if pid == os.getpid() or not os.path.basename(args[0]).lower().startswith("python"):
-            continue
-        for index, arg in enumerate(args):
-            if arg == HELPER_PATHS[0] or arg.endswith("/" + USER_HELPER):
-                if not set(args[index + 1:index + 2]) & {"probe", "apply"}:
-                    count += 1
+        pythons = [each.pid for each in listed
+                   if each.comm.lower().startswith("python") and each.pid != os.getpid()]
+        for start in range(0, len(pythons), ARGS_BATCH):
+            found = arguments(uid, pythons[start:start + ARGS_BATCH],
+                              min(ARGS_SECONDS_PER_USER, deadline - time.monotonic()))
+            if found is None:
+                if uid in matter:
+                    return None
                 break
+            count += sum(1 for args in found.values() if runs_a_helper(args.split()))
     return count
+
+
+def runs_a_helper(args):
+    """Whether these arguments are python serving from an installed copy."""
+    if not args or not os.path.basename(args[0]).lower().startswith("python"):
+        return False
+    for index, arg in enumerate(args):
+        if arg == HELPER_PATHS[0] or arg.endswith("/" + USER_HELPER):
+            return not set(args[index + 1:index + 2]) & {"probe", "apply"}
+    return False
 
 
 def remove_own_helper():
