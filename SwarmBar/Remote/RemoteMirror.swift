@@ -407,8 +407,12 @@ struct RemoteMirror: Sendable {
     /// caller must reset it and start a fresh helper stream rather than
     /// carry on.
     ///
-    /// Returns warnings for chunks that were skipped rather than written,
-    /// so the caller can surface them beside the helper's own.
+    /// Throws only for what no one home can cause: a full disk, a root that
+    /// cannot be written, a mirror deleted under it. Every home on the host
+    /// comes through the one snapshot, so whatever is wrong with a home's
+    /// own records, or their cost, leaves out those and nothing else.
+    /// Returns warnings for what was left out, so the caller can surface
+    /// them beside the helper's own.
     @discardableResult
     func apply(_ snapshot: RemoteSnapshot) throws -> [String] {
         let fm = FileManager.default
@@ -508,8 +512,10 @@ struct RemoteMirror: Sendable {
         for record in snapshot.files {
             guard let url = mapped(record.path) else { continue }
             guard let home = home(of: url.path) else {
+                // What the mirror held for it is swept with its home, so it
+                // is behind whether or not the record carried anything.
                 skip(record.path, "not in any home the snapshot lists", of: nil)
-                leaveOut(record)
+                behind.insert(record.path)
                 continue
             }
             guard !homes[home].isShared, held(record.path, url, of: home) else {
@@ -707,7 +713,8 @@ struct RemoteMirror: Sendable {
             }
         }
         func counted(_ count: Int, _ noun: String) -> String { "\(count) \(noun)\(count == 1 ? "" : "s")" }
-        for (index, home) in homes.enumerated() {
+        for (index, home) in homes.enumerated()
+        where waiting[index] != nil || over[index] != nil || skipped[index] != nil {
             let name = DisplayText.line(home.path)
             if let count = waiting[index] {
                 warnings.append("left \(counted(count, "file")) in \(name) as before, until the host ships them whole")

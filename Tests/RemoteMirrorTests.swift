@@ -1105,8 +1105,14 @@ struct RemoteMirrorTests {
         for home in homes {
             #expect(try bytes(try #require(mirror.local(transcript(home)))) == Data(home.utf8))
         }
-        // The same home named twice is one home, not two sharing a place.
+        // The same home named twice is one home, not two sharing a place,
+        // unless it is said to be two accounts'.
         #expect(mirror.sharedHomes(in: snapshot(homes: homes + homes, files: [])).isEmpty)
+        let two = [RemoteHome(path: homes[0], user: "u"), RemoteHome(path: homes[0], user: "v")]
+        #expect(mirror.sharedHomes(in: RemoteSnapshot(
+            ok: true, protocolVersion: 3, stream: "s", hostname: "devbox", system: "Linux", now: 0,
+            homes: two, files: [], dirs: [], omitted: [], warnings: [], processes: [],
+            processesFailed: false)) == [homes[0]])
     }
 
     /// A home inside one that is not read lies in a directory that is
@@ -1358,6 +1364,24 @@ struct RemoteMirrorTests {
         #expect(try bytes(try #require(mirror.local(short))) == Data("one\n".utf8))
         #expect(RemoteStateVouch.index(next, mirror: mirror).omitted == [absent, short])
         #expect(warnings.count == 1 && warnings[0].contains("2 files in /home/u"))
+    }
+
+    /// The helper reads the homes and their files one after the other, so
+    /// for one snapshot a home can be missing from the first and its files
+    /// still be listed, unchanged. What the mirror held of it goes with it.
+    @Test("a file swept with its home is waited for when the home comes back")
+    func fileSweptWithItsHomeIsWaitedFor() throws {
+        let mirror = makeMirror()
+        defer { try? mirror.reset() }
+        let path = "/home/u/.codex/sessions/rollout-a.jsonl"
+        let unchanged = file(path, size: 4, reset: false, chunks: [])
+        try mirror.apply(snapshot(homes: ["/home/u", "/home/v"], files: [file(path, size: 4, chunks: [(0, "one\n")])]))
+        try mirror.apply(snapshot(homes: ["/home/v"], files: [unchanged]))
+        #expect(!exists(try #require(mirror.local("/home/u"))))
+        let back = snapshot(homes: ["/home/u", "/home/v"], files: [unchanged])
+        try mirror.apply(back)
+        #expect(!exists(try #require(mirror.local(path))))
+        #expect(RemoteStateVouch.index(back, mirror: mirror).omitted == [path])
     }
 
     /// A presence lock is only ever listed, never shipped, so leaving one
