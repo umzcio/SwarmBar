@@ -225,11 +225,13 @@ sudo rm /etc/sudoers.d/swarmbar /usr/local/lib/swarmbar-helper
 rm -rf ~/.swarmbar    # only once SwarmBar no longer watches that host
 ```
 
-**Answering.** Claude Code and OpenCode can be approved and denied remotely without anything extra.
-Codex, Kimi Code, BearCode, Grok Build, and Antigravity need the agent to run inside tmux, because
-SwarmBar types into the tmux pane. Without tmux those sessions are still listed and still show when
-they need you, and Approve and Deny are unavailable. A host that drops off the network keeps its
-rows and is marked unreachable rather than ended.
+**Answering.** Claude Code and OpenCode can be approved and denied remotely without anything extra,
+and so can Codex when it runs its sessions in its own background server, as it does by default since
+0.157. Any other Codex session, Kimi Code, BearCode, Grok Build, and Antigravity need the agent to run
+inside tmux, with no other agent in its pane, because SwarmBar types into the tmux pane. Without that
+those sessions are still listed and still show when they need you, and Approve and Deny are
+unavailable. A host that drops off the network keeps its rows and is marked unreachable rather than
+ended.
 
 ---
 
