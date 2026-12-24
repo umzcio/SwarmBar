@@ -444,9 +444,7 @@ private struct HostSettingsRow: View {
     /// The latest snapshot's agents, limited to the homes being watched, so
     /// a login-user host does not grow switches for root's agents.
     private var snapshotProcesses: [RemoteProcessRecord] {
-        guard let snapshot = supervisor.connection(forHostID: host.id)?.lastSnapshot else { return [] }
-        let users = Set(snapshot.homes.map(\.user))
-        return snapshot.processes.filter { users.contains($0.user) }
+        supervisor.connection(forHostID: host.id)?.lastSnapshot?.agentsOfHomeOwners ?? []
     }
 
     /// On means approvals on, the opposite of what is stored. Written

@@ -54,6 +54,11 @@ enum RemoteDiscovery {
         /// every other home and tool syncs, so one account's unreadable
         /// process freezes only its own rows.
         var frozenTools: [String: Set<AgentTool>] = [:]
+        /// Per home this pass did look at, what of each tool's state there
+        /// the host's stream has yet to show. What was read stands, and the
+        /// earlier rows it may only have missed stand beside it, through
+        /// carryingFrozenHomes.
+        var unseen: [String: [AgentTool: RemoteUnseen]] = [:]
         /// The owner of the home each row this pass read came from, by the
         /// row's remote id: the user the snapshot's `homes` names for it,
         /// in the helper's exact spelling. Only such a row may take keys or
@@ -71,6 +76,24 @@ enum RemoteDiscovery {
     /// was not looked at, so it keeps what it last read, not nothing; every
     /// other home is what this pass read. Carried rows are never in
     /// `vouched`, so they take no keystrokes.
+    ///
+    /// Of a home whose stream has yet to show all of it (Result.unseen),
+    /// what this pass read stands. Beside it stand the earlier rows it may
+    /// only have missed, and in a row it read from part of its files stands
+    /// whatever only the others tell (RemoteUnseen). One that asks what was
+    /// not read now, or goes by a process that was not, takes no keys either.
+    ///
+    /// A process is in one session at a time, for the tools that say which,
+    /// and is one account's, for all of them. So a row that was not read, and
+    /// goes by the process of one that was, is over: the person went on to
+    /// another session there, or the number has gone to somebody else's
+    /// agent. Left as it was, it would have kept the other from taking keys
+    /// too, since two rows that go by one process cannot be told apart.
+    ///
+    /// No row stands for ever. A home can be left out for good, by its owner
+    /// or for want of time, so a row that nobody has read in eight hours goes,
+    /// whatever it says. `since` is what this gave of that the last time: for
+    /// each row it carried, when it was first carried.
     ///
     /// A tool this pass could not vouch for keeps its earlier reading in
     /// the record too, so a home frozen later never carries in rows that
@@ -96,16 +119,32 @@ enum RemoteDiscovery {
     /// pass could not vouch for, which keeps the one read before.
     nonisolated static func carryingFrozenHomes(
         _ result: Result, previous: [String: [AgentTool: [AgentSession]]],
-        existing: [AgentSession] = []
+        existing: [AgentSession] = [], since: [UUID: Date] = [:], now: Date = .now
     ) -> (sessions: [AgentTool: [AgentSession]], byHome: [String: [AgentTool: [AgentSession]]],
-          read: [UUID: String]) {
+          read: [UUID: String], since: [UUID: Date]) {
+        var carried: [UUID: Date] = [:]
+        lazy var stored = Dictionary(grouping: existing, by: \.remoteHome)
+        /// Whether a row nobody read this time stands once more.
+        func stands(_ row: AgentSession) -> Bool {
+            let first = since[row.id] ?? now
+            guard now.timeIntervalSince(first) < maxCarried else { return false }
+            carried[row.id] = first
+            return true
+        }
         var sessions = result.sessions
         var byHome: [String: [AgentTool: [AgentSession]]] = [:]
         var unknown: [String: Set<AgentTool>] = [:]
         var read: [UUID: String] = [:]
+        var holders: [AgentTool: [pid_t: AgentSession]] = [:]
         for (tool, rows) in result.sessions where !result.unverifiedTools.contains(tool) {
-            for row in rows { read[row.id] = result.owners[row.id] }
+            for row in rows {
+                read[row.id] = result.owners[row.id]
+                if let pid = row.pid { holders[tool, default: [:]][pid] = row }
+            }
         }
+        /// The rows that were read, with what was not here to be read put
+        /// back in them.
+        var completed: [UUID: AgentSession] = [:]
         for home in result.listedHomes.sorted() {
             var entry: [AgentTool: [AgentSession]]
             let notRead: Set<AgentTool>
@@ -117,7 +156,7 @@ enum RemoteDiscovery {
                 notRead = result.frozenTools[home] ?? []
             }
             for tool in notRead {
-                guard let kept = previous[home]?[tool] else {
+                guard let kept = previous[home]?[tool]?.filter(stands) else {
                     unknown[home, default: []].insert(tool)
                     entry[tool] = nil
                     continue
@@ -125,14 +164,28 @@ enum RemoteDiscovery {
                 entry[tool] = kept
                 sessions[tool, default: []] += kept
             }
-            for tool in result.unverifiedTools { entry[tool] = previous[home]?[tool] }
+            for (tool, unseen) in result.unseen[home] ?? [:]
+            where !notRead.contains(tool) && !result.unverifiedTools.contains(tool) {
+                let found = entry[tool] ?? []
+                let earlier = previous[home]?[tool] ?? (stored[home] ?? []).filter { $0.tool == tool }
+                let (rows, unread) = unseen.kept(
+                    of: earlier, beside: found, tool: tool, now: now, since: since, stands: stands)
+                entry[tool] = rows
+                for id in unread { read[id] = nil }
+                let foundIDs = Set(found.map(\.id))
+                for row in rows {
+                    if foundIDs.contains(row.id) { completed[row.id] = row } else { sessions[tool, default: []].append(row) }
+                }
+            }
+            for tool in result.unverifiedTools { entry[tool] = previous[home]?[tool]?.filter(stands) }
             if !entry.isEmpty { byHome[home] = entry }
         }
         if !unknown.isEmpty {
             let present = Set(sessions.values.joined().map(\.id))
             var left: [String: [AgentTool: [AgentSession]]] = [:]
             for row in existing where !present.contains(row.id) {
-                guard let home = row.remoteHome, unknown[home]?.contains(row.tool) == true else { continue }
+                guard let home = row.remoteHome, unknown[home]?.contains(row.tool) == true, stands(row)
+                else { continue }
                 left[home, default: [:]][row.tool, default: []].append(row)
             }
             for home in left.keys.sorted() {
@@ -141,8 +194,19 @@ enum RemoteDiscovery {
                 }
             }
         }
-        return (sessions, byHome, read)
+        func settled(_ row: AgentSession) -> AgentSession {
+            let row = completed[row.id] ?? row
+            guard carried[row.id] != nil, let holder = row.pid.flatMap({ holders[row.tool]?[$0] }), holder.id != row.id,
+                  RemoteMonitorSupervisor.pidFromOwnRecord(row.tool) || holder.remoteOwner != row.remoteOwner
+            else { return row }
+            return RemoteUnseen.over(row)
+        }
+        return (sessions.mapValues { $0.map(settled) }, byHome.mapValues { $0.mapValues { $0.map(settled) } }, read, carried)
     }
+
+    /// How long a row stands that nobody can read: as long as discovery
+    /// itself follows a session nothing happens in.
+    nonisolated static let maxCarried = ClaudeCodeMonitor.discoveryWindow
 
     /// Which process name proves liveness for a tool through held files
     /// alone. A process of that name whose open files are unknown leaves
@@ -182,10 +246,11 @@ enum RemoteDiscovery {
         var byHome: [String: [AgentTool: [AgentSession]]] = [:]
         var frozen = Set<String>()
         var frozenTools: [String: Set<AgentTool>] = [:]
+        var unseen: [String: [AgentTool: RemoteUnseen]] = [:]
         var owners: [UUID: String] = [:]
         // By their bytes, as RemoteProcessRecord.isRun compares names.
         let over = Set((snapshot.processesOver ?? []).map { Array($0.utf8) })
-        let read = RemoteStateVouch.index(snapshot, mirror: mirror)
+        let read = mirror.index(of: snapshot), leftOut = mirror.unseen(by: snapshot)
         let refused = RefusedPaths()
         let shared = mirror.sharedHomes(in: snapshot)
         if !shared.isEmpty {
@@ -217,6 +282,12 @@ enum RemoteDiscovery {
                 warnings.append("skipped home \(DisplayText.line(home.path)): "
                     + "it cannot be mapped into the mirror")
                 unverified = Set(AgentTool.allCases)
+                continue
+            }
+            // One the mirror could not hold, and said so, is not looked at
+            // (RemoteMirror.home).
+            guard mirror.holds(local) else {
+                frozen.insert(home.path)
                 continue
             }
             // Only the home's own user's processes. A root process sharing
@@ -298,10 +369,20 @@ enum RemoteDiscovery {
                     var row = $0.withID(id, host: hostName)
                     row.remoteHome = home.path
                     row.remoteOwner = home.ownerLabel
+                    keepShort(&row)
                     return row
                 }
                 found[tool, default: []] += rekeyed
                 byHome[home.path, default: [:]][tool, default: []] += rekeyed
+            }
+            if let paths = leftOut[home.path] {
+                unseen[home.path] = context.budget.timed {
+                    RemoteUnseen.byTool(
+                        paths, of: home.path, at: local, processes: facts, isOut: { context.budget.isSpent }
+                    ) {
+                        RemoteIdentity.sessionID(hostID: hostID, home: home.path, localID: $0)
+                    }
+                }
             }
         }
         warnings += refused.paths.prefix(maxNamedDirectories).map {
@@ -316,7 +397,7 @@ enum RemoteDiscovery {
             sessions: found, warnings: warnings,
             processesFailed: snapshot.processesFailed, unverifiedTools: unverified,
             vouched: vouched, byHome: byHome, frozenHomes: frozen, frozenTools: frozenTools,
-            owners: owners, listedHomes: Set(snapshot.homes.map(\.path)))
+            unseen: unseen, owners: owners, listedHomes: Set(snapshot.homes.map(\.path)))
     }
 
     /// How many refused session directories, and how many homes that share
@@ -330,6 +411,27 @@ enum RemoteDiscovery {
     /// the store and the popover, so without a ceiling a hostile account
     /// decides how large both grow. Far past any honest discovery window.
     nonisolated static let maxSessionsPerToolAndHome = 500
+
+    /// Cuts what a session's own files say of it down to what the store can
+    /// look up on the main actor. At every poll it compares the id of each
+    /// question with those of the last ones announced, and tells the newest
+    /// finished session of each folder by the folder, and Swift takes two
+    /// seconds to compare a quarter of a megabyte of combining marks with
+    /// anything (RemoteProcessRecord). Any account on a host can write that.
+    ///
+    /// An id too long to be one gives way to its hash, which is as good for
+    /// telling questions apart. A folder that no file system could name is
+    /// none.
+    private nonisolated static func keepShort(_ row: inout AgentSession) {
+        if let id = row.attentionEventID, id.utf8.count > 128 {
+            row.attentionEventID = StableID.uuid(for: id).uuidString
+        }
+        if let folder = row.projectPath?.path.utf8,
+           folder.count > BoundedRead.maxPathBytes
+            || folder.split(separator: UInt8(ascii: "/")).contains(where: { $0.count > 3 * Int(NAME_MAX) }) {
+            row.projectPath = nil
+        }
+    }
 
     /// The newest `limit` sessions, by last activity.
     nonisolated static func capped(

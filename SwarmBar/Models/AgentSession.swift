@@ -10,7 +10,7 @@ struct AgentSession: Identifiable, Equatable, Sendable {
     let id: UUID
     let tool: AgentTool
     let projectName: String       // e.g. repo dir basename
-    let projectPath: URL?         // for "Open in Terminal"
+    var projectPath: URL?         // for "Open in Terminal"
     var status: SessionStatus {
         didSet { status = status.forDisplay }
     }

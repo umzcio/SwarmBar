@@ -150,6 +150,17 @@ enum AntigravityTranscript {
         }
     }
 
+    /// What tells the question that `status` is from any other: the step in
+    /// which it ended a turn, by its number and its time, since a number can
+    /// be used again. Nil for one that a call asks, which only the
+    /// conversation's database has.
+    nonisolated static func questionID(_ status: SessionStatus, in steps: [Step]) -> String? {
+        guard case .waitingInput = status, status == self.status(for: steps),
+              let step = steps.last(where: { $0.source != "SYSTEM" })
+        else { return nil }
+        return "step:\(step.index):\(step.createdAt?.timeIntervalSince1970 ?? 0)"
+    }
+
     nonisolated static func preview(_ text: String, limit: Int = 120) -> String {
         let flattened = text
             .replacingOccurrences(of: "\n", with: " ")

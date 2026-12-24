@@ -131,8 +131,7 @@ struct RemoteMirror: Sendable {
         let prefix = root.lastPathComponent + ".discarded-"
         let aside = parent.appendingPathComponent(prefix + UUID().uuidString, isDirectory: true)
         let moved = (try? manager.moveItem(at: root, to: aside)) != nil
-        let leftovers = ((try? manager.contentsOfDirectory(atPath: parent.path)) ?? [])
-            .filter { $0.hasPrefix(prefix) }
+        let leftovers = ((try? names(in: parent.path)) ?? []).filter { $0.hasPrefix(prefix) }
         guard moved || !leftovers.isEmpty else { return nil }
         return Task.detached(priority: .utility) {
             for name in leftovers {
@@ -197,18 +196,27 @@ struct RemoteMirror: Sendable {
     /// and one more fails), and the kernel 1024 bytes a path. Counted in
     /// UTF-16 units, which are never fewer than the characters. Nor may it
     /// lie more than `maxDepth` components beneath the root.
+    ///
+    /// Nor may one of those open with U+FEFF. APFS takes the name, and
+    /// Foundation then drops the mark where it lists a directory or reads
+    /// the end of a path, so the entry goes by a name that is not its own:
+    /// see `names`. No agent names anything so.
     func holds(_ url: URL) -> Bool {
         guard let representation = url.withUnsafeFileSystemRepresentation(Self.bytes),
               representation.count < Int(PATH_MAX),
               let rootRepresentation = root.withUnsafeFileSystemRepresentation(Self.bytes)
         else { return false }
         let names = representation.split(separator: Self.slash)
-        guard names.count - rootRepresentation.split(separator: Self.slash).count <= Self.maxDepth
+        let above = rootRepresentation.split(separator: Self.slash).count
+        guard names.count - above <= Self.maxDepth,
+              !names.dropFirst(above).contains(where: { $0.starts(with: Self.byteOrderMark) })
         else { return false }
         return !names.contains { name in
             String(decoding: name, as: UTF8.self).utf16.count > Int(NAME_MAX)
         }
     }
+
+    private static let byteOrderMark = Array("\u{FEFF}".utf8)
 
     /// The remote paths of file records that this Mac could not keep apart
     /// from another record of `snapshot`. APFS folds case and canonical
@@ -226,8 +234,15 @@ struct RemoteMirror: Sendable {
     /// not fold, which costs only a home's own pairs of names that differ
     /// in case alone. Apply treats these files as omissions, and so does
     /// RemoteStateVouch.
+    ///
+    /// Nothing is written for a path this Mac cannot hold, so that one is in
+    /// nobody's way. A home called as another is but for a U+FEFF in front
+    /// folds onto it, and is one such: counted here, its owner could take any
+    /// file out of the other home by having one of the same name.
     func collidingFiles(in snapshot: RemoteSnapshot) -> Set<String> {
-        func key(_ path: String) -> [UInt8]? { local(path).map { Self.foldedKey($0.path) } }
+        func key(_ path: String) -> [UInt8]? {
+            local(path).flatMap { holds($0) ? Self.foldedKey($0.path) : nil }
+        }
         let files = snapshot.files.compactMap { record in key(record.path).map { (record.path, $0) } }
         let others = (snapshot.dirs.map(\.path) + snapshot.omitted.map(\.path) + snapshot.homes.map(\.path))
             .compactMap(key)
@@ -317,10 +332,14 @@ struct RemoteMirror: Sendable {
     }
 
     /// Where a home's own state is in the mirror, or nil for one that has
-    /// none to read: a path that does not map, or a home the newest
-    /// snapshot listed beside another it shares a directory with here.
+    /// none to read: a path that does not map, a home the newest snapshot
+    /// listed beside another it shares a directory with here, or one that
+    /// this Mac cannot hold. Nothing is written for that one, and what its
+    /// name finds may be another's: a disk that takes no notice of a U+FEFF
+    /// opens the home called the same without it.
     func home(_ remotePath: String) -> URL? {
-        notes.current.sharedHomes.contains(remotePath) ? nil : local(remotePath)
+        guard !notes.current.sharedHomes.contains(remotePath), let url = local(remotePath), holds(url) else { return nil }
+        return url
     }
 
     /// How many of a head's lines are looked at for its first timestamp, as
@@ -427,12 +446,29 @@ struct RemoteMirror: Sendable {
     /// snapshot, nor after one that failed part way.
     ///
     /// Waits for as long as a snapshot takes to write, so never call it on
-    /// the main actor.
+    /// the main actor. And a poll waits for what is read here, so it is
+    /// handed the index as worked out when the snapshot landed: that goes
+    /// through every file of every home, and an answer needs those of one.
     func betweenSnapshots<T>(_ read: (RemoteStateVouch.Index) -> T) -> T {
         notes.turn.withLock {
-            read(notes.current.whole.map { RemoteStateVouch.index($0, mirror: self) }
-                ?? RemoteStateVouch.Index(listed: [], omitted: []))
+            read(notes.current.read ?? RemoteStateVouch.Index(listed: [], omitted: []))
         }
+    }
+
+    /// What `snapshot` read (RemoteStateVouch.index), not worked out again
+    /// for the one written here last.
+    func index(of snapshot: RemoteSnapshot) -> RemoteStateVouch.Index {
+        let notes = notes.current
+        if let read = notes.read, notes.whole?.id == snapshot.id { return read }
+        return RemoteStateVouch.index(snapshot, mirror: self)
+    }
+
+    /// What the stream has not shown yet of each home that `snapshot`, the
+    /// one written here last, lists: the paths it left out that nothing here
+    /// stands in for. None for any other snapshot.
+    func unseen(by snapshot: RemoteSnapshot) -> [String: [String]] {
+        let notes = notes.current
+        return notes.whole?.id == snapshot.id ? notes.unseen.filter { !$0.value.isEmpty } : [:]
     }
 
     /// The processes the newest snapshot listed for the user of `home`, for
@@ -468,6 +504,7 @@ struct RemoteMirror: Sendable {
         let earlier = notes.current
         // Until this one is written whole, what is here is no snapshot's.
         notes.current.whole = nil
+        notes.current.read = nil
         // Every home's files went at once, which is this Mac's doing (a
         // cleaner emptied Caches) and no home's. What follows on the stream
         // cannot bring them back, so it has to start over.
@@ -612,12 +649,14 @@ struct RemoteMirror: Sendable {
         }
         // An omission this Mac could never hold keeps nothing, since
         // nothing can be at its path; it is refused like a record.
+        var leftOut: [Int: [(path: String, url: URL)]] = [:]
         let omissions = snapshot.omitted.compactMap { omission -> URL? in
             guard let url = mapped(omission.path), let home = home(of: omission.path) else { return nil }
             guard holds(url) else {
                 skip(omission.path, Self.unheldReason, of: home)
                 return nil
             }
+            leftOut[home, default: []].append((omission.path, url))
             return url
         }
         let omitted = Set((omissions.map(\.path) + untouched + homes.filter(\.isShared).map(\.url.path))
@@ -638,9 +677,7 @@ struct RemoteMirror: Sendable {
                 if listed.contains(writer.home) {
                     writers[key] = writer
                 } else if try clearLinks(to: writer.place, including: true), lstat(writer.place, &rootInfo) == 0 {
-                    for case let name as String in fm.enumerator(atPath: writer.place) ?? .init() {
-                        takenOut.insert(Self.foldedKey(writer.place + "/" + name))
-                    }
+                    walk(from: writer.place) { path, _, _ in takenOut.insert(Self.foldedKey(path)) }
                     try fm.removeItem(atPath: writer.place)
                 }
             }
@@ -655,7 +692,7 @@ struct RemoteMirror: Sendable {
         // never pass through one. A home the helper could not list is
         // omitted, which keeps it whole: "could not look" is not "nothing
         // there".
-        try sweep(root.path, keep: keep, omitted: omitted, files: fileKeys)
+        try sweep(keep: keep, omitted: omitted, files: fileKeys)
 
         // A file taken out is behind like one never taken, whatever its
         // record says and whether or not its home is read this time.
@@ -803,6 +840,17 @@ struct RemoteMirror: Sendable {
         listing.files = snapshot.files.map(\.asListed)
         notes.current = StreamNotes.Notes(
             begun: true, whole: listing, behind: behind, sharedHomes: shared, writers: writers)
+        // From the notes just made, which say what is behind.
+        notes.current.read = RemoteStateVouch.index(listing, mirror: self)
+        // What this Mac left out is as good as left out by the helper.
+        for path in behind {
+            if let url = mapped(path), let home = home(of: path) { leftOut[home, default: []].append((path, url)) }
+        }
+        var unseen: [String: [String]] = [:]
+        for (index, home) in homes.enumerated() where !home.isShared {
+            unseen[home.path] = self.unseen(leftOut[index] ?? [], of: home.path, before: earlier.unseen[home.path])
+        }
+        notes.current.unseen = unseen
         return warnings
     }
 
@@ -818,6 +866,53 @@ struct RemoteMirror: Sendable {
         else { return false }
         let modified = Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1e9
         return abs(modified - since) < 0.001
+    }
+
+    /// Which of the paths `leftOut` of a home stand for something that no
+    /// snapshot of this stream has shown.
+    ///
+    /// Later on a stream, what is left out keeps the copy that is here, and
+    /// its rows are read from that. But every stream starts with an empty
+    /// mirror, and there a file left out is one that is nowhere, which reads
+    /// just like one that is gone from the host. So does a file that this Mac
+    /// left out or let go.
+    ///
+    /// Whether all of a directory is here cannot be seen by looking at it: a
+    /// helper that ran out of time has shipped some of it. That takes a
+    /// snapshot that left out nothing in it, once. `before` is what this
+    /// gave the last time, nil when the stream had not listed the home. It is
+    /// told for each tool's part of the home (RemoteUnseen.part), so a home
+    /// that never gets through all of its tools at once is still known to
+    /// have shown each.
+    ///
+    /// Those parts are few, whatever the host calls its folders, and are told
+    /// of once, however often it says that it left out the home. As many as
+    /// it named the last time, for each time it says so now, came to
+    /// gigabytes for two short replies.
+    private func unseen(
+        _ leftOut: [(path: String, url: URL)], of home: String, before: [String]?
+    ) -> [String] {
+        let above = Self.exact(home).count + 1
+        func part(_ path: String) -> String? { RemoteUnseen.part(at: Self.exact(path).dropFirst(above)) }
+        // The parts not shown yet, or nil while the home itself has not been.
+        let parts = before.map { Set($0.compactMap(part)) }
+        let open = parts.flatMap { $0.contains("") ? nil : $0 }
+        var unseen: [String] = [], isLeftOut = false
+        for (path, url) in leftOut {
+            guard let part = part(path) else { continue }
+            var info = stat()
+            if lstat(url.path, &info) == 0 {
+                // A file kept as it was is read as it was.
+                guard info.st_mode & S_IFMT == S_IFDIR else { continue }
+                if let open {
+                    isLeftOut = isLeftOut || part.isEmpty
+                    guard open.contains(part) else { continue }
+                }
+            }
+            unseen.append(path)
+        }
+        // Of a home left out whole, the parts that never were shown.
+        return isLeftOut ? unseen + (open ?? []).sorted().map { home + "/" + $0 } : unseen
     }
 
     /// An amount of what the mirror is held to.
@@ -1035,23 +1130,58 @@ struct RemoteMirror: Sendable {
         return held
     }
 
-    /// Every entry of the mirror and the home it is in, a home's own
-    /// directory included, read with lstat so nothing outside the mirror is
-    /// ever looked at.
-    private func walk(homes: [[UInt8]: Int], _ visit: (String, stat, Int?) -> Void) {
-        func descend(_ directory: String, _ home: Int?) {
-            guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory) else { return }
-            for name in names {
+    /// The names in a directory, each as the file system has it.
+    ///
+    /// Read with readdir, because FileManager.contentsOfDirectory(atPath:)
+    /// leaves out a U+FEFF that opens a name, and so do its enumerator by
+    /// path and `subpaths`. A file called so was then looked for under a name
+    /// nothing has, and passed over: not counted, not swept, one more of them
+    /// at every poll. A directory called nothing else came back as an empty
+    /// name, which joined to its own directory's path is that directory
+    /// again, and so on until the stack or the path ran out. An account on a
+    /// host only had to make one to end the app. (The lists that give URLs
+    /// name everything as it is, tried with every kind of character there
+    /// is, and are what the monitors use.)
+    static func names(in directory: String) throws -> [String] {
+        guard let stream = opendir(directory) else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        defer { closedir(stream) }
+        var names: [String] = []
+        while true {
+            errno = 0
+            guard let entry = readdir(stream) else {
+                // Cut short is not the end.
+                guard errno == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+                return names
+            }
+            let length = Int(entry.pointee.d_namlen)
+            // One that is not UTF-8 is nothing the mirror wrote, and no
+            // String could name it.
+            let name = withUnsafeBytes(of: &entry.pointee.d_name) { String(validating: $0.prefix(length), as: UTF8.self) }
+            if let name, name != ".", name != ".." { names.append(name) }
+        }
+    }
+
+    /// Every entry beneath `start`, the whole mirror when it is nil, and the
+    /// home it is in, a home's own directory included, read with lstat so
+    /// nothing outside the mirror is ever looked at.
+    ///
+    /// What is still to be listed is kept in a list, not on the stack. This
+    /// runs on a task's, of half a megabyte, and how deep a tree goes is not
+    /// for the mirror to say when something else put it there. It is
+    /// followed no deeper than the mirror itself writes.
+    private func walk(from start: String? = nil, homes: [[UInt8]: Int] = [:], _ visit: (String, stat, Int?) -> Void) {
+        var pending: [(directory: String, depth: Int, home: Int?)] = [(start ?? root.path, 0, nil)]
+        while let (directory, depth, home) = pending.popLast() {
+            for name in (try? Self.names(in: directory)) ?? [] {
                 let path = directory + "/" + name
                 var info = stat()
                 guard lstat(path, &info) == 0 else { continue }
                 let isDirectory = info.st_mode & S_IFMT == S_IFDIR
                 let inside = isDirectory ? homes[Self.foldedKey(path)] ?? home : home
                 visit(path, info, inside)
-                if isDirectory { descend(path, inside) }
+                if isDirectory, depth + 1 < Self.maxDepth { pending.append((path, depth + 1, inside)) }
             }
         }
-        descend(root.path, nil)
     }
 
     /// Takes the oldest files of each home holding more than its limit out
@@ -1140,7 +1270,7 @@ struct RemoteMirror: Sendable {
         }
     }
 
-    /// Removes everything under `directory` that the snapshot no longer
+    /// Removes everything in the mirror that the snapshot no longer
     /// lists. Never follows a symlink: the mirror only ever writes regular
     /// files and directories, so a link is foreign and is removed as an
     /// entry, leaving its target alone. An omitted path keeps its whole
@@ -1149,35 +1279,37 @@ struct RemoteMirror: Sendable {
     /// neither a directory nor a file this snapshot ships or omits is a file
     /// standing where a directory belongs, and goes too. All of them by
     /// key, as for Kept.
-    private func sweep(
-        _ directory: String, keep: Kept, omitted: Set<[UInt8]>, files: Set<[UInt8]>
-    ) throws {
-        guard directory == root.path || Self.isBeneath(Array(directory.utf8), Array(root.path.utf8)) else {
-            throw RemoteMirrorError.outsideMirror(directory)
-        }
+    ///
+    /// Goes into no directory but one that is kept, so no deeper than the
+    /// paths that are, and like `walk` needs no more stack for a deep one.
+    private func sweep(keep: Kept, omitted: Set<[UInt8]>, files: Set<[UInt8]>) throws {
         let fm = FileManager.default
-        let names: [String]
-        do {
-            names = try fm.contentsOfDirectory(atPath: directory)
-        } catch {
-            // Logged, not thrown: what cannot be listed cannot be swept, and
-            // the writes that follow are still right.
-            SwarmLog.log("SwarmBar: cannot list mirror directory \(directory): \(error)")
-            return
-        }
-        for name in names {
-            let path = directory + "/" + name
-            var info = stat()
-            guard lstat(path, &info) == 0 else { continue }
-            let type = info.st_mode & S_IFMT, key = Self.foldedKey(path)
-            if type == S_IFLNK || !keep.contains(key) {
-                try fm.removeItem(atPath: path)
-            } else if type == S_IFDIR {
-                if !omitted.contains(key) {
-                    try sweep(path, keep: keep, omitted: omitted, files: files)
+        var pending = [root.path]
+        while let directory = pending.popLast() {
+            guard directory == root.path || Self.isBeneath(Array(directory.utf8), Array(root.path.utf8)) else {
+                throw RemoteMirrorError.outsideMirror(directory)
+            }
+            let names: [String]
+            do {
+                names = try Self.names(in: directory)
+            } catch {
+                // Logged, not thrown: what cannot be listed cannot be swept,
+                // and the writes that follow are still right.
+                SwarmLog.log("SwarmBar: cannot list mirror directory \(directory): \(error)")
+                continue
+            }
+            for name in names {
+                let path = directory + "/" + name
+                var info = stat()
+                guard lstat(path, &info) == 0 else { continue }
+                let type = info.st_mode & S_IFMT, key = Self.foldedKey(path)
+                if type == S_IFLNK || !keep.contains(key) {
+                    try fm.removeItem(atPath: path)
+                } else if type == S_IFDIR {
+                    if !omitted.contains(key) { pending.append(path) }
+                } else if !files.contains(key) && !omitted.contains(key) {
+                    try fm.removeItem(atPath: path)
                 }
-            } else if !files.contains(key) && !omitted.contains(key) {
-                try fm.removeItem(atPath: path)
             }
         }
     }
@@ -1354,7 +1486,7 @@ struct RemoteMirror: Sendable {
         return attributes
     }
 
-    static let unheldReason = "its name is longer, or its path deeper, than this Mac's mirror allows"
+    static let unheldReason = "this Mac's mirror cannot hold its name, or a path as long or deep"
 
     /// Why a record would make a mirror file past `maxFileBytes`, or one
     /// that is not the host's, or nil when it would do neither. A chunk
@@ -1505,11 +1637,17 @@ private final class StreamNotes: Sendable {
         /// left them. Nil as the next one is written, and after one that
         /// failed.
         var whole: RemoteSnapshot?
+        /// What that one read. Nil whenever it is.
+        var read: RemoteStateVouch.Index?
         /// See RemoteMirror.behind.
         var behind: Set<String> = []
         /// The homes the newest snapshot listed that are not read
         /// (RemoteMirror.sharedHomes).
         var sharedHomes: Set<String> = []
+        /// See RemoteMirror.unseen(by:). Every home the newest snapshot
+        /// listed and that is read has a place here, by its path, though it
+        /// be empty.
+        var unseen: [String: [String]] = [:]
         /// Which home each home directory here was last written for, by the
         /// directory's key.
         var writers: [[UInt8]: Writer] = [:]
