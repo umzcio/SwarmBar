@@ -1463,6 +1463,98 @@ struct RemoteMirrorTests {
         #expect(mirror.behind.isEmpty)
     }
 
+    private func file(
+        _ path: String, size: Int, mtime: Double, since: Double, chunks: [(Int, String)] = []
+    ) -> RemoteFileRecord {
+        var record = file(path, size: size, mtime: mtime, reset: false, chunks: chunks)
+        record.since = since
+        return record
+    }
+
+    /// The helper goes on from what it sent of a file before snapshots that
+    /// left the file out. This mirror hears nothing of it meanwhile, so what
+    /// it kept is looked at then: its size, and the time it was given.
+    @Test("a file that comes back goes on from the copy that was kept, if that is the one", arguments: [
+        1_792_000_000, 1_792_000_000.25, 1_791_999_999.999999, 1_600_000_000.1234567, 946_684_800,
+    ])
+    func aFileThatComesBackGoesOn(time: Double) throws {
+        let mirror = makeMirror()
+        defer { try? mirror.reset() }
+        let still = "/home/u/.codex/sessions/still.jsonl", grown = "/home/u/.codex/sessions/grown.jsonl"
+        try mirror.apply(snapshot(files: [
+            file(still, size: 4, mtime: time, chunks: [(0, "one\n")]), file(grown, size: 4, mtime: time, chunks: [(0, "one\n")]),
+        ]))
+        for left in ["/home/u", "/home/u/.codex"] {
+            try mirror.apply(snapshot(files: [], omitted: [RemoteOmission(path: left, reason: "synthetic")]))
+        }
+        let back = snapshot(files: [
+            file(still, size: 4, mtime: time, since: time),
+            file(grown, size: 8, mtime: time + 5, since: time, chunks: [(4, "two\n")]),
+        ])
+        #expect(try mirror.apply(back).isEmpty)
+        #expect(try bytes(try #require(mirror.local(still))) == Data("one\n".utf8))
+        #expect(try bytes(try #require(mirror.local(grown))) == Data("one\ntwo\n".utf8))
+        #expect(RemoteStateVouch.index(back, mirror: mirror).listed == [still, grown])
+    }
+
+    @Test("a file that comes back is waited for when its copy is another one or none")
+    func aFileThatComesBackIsWaitedFor() throws {
+        let mirror = makeMirror()
+        defer { try? mirror.reset() }
+        let base = "/home/u/.codex/sessions/", time = 1_792_000_000.0
+        let gone = base + "gone.jsonl", old = base + "old.jsonl", short = base + "short.jsonl"
+        try mirror.apply(snapshot(files: [old, short].map { file($0, size: 4, mtime: time, chunks: [(0, "one\n")]) }))
+        try mirror.apply(snapshot(files: [], omitted: [RemoteOmission(path: "/home/u", reason: "synthetic")]))
+        // Sent since, and never here: one new, one as long as before, and one
+        // longer. All of it was left out by this Mac, say.
+        let back = snapshot(files: [
+            file(gone, size: 4, mtime: time, since: time),
+            file(old, size: 4, mtime: time + 5, since: time + 5),
+            file(short, size: 12, mtime: time + 9, since: time, chunks: [(8, "two\n")]),
+        ])
+        let warnings = try mirror.apply(back)
+        #expect(warnings.count == 1 && warnings[0].contains("3 files in /home/u"))
+        #expect(!exists(try #require(mirror.local(gone))))
+        for path in [old, short] {
+            #expect(try bytes(try #require(mirror.local(path))) == Data("one\n".utf8))
+        }
+        #expect(mirror.behind == [gone, old, short])
+        #expect(RemoteStateVouch.index(back, mirror: mirror).listed.isEmpty)
+        // As plainly as they are listed from then on, until they ship whole.
+        let next = snapshot(files: [gone, old].map { file($0, size: 4, mtime: time + 5, reset: false, chunks: []) }
+            + [file(short, size: 12, mtime: time + 9, reset: false, chunks: [])])
+        try mirror.apply(next)
+        #expect(mirror.behind == [gone, old, short])
+        try mirror.apply(snapshot(files: [gone, old, short].map { file($0, size: 4, chunks: [(0, "new\n")]) }))
+        #expect(mirror.behind.isEmpty)
+        #expect(try bytes(try #require(mirror.local(gone))) == Data("new\n".utf8))
+    }
+
+    /// What a home has here counts against its share while it is left out,
+    /// and its oldest files go when it has to give way.
+    @Test("a file let go while its home was left out is waited for when it comes back")
+    func aFileLetGoMeanwhileIsWaitedFor() throws {
+        let mirror = mirror(RemoteMirror.Budget(allocatedBytes: 600 * 1024, entries: 1000))
+        defer { try? mirror.reset() }
+        let text = String(repeating: "x", count: 200 * 1024), times = [1_791_000_000.0, 1_792_000_000.0]
+        let files = ["old", "new"].map { "/home/u/.codex/sessions/\($0).jsonl" }
+        let other = "/home/v/.codex/sessions/v.jsonl"
+        try mirror.apply(snapshot(homes: ["/home/u", "/home/v"], files: zip(files, times).map {
+            file($0, size: text.utf8.count, mtime: $1, chunks: [(0, text)])
+        }))
+        try mirror.apply(snapshot(
+            homes: ["/home/u", "/home/v"], files: [file(other, size: text.utf8.count, chunks: [(0, text)])],
+            omitted: [RemoteOmission(path: "/home/u", reason: "synthetic")]))
+        #expect(files.map { exists(mirror.local($0)!) } == [false, true], "the test's budget no longer makes one go")
+        let back = snapshot(homes: ["/home/u", "/home/v"], files: zip(files, times).map {
+            file($0, size: text.utf8.count, mtime: $1, since: $1)
+        } + [file(other, size: text.utf8.count, reset: false, chunks: [])])
+        try mirror.apply(back)
+        #expect(!exists(try #require(mirror.local(files[0]))))
+        let index = RemoteStateVouch.index(back, mirror: mirror)
+        #expect(index.omitted == [files[0]] && index.listed == [files[1], other])
+    }
+
     /// A cache cleaner can empty Caches while the app runs. No growth or
     /// "unchanged" listing on the stream can bring the files back, so it
     /// must end, as for a full disk, and not be read as homes gone quiet.

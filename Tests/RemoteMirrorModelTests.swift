@@ -29,21 +29,26 @@ struct RemoteMirrorModelTests {
     /// getting one thing wrong: forgetting what it left out (2, 12) or took
     /// out itself (103), sweeping by spelling (12), taking a home's files
     /// for its twin's (126, 154), planning a home again that did not have to
-    /// give way (152), and appending past a file's end (41, 100, 152).
+    /// give way (152), appending past a file's end (41, 100, 152), and going
+    /// on after a gap from a copy as long as the right one but older (19, 42).
+    ///
+    /// Each with a helper that forgets what it leaves out, and with one that
+    /// goes on from what it sent of it before.
     @Test("the mirror agrees with the host wherever it is vouched for",
-          arguments: [2, 12, 41, 100, 103, 126, 152, 154])
-    func mirrorAgreesWithTheHost(seed: Int) throws {
+          arguments: [2, 12, 19, 41, 42, 100, 103, 126, 152, 154], [false, true])
+    func mirrorAgreesWithTheHost(seed: Int, remembers: Bool) throws {
         let budget = Self.budgets[seed % Self.budgets.count]
         let mirror = RemoteMirror(
             root: FileManager.default.temporaryDirectory.appendingPathComponent("mirror-model-\(UUID().uuidString)"),
             budget: budget)
         defer { try? mirror.reset() }
-        var host = ModelHost(seed: UInt64(seed))
+        var host = ModelHost(seed: UInt64(seed), remembers: remembers)
         for poll in 0..<14 {
             host.moveOn()
             // Now and then the helper restarts, and the mirror with it.
             if host.chance(0.03) {
                 host.shipped = [:]
+                host.kept = [:]
                 try mirror.reset()
             }
             let snapshot = host.snapshot()
@@ -87,16 +92,33 @@ private struct ModelHost {
 
     struct File: Equatable { var data: Data, mtime: Double }
 
+    /// What the helper remembers of a file it shipped.
+    struct Shipped: Equatable {
+        let size: Int, mtime: Double, end: Data
+
+        init(_ file: File) {
+            size = file.data.count
+            mtime = file.mtime
+            end = file.data.suffix(4096)
+        }
+    }
+
     var files: [[UInt8]: File] = [:]
-    /// What the helper believes the mirror has: the size and time of each
-    /// file its last snapshot listed, and of no other.
-    var shipped: [[UInt8]: (size: Int, mtime: Double)] = [:]
+    /// What the helper believes the mirror has: each file its last snapshot
+    /// listed, and no other.
+    var shipped: [[UInt8]: Shipped] = [:]
+    /// The same of each file it has left out since, if it `remembers` those.
+    var kept: [[UInt8]: Shipped] = [:]
+    private let remembers: Bool
     private var present: [String] = [quiet]
     private var dice: Dice
     private var clock = 1_790_000_000.0
     private var lines = 0
 
-    init(seed: UInt64) { dice = Dice(state: seed) }
+    init(seed: UInt64, remembers: Bool) {
+        dice = Dice(state: seed)
+        self.remembers = remembers
+    }
 
     mutating func chance(_ odds: Double) -> Bool { Double.random(in: 0..<1, using: &dice) < odds }
     private mutating func size(_ range: Range<Int>) -> Int { Int.random(in: range, using: &dice) }
@@ -104,10 +126,12 @@ private struct ModelHost {
     /// What every line written in a home opens with.
     static func mark(_ home: String) -> Data { Data("\(Array(home.utf8))#".utf8) }
 
+    /// Told from every other line by how it ends as well, which is what the
+    /// helper looks at to tell a file that grew from one written over.
     private mutating func line(_ home: String, _ size: Int) -> Data {
         lines += 1
-        let text = Self.mark(home) + Data("\(lines) ".utf8)
-        return text + Data(repeating: UInt8(ascii: "x"), count: max(0, size - text.count - 1)) + Data("\n".utf8)
+        let text = Self.mark(home) + Data("\(lines) ".utf8), end = Data(" \(lines)\n".utf8)
+        return text + Data(repeating: UInt8(ascii: "x"), count: max(0, size - text.count - end.count)) + end
     }
 
     /// Ten seconds of the host's life.
@@ -147,7 +171,8 @@ private struct ModelHost {
 
     /// One snapshot, by the helper's own rule (ship_decision): nothing for
     /// a file it shipped as it stands, only what was appended to one that
-    /// grew, and the whole of any other.
+    /// grew, and the whole of any other. The first record after one that
+    /// left the file out says what it goes on from (KEPT).
     mutating func snapshot() -> RemoteSnapshot {
         let walked = present.sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) }
         // It reads the homes and their files one after the other, so a home
@@ -158,30 +183,37 @@ private struct ModelHost {
             if listed[missing] != Self.quiet { listed.remove(at: missing) }
         }
         var records: [RemoteFileRecord] = [], omitted: [RemoteOmission] = []
-        var dirs: [[UInt8]: RemoteDirRecord] = [:], next: [[UInt8]: (size: Int, mtime: Double)] = [:]
+        var dirs: [[UInt8]: RemoteDirRecord] = [:], next: [[UInt8]: Shipped] = [:], left: [[UInt8]: Shipped] = [:]
+        func leaveOut(_ path: String) {
+            omitted.append(RemoteOmission(path: path, reason: "synthetic"))
+            guard remembers else { return }
+            for (key, sent) in kept.merging(shipped, uniquingKeysWith: { $1 })
+            where key == Array(path.utf8) || key.starts(with: Array((path + "/").utf8)) { left[key] = sent }
+        }
         for home in walked {
             if home != Self.quiet, chance(0.05) {
-                omitted.append(RemoteOmission(path: home, reason: "synthetic"))
+                leaveOut(home)
                 continue
             }
             for name in Self.names {
                 let path = home + "/" + name, key = Array(path.utf8)
                 guard let file = files[key] else { continue }
                 if home != Self.quiet, chance(0.07) {
-                    omitted.append(RemoteOmission(path: path, reason: "synthetic"))
+                    leaveOut(path)
                     continue
                 }
-                let size = file.data.count, before = shipped[key]
+                let size = file.data.count, before = shipped[key] ?? kept[key]
                 var reset = false, chunks: [RemoteChunk] = []
-                if let before, before.size < size {
+                if let before, before.size < size, file.data.prefix(before.size).suffix(before.end.count) == before.end {
                     chunks = [RemoteChunk(offset: before.size, data: Data(file.data.suffix(size - before.size)))]
-                } else if before == nil || before! != (size, file.mtime) {
+                } else if before != Shipped(file) {
                     reset = true
                     chunks = [RemoteChunk(offset: 0, data: file.data)]
                 }
                 records.append(RemoteFileRecord(
-                    path: path, size: size, mtime: file.mtime, created: nil, reset: reset, chunks: chunks))
-                next[key] = (size, file.mtime)
+                    path: path, size: size, mtime: file.mtime, created: nil, reset: reset, chunks: chunks,
+                    since: shipped[key] == nil && !reset ? before?.mtime : nil))
+                next[key] = Shipped(file)
                 // An older helper, or a foreign one, may not list them.
                 guard chance(0.8) else { continue }
                 var parent = path
@@ -193,6 +225,7 @@ private struct ModelHost {
             }
         }
         shipped = next
+        kept = left
         return RemoteSnapshot(
             ok: true, protocolVersion: 3, stream: "s", hostname: "devbox", system: "Linux", now: clock,
             homes: listed.map { RemoteHome(path: $0, user: "u") }, files: records,

@@ -197,6 +197,38 @@ struct RemoteSnapshotTests {
         #expect(snapshot.processes.first?.cwd == "/home/u/\u{FFFD}")
     }
 
+    // MARK: What was left out
+
+    private func snapshot(omitted: String, files: String = "", limits: RemoteSnapshot.Limits = .standard) throws -> RemoteSnapshot {
+        try RemoteSnapshot.decode(Data("""
+        {"ok":true,"protocol":3,"stream":"s","hostname":"h","system":"Linux","now":0,"homes":[],
+         "files":[\(files)],"dirs":[],"omitted":[\(omitted)],"warnings":[],"processes":[],"processes_failed":false}
+        """.utf8), limits: limits)
+    }
+
+    /// The helper names the home for a SwarmBar that knows no better, which
+    /// then keeps and doubts all of it.
+    @Test("a home looked at in part is left out by the directories that were not")
+    func omissionIsWhereItSaysItIs() throws {
+        let some = #"{"path":"/home/a","reason":"out of time","only":["/home/a/.claude","/home/a/.grok"]}"#
+        let snapshot = try snapshot(omitted: some + #",{"path":"/home/b","reason":"unreadable"}"#)
+        #expect(snapshot.omitted == [
+            RemoteOmission(path: "/home/a/.claude", reason: "out of time"),
+            RemoteOmission(path: "/home/a/.grok", reason: "out of time"),
+            RemoteOmission(path: "/home/b", reason: "unreadable"),
+        ])
+        // Each is a record, so one omission cannot stand for any number.
+        #expect(throws: (any Error).self) { try self.snapshot(omitted: some, limits: .init(lineBytes: 4096, records: 1, chunkBytes: 8)) }
+    }
+
+    @Test("a file says what it goes on from only where the helper does")
+    func recordSaysWhatItGoesOnFrom() throws {
+        let record = #""path":"/home/u/x","size":1,"mtime":7,"created":null,"reset":false,"chunks":[]"#
+        let files = try snapshot(omitted: "", files: "{\(record)},{\(record),\"since\":6.5}").files
+        #expect(files.map(\.since) == [nil, 6.5])
+        #expect(files.map(\.asListed.since) == [nil, 6.5])
+    }
+
     // MARK: Whose home it is
 
     private func snapshot(ownedBy user: String) throws -> RemoteSnapshot {

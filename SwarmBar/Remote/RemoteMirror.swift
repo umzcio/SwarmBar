@@ -50,7 +50,11 @@ struct RemoteMirror: Sendable {
     /// Codex, Grok or Antigravity row, takes no keys.
     ///
     /// Only what the newest snapshot listed. The helper forgets a file it
-    /// did not list, and ships it whole when it comes back.
+    /// looked for and did not find, and ships it whole when it comes back.
+    /// With one it did not get to it goes on from what it sent before, and
+    /// the first record says from what (RemoteFileRecord.since). The copy
+    /// here is looked at then. Nothing is remembered of such files, since a
+    /// home's owner can have any number of them left out, for good.
     var behind: Set<String> { notes.current.behind }
 
     /// A file whose mirror occupies more than this is trimmed. Growth chunks
@@ -542,12 +546,19 @@ struct RemoteMirror: Sendable {
             untouched.append(url.path)
             return false
         }
+        // What is not here as the helper thinks, before any of this is
+        // written: what was left out of the last snapshot, and what a record
+        // goes on from after a gap when the copy here is not that.
+        var missing = earlier.behind
+        for record in snapshot.files where record.since != nil && !record.reset {
+            if let url = mapped(record.path), !standsAsSent(record, at: url) { missing.insert(record.path) }
+        }
         // A file whose record is left out is behind from here on when the
         // record carried bytes, since the helper now counts them as here. A
         // record that carries none leaves the copy as good as it was.
         var behind = Set<String>()
         func leaveOut(_ record: RemoteFileRecord) {
-            if record.reset || !record.chunks.isEmpty || earlier.behind.contains(record.path) {
+            if record.reset || !record.chunks.isEmpty || missing.contains(record.path) {
                 behind.insert(record.path)
             }
         }
@@ -585,7 +596,7 @@ struct RemoteMirror: Sendable {
                 leaveOut(record)
                 continue
             }
-            if !record.reset, earlier.behind.contains(record.path) {
+            if !record.reset, missing.contains(record.path) {
                 untouched.append(url.path)
                 leaveOut(record)
                 waiting[home, default: 0] += 1
@@ -793,6 +804,20 @@ struct RemoteMirror: Sendable {
         notes.current = StreamNotes.Notes(
             begun: true, whole: listing, behind: behind, sharedHomes: shared, writers: writers)
         return warnings
+    }
+
+    /// Whether the file at `url` is what a record with `since` goes on from:
+    /// of that length, and with the time a file here is given, which nothing
+    /// changes afterwards. A Date keeps it to well under a microsecond. Where
+    /// the host's time is one no file here is given (PlausibleDate), it
+    /// cannot be told, and the file is waited for until it ships whole.
+    private func standsAsSent(_ record: RemoteFileRecord, at url: URL) -> Bool {
+        var info = stat()
+        guard let since = record.since, lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              Int(info.st_size) == record.chunks.map(\.offset).min() ?? record.size
+        else { return false }
+        let modified = Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1e9
+        return abs(modified - since) < 0.001
     }
 
     /// An amount of what the mirror is held to.

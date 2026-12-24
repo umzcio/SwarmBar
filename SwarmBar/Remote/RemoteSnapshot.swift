@@ -46,16 +46,22 @@ struct RemoteFileRecord: Sendable, Equatable {
     /// Discard whatever the mirror holds for this path before writing.
     let reset: Bool
     let chunks: [RemoteChunk]
+    /// Set on the first record of a file after snapshots that left it out,
+    /// unless it ships whole: when the file last changed as the helper sent
+    /// it before that, which is what this record goes on from. Nil from an
+    /// older helper, which ships such a file whole.
+    var since: TimeInterval? = nil
 
     /// The file as it was listed, without the bytes that came along.
     var asListed: RemoteFileRecord {
-        RemoteFileRecord(path: path, size: size, mtime: mtime, created: created, reset: reset, chunks: [])
+        RemoteFileRecord(
+            path: path, size: size, mtime: mtime, created: created, reset: reset, chunks: [], since: since)
     }
 }
 
 extension RemoteFileRecord: Decodable {
     enum CodingKeys: String, CodingKey {
-        case path, size, mtime, created, reset, chunks
+        case path, size, mtime, created, reset, chunks, since
     }
 
     init(from decoder: Decoder) throws {
@@ -73,7 +79,8 @@ extension RemoteFileRecord: Decodable {
             mtime: try container.decode(TimeInterval.self, forKey: .mtime),
             created: try container.decodeIfPresent(TimeInterval.self, forKey: .created),
             reset: try container.decode(Bool.self, forKey: .reset),
-            chunks: try container.decode([RemoteChunk].self, forKey: .chunks))
+            chunks: try container.decode([RemoteChunk].self, forKey: .chunks),
+            since: try container.decodeIfPresent(TimeInterval.self, forKey: .since))
     }
 }
 
@@ -85,11 +92,22 @@ struct RemoteDirRecord: Decodable, Sendable, Equatable {
     let created: TimeInterval?
 }
 
-/// A file the helper found but could not ship this time. It says nothing
-/// about the session, so the mirror keeps whatever it already holds.
+/// A file the helper found but could not ship this time, or a directory it
+/// did not get through. It says nothing about the session, so the mirror
+/// keeps whatever it already holds.
 struct RemoteOmission: Decodable, Sendable, Equatable {
     let path: String
     let reason: String
+    /// Set when all that was left out of `path`, a home, lies in these
+    /// directories of it. Nil from an older helper, and wherever it cannot
+    /// say. Only for reading a reply: RemoteSnapshot.decode turns such an
+    /// omission into one for each of them.
+    var only: [String]? = nil
+
+    /// What was left out, a path at a time.
+    var each: [RemoteOmission] {
+        (only ?? [path]).map { RemoteOmission(path: $0, reason: reason) }
+    }
 }
 
 /// A home the helper scanned, and the user who owns it.
@@ -229,7 +247,7 @@ struct RemoteSnapshot: Decodable, Sendable {
     let homes: [RemoteHome]
     var files: [RemoteFileRecord]
     let dirs: [RemoteDirRecord]
-    let omitted: [RemoteOmission]
+    var omitted: [RemoteOmission]
     let warnings: [String]
     let processes: [RemoteProcessRecord]
     /// True when `ps` itself failed on the remote. An empty process list
@@ -279,7 +297,8 @@ struct RemoteSnapshot: Decodable, Sendable {
             throw RemoteSnapshotError.tooLarge(
                 "reply of \(data.count) bytes is over the \(limits.lineBytes) byte limit")
         }
-        let snapshot = try JSONDecoder().decode(RemoteSnapshot.self, from: data)
+        var snapshot = try JSONDecoder().decode(RemoteSnapshot.self, from: data)
+        snapshot.omitted = snapshot.omitted.flatMap(\.each)
         let records = snapshot.homes.count + snapshot.files.count + snapshot.dirs.count
             + snapshot.omitted.count + snapshot.warnings.count + snapshot.processes.count
             + snapshot.files.reduce(0) { $0 + $1.chunks.count }

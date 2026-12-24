@@ -893,8 +893,11 @@ actor SSHChannel {
         return reply.line
     }
 
+    /// `since` tells the helper that this Mac looks at what a file goes on
+    /// from after snapshots that left it out (RemoteFileRecord.since). Not
+    /// told so, it ships such a file whole.
     func snapshot() async throws -> RemoteSnapshot {
-        let reply = try await exchange("snapshot", [:], timeout: .seconds(30))
+        let reply = try await exchange("snapshot", ["since": .bool(true)], timeout: .seconds(30))
         let decoded: RemoteSnapshot
         do {
             decoded = try RemoteSnapshot.decode(reply.line)

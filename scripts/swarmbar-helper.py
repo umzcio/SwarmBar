@@ -1049,15 +1049,31 @@ SPECS = (
 )
 
 # What this process has shipped, per path: Shipped(size, mtime, covered,
-# last_newline). `covered` is where the mirror's tail begins and
-# `last_newline` the offset of the last newline shipped; both are None for
-# whole files. Per process on purpose: a new helper has a new STREAM_ID, the
-# Mac discards its mirror on seeing one, and everything ships fresh. A path
-# that leaves the manifest leaves this too, so if it comes back it ships
-# fresh rather than as growth against bytes the Mac no longer holds. Only
-# snapshot() replaces it, and only once the response is fully built.
-Shipped = collections.namedtuple("Shipped", "size mtime covered last_newline")
+# last_newline, end). `covered` is where the mirror's tail begins,
+# `last_newline` the offset of the last newline shipped, and `end` what the
+# shipped bytes end in (end_of); all three are None for whole files. Per
+# process on purpose: a new helper has a new STREAM_ID, the Mac discards its
+# mirror on seeing one, and everything ships fresh. A path that leaves the
+# manifest leaves this too, so if it comes back it ships fresh rather than as
+# growth against bytes the Mac no longer holds. Only snapshot() replaces it,
+# and only once the response is fully built.
+Shipped = collections.namedtuple("Shipped", "size mtime covered last_newline end", defaults=(None,))
 SHIPPED = {}
+
+# The same for each file that the last snapshot left out (still_kept). That it
+# was not looked at does not say it is gone, and the Mac keeps its copy of all
+# that is in `omitted`, so the file goes on from there when its turn comes
+# again. Forgotten, everything in a home that was cut short shipped whole each
+# time the home was reached, and homes that take turns sent the same
+# megabytes for good.
+#
+# But the Mac remembers nothing of a file it is not told of, and may have let
+# the copy go for want of room. So the first record after a gap has `since`:
+# when the file had last changed as it was sent before. The Mac looks whether
+# that is what it has, and if not waits for the file to ship whole. An older
+# one would take its copy on trust, so this is only for a Mac whose request
+# says that it looks.
+KEPT = {}
 
 # Files read to no purpose, per path: Barren(size, mtime, reason). One with
 # no complete record costs up to MAX_TAIL_BYTES to find that out and ships
@@ -1072,13 +1088,26 @@ BARREN = {}
 PLACE_IN_TURN = {}
 
 
+# How much of the end of what was shipped has to be there still for what
+# follows it to pass for growth.
+END_BYTES = 4096
+
+
+def end_of(data):
+    """(count, digest) of the last END_BYTES of `data`, or of all of it."""
+    last = data[-END_BYTES:]
+    return len(last), hashlib.sha256(last).digest()
+
+
 def ship_decision(prev_size, prev_mtime, size, mtime):
     """What to ship for a file: "none", "growth" or "fresh".
 
     Growth is only trusted when the file got longer by no more than one
     tail's ceiling; a shrink, a same-size rewrite or a huge jump means the
     bytes the Mac holds may no longer be a prefix of the file, so it starts
-    over with a reset.
+    over with a reset. A file written over and past its old size looks just
+    like growth, the more so after snapshots that left it out (KEPT), so
+    file_chunks also looks whether what was shipped still ends where it did.
     """
     if prev_size is None:
         return "fresh"
@@ -1167,13 +1196,16 @@ def file_chunks(spec, path, size, mtime, prev, opener=None, meter=None):
         return omission_reason(found) or (
             True, [found], Shipped(size, mtime, None, None))
     if decision == "growth":
-        found = growth_chunk(path, prev.size, size, opener, meter)
+        known, digest = prev.end or (0, None)
+        found = growth_chunk(path, prev.size - known, size, opener, meter)
         reason = omission_reason(found)
         if reason:
             return reason
-        if growth_is_mirrored(prev, size, found[1], spec.tail_start):
-            return False, [found], Shipped(
-                size, mtime, prev.covered, last_newline_in([found], prev.last_newline))
+        data, grown = found[1], (prev.size, found[1][known:])
+        if (digest is None or end_of(data[:known]) == prev.end) \
+                and growth_is_mirrored(prev, size, grown[1], spec.tail_start):
+            return False, [grown], Shipped(
+                size, mtime, prev.covered, last_newline_in([grown], prev.last_newline), end_of(data))
     tail = tail_chunk(path, size, spec.tail_start, opener, meter)
     if tail in (OVERSIZED, INCOMPLETE):
         return tail
@@ -1189,7 +1221,7 @@ def file_chunks(spec, path, size, mtime, prev, opener=None, meter=None):
         if reason:
             return reason
         chunks = [head, chunk]
-    return True, chunks, Shipped(size, mtime, covered, last_newline_in([chunk], -1))
+    return True, chunks, Shipped(size, mtime, covered, last_newline_in([chunk], -1), end_of(chunk[1]))
 
 
 def has_magic(part):
@@ -1247,6 +1279,9 @@ class HomeWalk(object):
         # Which limit of its own, if any, left some of the home out, and
         # whether a total ran out where the home's own share had not.
         self.short, self.cut_off = None, False
+        # The tools that were gone through to the end, and those of which
+        # something could not be looked at (candidates).
+        self.done, self.failed = set(), set()
         # The home as spelled and as it really is, by components: a link
         # may name it either way (/home/u when /home is itself a link).
         self.spelled = [part for part in self.home.split("/") if part]
@@ -1674,22 +1709,30 @@ def candidates(walks, claude_dirs, deadline):
     Of a home's time every tool has an even part, and one with more to look
     at than fits in it goes on when the others have had theirs. Gone
     through one after the other, whatever came after a tool that was slow
-    to look through was left out, and the same tools every time. Nor can
-    they take turns from one snapshot to the next: a file not listed is
-    forgotten and ships whole again, so a home that is slow to ship would
-    never have shipped everything."""
+    to look through was left out, and the same tools every time. Nor do
+    they take turns from one snapshot to the next, since a row is only as
+    new as the last snapshot that listed its files.
+
+    Each walk is told which tools were gone through to the end before it
+    stopped, and of which of them something could not be looked at, for
+    left_out."""
     tools = collections.OrderedDict()
     for spec in SPECS:
         tools.setdefault(spec.tool, []).append(spec)
     for index, home in enumerate(in_turn(walks)):
         walk = walks[home]
+        if walk.unreadable:
+            # A Claude profile could not be looked at, and nothing that a
+            # stopped home is named with would say which.
+            walk.failed.update(tools)
         seconds = part_of(deadline - time.monotonic(), len(walks) - index, FILE_SECONDS_PER_HOME)
         with walk.turn(seconds, FILE_SECONDS_PER_HOME):
-            waiting = [expand(specs, walk, claude_dirs.get(home, ())) for specs in tools.values()]
+            waiting = [(tool, expand(specs, walk, claude_dirs.get(home, ())))
+                       for tool, specs in tools.items()]
             while waiting:
                 looking, waiting = waiting, []
-                for place, found in enumerate(looking):
-                    began = time.monotonic()
+                for place, (tool, found) in enumerate(looking):
+                    began, failed = time.monotonic(), len(walk.unreadable)
                     part = (walk.until - began) / (len(looking) - place)
                     for spec, path in found:
                         if path is not None:
@@ -1698,8 +1741,62 @@ def candidates(walks, claude_dirs, deadline):
                         # may be a database with its WAL to come: the further
                         # apart the two are read, the less they match.
                         if has_magic(spec.pattern) and time.monotonic() - began >= part:
-                            waiting.append(found)
+                            waiting.append((tool, found))
                             break
+                    else:
+                        if walk.stopped is None:
+                            walk.done.add(tool)
+                    if len(walk.unreadable) > failed:
+                        walk.failed.add(tool)
+
+
+def left_out(home, walk, claude_dirs):
+    """The one record for all that a stopped home was not looked at for. It
+    keeps the home's mirror as it was: could not look, not nothing there.
+
+    The Mac answers a row by keys only where every file the row is told from
+    was read, and beneath an omitted directory nothing counts as read
+    (RemoteStateVouch). With the home named as a whole, one with more Claude
+    history than there was time for had no Codex or Grok row that could be
+    answered, though all of theirs had been read. So where tools were gone
+    through to the end, and there was nothing of theirs that could not be
+    looked at, `only` names the directories of the rest: what was left out
+    is all in those. An older Mac goes by `path` alone, for the whole home."""
+    record = {"path": home, "reason": walk.stopped}
+    whole = walk.done - walk.failed
+    directories = dict((tool, [os.path.join(walk.home, relative)]) for tool, relative in TOOL_STATE_DIRS)
+    directories["claude"] = list(claude_dirs)
+    rest = [directory for tool in TOOL_ORDER if tool not in whole for directory in directories[tool]]
+    if whole and 0 < len(rest) <= MAX_LEFT_OUT_NAMED \
+            and sum(encoded_size(directory) for directory in rest) <= MAX_LEFT_OUT_BYTES:
+        record["only"] = rest
+    return record
+
+
+def still_kept(omitted, homes, listed, shipped, shipped_before):
+    """The KEPT to commit: what the Mac has of files that `shipped`, this
+    snapshot's, does not list and that `omitted` covers, by name or by a
+    directory above them. `homes` are the homes by their directories, and
+    `listed` counts what each lists. With that, no home is remembered for
+    more files than it may list, since its owner could have others left out
+    every time."""
+    names = set()
+    for record in omitted:
+        names.update(record.get("only", (record["path"],)))
+    kept, count = {}, collections.Counter(listed)
+    for memory in (shipped_before, KEPT):
+        for path, record in memory.items():
+            if path in shipped or path in kept:
+                continue
+            above, covered = path, path in names
+            while above not in homes and above != "/":
+                above = os.path.dirname(above)
+                covered = covered or above in names
+            home = homes.get(above)
+            if covered and home is not None and count[home] < MAX_FILES_PER_HOME:
+                kept[path] = record
+                count[home] += 1
+    return kept
 
 
 def stat_or_note(path, walk):
@@ -1780,6 +1877,11 @@ FILE_SECONDS_PER_HOME = 2.5
 ROOT_BUDGET_SECONDS = 2.5
 ROOT_SECONDS_PER_HOME = 0.5
 MAX_FAILED_LOOKS_PER_HOME = 1024
+# How many directories a stopped home's one record may name, and in how many
+# bytes of the reply (left_out): six tools' own, and more Claude profiles than
+# anybody keeps. It lies outside the home's share, so both are small.
+MAX_LEFT_OUT_NAMED = 16
+MAX_LEFT_OUT_BYTES = 4096
 # From the start of a snapshot to the end of its files. The processes come
 # first, within limits of their own, and what they leave of this bounds the
 # files as well, since the Mac waits for the two together.
@@ -1964,14 +2066,16 @@ def fill_estimate(chunks):
     return fill
 
 
-def manifest(now, warnings, shipped_before, barren=None, turns=None, held=None, until=None):
+def manifest(now, warnings, shipped_before, barren=None, turns=None, held=None, until=None, kept=None):
     """files, dirs, omitted, and the SHIPPED map to commit if the snapshot
-    that asked for them completes. It never touches SHIPPED itself. `barren`
-    and `turns`, when given, are filled with the BARREN and PLACE_IN_TURN
-    to commit beside it. `held` is each home's part of held_rollouts, and
-    `until` the time by which the looking must be over, whatever is left of
-    its own budget."""
+    that asked for them completes. It never touches SHIPPED itself. `barren`,
+    `turns` and `kept`, when given, are filled with the BARREN, PLACE_IN_TURN
+    and KEPT to commit beside it, and without `kept` no file goes on from
+    KEPT either. `held` is each home's part of held_rollouts, and `until` the
+    time by which the looking must be over, whatever is left of its own
+    budget."""
     held = held or {}
+    kept_before = {} if kept is None else KEPT
     deadline = time.monotonic() + FILE_BUDGET_SECONDS
     if until is not None:
         deadline = min(deadline, until)
@@ -2090,7 +2194,7 @@ def manifest(now, warnings, shipped_before, barren=None, turns=None, held=None, 
                     if barren is not None:
                         barren[path] = known
                     continue
-                prev = shipped_before.get(path)
+                prev = shipped_before.get(path) or kept_before.get(path)
                 if not fits(home, path, "byte", read_cost(spec, info, prev)) \
                         or not fits(home, path, "fill", fill_cost(spec, info, prev)):
                     continue
@@ -2130,6 +2234,8 @@ def manifest(now, warnings, shipped_before, barren=None, turns=None, held=None, 
                     "chunks": [[offset, base64.b64encode(data).decode("ascii")]
                                for offset, data in chunks],
                 })
+                if prev is not None and path not in shipped_before and not reset:
+                    item["since"] = prev.mtime
                 files.append(item)
                 if record is not None:
                     shipped[path] = record
@@ -2150,11 +2256,11 @@ def manifest(now, warnings, shipped_before, barren=None, turns=None, held=None, 
             notes.append({"path": path, "reason": reason})
     omitted.extend(sorted(notes, key=lambda note: note["path"]))
     # One record for all the rest of each home that was stopped, outside its
-    # share: there is one per home, and the homes are root's to make. It
-    # keeps the home's whole mirror as it was: could not look, not nothing
-    # there.
-    omitted.extend({"path": home, "reason": walk.stopped}
+    # share: there is one per home, and the homes are root's to make.
+    omitted.extend(left_out(home, walk, claude_dirs.get(home, ()))
                    for home, walk in walks.items() if walk.stopped)
+    if kept is not None:
+        kept.update(still_kept(omitted, spelled, listed, shipped, shipped_before))
     # The Mac keeps what it has of whatever is omitted and says nothing of
     # it, so these are the one word a person can find about rows that are
     # old or missing. A home with more than a limit of its own allows is
@@ -3882,7 +3988,9 @@ def fit_process_text(processes, warnings, over):
     return [entry for entry in processes if entry.get("user") in kept]
 
 
-def snapshot():
+def snapshot(since=False):
+    """One look at the whole host. `since` is whether the Mac looks at what
+    a file goes on from after snapshots that left it out (KEPT)."""
     now, began = time.time(), time.monotonic()
     warnings = []
     home_omitted = []
@@ -3897,11 +4005,11 @@ def snapshot():
     processes = agent_processes(warnings, over=over, owners=owners)
     held = held_rollouts(processes)
     processes = fit_process_text(processes, warnings, over)
-    barren, turns = {}, {}
+    barren, turns, kept = {}, {}, {} if since else None
     files, dirs, omitted, shipped = manifest(
         now, warnings, SHIPPED, barren, turns,
         dict((home["path"], held.get(home["user"], {})) for home in homes),
-        began + SNAPSHOT_SECONDS)
+        began + SNAPSHOT_SECONDS, kept)
     # An unlistable home can also surface from the manifest's own walk, so
     # each path is reported once.
     named = set(item["path"] for item in home_omitted)
@@ -3940,7 +4048,7 @@ def snapshot():
     # Last, after everything that can raise. A snapshot that fails never
     # reaches the Mac, so it must not count its chunks as shipped either, or
     # the next one would send growth on top of bytes the mirror never got.
-    for memory, after in ((SHIPPED, shipped), (BARREN, barren), (PLACE_IN_TURN, turns)):
+    for memory, after in ((SHIPPED, shipped), (KEPT, kept or {}), (BARREN, barren), (PLACE_IN_TURN, turns)):
         memory.clear()
         memory.update(after)
     return payload
@@ -10542,7 +10650,7 @@ def serve_requests(stdin, relay):
         try:
             if command == "snapshot":
                 hook_warnings = refresh_hooks(relay)
-                response = snapshot()
+                response = snapshot(request.get("since") is True)
                 response["warnings"] = response["warnings"] + hook_warnings
             elif command == "hook_reply":
                 response = relay.handle_reply(request)
