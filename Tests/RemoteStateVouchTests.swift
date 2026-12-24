@@ -48,6 +48,26 @@ struct RemoteStateVouchTests {
             localID: Self.codexLocal, sessionOfRollout: { _ in UUID().uuidString }))
     }
 
+    /// A place in a home is whole when neither it, nor anything above it, nor
+    /// what is right in it was left out. What lies further down is told of
+    /// where it is.
+    @Test func aPlaceWithSomethingLeftOutIsNotWhole() {
+        let sessions = "/home/u/.grok/sessions/p"
+        for omitted in ["\(sessions)/a/subagents/c", "\(sessions)/a/subagents/c/"] {
+            let read = index(files: [], omitted: [omitted])
+            func leavesOut(_ path: String, home: String = "/home/u") -> Bool {
+                RemoteStateVouch.leavesOut(read, home: home, path: ".grok/sessions/p/" + path)
+            }
+            #expect(leavesOut("a/subagents") && leavesOut("a/subagents", home: "/home/u/"), "\(omitted)")
+            #expect(leavesOut("a/subagents/c") && leavesOut("a/subagents/c/meta.json"), "\(omitted)")
+            #expect(!leavesOut("a") && !leavesOut("a/events.jsonl") && !leavesOut("a/subagents/d"), "\(omitted)")
+            #expect(!leavesOut("b/subagents") && !leavesOut("a/subagents", home: "/home/v"), "\(omitted)")
+        }
+        // A home nobody could look at has nothing that was seen.
+        #expect(RemoteStateVouch.leavesOut(index(files: [], omitted: ["/home/u"]), home: "/home/u", path: ".grok/x"))
+        #expect(!RemoteStateVouch.leavesOut(index(files: []), home: "/home/u", path: ".grok/x"))
+    }
+
     /// find_01E3HntA97KXpganDJc2ng9W: a subagent's rollout is part of what
     /// a Codex row's Approve rests on, since it prompts in the same pane.
     /// One the snapshot did not read is an old copy that may say it is

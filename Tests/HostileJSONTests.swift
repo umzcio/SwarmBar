@@ -283,8 +283,9 @@ struct HostileJSONTests {
 
     /// A line of Grok's that is not read may be the very call it is asking
     /// about, so another call to the same tool must not pass for the only
-    /// one. A line from before the last turn ended, or a call the prompt
-    /// names, leaves no doubt.
+    /// one. A line from before the last turn ended leaves no doubt, nor one
+    /// before a call the prompt names. One after that call may be what a hook
+    /// made of it, which is what would run.
     @Test func aGrokLineThatIsNotReadMayBeTheCallWaiting() {
         let shell = GrokUpdatesParser.shellTool
         let hidden = grokCall(nested(300), title: shell)
@@ -300,7 +301,8 @@ struct HostileJSONTests {
                 #expect(!prompt([stop, decoy, unread], fromStart: fromStart).offersApprove, "\(unread.prefix(20))")
                 #expect(prompt([unread, stop, decoy], fromStart: fromStart) == "ls", "\(unread.prefix(20))")
             }
-            #expect(prompt([decoy, unread], callID: "c2") == "ls")
+            #expect(prompt([unread, decoy], callID: "c2") == "ls")
+            #expect(!prompt([decoy, unread], callID: "c2").offersApprove)
         }
         #expect(!prompt([hidden, decoy], callID: "c1").offersApprove)
     }

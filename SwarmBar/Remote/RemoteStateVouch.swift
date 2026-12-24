@@ -21,22 +21,48 @@ enum RemoteStateVouch {
     /// What one snapshot read, by remote path.
     struct Index: Sendable {
         /// Files shipped or listed unchanged, which the mirror also took.
-        var listed: Set<String>
+        let listed: Set<String>
         /// Paths whose mirror copy, or subtree, is kept as it was: the
         /// helper's omissions and the records the mirror refused. With
         /// them, every open rollout the snapshot says nothing of.
-        var omitted: Set<String>
+        let omitted: Set<String>
+        /// The directories with something in them that was left out.
+        private let incomplete: Set<String>
+
+        nonisolated init(listed: Set<String>, omitted: Set<String>) {
+            self.listed = listed
+            self.omitted = omitted
+            incomplete = Set(omitted.compactMap { path in
+                let name = path.utf8.last == UInt8(ascii: "/") ? path.dropLast() : path[...]
+                return name.utf8.lastIndex(of: UInt8(ascii: "/")).map { String(name[..<$0]) }
+            })
+        }
 
         /// Whether the snapshot read the file at `path`, and left out no
         /// directory above it: that keeps a whole subtree as it was.
         nonisolated func reads(_ path: String) -> Bool {
-            guard listed.contains(path), !omitted.contains(path) else { return false }
+            listed.contains(path) && !isOmitted(path)
+        }
+
+        /// Whether the snapshot left something out at `path`: the file or
+        /// directory there, one above it, or something right in it. What the
+        /// mirror has there is then not what the host had.
+        nonisolated func leavesOut(_ path: String) -> Bool {
+            incomplete.contains(path) || isOmitted(path)
+        }
+
+        private nonisolated func isOmitted(_ path: String) -> Bool {
             let bytes = path.utf8
-            return !bytes.indices.contains { slash in
+            return omitted.contains(path) || omitted.contains(path + "/") || bytes.indices.contains { slash in
                 bytes[slash] == UInt8(ascii: "/")
                     && (omitted.contains(String(path[..<slash])) || omitted.contains(String(path[...slash])))
             }
         }
+    }
+
+    /// Index.leavesOut for a path relative to `home`.
+    nonisolated static func leavesOut(_ index: Index, home: String, path: String) -> Bool {
+        index.leavesOut(directory(home, path, end: ""))
     }
 
     /// With `mirror`, a record whose name it cannot hold counts as omitted
@@ -206,8 +232,14 @@ enum RemoteStateVouch {
     /// alone (GrokAnswerCheck.remoteBinding). So with new events beside
     /// older calls, the row showed the command before and Approve ran the
     /// next. summary.json says which session the directory is, and
-    /// active_sessions.json which process it is in: one process moves from
-    /// session to session, and the keys go to whatever that one shows.
+    /// active_sessions.json which process it is in: one process holds several
+    /// sessions, and the keys go to whatever that one shows.
+    ///
+    /// So a prompt also rests on the events of every session whose own could
+    /// be in front of it, its subagents among them. Those are weighed where
+    /// the request is read, here and at the press (GrokSessions), which takes
+    /// what this snapshot left out (Index.leavesOut) for one that may be
+    /// asking, and says so on the row.
     nonisolated static func readsGrokPrompt(_ index: Index, home: String, directory: String) -> Bool {
         index.reads(Self.directory(home, ".grok") + "active_sessions.json")
             && ["summary.json", "events.jsonl", "updates.jsonl"].allSatisfy { index.reads(directory + "/" + $0) }
@@ -255,9 +287,9 @@ enum RemoteStateVouch {
         return files.allSatisfy { index.reads($0.path) }
     }
 
-    private nonisolated static func directory(_ home: String, _ relative: String) -> String {
+    private nonisolated static func directory(_ home: String, _ relative: String, end: String = "/") -> String {
         var base = home
         while base.hasSuffix("/") { base.removeLast() }
-        return base + "/" + relative + "/"
+        return base + "/" + relative + end
     }
 }

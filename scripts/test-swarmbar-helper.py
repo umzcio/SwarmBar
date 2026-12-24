@@ -1833,6 +1833,136 @@ class HeldRolloutTests(unittest.TestCase):
         self.assertEqual(self.files(snap), [old])
 
 
+class OpenGrokTests(unittest.TestCase):
+    """One Grok process holds every session opened in it, and its terminal can
+    show the prompt of any. One that asked before the window has written
+    nothing since. Grok's own list says that it is still open."""
+
+    OLD = helper.DISCOVERY_WINDOW_SECONDS + 3600
+
+    def setUp(self):
+        stop_the_clock(self)
+        self.home = os.path.realpath(tempfile.mkdtemp(prefix="swarmbar-open-grok-"))
+        self.addCleanup(shutil.rmtree, self.home, True)
+        for patch in (mock.patch.dict(os.environ, {"SWARMBAR_HELPER_HOMES": self.home}),
+                      mock.patch.object(helper, "agent_processes", return_value=[])):
+            patch.start()
+            self.addCleanup(patch.stop)
+        forget_snapshots()
+        self.addCleanup(forget_snapshots)
+
+    def put(self, relative, data):
+        path = os.path.join(self.home, ".grok", relative)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as handle:
+            handle.write(data)
+        return path
+
+    def session(self, name, subagents=(), project="p"):
+        """An old session: the paths of its events, and of what Grok notes of
+        its subagents."""
+        base = "sessions/%s/%s/" % (project, name)
+        files = [self.put(base + "summary.json", b"{}"), self.put(base + "events.jsonl", b'{"type":"x"}\n'),
+                 self.put(base + "updates.jsonl", b'{"params":{}}\n')]
+        notes = [self.put(base + "subagents/%s/meta.json" % child, b'{"status":"completed"}')
+                 for child in subagents]
+        for path in files + notes:
+            os.utime(path, (time.time() - self.OLD, time.time() - self.OLD))
+        return files[1], notes
+
+    def snapshot(self):
+        forget_snapshots()
+        return helper.snapshot()
+
+    def listed(self, snap):
+        """What the snapshot has of the sessions."""
+        return sorted(item["path"] for item in snap["files"] if "/sessions/" in item["path"])
+
+    def test_an_old_session_grok_has_open_is_listed(self):
+        first, first_notes = self.session("first", ["one", "two"])
+        second, second_notes = self.session("second", ["three"], project="q")
+        closed, closed_notes = self.session("closed", ["four"])
+        # As Grok 1.0 writes them, and as a bare id.
+        self.put("active_sessions.json", json.dumps(
+            [{"session_id": "first", "pid": 7, "cwd": "/work/p"}, "second"]).encode("utf-8"))
+        for foreign in (None, os.geteuid()):
+            with mock.patch.object(helper, "cross_user", return_value=foreign):
+                snap = self.snapshot()
+                self.assertEqual(self.listed(snap), sorted([first, second] + first_notes + second_notes))
+                self.assertEqual(snap["omitted"], [])
+                item = [item for item in snap["files"] if item["path"] == first][0]
+                self.assertEqual(decode_chunks(item), [(0, b'{"type":"x"}\n')])
+                # As before, every subagent is named, whoever started it.
+                names = [os.path.basename(item["path"]) for item in snap["dirs"]]
+                self.assertLess(set(["one", "two", "three", "four"]), set(names))
+                # For as long as it is open, at no further cost.
+                again = helper.snapshot()
+                self.assertEqual(self.listed(again), self.listed(snap))
+                self.assertFalse([item for item in again["files"] if item["chunks"]])
+
+        self.put("active_sessions.json", b'["second"]')
+        self.assertEqual(self.listed(self.snapshot()), sorted([second] + second_notes))
+
+    def test_a_session_nobody_has_used_is_listed_as_read(self):
+        # Grok makes the file with the session and writes nothing in it until
+        # the first prompt. Left out, it could not be told from one that asks.
+        unused, _ = self.session("unused")
+        self.put("active_sessions.json", b'["unused"]')
+
+        def write(data):
+            with open(unused, "wb") as handle:
+                handle.write(data)
+            os.utime(unused, (time.time() - self.OLD, time.time() - self.OLD))
+        write(b"")
+        for foreign in (None, os.geteuid()):
+            with mock.patch.object(helper, "cross_user", return_value=foreign):
+                snap = self.snapshot()
+                (item,) = [item for item in snap["files"] if item["path"] == unused]
+                self.assertEqual((item["size"], item["reset"], decode_chunks(item)), (0, True, [(0, b"")]))
+                self.assertEqual(snap["omitted"], [])
+                (again,) = [item for item in helper.snapshot()["files"] if item["path"] == unused]
+                self.assertEqual((again["size"], again["reset"], again["chunks"]), (0, False, []))
+        # What is written then is all there is, from the first byte.
+        write(b'{"type":"y"}\n')
+        (item,) = [item for item in helper.snapshot()["files"] if item["path"] == unused]
+        self.assertEqual((item["reset"], decode_chunks(item)), (False, [(0, b'{"type":"y"}\n')]))
+
+        # Begun and not finished is not nothing, and one that cannot be read
+        # was not looked at, however little is in it.
+        write(b'{"type":"x"')
+        self.assertEqual(self.snapshot()["omitted"], [{"path": unused, "reason": "no complete record yet"}])
+        write(b"")
+        with mock.patch.object(helper, "tail_window", return_value=None):
+            self.assertEqual(self.snapshot()["omitted"], [{"path": unused, "reason": "unreadable"}])
+
+    def test_no_other_file_is_listed_empty(self):
+        # One that is written anew can be caught with nothing in it, and an
+        # empty copy on the Mac would end every session it told of.
+        path = os.path.join(self.home, ".kimi-code", "session_index.jsonl")
+        os.makedirs(os.path.dirname(path))
+        updates = self.put("sessions/p/fresh/updates.jsonl", b"")
+        for data in (b'{"sessionId":"s"}\n', b""):
+            with open(path, "wb") as handle:
+                handle.write(data)
+            snap = helper.snapshot()
+            self.assertEqual([item["path"] for item in snap["files"]], [path] if data else [])
+            left = {item["path"]: item["reason"] for item in snap["omitted"]}
+            self.assertEqual(left, dict.fromkeys([updates] + ([] if data else [path]), "no complete record yet"))
+
+    def test_a_list_that_names_nothing_leaves_it_to_age(self):
+        self.session("open", ["one"])
+        fresh = self.put("sessions/p/fresh/events.jsonl", b'{"type":"x"}\n')
+        long = json.dumps(["open", "x" * helper.OPEN_GROK_MAX_BYTES]).encode("utf-8")
+        for data in (None, b"", b"{", b"[" * 100000, b'["\xff", "open"]', b'{"id":"open"}', b'"open"',
+                     b'[1, null, true, {"id": 5}, {"id": ["open"]}, ["open"]]',
+                     b'["open", ' + b"9" * 5000 + b"]", long):
+            if data is not None:
+                self.put("active_sessions.json", data)
+            snap = self.snapshot()
+            self.assertEqual(self.listed(snap), [fresh], data and data[:40])
+            self.assertTrue(snap["ok"])
+
+
 class SnapshotTimeTests(unittest.TestCase):
     """Whatever one home's owner makes slow to look at, the snapshot ends
     well inside the Mac's 30 seconds, and only that home is cut short."""

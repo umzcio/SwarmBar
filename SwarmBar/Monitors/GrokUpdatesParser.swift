@@ -55,39 +55,66 @@ enum GrokUpdatesParser {
     /// The request a pending permission prompt is about, in full, for the
     /// approval row.
     ///
-    /// Not simply the newest tool_call: a call made after the gated one
-    /// (a read_file queued beside a gated run_command) would put a benign
-    /// request beside an Approve that answers the gated one. The call is
-    /// the one events.jsonl names: by id where it gives one, otherwise the
-    /// only unfinished call of the named tool. With no unique match the
-    /// row says so and offers the terminal instead of Approve.
+    /// events.jsonl says that a prompt is open and for which tool. Which of
+    /// the tool's calls it is about is told here: by id where the events give
+    /// one, and otherwise by the message of the model's it came in. Grok
+    /// writes each tool's start down there and each call here, in the same
+    /// order, and with a call when its message began to arrive. So once as
+    /// many calls of the message are here as tools were started for it, the
+    /// newest is the one. Fewer, and the one asked about has yet to be
+    /// written, which takes Grok some tenths of a second: the call before it,
+    /// answered and still without a result, passed for it in between. The
+    /// time of a call itself does not tell them apart. It is taken some
+    /// milliseconds after the tool was started, and by then the next can have
+    /// been started too.
     ///
-    /// "The only unfinished call" is a claim about every call the turn has
-    /// made, and `tail` may be a suffix of the file. A gated call whose own
-    /// record ends before the suffix starts is simply not in it, and a
-    /// later call of the same tool would then pass for the only one. So
-    /// without an id the text must be shown to hold every call that could
-    /// be waiting: either it was read from the file's start (`fromStart`),
-    /// or it holds a turn boundary (the stop hook), and then only the calls
-    /// after the last boundary are candidates, since a call from a turn
-    /// that has ended is not the one a prompt in this turn is about.
+    /// A Grok that writes no such times leaves the only unfinished call of the
+    /// tool. Not simply the newest: a call made after the gated one (a
+    /// read_file queued beside a gated run_command) would put a benign
+    /// request beside an Approve that answers the gated one. And "the only
+    /// one" is a claim about every call the turn has made, while `tail` may
+    /// be a suffix of the file. A gated call whose own record ends before the
+    /// suffix starts is simply not in it, and a later call of the same tool
+    /// would then pass for the only one. So the text must be shown to hold
+    /// every call that could be waiting: either it was read from the file's
+    /// start (`fromStart`), or it holds a turn boundary (the stop hook), and
+    /// then only the calls after the last boundary are candidates, since a
+    /// call from a turn that has ended is not the one a prompt in this turn
+    /// is about. With no unique match the row says so and offers the terminal
+    /// instead of Approve.
+    ///
+    /// What the call would do is what the last record of it says. A
+    /// PreToolUse hook can rewrite a call: Grok then asks about, and runs,
+    /// what the hook made of it, and the row showed, as exact, the command
+    /// from before. Grok writes the new one down as an update of the call,
+    /// but unless a Notification hook runs as well, only once there is a
+    /// result. While it asks there is just the word that a hook ran, not
+    /// whether it changed anything. So without that update what is asked is
+    /// not known, though most hooks change nothing.
     ///
     /// Nor may a line be passed over in silence. One this could not read (a
     /// call nested too deep, a hole in a host's mirror, a line still being
     /// written) can be the very call being asked about, and a harmless call
-    /// to the same tool beside it then passed for the only one.
+    /// to the same tool beside it then passed for the only one. After the
+    /// call it can be what a hook made of it.
     nonisolated static func pendingToolCall(
-        tail: String, tool: String, callID: String?, fromStart: Bool
+        tail: String, tool: String, callID: String?, fromStart: Bool, message: GrokPrompt.Message? = nil
     ) -> WaitingCall {
-        var calls: [(id: String?, title: String, rawInput: NSDictionary?)] = []
-        var finished = Set<String>()
+        // `at` is when the message a call came in began to arrive, one time
+        // for all of its calls. `isHooked` is whether a hook ran on it and
+        // nothing says what it is now.
+        var calls: [(title: String, at: Int64?, rawInput: NSDictionary?, isHooked: Bool)] = []
+        // The newest call of each id.
+        var indexes: [String: Int] = [:]
+        var finished = Set<Int>()
         // How many calls came before the last turn boundary, once one is seen.
         var turnStart: Int?
-        // Whether a line since then could not be read.
-        var missedLine = false
+        // How many came before the last line of the turn that could not be
+        // read.
+        var missed: Int?
         for raw in lines(of: tail) {
             guard let line = StrictJSONObject.parsed(raw) as? [String: Any] else {
-                missedLine = true
+                missed = calls.count
                 continue
             }
             guard let params = line["params"] as? [String: Any] else { continue }
@@ -95,46 +122,76 @@ enum GrokUpdatesParser {
             let id = update["toolCallId"] as? String
             switch update["sessionUpdate"] as? String {
             case "tool_call":
+                if let id { indexes[id] = calls.count }
                 // Left as parsed: a Swift dictionary can lose one of two
                 // names (StrictJSONObject.arguments).
-                calls.append((id, update["title"] as? String ?? "tool",
-                              update["rawInput"] as? NSDictionary))
+                calls.append((
+                    update["title"] as? String ?? "tool",
+                    ((params["_meta"] as? [String: Any])?["streamStartMs"] as? NSNumber)?.int64Value,
+                    update["rawInput"] as? NSDictionary, false))
             case "tool_call_update":
-                if let id, let status = update["status"] as? String,
-                   ["completed", "failed", "cancelled"].contains(status) {
-                    finished.insert(id)
+                guard let index = id.flatMap({ indexes[$0] }) else { continue }
+                if let rawInput = update["rawInput"], !(rawInput is NSNull) {
+                    calls[index].rawInput = rawInput as? NSDictionary
+                    calls[index].isHooked = false
+                }
+                if let status = update["status"] as? String, ["completed", "failed", "cancelled"].contains(status) {
+                    finished.insert(index)
                 }
             case "hook_execution":
-                if (update["event_name"] as? String) == "stop" {
+                switch update["event_name"] as? String {
+                case "stop":
                     turnStart = calls.count
-                    missedLine = false
+                    missed = nil
+                case "pre_tool_use":
+                    // It runs between the call and its prompt, so it is the
+                    // newest call's.
+                    if let newest = calls.indices.last { calls[newest].isHooked = true }
+                default:
+                    break
                 }
             default:
                 continue
             }
         }
-        let candidates: [(id: String?, title: String, rawInput: NSDictionary?)]
+        let tooFarBack = WaitingCall.unreadable(
+            "SwarmBar could not read far enough back to tell which \(tool) call Grok is asking about. Review it in the terminal.")
+        let reachesBack = fromStart || turnStart != nil
+        // The one call it can be, if there is one, and whether what was
+        // missed may be it, or a later word of it.
+        let found: Int?, isInDoubt: Bool
         if let callID {
-            candidates = calls.filter { $0.id == callID }.suffix(1)
-        } else if missedLine {
-            candidates = []
-        } else {
-            let examined: ArraySlice<(id: String?, title: String, rawInput: NSDictionary?)>
-            if fromStart {
-                examined = calls[...]
-            } else if let turnStart {
-                examined = calls[turnStart...]
-            } else {
+            found = indexes[callID]
+            isInDoubt = found.map { (missed ?? 0) > $0 } ?? (missed != nil)
+        } else if let message, calls.last.map({ $0.at != nil }) ?? true {
+            // The calls of the message are the last there are.
+            let count = calls.reversed().prefix { ($0.at ?? .min) >= message.at }.count
+            let first = calls.count - count, newest = calls.count - 1
+            // A line that was missed may be a call of the message that is
+            // not here, and after the newest one a later word of that.
+            isInDoubt = missed.map { $0 >= (count < message.tools ? first : calls.count) } ?? false
+            if count < message.tools, !isInDoubt {
+                guard reachesBack || first > 0 else { return tooFarBack }
                 return .unreadable(
-                    "SwarmBar could not read far enough back to tell which \(tool) call Grok is asking about. Review it in the terminal.")
+                    "Grok has not recorded what this \(tool) call would do. Review it in the terminal.")
             }
-            candidates = examined.filter { call in
-                call.title == tool && !(call.id.map(finished.contains) ?? false)
-            }
+            found = count > 0 && count == message.tools && calls[newest].title == tool
+                && !finished.contains(newest) ? newest : nil
+        } else {
+            guard reachesBack, calls.last?.at == nil else { return tooFarBack }
+            let first = fromStart ? 0 : turnStart ?? 0
+            let candidates = calls.indices.filter { $0 >= first && calls[$0].title == tool && !finished.contains($0) }
+            found = candidates.count == 1 ? candidates[0] : nil
+            isInDoubt = missed != nil
         }
-        guard candidates.count == 1, let call = candidates.first else {
+        guard let found, !isInDoubt else {
             return .unreadable(
-                "SwarmBar cannot \(missedLine ? "read" : "tell") which \(tool) call Grok is asking about. Review it in the terminal.")
+                "SwarmBar cannot \(isInDoubt ? "read" : "tell") which \(tool) call Grok is asking about. Review it in the terminal.")
+        }
+        let call = calls[found]
+        guard !call.isHooked else {
+            return .unreadable(
+                "A hook ran on this \(tool) call before Grok asked, and may have changed it. Review it in the terminal.")
         }
         guard let rawInput = call.rawInput else {
             return .unreadable(

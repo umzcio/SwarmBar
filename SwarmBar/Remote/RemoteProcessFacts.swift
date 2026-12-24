@@ -106,12 +106,6 @@ struct RemoteProcessFacts: ProcessFacts {
             .max()
     }
 
-    /// The process's screen, which the helper captures only for tools that
-    /// need it.
-    nonisolated func screen(pid: Int) -> String? {
-        processes.first { $0.pid == pid }?.screen
-    }
-
     private nonisolated func counts(_ matching: [RemoteProcessRecord]) -> [String: Int] {
         var counts: [String: Int] = [:]
         for record in matching where !record.cwd.isEmpty {

@@ -159,7 +159,7 @@ struct HostileValueTests {
         #expect(FileManager.default.fileExists(atPath: path))
         let context = DiscoveryContext(
             home: home, processes: RemoteProcessFacts(processes: [], failed: false, mirror: RemoteMirror(root: home)),
-            locate: { URL(fileURLWithPath: $0) }, screen: { _ in nil })
+            locate: { URL(fileURLWithPath: $0) })
         let sessions = atOnce { AntigravityMonitor.discover(now: now, context: context) }
         #expect(sessions.contains { $0.id == StableID.uuid(for: "honest") })
         #expect(sessions.count == (["id", "time"].contains(value) ? 1 : 2))
@@ -203,7 +203,7 @@ struct HostileValueTests {
         let text = try #require(lines[value])
         let sessions = atOnce {
             AntigravityMonitor.discover(
-                home: home, live: ["c1": 7], transcript: { _ in text }, screen: { _ in nil }, cwd: { _ in "/tmp/p" }, now: now)
+                home: home, live: ["c1": 7], transcript: { _ in text }, cwd: { _ in "/tmp/p" }, now: now)
         }
         #expect(sessions.map(\.processAlive) == [true])
         #expect(sessions.first?.status != .working(activity: DiscoveryContext.notLookedAt))
@@ -247,6 +247,32 @@ struct HostileValueTests {
         default:
             #expect(!call.prompt.offersApprove)
         }
+    }
+
+    /// The same of what a waiting step says it asks, in its payload. Whoever
+    /// owns the home writes that as well, up to twice as much of it.
+    @Test(arguments: ["action", "action of a server's tool", "target", "server's tool", "question", "option"])
+    func antigravityRequest(value: String) throws {
+        defer { try? FileManager.default.removeItem(at: home) }
+        let long = marks(400_000)
+        let command = AgyStep(tool: "run_command", arguments: #"{"CommandLine":"ls"}"#)
+        let tool = AgyStep(tool: "mcp_a_b", arguments: #"{"x":1}"#)
+        let question = AgyStep(
+            tool: "ask_question", arguments: #"{"questions":[{"question":"Go?","options":["Approve","Deny"]}]}"#)
+        // Each opens with the first letter of what it is compared with. Text
+        // that differs there, or only goes on for longer, costs nothing.
+        let step = switch value {
+        case "action": command.asking(AgyProto.permission("c" + long, "ls"))
+        case "action of a server's tool": tool.asking(AgyProto.permission("c" + long, "a/b"))
+        case "target": command.asking(AgyProto.permission("command", "l" + long))
+        case "server's tool": tool.asking(AgyProto.permission("mcp", "a" + long))
+        case "question": question.asking(AgyProto.questions([("G" + long, ["Approve", "Deny"], false)]))
+        default: question.asking(AgyProto.questions([("Go?", ["A" + long, "Deny"], false)]))
+        }
+        let database = home.appendingPathComponent("c1.db")
+        try AgyConversation(steps: [step]).write(to: database)
+        let pending = try #require(atOnce { AntigravityConversation.pending(dbPath: database.path) })
+        #expect(pending.prompt.fidelity == .unreadable(reason: AntigravityConversation.mismatchReason))
     }
 
     // MARK: - The Kimi family

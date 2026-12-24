@@ -64,7 +64,7 @@ struct CodexPassBudgetTests {
                 home: home,
                 processes: CodexHoldersAsked(
                     answer: CodexHolders(open?.map(CodexOpenRolloutTests.name)), meanwhile: meanwhile),
-                locate: { URL(fileURLWithPath: $0) }, screen: { _ in nil }, rolloutsLeftOut: leftOut),
+                locate: { URL(fileURLWithPath: $0) }, rolloutsLeftOut: leftOut),
             budget: budget)
         return Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     }

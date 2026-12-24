@@ -526,19 +526,17 @@ struct SQLiteBudgetTests {
         }
     }
 
-    /// Work inside work is counted once, and a wait taken off the clock not
-    /// at all.
-    @Test func timeIsCountedOnceAndWaitsAreNot() {
+    /// Work inside work is counted once, and what is outside of it not at
+    /// all.
+    @Test func timeIsCountedOnceAndOnlyWhileWorking() {
         let clock = TestClock()
         let budget = clock.budget(3)
         budget.timed {
             clock.advance(1)
             budget.timed { clock.advance(1) }
-            budget.untimed { clock.advance(100) }
         }
         clock.advance(100)
         #expect(!budget.isSpent)
-        budget.untimed { clock.advance(100) }
         budget.timed {
             clock.advance(0.9)
             #expect(!budget.isSpent)
@@ -715,7 +713,7 @@ struct OpenCodeBudgetTests {
         func discover() -> [AgentSession]? {
             OpenCodeMonitor.discover(now: now, context: DiscoveryContext(
                 home: home, processes: table("opencode", home: home),
-                locate: { URL(fileURLWithPath: $0) }, screen: { _ in nil }))
+                locate: { URL(fileURLWithPath: $0) }))
         }
         let before = try #require(discover())
         #expect(before.count == 200)
@@ -809,7 +807,7 @@ struct OpenCodeBudgetTests {
         func discover(_ budget: SQLiteSnapshot.Budget) -> [AgentSession]? {
             var context = DiscoveryContext(
                 home: home, processes: table("opencode", home: home),
-                locate: { URL(fileURLWithPath: $0) }, screen: { _ in nil })
+                locate: { URL(fileURLWithPath: $0) })
             context.budget = budget
             return OpenCodeMonitor.discover(now: now, context: context)
         }
@@ -859,27 +857,33 @@ struct AntigravityBudgetTests {
     }
 
     /// A conversation held at a gate for `command`, last written `ago`
-    /// before now, behind `settled` steps that are over. `later` are
-    /// unsettled steps after it, by their metadata.
+    /// before now, behind `settled` steps that are over. `later` are the
+    /// steps after it, by their status and their metadata.
     private func addConversation(
-        _ id: String, command: String = "ls", ago: TimeInterval = 0, settled: Int = 0, later: [Data] = []
+        _ id: String, command: String = "ls", ago: TimeInterval = 0, settled: Int = 0, later: [(Int, Data)] = []
     ) throws {
-        let insert = "INSERT INTO steps(status, metadata) VALUES (9, ?)"
         try makeDatabase(at: path(id), """
             CREATE TABLE steps(idx INTEGER PRIMARY KEY, status INTEGER, metadata BLOB);
             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < \(settled))
               INSERT INTO steps SELECT i, 3, NULL FROM n WHERE \(settled) > 0;
-            """, blobs: ([agyCall("run_command", "{\"CommandLine\":\"\(command)\"}")] + later).map { (insert, $0) })
+            """, blobs: ([(9, agyCall("run_command", "{\"CommandLine\":\"\(command)\"}"))] + later).map {
+                ("INSERT INTO steps(status, metadata) VALUES (\($0.0), ?)", $0.1)
+            })
         try FileManager.default.setAttributes(
             [.modificationDate: now.addingTimeInterval(-ago)], ofItemAtPath: path(id).path)
     }
 
-    private func discover(
-        live: [String: Int], budget: SQLiteSnapshot.Budget, screen: (Int) -> String? = { _ in Self.gate }
-    ) -> [AgentSession] {
+    private func discover(live: [String: Int], budget: SQLiteSnapshot.Budget) -> [AgentSession] {
         AntigravityMonitor.discover(
-            home: home, live: live, transcript: { _ in nil }, screen: screen, cwd: { _ in "/tmp/p" },
-            now: now, budget: budget)
+            home: home, live: live, transcript: { _ in nil }, cwd: { _ in "/tmp/p" }, now: now, budget: budget)
+    }
+
+    /// The request a look at a database found waiting.
+    private func asked(
+        _ look: SQLiteSnapshot.Outcome<AntigravityConversation.State?>
+    ) -> AntigravityConversation.Pending? {
+        guard case .asking(let pending)? = look.value ?? nil else { return nil }
+        return pending
     }
 
     private func approvable(_ sessions: [AgentSession]) -> [AgentSession] {
@@ -893,12 +897,12 @@ struct AntigravityBudgetTests {
     /// so of a three second budget. Each used to get three seconds of its
     /// own. The pass ends inside the one budget; the newest are read; and
     /// every other one still has its row, alive, saying it was not looked
-    /// at, with nothing to approve though its gate is on screen.
+    /// at, with nothing to approve though it is at a gate.
     @Test func manyLiveConversationsShareOneBudget() throws {
         defer { try? FileManager.default.removeItem(at: userHome) }
         let count = 40
         for number in 0..<count {
-            try addConversation("c\(number)", command: "echo \(number)", ago: TimeInterval(60 * number), settled: 1500)
+            try addConversation("c\(number)", command: "echo \(number)", ago: TimeInterval(60 * number), settled: 400)
         }
         // Ten milliseconds each time the clock is looked at, which is every
         // row and every hundred steps of the machine reading them.
@@ -952,25 +956,10 @@ struct AntigravityBudgetTests {
                 looked.append(url.pathComponents[url.pathComponents.count - 4])
                 return nil
             },
-            screen: { _ in nil }, now: now)
+            now: now)
         #expect(looked == (0..<AntigravityMonitor.maxConversations).map { "c\($0)" })
         #expect(sessions.count == count)
         #expect(sessions.filter { $0.status == .working(activity: DiscoveryContext.notLookedAt) }.count == 20)
-    }
-
-    /// iTerm2 can take as long as it likes to hand over a screen, and that
-    /// is no conversation's doing.
-    @Test func waitingForATerminalIsNotOnTheClock() throws {
-        defer { try? FileManager.default.removeItem(at: userHome) }
-        for number in 0..<5 { try addConversation("c\(number)") }
-        let clock = TestClock()
-        let sessions = discover(
-            live: Dictionary(uniqueKeysWithValues: (0..<5).map { ("c\($0)", $0 + 1) }), budget: clock.budget(3),
-            screen: { _ in
-                clock.advance(2)
-                return Self.gate
-            })
-        #expect(approvable(sessions).count == 5)
     }
 
     /// A conversation that is waiting comes before the ones that are over,
@@ -988,7 +977,7 @@ struct AntigravityBudgetTests {
         func discover(_ seconds: TimeInterval) -> (rows: [AgentSession], leftOut: [String]) {
             var context = DiscoveryContext(
                 home: userHome, processes: table("agy", home: userHome, conversations: ["live"]),
-                locate: { URL(fileURLWithPath: $0) }, screen: { _ in Self.gate })
+                locate: { URL(fileURLWithPath: $0) })
             context.budget = TestClock(step: 0.01).budget(seconds)
             return (AntigravityMonitor.discover(now: now, context: context), context.budget.leftOut)
         }
@@ -1029,31 +1018,31 @@ struct AntigravityBudgetTests {
         #expect(Set(AntigravityReader.rows(dbPath: path, since: since).map(\.conversationID)) == ["west", "east", "shell"])
         #expect(AntigravityReader.rows(dbPath: path).count == 5)
         let context = DiscoveryContext(
-            home: userHome, processes: table("agy", home: userHome), locate: { URL(fileURLWithPath: $0) }, screen: { _ in nil })
+            home: userHome, processes: table("agy", home: userHome), locate: { URL(fileURLWithPath: $0) })
         #expect(AntigravityMonitor.discover(now: now, context: context).count == 3)
     }
 
     /// One call that can be read is the only one waiting only when every
-    /// unsettled step was. More of them than are read, or a file that
-    /// breaks partway through, may hold the call the gate is for.
+    /// step that is not over was. A file that breaks partway through may
+    /// hold the call the gate is for. Which steps wait is read whatever they
+    /// hold, so one that goes on beside it does not, however much is in it.
     @Test func stepsLeftUnreadAreNotTakenForNone() throws {
         defer { try? FileManager.default.removeItem(at: userHome) }
         let shown = ApprovalPrompt("run_command ls")
         func prompt(_ id: String) -> ApprovalPrompt? {
-            let look = AntigravityConversation.look(
-                dbPath: path(id).path, budget: SQLiteSnapshot.Budget(seconds: 600))
-            return (look.value ?? nil)?.prompt
+            asked(AntigravityConversation.look(
+                dbPath: path(id).path, budget: SQLiteSnapshot.Budget(seconds: 600)))?.prompt
         }
         let filler = Data(repeating: 0x20, count: AntigravityConversation.maxMetadataBytes / 2)
-        try addConversation("whole", later: [filler])
+        try addConversation("whole", later: [(2, filler)])
         #expect(prompt("whole") == shown)
-        try addConversation("long", later: [filler, filler])
-        #expect(try #require(prompt("long")).offersApprove == false)
+        try addConversation("long", later: [(2, filler), (2, filler), (2, filler + filler + filler)])
+        #expect(prompt("long") == shown)
 
         // One step to a page. With the last page overwritten the first two
         // steps still read, and must not be taken for all there are.
         let hidden = agyCall("run_command", "{\"CommandLine\":\"\(String(repeating: "h", count: 3000))\"}")
-        try addConversation("broken", later: [Data(repeating: 0x20, count: 3500), hidden])
+        try addConversation("broken", later: [(2, Data(repeating: 0x20, count: 3500)), (9, hidden)])
         #expect(try #require(prompt("broken")).offersApprove == false)
         var file = try Data(contentsOf: path("broken"))
         let page = try #require(file.range(of: Data(repeating: UInt8(ascii: "h"), count: 3000))).lowerBound / 4096
@@ -1089,7 +1078,7 @@ struct AntigravityBudgetTests {
         }.joined(separator: "\n")
         func status(_ seconds: TimeInterval) -> SessionStatus? {
             AntigravityMonitor.discover(
-                home: home, live: ["c1": 7], transcript: { _ in steps }, screen: { _ in nil }, cwd: { _ in nil },
+                home: home, live: ["c1": 7], transcript: { _ in steps }, cwd: { _ in nil },
                 now: now, budget: TestClock(step: 0.01).budget(seconds)).first?.status
         }
         #expect(status(600) == .done(summary: "All done."))
@@ -1107,7 +1096,7 @@ struct AntigravityBudgetTests {
         // Not read in time is no evidence, and answers nothing.
         let late = AntigravityConversation.look(dbPath: path("c1").path, budget: SQLiteSnapshot.Budget(seconds: 0))
         #expect(isOverBudget(late))
-        #expect(!AntigravityAnswerCheck.mayAnswer(shown: shown, screen: Self.gate, pending: late.value ?? nil))
+        #expect(!AntigravityAnswerCheck.mayAnswer(shown: shown, screen: Self.gate, pending: asked(late)))
     }
 }
 
@@ -1195,7 +1184,7 @@ struct HomeBudgetTests {
         func discover(_ tool: AgentTool, _ home: String, _ seconds: TimeInterval) throws -> [AgentSession]? {
             var context = DiscoveryContext(
                 home: try local(home), processes: RemoteProcessFacts(processes: [], failed: false, mirror: mirror),
-                locate: { [mirror] in mirror.local($0) ?? URL(fileURLWithPath: "/dev/null") }, screen: { _ in nil })
+                locate: { [mirror] in mirror.local($0) ?? URL(fileURLWithPath: "/dev/null") })
             context.budget = SQLiteSnapshot.Budget(seconds: seconds)
             return tool == .openCode ? OpenCodeMonitor.discover(now: now, context: context)
                 : KimiMonitor.discover(now: now, context: context, tool: tool)
@@ -1239,7 +1228,7 @@ struct HomeBudgetTests {
             let clock = TestClock(step: 0.01)
             var context = DiscoveryContext(
                 home: try local("/home/a"), processes: RemoteProcessFacts(processes: records, failed: false, mirror: mirror),
-                locate: { [mirror] in mirror.local($0) ?? URL(fileURLWithPath: "/dev/null") }, screen: { _ in nil },
+                locate: { [mirror] in mirror.local($0) ?? URL(fileURLWithPath: "/dev/null") },
                 resolvesPids: true)
             context.budget = clock.budget(seconds)
             let rows = tool == .openCode ? OpenCodeMonitor.discover(now: now, context: context)
@@ -1255,7 +1244,7 @@ struct HomeBudgetTests {
 
     /// A home the clock ran out on has not lost its sessions. What each tool
     /// had there stays, a live conversation says that nobody looked, and
-    /// nothing in it can be approved, though its gate is on screen.
+    /// nothing in it can be approved, though it is at a gate.
     @Test func aHomeWithNoTimeLeftKeepsItsRows() throws {
         defer { try? FileManager.default.removeItem(at: mirror.root) }
         try addKimi(home: "/home/a", ids: 1, stateSize: 10)

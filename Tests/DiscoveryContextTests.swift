@@ -48,8 +48,7 @@ struct DiscoveryContextTests {
         var context = DiscoveryContext(
             home: home,
             processes: facts,
-            locate: { URL(fileURLWithPath: $0) },
-            screen: { _ in nil })
+            locate: { URL(fileURLWithPath: $0) })
         context.resolvesPids = resolvesPids
         return context
     }
