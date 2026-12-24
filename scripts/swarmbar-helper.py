@@ -1192,7 +1192,8 @@ class HomeWalk(object):
             steps = target.split("/")
             if target.startswith("/"):
                 at, above = (), len(self.real)
-                steps = [step for step in steps if step not in ("", ".")]
+                # All but the last, which when empty asks for a directory.
+                steps = [step for step in steps[:-1] if step not in ("", ".")] + steps[-1:]
                 if steps[:len(self.spelled)] == self.spelled:
                     steps, above = steps[len(self.spelled):], 0
             pending.extend(reversed(steps))

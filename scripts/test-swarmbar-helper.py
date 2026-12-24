@@ -2287,6 +2287,60 @@ class CrossUserReadTests(unittest.TestCase):
             self.assertEqual(reasons[os.path.join(self.a, path)], "leads outside its home", path)
         self.assertEqual(len([w for w in snap["warnings"] if "outside its user's own" in w]), 2)
 
+    def test_it_finds_what_the_kernel_finds_and_touches_nothing_else(self):
+        # Random homes of directories, files and links of every spelling,
+        # in, out, climbing, circling and to nothing.
+        rng = random.Random(20261224)
+        answers = collections.Counter()
+        for tree in range(25):
+            home = os.path.join(self.base, "t%d" % tree)
+            os.mkdir(home)
+            outside = os.path.join(self.outside, "t%d" % tree)
+            self.put(os.path.join(outside, "d", "f"))
+            directories, made = [home], []
+            for index in range(30):
+                path = os.path.join(rng.choice(directories), "n%d" % index)
+                kind = rng.random()
+                if kind < 0.35:
+                    os.mkdir(path)
+                    directories.append(path)
+                elif kind < 0.5:
+                    open(path, "w").close()
+                else:
+                    aim = rng.choice(made + directories + [path, outside, os.path.join(outside, "d")])
+                    text = rng.choice((
+                        aim, os.path.relpath(aim, os.path.dirname(path)), aim + "/",
+                        os.path.join(aim, "..", os.path.basename(aim)), aim + "/missing/x",
+                        os.path.join(aim, "d", "f"), "../" * rng.randrange(1, 9) + aim.lstrip("/")))
+                    os.symlink(text, path)
+                made.append(path)
+            with self.foreign():
+                walk = helper.HomeWalk(home)
+            self.addCleanup(walk.close)
+            for path in made + [os.path.join(path, name) for path in made
+                                for name in ("d", "n1", "f")]:
+                with Touched() as touched:
+                    try:
+                        at, info = walk.find(path)
+                    except OSError as error:
+                        at, code = None, type(error).__name__ if isinstance(error, helper.LeadsOutside) \
+                            else error.errno
+                self.assertEqual(touched.under(self.outside), [], path)
+                if at is not None:
+                    self.assertEqual(os.path.join(home, *at), os.path.realpath(path))
+                    self.assertTrue(os.path.samestat(info, os.stat(path)))
+                    code = "found"
+                elif code in (errno.ENOENT, errno.ENOTDIR):
+                    self.assertFalse(os.path.exists(path), path)
+                elif code == errno.ELOOP:
+                    self.assertRaises(OSError, os.stat, path)
+                else:
+                    self.assertEqual(code, "LeadsOutside", path)
+                answers[code] += 1
+        # Every kind of answer came up, often enough to mean something.
+        for kind in ("found", "LeadsOutside", errno.ENOENT, errno.ELOOP):
+            self.assertGreater(answers[kind], 50, answers)
+
     def test_a_walk_holds_few_directories_open_and_a_snapshot_none(self):
         # Descriptors are the whole process's: a deep tree must not take
         # the ones every home's hooks need, nor a failed snapshot leak any.
