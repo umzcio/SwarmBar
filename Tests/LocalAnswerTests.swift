@@ -721,7 +721,10 @@ struct LocalDenyMeanwhileTests {
         store.deny(row)
         #expect(given.withLock { $0 } == [true], "one answer at a time")
         gate.open()
-        while !store.answersUnderWay.isEmpty || store.sessions.first?.status == row.status { await Task.yield() }
+        let deadline = ContinuousClock.now + .seconds(10)
+        while !store.answersUnderWay.isEmpty || store.sessions.first?.status == row.status, .now < deadline {
+            await Task.yield()
+        }
 
         let went = approve == .sent
         #expect(given.withLock { $0 } == (went ? [true] : [true, false]))
