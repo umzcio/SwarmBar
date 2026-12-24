@@ -24,7 +24,7 @@ enum SetupCommand {
         var reason: String {
             switch self {
             case .helperMissing: "SwarmBar's helper is missing from the app."
-            case .nothingToRun: "There's nothing for the setup command to change on this host."
+            case .nothingToRun: "There's nothing for the setup command to change."
             case .couldNotEncode: "SwarmBar couldn't build the setup command."
             case .tooLarge: "The setup command would be too long to paste."
             }

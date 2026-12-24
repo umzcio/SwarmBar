@@ -37,11 +37,11 @@ import Testing
             configs: configs, bridges: bridges, claudeDirs: claudeDirs, realHomes: realHomes)
     }
 
-    /// Letters and digits in no order, the same ones each time: text a JSON
-    /// string holds as it is and deflate can do little with.
-    static func noise(_ count: Int) -> String {
+    /// Letters and digits in no order, the same ones each time for a seed:
+    /// text a JSON string holds as it is and deflate can do little with.
+    static func noise(_ count: Int, seed: Int = 0) -> String {
         let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".utf8)
-        var state: UInt64 = 0x9E37_79B9_7F4A_7C15
+        var state = 0x9E37_79B9_7F4A_7C15 ^ (UInt64(seed) &* 0xBF58_476D_1CE4_E5B9)
         var bytes: [UInt8] = []
         bytes.reserveCapacity(count)
         for _ in 0..<count {
@@ -354,6 +354,98 @@ import Testing
         let full = (0..<3).map { _ in clock.measure { _ = try? Self.plan(small) } }.min() ?? .zero
         let past = (0..<3).map { _ in clock.measure { _ = try? Self.plan(large) } }.min() ?? .zero
         #expect(past <= full * 4 + .milliseconds(200), "\(past) against \(full)")
+    }
+
+    /// Accounts whose homes each list as much as a home may, and that come
+    /// first in the list, leave the other homes their place in the plan.
+    @Test func largeHomesNeverCrowdOutTheRestOfAPlan() throws {
+        let large = (0..<20).map { "/home/a\($0)" }
+        var view = Self.manyHomes(40)
+        view.homes = large.map { RemoteHome(path: $0, user: String($0.dropFirst(6))) } + view.homes
+        for home in large {
+            view.tools[home] = ["claude"]
+            view.claudeDirs?[home] = (0..<SetupPlanner.maxHomeEntries).map {
+                .init(path: "\(home)/.claude-\($0)", settings: "missing")
+            }
+        }
+        let plan = try Self.plan(view)
+        #expect(plan.homesLeftOut)
+        #expect(plan.changes.count <= SetupPlanner.maxChanges)
+        let perHome = Dictionary(grouping: plan.changes) { $0.home?.path ?? "" }.mapValues(\.count)
+        #expect((0..<40).allSatisfy { perHome["/home/u\($0)"] == 4 })
+        // As many of the large ones as there is room for, each of them whole.
+        let taken = large.compactMap { perHome[$0] }
+        #expect(taken.count == (SetupPlanner.maxChanges - 160) / (SetupPlanner.maxHomeEntries + 1))
+        #expect(taken.allSatisfy { $0 == SetupPlanner.maxHomeEntries + 1 })
+    }
+
+    /// Root's old helper is what makes the look, so one that finds no home
+    /// that can be used is no reason to keep it.
+    @Test func anOldRootHelperIsReplacedThoughItNamesNoHome() throws {
+        var view = Self.narrowRootView(ran: String(repeating: "2", count: 64))
+        view.homes = []
+        let plan = try Self.planFromRoot(view)
+        #expect(plan.changes.isEmpty && plan.installHelper && plan.homesLeftOut)
+        #expect(plan.sudoersUser == nil && !plan.isPartial && plan.useSudo)
+        #expect(try Self.operations(in: try Self.command(plan)).map { $0["op"] as? String } == ["install_helper"])
+        // With nothing to install either, no home is still an error.
+        view.selfSHA256 = Self.helperSHA
+        #expect(throws: SetupPlanner.PlanError.noHome(user: "root")) { try Self.planFromRoot(view) }
+        #expect(throws: SetupPlanner.PlanError.noHome(user: "root")) { try Self.planFromRoot(view, loginSudoOK: true) }
+    }
+
+    /// Which changes a command carries, by path, and which it leaves out.
+    private static func shared(_ plan: SetupPlan) throws -> (carried: [String], omitted: [String]) {
+        let command = try SetupCommand.command(plan: plan, system: "Linux", version: "0.2.0", helperSHA256: helperSHA).get()
+        #expect(try blob(in: command.text).utf8.count <= SetupCommand.maxBlobBytes)
+        return (try operations(in: command.text).compactMap { $0["path"] as? String },
+                command.omitted.map { plan.changes[$0].path })
+    }
+
+    /// Whose changes go in when there isn't room for all of them.
+    @Test func aCommandTakesOwnHomesFirstAndPassesOverWhatDoesNotFit() throws {
+        func json(_ text: String) -> String { "{\"x\": \"\(text)\"}\n" }
+        func settings(_ home: String, _ name: String = ".claude") -> String { "\(home)/\(name)/settings.json" }
+        // Another account's home is the smaller, and would take a command
+        // nearly whole. Root's and the login user's own still come first.
+        for own in ["root", "u"] {
+            let home = own == "root" ? "/root" : "/home/u"
+            var view = Self.probe(homes: [home: own, "/home/a": "a"], tools: [home: ["claude"], "/home/a": ["claude"]])
+            view.configs[home] = (1...7).map {
+                Self.config("claude", settings(home, ".claude-\($0)"), json(Self.noise(9_500, seed: $0)))
+            }
+            view.configs["/home/a"] = [Self.config("claude", settings("/home/a"), json(Self.noise(60 * 1024)))]
+            let plan = try Self.planFromRoot(view, loginSudoOK: true)
+            let (carried, omitted) = try Self.shared(plan)
+            #expect(omitted == [settings("/home/a")], "\(own)")
+            #expect(carried.count == plan.changes.count - 1, "\(own)")
+        }
+        // One that doesn't fit is passed over: what comes after it does.
+        var view = Self.probe(homes: ["/root": "root", "/home/a": "a", "/home/b": "b"],
+                              tools: ["/root": ["claude"], "/home/a": ["claude"], "/home/b": ["claude"]])
+        view.configs["/root"] = [Self.config("claude", settings("/root"), json(Self.noise(40_000, seed: 1)))]
+        view.configs["/home/a"] = [Self.config("claude", settings("/home/a"), json(Self.noise(65 * 1024)))]
+        view.configs["/home/b"] = [Self.config("claude", settings("/home/b"), json(String(repeating: "b", count: 90 * 1024)))]
+        let (carried, omitted) = try Self.shared(try Self.planFromRoot(view, loginSudoOK: true))
+        #expect(omitted == [settings("/home/a")])
+        #expect(carried.contains(settings("/home/b")))
+    }
+
+    /// A change never goes in without the one it waits for: an undo that
+    /// can't take a plugin out of a big config leaves its file there too.
+    @Test func aCommandLeavesOutWhatWaitsForAChangeItLeavesOut() throws {
+        func home(_ path: String, _ text: String) throws -> ([ProbeResult.ConfigFile], [ProbeResult.BridgeFile]) {
+            let script = SetupPlanner.claudeScript(home: path)
+            let hooked = try ClaudeHookTransform.install("{\"x\": \"\(text)\"}\n", scriptPath: script, family: .remote)
+            return ([Self.config("claude", "\(path)/.claude/settings.json", hooked)], [.init(path: script, sha256: "ab")])
+        }
+        let small = try home("/root", "x"), big = try home("/home/v", Self.noise(110 * 1024))
+        let probe = Self.probe(homes: ["/root": "root", "/home/v": "v"], tools: ["/root": ["claude"], "/home/v": ["claude"]],
+                               configs: ["/root": small.0, "/home/v": big.0], bridges: ["/root": small.1, "/home/v": big.1])
+        let plan = try SetupPlanner.undoPlan(probe: probe, watchAs: .everyUser, loginEUID: 1000, loginUser: "u")
+        let (carried, omitted) = try Self.shared(plan)
+        #expect(carried == ["/root/.claude/settings.json", SetupPlanner.claudeScript(home: "/root")])
+        #expect(omitted == ["/home/v/.claude/settings.json", SetupPlanner.claudeScript(home: "/home/v")])
     }
 
     /// A command every home's changes don't fit in carries what does: the
@@ -1090,7 +1182,8 @@ import Testing
         #expect(plan.changes.map(\.action) == [.byHand])
         let result = SetupCommand.command(plan: plan, system: "Linux", version: "0.2.0", helperSHA256: Self.helperSHA)
         #expect(result == .failure(.nothingToRun))
-        #expect(!SetupCommand.Unavailable.nothingToRun.reason.isEmpty)
+        // Said of the plan, which may not be for every home on the host.
+        #expect(SetupCommand.Unavailable.nothingToRun.reason == "There's nothing for the setup command to change.")
     }
 
     @Test func commandRefusesAnOversizedBlob() {

@@ -181,7 +181,17 @@ enum SetupPlanner {
         probe: ProbeResult, watchAs: WatchAs, bundled: BundledBridges, kimiEvents: [String: [String]],
         loginEUID: Int? = nil, loginUser: String? = nil, loginSudoOK: Bool? = nil, helperSHA256: String? = nil
     ) throws -> SetupPlan {
-        let watched = try watchedHomes(probe, watchAs)
+        let othersView = isOthersView(probe, loginEUID)
+        // Root's view without passwordless sudo is the narrow rule's, so the
+        // helper is installed already, and nothing but this command ever
+        // replaces it: SwarmBar's own push needs that sudo, and the rule only
+        // lets the login run the file. Left out, an old helper kept running
+        // as root with every flaw that has been fixed since.
+        let oldHelper = watchAs == .everyUser && othersView && loginSudoOK != true
+            && !probe.hasRootHelper(helperSHA256)
+        // That helper is also who names the homes, so its naming none is no
+        // reason to keep it.
+        let watched = oldHelper && probe.homes.isEmpty ? [] : try watchedHomes(probe, watchAs)
         let homes = homesToPlan(watched, probe)
         let owners = fileOwners(probe, watched)
         var bridges: [Pending] = []
@@ -341,15 +351,7 @@ enum SetupPlanner {
             all[index].change.description = "Edit by hand: \(all[index].change.path) would run \(proseQuoted(bridge)), "
                 + "which SwarmBar couldn't check. Sort that file out first, then set this host up again."
         }
-        let othersView = isOthersView(probe, loginEUID)
         let narrow = watchAs == .everyUser && !probe.sudoOK && !othersView
-        // Root's view without passwordless sudo is the narrow rule's, so the
-        // helper is installed already, and nothing but this command ever
-        // replaces it: SwarmBar's own push needs that sudo, and the rule only
-        // lets the login run the file. Left out, an old helper kept running
-        // as root with every flaw that has been fixed since.
-        let oldHelper = watchAs == .everyUser && othersView && loginSudoOK != true
-            && !probe.hasRootHelper(helperSHA256)
         let rootLogin = (loginEUID ?? probe.euid) == 0
         // Root's view names root, never the login user.
         let login = loginUser ?? (loginEUID == nil ? probe.user : nil)
@@ -365,7 +367,7 @@ enum SetupPlanner {
             useSudo: watchAs == .everyUser && !rootLogin,
             isPartial: narrow && !rootLogin,
             loginUser: login,
-            homesLeftOut: planned < watched.count || (watchAs == .everyUser && probe.homesLeftOut))
+            homesLeftOut: watched.isEmpty || planned < watched.count || (watchAs == .everyUser && probe.homesLeftOut))
     }
 
     /// The `.remote` uninstall for every config that names a remote bridge,
