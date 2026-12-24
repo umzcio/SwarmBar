@@ -11,6 +11,7 @@ bigger than the read window) is only reproducible against a real file.
 python 3.9 compatible, like the helper itself.
 """
 
+import ast
 import atexit
 import base64
 import collections
@@ -3419,10 +3420,17 @@ def completed(argv, code, out):
     return subprocess.CompletedProcess(argv, code, out.encode("utf-8"), b"")
 
 
+# The columns procps 4 reads the arguments and the environment of every process
+# on the host for, whichever of them it was asked about, and holds them all
+# before it prints a line (pr_comm and pr_args of its src/ps/output.c).
+DEAR_COLUMNS = {"comm", "ucomm", "ucmd", "args", "cmd", "command", "environ"}
+
+
 class FakeTable(object):
     """A process table, written as `ps -o pid=,ppid=,uid=,user=,tty=,comm=,args=`
     prints one, that answers a `ps` command line, or a read of /proc, with
-    just what it asked for. `facts` adds to a pid's row, or replaces, what
+    just what it asked for. On Linux it answers no command line that asks for
+    one of DEAR_COLUMNS. `facts` adds to a pid's row, or replaces, what
     those columns do not hold: ruid, pgid, tpgid, sess, stat, lstart, ucomm,
     stdin, and in fds the descriptors past that, {number: (path, "r", "w" or
     "u" for both), or None for closed}. Left out, every process leads its
@@ -3459,6 +3467,9 @@ class FakeTable(object):
         if not self.rows:
             return self.text, 0
         columns = next(arg for arg in argv if arg.endswith("=")).split(",")
+        if helper.platform.system() != "Darwin":
+            dear = DEAR_COLUMNS & set(column[:-1] for column in columns)
+            assert not dear, "%s asks for %s" % (argv, sorted(dear))
         rows = self.rows
         if "-p" in argv:
             wanted = argv[argv.index("-p") + 1].split(",")
@@ -3468,7 +3479,8 @@ class FakeTable(object):
             rows = [row for row in rows if terminal in (row["tty"], "/dev/" + row["tty"])]
         lines = []
         for row in rows:
-            row = dict({"ucomm": row["comm"].split("/")[-1][:16]}, **row)
+            name = row["comm"].split("/")[-1]
+            row = dict({"ucomm": name[:16], "fname": name[:8], "command": row["args"]}, **row)
             if columns[-1] != "comm=":
                 row["comm"] = row["comm"][:16]
             lines.append(" ".join("%6s" % row[column[:-1]] for column in columns) + "\n")
@@ -3484,6 +3496,7 @@ class FakeTable(object):
             return ("pos:\t0\nflags:\t010%d00%d\nmnt_id:\t25\n" % (4, "rwu".index(how))).encode()[:limit]
         data = {
             "cmdline": lambda: row["args"].replace(" ", "\0") + "\0",
+            "comm": lambda: row["comm"] + "\n",
             "stat": lambda: "%s (%s) %s %s %s %s 34818 %s 0 %s" % (
                 pid, row["comm"], row["stat"][0], row["ppid"], row["pgid"], row["sess"], row["tpgid"],
                 " ".join(["0"] * 12 + ["12345"])),
@@ -3703,8 +3716,84 @@ class ProcessCostTests(unittest.TestCase):
             listings = [call[-1].split(",") for call in runner.calls if "-axo" in call]
             self.assertFalse([columns for columns in listings if "args=" in columns], listings)
             (table,) = [columns for columns in listings if "ppid=" in columns]
-            self.assertEqual([column for column in table if column in ("comm=", "ucomm=")],
-                             [] if system == "Darwin" else ["comm="])
+            self.assertEqual([column for column in table if column in ("comm=", "ucomm=", "fname=")],
+                             [] if system == "Darwin" else ["fname="])
+
+    def test_no_ps_on_linux_reads_everybodys_arguments(self):
+        # Every function here that starts ps, on each system. procps 4 read
+        # up to 256 KB of each process on the host for a name, and kept it
+        # until it had them all: a few thousand idle processes of any account
+        # made that gigabytes, for every snapshot and every key press.
+        with open(helper.__file__, encoding="utf-8") as handle:
+            source = ast.parse(handle.read())
+        starts_ps = set(
+            function.name for function in ast.walk(source) if isinstance(function, ast.FunctionDef)
+            for node in ast.walk(function) if isinstance(node, ast.List) and node.elts
+            and getattr(node.elts[0], "value", None) == "ps")
+        self.assertIn("process_table", starts_ps)
+        me = os.geteuid()
+        ps = PS_SAMPLE.replace(" 1000 ", " %d " % me)
+        pane = {"socket": "/tmp/tmux-x/default", "id": "%3", "uid": me}
+        for system, patched in on_each_system(FakeTable(ps)):
+            runner, asked = TmuxRecorder(ps=ps, panes={"/tmp/tmux-x/default": "%3 610\n"}), {}
+
+            def run(argv, timeout=5, **options):
+                if argv[0] == "ps":
+                    columns = next(arg for arg in argv if arg.endswith("=")).split(",")
+                    asked.setdefault(sys._getframe(1).f_code.co_name, set()).update(columns)
+                return runner(argv, timeout, **options)
+            with self.subTest(system=system), patched, mock.patch.object(helper, "run_command", run), \
+                    mock.patch.object(helper, "tmux_socket", return_value=[(pane["socket"], me)]), \
+                    mock.patch.object(helper, "peer_pid", return_value=700), \
+                    mock.patch.object(helper, "peer_uid", return_value=me):
+                self.assertEqual(len(helper.agent_processes([])), 2)
+                self.assertTrue(helper.target_still_there(700, "claude", pane))
+                self.assertEqual(helper.peer_chain(None)[0], "claude")
+                self.assertEqual(helper.processes_running_a_helper(), 0)
+                helper.process_start(700)
+                REAL_UIDS([700])
+                # Text no process carries, so nothing is found to stop.
+                helper.kill_marked("0" * 16, me)
+            if system == "Darwin":
+                # Whichever is not among them is one this test has to call.
+                self.assertEqual(set(asked), starts_ps)
+            else:
+                self.assertEqual(set(asked), {"process_table", "on_terminal"})
+                self.assertFalse(DEAR_COLUMNS & set(each[:-1] for columns in asked.values() for each in columns))
+
+    def test_a_name_ps_cut_short_is_read_whole_only_where_it_matters(self):
+        # fname shows 8 characters. Three agents' names are as long or
+        # longer, and what else begins like them is no agent.
+        names = {30: ("kimi-code", "node /x/run.js"), 31: ("opencode", "/usr/bin/x serve"),
+                 32: ("opencode-lsp", "/usr/bin/x"), 33: ("kimi-codec", "/usr/bin/x"),
+                 34: ("bearcode", "node /x/y.js"), 35: ("claudette", "/usr/bin/x")}
+        ps = "".join("%d 1 1001 a pts/%d %s %s\n" % ((pid, pid) + each) for pid, each in names.items())
+        ps += self.crowd(2000, comm="postgres-writer")
+        table, read = FakeTable(ps), []
+
+        def proc_bytes(pid, name, limit):
+            if name == "comm":
+                read.append(pid)
+            if pid == 34 and name == "comm":
+                # Ended meanwhile, so it is nobody's agent.
+                raise ProcessLookupError(errno.ESRCH, "No such process")
+            return table.proc_bytes(pid, name, limit)
+        with on_linux(table), mock.patch.object(helper, "run_command", FakeRunner(ps=ps)), \
+                mock.patch.object(helper, "proc_bytes", proc_bytes):
+            found = dict((p["pid"], p["comm"]) for p in helper.agent_processes([], owners={1000, 1001}))
+            self.assertEqual(found, {30: "kimi-code", 31: "opencode"})
+            self.assertEqual(sorted(read), [30, 31, 32, 33, 34])
+            rows = helper.on_terminal("/dev/pts/30", 1001, 5)
+            self.assertEqual(rows[30]["comm"], "kimi-code")
+            self.assertEqual(helper.on_terminal("/dev/pts/33", 1001, 5)[33]["comm"], "kimi-codec")
+
+        # Not looked at is not the same as no agent.
+        def out_of_descriptors(pid, name, limit):
+            raise OSError(errno.EMFILE, "Too many open files")
+        with on_linux(table), mock.patch.object(helper, "run_command", FakeRunner(ps=ps)), \
+                mock.patch.object(helper, "proc_bytes", out_of_descriptors):
+            self.assertIsNone(helper.agent_processes([], owners={1001}))
+            self.assertIsNone(helper.on_terminal("/dev/pts/30", 1001, 5))
 
     def test_a_programs_file_name_cannot_add_rows(self):
         # Darwin prints a line break in that name as it is, and the kernel
@@ -4165,6 +4254,10 @@ class ProcessTimeShareTests(unittest.TestCase):
         self.assertNotIn("v", over)
         self.assertEqual(over, ["slow"])
         self.assertLessEqual(spent["slow"], helper.PROCESS_SECONDS_PER_USER + 0.05)
+
+
+# Several of these tests replace it.
+REAL_UIDS = helper.real_uids
 
 
 class RealUidTests(unittest.TestCase):

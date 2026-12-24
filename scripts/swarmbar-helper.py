@@ -2496,13 +2496,13 @@ ENVIRON_MAX = 1024 * 1024
 def kill_marked(marker, uid):
     """SIGKILLs every process of `uid`, the user a run_command call ran as,
     whose environment carries that call's marker. The marker is random per
-    call, so only its descendants can carry it. Linux reads it from /proc;
-    elsewhere ps -E is asked, which shows it only where the system lets it,
-    so on Darwin this is a best effort. Only that user's processes are
-    looked at, and whatever they do to the look costs only its time."""
+    call, so only its descendants can carry it. Linux reads it from /proc.
+    On Darwin ps -E is asked, which shows it only where the system lets it,
+    so there this is a best effort. Only that user's processes are looked
+    at, and whatever they do to the look costs only its time."""
     needle = ("%s=%s" % (RUN_MARKER, marker)).encode("ascii")
     pids = []
-    if os.path.isdir("/proc/self"):
+    if platform.system() != "Darwin":
         pids = look_for((uid, "environment"), lambda: marked_in_proc(needle, uid), SWEEP_SECONDS) or []
     else:
         try:
@@ -2721,6 +2721,19 @@ TABLE_BYTES_MAX = 64 * 1024 * 1024
 MAX_ROWS_PER_USER = 16384
 MAX_ROWS = 131072
 
+# How ps is asked for a process's name on Linux, last, where a space in it
+# cannot shift another column, and how many characters of it that shows.
+# Never as comm. For that, ucomm, args and cmd alike, procps 4 reads the
+# arguments and the environment of every process on the host, up to 128 KB of
+# each, and holds them all before it picks out a terminal's processes or
+# prints a line: a few thousand idle ones of any account cost root's ps
+# gigabytes for every listing and every key press. fname is the start of the
+# same name, from what ps reads of a process whatever it is asked (as are the
+# other columns asked for here: looked up in procps 3.3.17, 4.0.2, 4.0.4,
+# 4.0.5 and what followed). Darwin's ps reads arguments only to print them.
+LINUX_NAME = ",fname="
+LINUX_NAME_SHOWN = 8
+
 # One process: its place in the listing, and what the table says of it.
 # `comm` is Linux's; Darwin's table has none (process_table).
 Listed = collections.namedtuple("Listed", "at pid ppid uid tty comm")
@@ -2746,22 +2759,39 @@ class ProcessTable(object):
         return len(self.rows.pop(uid))
 
 
+def whole_name(pid, shown):
+    """The name of a process on Linux, whose ps showed `shown` of it
+    (LINUX_NAME). It is read from /proc only where ps may have cut it and
+    what it showed begins a name looked for, so thousands of processes cost
+    a read for each of the few called like an agent. "" for one that has
+    ended. Raises OSError when it could not be looked at."""
+    if len(shown) < LINUX_NAME_SHOWN \
+            or not any(name.startswith(shown) for name in AGENT_COMMANDS + (HELPER_COMM,)):
+        return shown
+    try:
+        name = proc_bytes(pid, "comm", 64)
+    except OSError as error:
+        if error.errno in NOT_THERE:
+            return ""
+        raise
+    return name.decode("utf-8", "replace").strip().split("/")[-1]
+
+
 def process_table():
     """Every process on the host, from one ps that asks for no arguments,
     nor for anything else its user may write that ps prints as it is.
     Raises TableUnread.
 
-    Linux's comm is short and printed with its control characters replaced.
-    It goes last, where a space in it cannot shift another field. On Darwin
-    comm is argv[0], as long as its process makes it, and ucomm the name of
-    the file that runs, printed with any line break in it: a program named
-    for the purpose got a second row, which could give anybody's process
-    another parent or user. So no name is asked for there. Agents are told
-    by their arguments (agent_rows), and what else needs a name asks for it
-    apart from all this (pids_named)."""
+    Linux's name is short and printed with its control characters replaced
+    (LINUX_NAME). On Darwin comm is argv[0], as long as its process makes
+    it, and ucomm the name of the file that runs, printed with any line
+    break in it: a program named for the purpose got a second row, which
+    could give anybody's process another parent or user. So no name is asked
+    for there. Agents are told by their arguments (agent_rows), and what
+    else needs a name asks for it apart from all this (pids_named)."""
     columns = "pid=,ppid=,uid=,ruid=,user=,tty="
     if platform.system() != "Darwin":
-        columns += ",comm="
+        columns += LINUX_NAME
     try:
         # -axo is portable; GNU long flags are not, nor is its user:64= width.
         done = run_command(["ps", "-axo", columns], timeout=TABLE_SECONDS,
@@ -2783,9 +2813,12 @@ def process_table():
         table.names.setdefault(uid, parts[4])
         if ruid in table.crowded:
             continue
+        try:
+            name = whole_name(pid, parts[6].strip().split("/")[-1]) if len(parts) > 6 else ""
+        except OSError as error:
+            raise TableUnread("cannot read the name of process %d: %s" % (pid, error.strerror))
         mine = table.rows.setdefault(ruid, [])
-        mine.append(Listed(at, pid, ppid, uid, terminal_name(parts[5]),
-                           parts[6].strip().split("/")[-1] if len(parts) > 6 else ""))
+        mine.append(Listed(at, pid, ppid, uid, terminal_name(parts[5]), name))
         total += 1
         if len(mine) > MAX_ROWS_PER_USER:
             total -= table.leave_out(ruid)
@@ -2904,6 +2937,8 @@ def find_agents(listed, user_name, seconds, first=()):
 
     Every process is asked, since an agent may run under any program's name:
     one that renamed itself, one started by a path, BearCode as a bare node.
+    On Linux that is one read of up to ARGS_MAX for each, in this process:
+    ps could only do it for everybody's, and all of them (LINUX_NAME).
     Only an agent's arguments are kept, and no more agents of a user than
     one past their share, which is enough to say they are over it.
 
@@ -4993,7 +5028,7 @@ def on_terminal(terminal, uid, seconds):
     columns = "pid=,ppid=,uid=,pgid=,tpgid=,sess=,stat="
     if platform.system() != "Darwin":
         # As in process_table: Darwin's could be more than a name.
-        columns += ",comm="
+        columns += LINUX_NAME
     try:
         done = run_command(["ps", "-o", columns, "-t", terminal], timeout=seconds,
                            line_limit=TABLE_LINE_MAX)
@@ -5010,9 +5045,12 @@ def on_terminal(terminal, uid, seconds):
             continue
         if len(parts) < 7:
             return None
+        try:
+            name = whole_name(pid, parts[7].strip().split("/")[-1]) if len(parts) > 7 else ""
+        except OSError:
+            return None
         rows[pid] = {"pid": pid, "ppid": ppid, "uid": owner, "pgid": pgid, "tpgid": tpgid,
-                     "sess": parts[5], "stat": parts[6],
-                     "comm": parts[7].strip().split("/")[-1] if len(parts) > 7 else ""}
+                     "sess": parts[5], "stat": parts[6], "comm": name}
     if len(rows) > MAX_ON_TERMINAL:
         return None
     pids = sorted(rows)
