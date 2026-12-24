@@ -258,6 +258,8 @@ struct CodexMonitor: SessionMonitor {
     /// before it. Nor does it go back past what CodexCellLedger has read,
     /// which noted the reviewer on its way through: once the ledger has
     /// caught up, only what the file grew by is looked at.
+    ///
+    /// `chunkBytes` is for tests, which meet every boundary with small ones.
     nonisolated static func latestReviewer(
         of file: URL, budget: CodexCellLedger.Budget = CodexCellLedger.Budget(), chunkBytes: Int = 1 << 20
     ) -> String? {
@@ -495,7 +497,7 @@ struct CodexMonitor: SessionMonitor {
     /// A rollout's session_meta, read once per file version, or an empty one
     /// when the pass's budget ran out first, which is not remembered.
     private nonisolated static func cachedMeta(
-        of file: URL, size: Int, modified: Date, budget: CodexCellLedger.Budget = CodexCellLedger.Budget()
+        of file: URL, size: Int, modified: Date, budget: CodexCellLedger.Budget
     ) -> CachedMeta {
         headCache.value(
             for: file, size: size, modified: modified,
@@ -516,10 +518,14 @@ struct CodexMonitor: SessionMonitor {
     /// a person started, and the root session's for every subagent under
     /// it, however deeply nested. Nil when the head cannot be read.
     nonisolated static func sessionID(ofRollout file: URL) -> String? {
+        sessionID(ofRollout: file, budget: CodexCellLedger.Budget())
+    }
+
+    fileprivate nonisolated static func sessionID(ofRollout file: URL, budget: CodexCellLedger.Budget) -> String? {
         let values = try? file.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
         return cachedMeta(
             of: file, size: values?.fileSize ?? 0,
-            modified: values?.contentModificationDate ?? .distantPast).sessionId
+            modified: values?.contentModificationDate ?? .distantPast, budget: budget).sessionId
     }
 
     /// One rollout that may be another thread of a session.
@@ -788,7 +794,7 @@ enum CodexAnswerCheck {
         // Fresh tails, never the discovery cache's.
         let threads = others.map { other in
             CodexMonitor.ThreadRollout(
-                file: other, sessionId: CodexMonitor.sessionID(ofRollout: other),
+                file: other, sessionId: CodexMonitor.sessionID(ofRollout: other, budget: budget),
                 tail: { CodexMonitor.tail(of: other, budget: budget) ?? nil })
         }
         if CodexMonitor.otherThreadMayBeAsking(
