@@ -281,6 +281,24 @@ struct HelperChannelTests {
         await channel.shutdown()
     }
 
+    /// The row says a decision was delivered on this answer, so a request
+    /// that is over, or never was, must not get a good one.
+    @Test("a decision no held request takes is not reported as delivered", .enabled(if: pythonAvailable))
+    func aDecisionNobodyTakesFails() async throws {
+        let channel = SSHChannel(launch: try localHelper())
+        await #expect {
+            try await channel.sendHookReply(rid: "0123456789abcdef", body: .object([:]))
+        } throws: { error in
+            guard case SSHChannelError.badResponse(let said) = error else { return false }
+            return said.contains("no request here is waiting for that answer")
+        }
+        // The helper is well, so nothing is held against the host.
+        _ = try await channel.request("ping")
+        #expect(await channel.generation == 1)
+        #expect(await channel.currentBackoff == 1)
+        await channel.shutdown()
+    }
+
     @Test("concurrent requests each resolve to their own caller", .enabled(if: pythonAvailable))
     func concurrentRequestsResolveToTheirOwnIDs() async throws {
         struct EchoReply: Decodable { let id: Int; let value: String }
