@@ -964,6 +964,211 @@ struct RemoteMirrorTests {
         #expect(try bytes(try #require(mirror.local(other))) == Data("{}\n".utf8))
     }
 
+    // MARK: Homes this Mac cannot keep apart
+
+    /// Two homes that are two directories on the host and one on this Mac,
+    /// or one inside the other only here, or one inside what the other's
+    /// monitors read.
+    static let homesSharingADirectory = [
+        ("/home/ann", "/home/Ann"),
+        ("/home/caf\u{E9}", "/home/cafe\u{301}"),
+        ("/home/stra\u{DF}e", "/home/STRASSE"),
+        // A letter APFS folds and Foundation's folding leaves alone.
+        ("/home/\u{432}era", "/home/\u{1C80}era"),
+        ("/home/ann", "/home/Ann/b"),
+        ("/home/Ann/b", "/home/ann"),
+        ("/home/caf\u{E9}/b", "/home/cafe\u{301}"),
+        ("/home/ann", "/home/ann/.codex/sessions/b"),
+        ("/home/ann", "/home//ann"),
+    ]
+
+    private func transcript(_ home: String) -> String { home + "/.claude/projects/p/s.jsonl" }
+
+    @Test("homes that would share a directory here are never written, and no other home is held up",
+          arguments: homesSharingADirectory)
+    func homesSharingADirectoryAreNotWritten(first: String, second: String) throws {
+        let mirror = makeMirror()
+        defer { try? mirror.reset() }
+        let homes = [first, second, "/home/v"], other = transcript("/home/v")
+        let one = snapshot(homes: homes, files: [
+            file(transcript(first), size: 6, chunks: [(0, "first\n")]),
+            file(transcript(second), size: 7, chunks: [(0, "second\n")]),
+            file(other, size: 3, chunks: [(0, "{}\n")]),
+        ], dirs: [RemoteDirRecord(path: first + "/.claude", mtime: 1_792_000_000, created: nil)])
+        try mirror.apply(one)
+        #expect(mirror.sharedHomes(in: one) == [first, second])
+        for home in [first, second] {
+            #expect(!exists(try #require(mirror.local(transcript(home)))))
+            #expect(!exists(try #require(mirror.local(home + "/.claude"))))
+            #expect(mirror.home(home) == nil)
+            let index = RemoteStateVouch.index(one, mirror: mirror)
+            #expect(index.omitted.contains(home) && !index.listed.contains(transcript(home)))
+        }
+        #expect(try bytes(try #require(mirror.local(other))) == Data("{}\n".utf8))
+        #expect(mirror.home("/home/v") == mirror.local("/home/v"))
+        // The stream goes on, for the other home alone.
+        let two = snapshot(homes: homes, files: [
+            file(transcript(first), size: 6, reset: false, chunks: []),
+            file(transcript(second), size: 14, reset: false, chunks: [(7, "second\n")]),
+            file(other, size: 6, reset: false, chunks: [(3, "[]\n")]),
+        ])
+        try mirror.apply(two)
+        #expect(!exists(try #require(mirror.local(transcript(first)))))
+        #expect(!exists(try #require(mirror.local(transcript(second)))))
+        #expect(try bytes(try #require(mirror.local(other))) == Data("{}\n[]\n".utf8))
+    }
+
+    @Test("homes that only look alike, or lie apart inside one another, are each kept", arguments: [
+        ["/home/ann", "/home/anna", "/home/an", "/home/ann-b", "/home/ann.b"],
+        ["/home/ann", "/home/ann/b", "/home/ann/b/c"],
+        ["/root", "/home/root", "/home/r"],
+    ])
+    func separateHomesAreKept(homes: [String]) throws {
+        let mirror = makeMirror()
+        defer { try? mirror.reset() }
+        let one = snapshot(homes: homes, files: homes.map {
+            file(transcript($0), size: $0.utf8.count, chunks: [(0, $0)])
+        })
+        #expect(mirror.sharedHomes(in: one).isEmpty)
+        #expect(try mirror.apply(one).isEmpty)
+        try mirror.apply(snapshot(homes: homes, files: homes.map {
+            file(transcript($0), size: $0.utf8.count, reset: false, chunks: [])
+        }))
+        for home in homes {
+            #expect(try bytes(try #require(mirror.local(transcript(home)))) == Data(home.utf8))
+        }
+        // The same home named twice is one home, not two sharing a place.
+        #expect(mirror.sharedHomes(in: snapshot(homes: homes + homes, files: [])).isEmpty)
+    }
+
+    /// A home inside one that is not read lies in a directory that is
+    /// neither written nor swept, so it is not read either.
+    @Test("a home inside one that shares its directory is not read either")
+    func homeInsideASharedOneIsNotRead() {
+        let mirror = makeMirror()
+        for twins in [["/home/ann", "/home/Ann"], ["/home/Ann", "/home/ann"]] {
+            let homes = ["/home/ann/b/c"] + twins + ["/home/v"]
+            #expect(mirror.sharedHomes(in: snapshot(homes: homes, files: [])) == Set(homes.dropLast()))
+        }
+    }
+
+    /// An account whose home appears beside one already mirrored, in a
+    /// spelling this Mac folds onto it, must not cost that home its files,
+    /// and what either ships meanwhile is not here once they part again.
+    @Test("a home's files outlive a twin that comes and goes", arguments: [
+        ("/home/ann", "/home/Ann"), ("/home/caf\u{E9}", "/home/cafe\u{301}"),
+    ])
+    func filesOutliveATwin(mine: String, twin: String) throws {
+        let mirror = makeMirror()
+        defer { try? mirror.reset() }
+        let path = transcript(mine), local = try #require(mirror.local(path))
+        let quiet = mine + "/.claude/projects/p/quiet.jsonl"
+        try mirror.apply(snapshot(homes: [mine], files: [
+            file(path, size: 4, chunks: [(0, "one\n")]), file(quiet, size: 6, chunks: [(0, "quiet\n")]),
+        ]))
+        for poll in 0..<3 {
+            try mirror.apply(snapshot(homes: [mine, twin], files: [
+                poll == 0 ? file(path, size: 8, reset: false, chunks: [(4, "two\n")])
+                    : file(path, size: 8, reset: false, chunks: []),
+                file(quiet, size: 6, reset: false, chunks: []),
+                file(transcript(twin), size: 5, reset: poll == 0, chunks: poll == 0 ? [(0, "twin\n")] : []),
+            ]))
+            #expect(try bytes(local) == Data("one\n".utf8))
+        }
+        // Alone again. The file that moved on meanwhile is waited for, and
+        // the one that did not is as good as it was.
+        let after = snapshot(homes: [mine], files: [
+            file(path, size: 12, reset: false, chunks: [(8, "six\n")]),
+            file(quiet, size: 6, reset: false, chunks: []),
+        ])
+        try mirror.apply(after)
+        #expect(mirror.home(mine) != nil)
+        #expect(try bytes(local) == Data("one\n".utf8))
+        #expect(try bytes(try #require(mirror.local(quiet))) == Data("quiet\n".utf8))
+        let index = RemoteStateVouch.index(after, mirror: mirror)
+        #expect(index.omitted.contains(path) && index.listed.contains(quiet))
+        try mirror.apply(snapshot(homes: [mine], files: [file(path, size: 5, chunks: [(0, "anew\n")])]))
+        #expect(try bytes(local) == Data("anew\n".utf8))
+    }
+
+    /// The other way round: the home that was mirrored goes, and the one
+    /// that shared its place is left. None of the first one's state may
+    /// show as the second's, with or without a snapshot listing both.
+    @Test("a home never inherits the files of the one whose place it takes", arguments: [
+        ("/home/ann", "/home/Ann", true), ("/home/ann", "/home/Ann", false),
+        ("/home/caf\u{E9}", "/home/cafe\u{301}", true), ("/home/caf\u{E9}", "/home/cafe\u{301}", false),
+    ])
+    func homeNeverInheritsItsTwinsFiles(gone: String, left: String, together: Bool) throws {
+        let mirror = makeMirror()
+        defer { try? mirror.reset() }
+        let mine = file(transcript(left), size: 5, chunks: [(0, "mine\n")])
+        try mirror.apply(snapshot(homes: [gone], files: [
+            file(transcript(gone), size: 5, chunks: [(0, "gone\n")]),
+            file(gone + "/.claude/sessions/1.json", size: 2, chunks: [(0, "{}")]),
+        ]))
+        if together {
+            try mirror.apply(snapshot(homes: [gone, left], files: [
+                file(transcript(gone), size: 5, reset: false, chunks: []), mine,
+            ]))
+        }
+        // The helper sent this home's transcript already, if it could, and
+        // cannot read its session record this time.
+        try mirror.apply(snapshot(
+            homes: [left],
+            files: [together ? file(transcript(left), size: 5, reset: false, chunks: []) : mine],
+            omitted: [RemoteOmission(path: left + "/.claude/sessions/1.json", reason: "unreadable")]))
+        let transcript = try #require(mirror.local(transcript(left)))
+        if together {
+            #expect(!exists(transcript))
+        } else {
+            #expect(try bytes(transcript) == Data("mine\n".utf8))
+        }
+        #expect(!exists(try #require(mirror.local(left + "/.claude/sessions/1.json"))))
+        #expect(mirror.usage().entries == (together ? 1 : 6))
+    }
+
+    /// The rule is only as good as the key it compares by. Every character
+    /// that has a case or a decomposition is put on this volume, and any
+    /// two the file system holds as one entry must share a key.
+    @Test("no two names this volume holds as one have different keys")
+    func foldedKeyCoversThisVolume() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mirror-fold-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var held: [UInt64: String] = [:], tried = Set<[UInt8]>(), apart: [String] = []
+        func put(_ name: String) {
+            guard tried.insert(Array(name.utf8)).inserted else { return }
+            let descriptor = open(directory.path + "/" + name, O_CREAT | O_RDONLY, 0o600)
+            guard descriptor >= 0 else { return }
+            var info = stat()
+            fstat(descriptor, &info)
+            close(descriptor)
+            if let twin = held[UInt64(info.st_ino)] {
+                if RemoteMirror.foldedKey(twin) != RemoteMirror.foldedKey(name) {
+                    apart.append("\(twin.unicodeScalars.map(\.value)) \(name.unicodeScalars.map(\.value))")
+                }
+            } else {
+                held[UInt64(info.st_ino)] = name
+            }
+        }
+        for value in UInt32(0x21)...0x1FFFF {
+            guard let scalar = Unicode.Scalar(value), scalar != "/", !(0xAC00...0xD7A3).contains(value) else { continue }
+            let properties = scalar.properties, name = String(Character(scalar))
+            guard properties.generalCategory != .unassigned, properties.generalCategory != .privateUse,
+                  properties.changesWhenCaseFolded || properties.changesWhenLowercased
+                    || properties.changesWhenUppercased || properties.isDefaultIgnorableCodePoint
+                    || Array(name.decomposedStringWithCanonicalMapping.unicodeScalars) != [scalar]
+            else { continue }
+            for spelling in [name, properties.lowercaseMapping, properties.uppercaseMapping,
+                             properties.titlecaseMapping, name.folding(options: .caseInsensitive, locale: nil)] {
+                put("a" + spelling + "z")
+            }
+        }
+        #expect(tried.count > 4_000)
+        #expect(apart.isEmpty)
+    }
+
     // MARK: Files the mirror is behind on
 
     /// The helper counts a file as shipped once it has sent it. When this

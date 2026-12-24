@@ -38,9 +38,12 @@ enum RemoteDiscovery {
         /// Each home's sessions, by tool, as this pass read them, so a home
         /// a later pass cannot look at can keep them (carryingFrozenHomes).
         var byHome: [String: [AgentTool: [AgentSession]]] = [:]
-        /// Homes this pass did not look at because the helper left their
-        /// user's processes out over its budget. Callers keep their
-        /// previous rows, through carryingFrozenHomes, and sync the rest.
+        /// Homes this pass did not look at: because the helper left their
+        /// user's processes out over its budget, or because they share a
+        /// directory in the mirror with another home, so that neither's
+        /// state is only its own (RemoteMirror.sharedHomes). Callers keep
+        /// their previous rows, through carryingFrozenHomes, and sync the
+        /// rest.
         var frozenHomes: Set<String> = []
         /// Per home, the tools this pass did not look at there: Codex or
         /// Antigravity when a process of the home's user named after it
@@ -177,8 +180,20 @@ enum RemoteDiscovery {
         let over = Set(snapshot.processesOver ?? [])
         let read = RemoteStateVouch.index(snapshot, mirror: mirror)
         let refused = RefusedPaths()
+        let shared = mirror.sharedHomes(in: snapshot)
+        if !shared.isEmpty {
+            let names = snapshot.homes.map(\.path).filter(shared.contains).map { DisplayText.line($0) }
+            warnings.append("homes \(names.prefix(maxNamedHomes).joined(separator: ", "))"
+                + (names.count > maxNamedHomes ? " and \(names.count - maxNamedHomes) more" : "")
+                + " share a directory on this Mac, so none of them is read and their sessions keep "
+                + "their last reading")
+        }
 
         for home in snapshot.homes {
+            guard !shared.contains(home.path) else {
+                frozen.insert(home.path)
+                continue
+            }
             // Its user's processes were left out over the helper's budget,
             // so liveness here was not looked at. Read without them, every
             // session would end; the home keeps its last reading instead,
@@ -220,12 +235,13 @@ enum RemoteDiscovery {
                 home: local,
                 processes: facts,
                 // Kimi's index names its session directories by their path
-                // on the host. One the mirror refuses is pointed at a path
-                // that is never a directory, so that session is skipped
-                // rather than read from somewhere it does not live, and the
-                // refusal is reported.
+                // on the host. One the mirror refuses, or one in some other
+                // home, whose state is not this account's to show as its
+                // own, is pointed at a path that is never a directory, so
+                // that session is skipped rather than read from somewhere
+                // it does not live, and the refusal is reported.
                 locate: { path in
-                    if let mapped = mirror.local(path) { return mapped }
+                    if let mapped = mirror.local(path, in: local) { return mapped }
                     refused.add(path)
                     return URL(fileURLWithPath: "/dev/null")
                 },
@@ -263,11 +279,11 @@ enum RemoteDiscovery {
             }
         }
         warnings += refused.paths.prefix(maxNamedDirectories).map {
-            "skipped session directory \(DisplayText.line($0)): it cannot be mapped into the mirror"
+            "skipped session directory \(DisplayText.line($0)): it is not one of its own home's"
         }
         if refused.paths.count > maxNamedDirectories {
             warnings.append("skipped \(refused.paths.count - maxNamedDirectories) more session directories "
-                + "that cannot be mapped into the mirror")
+                + "that are not their own home's")
         }
 
         return Result(
@@ -277,10 +293,11 @@ enum RemoteDiscovery {
             owners: owners, listedHomes: Set(snapshot.homes.map(\.path)))
     }
 
-    /// How many refused session directories one pass names in its warnings.
-    /// An account's own index can name tens of thousands; the rest are
-    /// counted.
+    /// How many refused session directories, and how many homes that share
+    /// a directory, one pass names in its warnings. An account's own index
+    /// can name tens of thousands; the rest are counted.
     nonisolated static let maxNamedDirectories = 16
+    nonisolated static let maxNamedHomes = 8
 
     /// The most rows one tool may contribute from one home. A home's state
     /// directories are its user's to fill, and every row found goes into

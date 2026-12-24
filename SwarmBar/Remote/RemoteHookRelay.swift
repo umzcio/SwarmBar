@@ -12,7 +12,7 @@ struct RemoteHookOrigin: Sendable {
     let home: String
     /// That home's place in the mirror, where its Grok and Kimi state can be
     /// read to tell whose session this is. Nil when the mirror refuses the
-    /// path.
+    /// path, or holds another home at the same place (RemoteMirror.home).
     let mirrorHome: URL?
     /// The process names from the bridge up through its ancestors, as the
     /// helper read them off the socket's peer.
@@ -166,7 +166,7 @@ final class RemoteHookRelay {
               let body = object["body"] as? [String: Any],
               let raw = body["session_id"] as? String
         else { return nil }
-        let tool = mirror.local(home).flatMap { HookServer.originTool(rawSessionID: raw, home: $0) }
+        let tool = mirror.home(home).flatMap { HookServer.originTool(rawSessionID: raw, home: $0) }
         return RemoteHookOrigin.Attribution(rawSessionID: raw, tool: tool)
     }
 
@@ -219,7 +219,7 @@ final class RemoteHookRelay {
         }
         let origin = RemoteHookOrigin(
             hostID: hostID, hostName: hostName, home: home,
-            mirrorHome: mirror.local(home),
+            mirrorHome: mirror.home(home),
             peer: object["peer"] as? [String] ?? [],
             approvalsOff: approvalsOff(),
             attribution: attribution,

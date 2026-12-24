@@ -581,6 +581,43 @@ struct RemoteHookRelayTests {
         #expect(RemoteRowLabel.badge(for: row) == "u@devbox")
     }
 
+    /// Whose session an event names is told from its home's mirrored state,
+    /// and a home that shares its directory here with another's has none
+    /// that is its own. Its event is let go at once, so the agent shows its
+    /// own prompt, while another home's is held as ever.
+    @Test func anEventFromAHomeThatIsNotReadIsLetGo() async throws {
+        let mirror = try makeMirror()
+        defer { try? FileManager.default.removeItem(at: mirror.root) }
+        func listing(_ homes: [String]) -> RemoteSnapshot {
+            RemoteSnapshot(
+                ok: true, protocolVersion: 3, stream: "s", hostname: "devbox", system: "Linux", now: 0,
+                homes: homes.map { RemoteHome(path: $0, user: "u") }, files: [], dirs: [], omitted: [],
+                warnings: [], processes: [], processesFailed: false)
+        }
+        func relay(_ home: String) async throws -> (rows: Int, replies: Int) {
+            let (store, server) = rig()
+            let replier = FakeReplier()
+            let relay = RemoteHookRelay(
+                hostID: hostID, hostName: "devbox", mirror: mirror,
+                events: AsyncStream { $0.finish() }, replier: replier, hookServer: server, approvalsOff: { [] })
+            let event = HelperEvent(name: "hook", payload: try JSONSerialization.data(withJSONObject: [
+                "event": "hook", "rid": "r1", "home": home, "path": "/hook/PermissionRequest", "held": true,
+                "peer": ["curl", "bash", "claude"], "body": permissionBody(UUID().uuidString),
+            ]))
+            relay.handle(event, attribution: await RemoteHookRelay.attribute(event, mirror: mirror))
+            await settle { !replier.replies.isEmpty || !store.sessions.isEmpty }
+            return (store.sessions.count, replier.replies.count)
+        }
+        try mirror.apply(listing(["/home/ann", "/home/Ann", "/home/v"]))
+        for home in ["/home/ann", "/home/Ann"] {
+            #expect(try await relay(home) == (rows: 0, replies: 1))
+        }
+        #expect(try await relay("/home/v") == (rows: 1, replies: 0))
+        // Alone again, it is read again.
+        try mirror.apply(listing(["/home/ann", "/home/v"]))
+        #expect(try await relay("/home/ann") == (rows: 1, replies: 0))
+    }
+
     /// The owner a relayed event's row is given comes from the connection's
     /// newest snapshot, under the same rule as discovery's: an account name
     /// or "unknown user", never the helper's raw text. Two homes whose

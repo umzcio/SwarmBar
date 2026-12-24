@@ -30,11 +30,14 @@ enum RemoteStateVouch {
     /// too: apply skips it, so nothing this snapshot read stands behind it.
     /// So does one whose name this Mac folds onto another record's
     /// (RemoteMirror.collidingFiles), and one the mirror is still behind
-    /// on, however plainly this snapshot lists it (RemoteMirror.behind).
+    /// on, however plainly this snapshot lists it (RemoteMirror.behind). A
+    /// home that is not read, because it shares its directory here with
+    /// another, is omitted whole (RemoteMirror.sharedHomes).
     nonisolated static func index(_ snapshot: RemoteSnapshot, mirror: RemoteMirror? = nil) -> Index {
         var listed = Set<String>(), omitted = Set(snapshot.omitted.map(\.path))
         let colliding = mirror?.collidingFiles(in: snapshot) ?? []
         let behind = mirror?.behind ?? []
+        if let mirror { omitted.formUnion(mirror.sharedHomes(in: snapshot)) }
         for record in snapshot.files {
             let unheld = mirror.map { mirror in mirror.local(record.path).map { !mirror.holds($0) } ?? true } ?? false
             if unheld || colliding.contains(record.path) || behind.contains(record.path)

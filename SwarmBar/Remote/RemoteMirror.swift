@@ -161,6 +161,12 @@ struct RemoteMirror: Sendable {
         return contains(url) ? url : nil
     }
 
+    /// `local(remotePath)` when it lies in `home`, a directory of this
+    /// mirror, and nil anywhere else.
+    func local(_ remotePath: String, in home: URL) -> URL? {
+        local(remotePath).flatMap { Self.isBeneath(Array($0.path.utf8), Array(home.path.utf8)) ? $0 : nil }
+    }
+
     /// True when `url` lies strictly beneath `root`, checked on both byte
     /// forms the kernel is handed: the path string, which lstat and friends
     /// take as is, and the file system representation, which FileManager and
@@ -213,11 +219,7 @@ struct RemoteMirror: Sendable {
     /// in case alone. Apply treats these files as omissions, and so does
     /// RemoteStateVouch.
     func collidingFiles(in snapshot: RemoteSnapshot) -> Set<String> {
-        func key(_ path: String) -> [UInt8]? {
-            guard let url = local(path) else { return nil }
-            return Array(url.path.folding(options: [.caseInsensitive], locale: nil)
-                .decomposedStringWithCanonicalMapping.utf8)
-        }
+        func key(_ path: String) -> [UInt8]? { local(path).map { Self.foldedKey($0.path) } }
         let files = snapshot.files.compactMap { record in key(record.path).map { (record.path, $0) } }
         let others = (snapshot.dirs.map(\.path) + snapshot.omitted.map(\.path) + snapshot.homes.map(\.path))
             .compactMap(key)
@@ -226,6 +228,85 @@ struct RemoteMirror: Sendable {
     }
 
     static let collisionReason = "another record names the same entry on this Mac's file system"
+
+    /// One key for every spelling this Mac's file system may hold as one
+    /// entry: case folded and canonically decomposed, as APFS compares
+    /// names, in UTF-8. Foundation's folding leaves alone a few letters that
+    /// APFS folds (U+1C80 to U+1C88, old forms of Cyrillic letters), so any
+    /// that still folds goes by its capital. Characters that never show are
+    /// dropped, as HFS+ drops them when it compares.
+    static func foldedKey(_ path: String) -> [UInt8] {
+        var folded = String.UnicodeScalarView()
+        for scalar in path.folding(options: [.caseInsensitive], locale: nil).unicodeScalars {
+            if scalar.isASCII {
+                folded.append(scalar)
+            } else if scalar.properties.changesWhenCaseFolded {
+                folded.append(contentsOf: scalar.properties.uppercaseMapping.lowercased().unicodeScalars)
+            } else if !scalar.properties.isDefaultIgnorableCodePoint {
+                folded.append(scalar)
+            }
+        }
+        return Array(String(folded).decomposedStringWithCanonicalMapping.utf8)
+    }
+
+    /// The homes of `snapshot`, by path, that are not a directory of their
+    /// own in this mirror. It keeps each home at the home's own path, and a
+    /// Mac folds case and canonical spelling, so /home/Ann and /home/ann,
+    /// two accounts on the host, are one directory here, and /home/Ann/b
+    /// lies in the home of ann. Read, each would show the other's sessions
+    /// as its own, a planted one beside a real process id included; swept,
+    /// each would lose its files to the other's spelling on every poll. So
+    /// such a home is not written, swept (apply) or read
+    /// (RemoteDiscovery.discover, `home`), whichever account came first.
+    ///
+    /// One home inside another on the host too stays apart here as it does
+    /// there. Everything a monitor reads in a home is beneath a dot
+    /// directory at its top (.claude, .codex and so on), so the outer home's
+    /// rows never come from the inner one, whose records are its own. Only
+    /// an inner home beneath one of those would be read as part of the
+    /// outer, and then neither is. A home inside one that is not read is in
+    /// a directory nothing sweeps, so it is not read either.
+    ///
+    /// Folded always, as for files.
+    func sharedHomes(in snapshot: RemoteSnapshot) -> Set<String> {
+        let base = Self.foldedKey(root.path)
+        func key(_ home: RemoteHome) -> [UInt8]? {
+            local(home.path).flatMap { $0.path == root.path ? nil : Self.foldedKey($0.path) }
+        }
+        /// The home's own bytes on the host, one slash between names.
+        func exact(_ home: RemoteHome) -> [UInt8] {
+            home.path.utf8.split(separator: Self.slash).flatMap { [Self.slash] + $0 }
+        }
+        /// The keys of the directories above a home's, nearest first.
+        func above(_ key: [UInt8]) -> [[UInt8]] {
+            key.indices.reversed().filter { $0 > base.count && key[$0] == Self.slash }.map { Array(key[..<$0]) }
+        }
+        var places: [[UInt8]: RemoteHome] = [:]
+        var shared = Set<[UInt8]>()
+        for home in snapshot.homes {
+            guard let key = key(home) else { continue }
+            if let other = places.updateValue(home, forKey: key),
+               !other.path.utf8.elementsEqual(home.path.utf8) || other.user != home.user {
+                shared.insert(key)
+            }
+        }
+        for (key, inner) in places {
+            for outer in above(key) {
+                guard let home = places[outer] else { continue }
+                let rest = Self.beneath(exact(inner), exact(home))
+                if rest == nil || rest?.first == UInt8(ascii: ".") { shared.formUnion([key, outer]) }
+            }
+        }
+        for key in places.keys where above(key).contains(where: shared.contains) { shared.insert(key) }
+        return Set(snapshot.homes.filter { key($0).map(shared.contains) == true }.map(\.path))
+    }
+
+    /// Where a home's own state is in the mirror, or nil for one that has
+    /// none to read: a path that does not map, or a home the newest
+    /// snapshot listed beside another it shares a directory with here.
+    func home(_ remotePath: String) -> URL? {
+        notes.current.sharedHomes.contains(remotePath) ? nil : local(remotePath)
+    }
 
     /// Whether `error` is an entry of the wrong kind standing where a record
     /// belongs, past what `collidingFiles` foresees: that record's problem.
@@ -344,7 +425,12 @@ struct RemoteMirror: Sendable {
         // would be written once and then outlive every later snapshot. A
         // home is held to the same bounds as a record, since everything
         // below keeps its path and its ancestors.
-        var homes: [(name: String, url: URL)] = []
+        //
+        // A home that shares its directory with another is left exactly as
+        // it is, like an omission. RemoteDiscovery, which does not read it,
+        // is what says so.
+        let shared = sharedHomes(in: snapshot)
+        var homes: [(path: String, url: URL, isShared: Bool)] = []
         var homeOf: [String: Int?] = [:]
         for home in snapshot.homes {
             guard let url = mapped(home.path) else { continue }
@@ -353,7 +439,7 @@ struct RemoteMirror: Sendable {
                 continue
             }
             homeOf[url.path] = homes.count
-            homes.append((DisplayText.line(home.path), url))
+            homes.append((home.path, url, shared.contains(home.path)))
         }
         // The home a mirror path lies in, as an index into `homes`: the
         // innermost one, when one lies in another. Worked out once per
@@ -398,7 +484,7 @@ struct RemoteMirror: Sendable {
                 leaveOut(record)
                 continue
             }
-            guard held(record.path, url) else {
+            guard !homes[home].isShared, held(record.path, url) else {
                 leaveOut(record)
                 continue
             }
@@ -426,7 +512,8 @@ struct RemoteMirror: Sendable {
             files.append((record, url, home))
         }
         let dirs = snapshot.dirs.compactMap { record -> (RemoteDirRecord, URL)? in
-            guard let url = mapped(record.path), home(of: url.path) != nil, held(record.path, url)
+            guard let url = mapped(record.path), let home = home(of: url.path), !homes[home].isShared,
+                  held(record.path, url)
             else { return nil }
             return (record, url)
         }
@@ -440,7 +527,7 @@ struct RemoteMirror: Sendable {
             }
             return url
         }
-        let omitted = Set(omissions.map(\.path) + oversized)
+        let omitted = Set(omissions.map(\.path) + oversized + homes.filter(\.isShared).map(\.url.path))
         let filePaths = Set(files.map(\.url.path))
 
         let keep = Kept(files.map(\.url.path) + dirs.map(\.1.path) + omitted + homes.map(\.url.path))
@@ -452,6 +539,24 @@ struct RemoteMirror: Sendable {
         // omitted, which keeps it whole: "could not look" is not "nothing
         // there".
         try sweep(root.path, keep: keep, omitted: omitted, files: filePaths)
+
+        // The sweep goes by canonical spelling, so it keeps what another
+        // home left at this one's place when their names differ only in how
+        // their accents are composed. That is the other account's state,
+        // whichever snapshot it went in.
+        var writtenFor: [String: [UInt8]] = [:]
+        for home in homes {
+            let place = home.url.path, name = Array(home.path.utf8)
+            if home.isShared {
+                writtenFor[place] = earlier.writtenFor[place]
+                continue
+            }
+            if let writer = earlier.writtenFor[place], writer != name,
+               try clearLinks(to: place, including: true), lstat(place, &rootInfo) == 0 {
+                try fm.removeItem(atPath: place)
+            }
+            writtenFor[place] = name
+        }
 
         // A growth chunk starts where the helper believes the copy here
         // ends. Where it does not (the file is gone, or holds something
@@ -468,8 +573,8 @@ struct RemoteMirror: Sendable {
             return true
         }
         for (home, count) in waiting.sorted(by: { $0.key < $1.key }) {
-            warnings.append("left \(count) \(count == 1 ? "file" : "files") in \(homes[home].name) "
-                + "as they were until the host ships them whole")
+            warnings.append("left \(count) \(count == 1 ? "file" : "files") in "
+                + "\(DisplayText.line(homes[home].path)) as they were until the host ships them whole")
         }
 
         // The budget is checked against what is left after the sweep, and
@@ -563,7 +668,8 @@ struct RemoteMirror: Sendable {
         if let reason = budget.refusal(bytes: after.bytes, entries: after.entries) {
             throw RemoteMirrorError.overBudget(reason)
         }
-        notes.current = StreamNotes.Notes(begun: true, behind: behind)
+        notes.current = StreamNotes.Notes(
+            begun: true, behind: behind, sharedHomes: shared, writtenFor: writtenFor)
         return warnings
     }
 
@@ -1027,6 +1133,12 @@ private final class StreamNotes: Sendable {
         var begun = false
         /// See RemoteMirror.behind.
         var behind: Set<String> = []
+        /// The homes the newest snapshot listed that are not read
+        /// (RemoteMirror.sharedHomes).
+        var sharedHomes: Set<String> = []
+        /// Which home each home directory here was written for: its exact
+        /// remote path in UTF-8, by the directory's own path.
+        var writtenFor: [String: [UInt8]] = [:]
     }
 
     private let stored = Mutex(Notes())

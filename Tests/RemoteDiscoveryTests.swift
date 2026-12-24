@@ -703,6 +703,96 @@ struct RemoteDiscoveryMirrorTests {
         #expect(result.warnings.contains { $0.contains("/home/u/../../etc/session_a") })
     }
 
+    private func file(_ path: String, _ text: String, reset: Bool = true) -> RemoteFileRecord {
+        RemoteFileRecord(
+            path: path, size: text.utf8.count, mtime: Date.now.timeIntervalSince1970, created: nil, reset: reset,
+            chunks: reset ? [RemoteChunk(offset: 0, data: Data(text.utf8))] : [])
+    }
+
+    /// Two accounts' homes that this Mac holds as one directory. The second
+    /// plants a transcript, and a session record naming the first one's
+    /// Claude process, which read from the shared directory would be a row
+    /// of the first account's that a reply reaches its real session
+    /// through. Neither home is read: the rows from before keep their last
+    /// reading and take no keys or reply, one warning names both, and the
+    /// third home syncs as ever.
+    @MainActor
+    @Test(arguments: [("/home/ann", "/home/Ann"), ("/home/caf\u{E9}", "/home/cafe\u{301}"),
+                      ("/home/ann", "/home/Ann/b")])
+    func homesSharingADirectoryAreNotRead(victim: String, planter: String) throws {
+        defer { try? FileManager.default.removeItem(at: mirror.root) }
+        let mine = UUID(), planted = UUID(), other = UUID(), ended = UUID()
+        let text = try fixture("claude-working")
+        func transcript(_ home: String, _ id: UUID) -> String {
+            home + "/.claude/projects/-home-demo/\(id.uuidString.lowercased()).jsonl"
+        }
+        func session(_ home: String, _ id: UUID) -> RemoteFileRecord {
+            file(home + "/.claude/sessions/\(id.uuidString.lowercased()).json",
+                 "{\"sessionId\":\"\(id.uuidString.lowercased())\",\"pid\":4101,\"startedAt\":\(Int(Date.now.timeIntervalSince1970 * 1000))}")
+        }
+        var claude = RemoteProcessRecord(
+            pid: 4101, ppid: 1, user: "ann", comm: "claude", args: "claude", cwd: "/home/ann/demo",
+            tty: "pts/1", pane: nil, open: [], openFailed: false, screen: nil)
+        claude.startedAt = Date.now.timeIntervalSince1970 - 600
+        let v = RemoteHome(path: "/home/v", user: "v")
+        let store = SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+        func poll(_ homes: [RemoteHome], _ files: [RemoteFileRecord], previous: [String: [AgentTool: [AgentSession]]])
+            throws -> (result: RemoteDiscovery.Result, carried: [String: [AgentTool: [AgentSession]]], read: [UUID: String]) {
+            let next = snapshot(homes: homes, processes: [claude], files: files)
+            try mirror.apply(next)
+            let result = discover(next)
+            let carried = RemoteDiscovery.carryingFrozenHomes(
+                result, previous: previous, existing: store.discoveredRows(host: "devbox"))
+            store.sync(tool: .claudeCode, host: "devbox", sessions: carried.sessions[.claudeCode] ?? [])
+            return (result, carried.byHome, carried.read)
+        }
+        func row(_ home: String, _ id: UUID) -> UUID {
+            RemoteIdentity.sessionID(hostID: hostID, home: home, localID: id)
+        }
+
+        let ann = RemoteHome(path: victim, user: "ann"), mallory = RemoteHome(path: planter, user: "mallory")
+        let before = try poll([ann, v], [
+            file(transcript(victim, mine), text), session(victim, mine),
+            file(transcript("/home/v", other), text), file(transcript("/home/v", ended), text),
+        ], previous: [:])
+        #expect(before.read == [row(victim, mine): "ann", row("/home/v", other): "v", row("/home/v", ended): "v"])
+        let shown = try #require(store.sessions.first { $0.id == row(victim, mine) })
+        #expect(shown.pid == 4101)
+
+        let clash = try poll([ann, mallory, v], [
+            file(transcript(victim, mine), text, reset: false), session(victim, mine),
+            file(transcript(planter, planted), text), session(planter, planted),
+            file(transcript("/home/v", other), text, reset: false),
+        ], previous: before.carried)
+        #expect(clash.result.sessions[.claudeCode]?.map(\.id) == [row("/home/v", other)])
+        #expect(clash.result.frozenHomes == [victim, planter])
+        #expect(clash.result.unverifiedTools.isEmpty)
+        #expect(clash.result.owners == [row("/home/v", other): "v"])
+        #expect(clash.read == [row("/home/v", other): "v"])
+        #expect(clash.result.warnings.count == 1)
+        for home in [victim, planter] { #expect(clash.result.warnings[0].contains(home)) }
+        // What was read before is still showing, as it was. v's session that
+        // is gone has gone, and nothing planted ever appears.
+        #expect(store.sessions.first { $0.id == shown.id } == shown)
+        #expect(Set(store.sessions.map(\.id)) == [shown.id, row("/home/v", other)])
+        #expect(!store.sessions.contains { [row(victim, planted), row(planter, planted)].contains($0.id) })
+    }
+
+    /// A Kimi index names its session directories by path, and the path is
+    /// the account's to write. One naming another home's session would show
+    /// that home's state as this one's.
+    @Test func aKimiIndexNamingAnotherHomesSessionReadsNothing() throws {
+        defer { try? FileManager.default.removeItem(at: mirror.root) }
+        try writeKimiSession()
+        try write(
+            "{\"sessionId\":\"session_b\",\"sessionDir\":\"/home/u/.kimi-code/sessions/wd_proj_ab12/session_a\",\"workDir\":\"/home/v/proj\"}\n",
+            remote: "/home/v/.kimi-code/session_index.jsonl")
+        let result = discover(snapshot(
+            homes: [RemoteHome(path: "/home/u", user: "u"), RemoteHome(path: "/home/v", user: "v")], processes: []))
+        #expect(result.sessions[.kimiCode]?.map(\.remoteOwner) == ["u"])
+        #expect(result.warnings.contains { $0.contains("/home/u/.kimi-code/sessions/wd_proj_ab12/session_a") })
+    }
+
     /// A compromised helper names a home's owner with megabytes of text, or
     /// with line breaks and bidi marks. The home is read, its processes
     /// matched by the helper's exact spelling, but no row or warning
