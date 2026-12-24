@@ -264,6 +264,9 @@ enum SetupPlanner {
         var configs: [Pending] = []
         var seen = Seen()
         var planned: [PlannedHome] = []
+        // Once, and not again for every home a host lists.
+        let claudeHash = bundled.sha256(for: .claudeCode), kimiHash = bundled.sha256(for: .kimiCode),
+            pluginHash = bundled.sha256(for: .openCode)
 
         for home in homes {
             let listed = (probe.configs[home.path] ?? []).map(ListedConfig.init)
@@ -319,7 +322,7 @@ enum SetupPlanner {
                     ) { try ClaudeHookTransform.install($0, scriptPath: script, family: .remote) }
                     if let change { configs.append(Pending(change: change, needs: [script])) }
                 }
-                if let change = bridgeChange(.claudeCode, script, bundled.claudeHook, scriptMode,
+                if let change = bridgeChange(.claudeCode, script, bundled.claudeHook, claudeHash, scriptMode,
                                              "Claude Code hook script", reported) {
                     bridges.append(Pending(change: change))
                 }
@@ -362,7 +365,7 @@ enum SetupPlanner {
             }
             // One script serves both tools.
             if kimiScriptNeeded, let change = bridgeChange(
-                .kimiCode, kimiScriptPath, bundled.kimiHook, scriptMode, "Kimi hook script", reported) {
+                .kimiCode, kimiScriptPath, bundled.kimiHook, kimiHash, scriptMode, "Kimi hook script", reported) {
                 bridges.append(Pending(change: change))
             }
 
@@ -391,8 +394,8 @@ enum SetupPlanner {
                             config?.openCode ?? OpenCodeConfig(text), pluginSpec: spec, family: .remote)
                     }
                     if let change { configs.append(Pending(change: change, needs: [pluginPath])) }
-                    if let change = bridgeChange(.openCode, pluginPath, bundled.openCodePlugin, pluginMode,
-                                                 "OpenCode plugin", reported) {
+                    if let change = bridgeChange(.openCode, pluginPath, bundled.openCodePlugin, pluginHash,
+                                                 pluginMode, "OpenCode plugin", reported) {
                         bridges.append(Pending(change: change))
                     }
                 }
@@ -695,10 +698,13 @@ enum SetupPlanner {
     }
 
     /// The helper's own test for a backup-looking .claude* name
-    /// (is_backup_name), which neither discovery nor a write accepts.
+    /// (is_backup_name), which neither discovery nor a write accepts. By
+    /// bytes: python finds a "~" with an accent on it too, and Characters
+    /// took most of the time a plan with long accented names in it took.
     static func isBackupName(_ name: String) -> Bool {
         let lowered = name.lowercased()
-        return ["backup", ".bak", "-bak", ".pre-", ".old", "-old", ".copy", "~"].contains { lowered.contains($0) }
+        let markers = ["backup", ".bak", "-bak", ".pre-", ".old", "-old", ".copy", "~"]
+        return markers.contains { (marker: String) in strstr(lowered, marker) != nil }
     }
 
     /// For a config the probe listed under a home at a path outside it:
@@ -799,11 +805,12 @@ enum SetupPlanner {
     }
 
     /// A bridge file's write, against what the probe found there: nothing
-    /// when it already holds the bundled bytes, a replacement guarded by
-    /// its hash when it differs, a new file only when it is really absent,
-    /// and a hand edit when it is there but could not be read.
+    /// when it already holds the bundled bytes, `current` being their hash,
+    /// a replacement guarded by its own hash when it differs, a new file
+    /// only when it is really absent, and a hand edit when it is there but
+    /// could not be read.
     private static func bridgeChange(
-        _ tool: AgentTool, _ path: String, _ text: String, _ mode: Int, _ name: String,
+        _ tool: AgentTool, _ path: String, _ text: String, _ current: String?, _ mode: Int, _ name: String,
         _ reported: [ProbeResult.BridgeFile]
     ) -> PlannedChange? {
         let found = reported.first { $0.path == path }
@@ -817,7 +824,7 @@ enum SetupPlanner {
                                  action: .write(newText: text, mode: mode),
                                  description: "Install the \(name) at \(path)")
         }
-        if sha == HelperInstaller.sha256(Data(text.utf8)) { return nil }
+        if sha == current { return nil }
         return PlannedChange(tool: tool, path: path, expectSHA256: sha, action: .write(newText: text, mode: mode),
                              description: "Update the \(name) at \(path)")
     }

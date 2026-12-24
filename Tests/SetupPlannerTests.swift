@@ -1682,6 +1682,20 @@ import Testing
         #expect(!plan.changes.contains { $0.path.hasPrefix("/home/b/") })
     }
 
+    /// The helper refuses to write in a folder whose name reads as a
+    /// backup's, and it goes by code points. By Characters a "~" with an
+    /// accent on it was no "~", and the plan had a change that would fail.
+    @Test func aBackupsNameIsOneAsTheHelperTellsIt() throws {
+        for (name, isBackup) in [
+            (".claude", false), (".claude-work", false), (".claude-caf\u{E9}", false), (".claude.BAK", true),
+            (".claude-old", true), (".claude.pre-move", true), (".claude~", true), (".claude~\u{301}", true),
+            (".claude-\u{4E2D}\u{6587}-Backup", true),
+        ] {
+            #expect(SetupPlanner.isBackupName(name) == isBackup, "\(name)")
+            #expect(SetupPlanner.isConfigShape("\(name)/settings.json", tool: .claudeCode) != isBackup, "\(name)")
+        }
+    }
+
     /// find_01XHGDvasaewVhLHWDzUpN2j (2): a config reached through a link
     /// to a nested folder is at a path the helper's write allowlist
     /// refuses, so no setup path writes it, the prompt included.
