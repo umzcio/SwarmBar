@@ -9664,6 +9664,7 @@ class ProbeTests(unittest.TestCase):
     """`python3 - probe` reports and never changes anything on the host."""
 
     def setUp(self):
+        stop_the_clock(self)
         self.root = tempfile.mkdtemp(prefix="swarmbar-probe-test-")
         self.addCleanup(shutil.rmtree, self.root, True)
         self.home = os.path.join(self.root, "home", "u")
@@ -9750,10 +9751,10 @@ class ProbeTests(unittest.TestCase):
             self.put(".claude/w%d" % n, "")
         self.put(".claude/projects/-home-u-work/s1.jsonl", '{"type":"user"}\n')
         self.put(".claude/settings.json", '{"hooks": {}}\n')
-        started = time.monotonic()
+        started = time.perf_counter()
         with mock.patch.dict(os.environ, {"SWARMBAR_HELPER_HOMES": other + ":" + self.home}):
             result = self.probe()
-        self.assertLess(time.monotonic() - started, 20)
+        self.assertLess(time.perf_counter() - started, 20)
         self.assertTrue(result["ok"], result)
         self.assertLess(len(json.dumps(result)), helper.PROBE_TEXT_TOTAL + 1024 * 1024)
         self.assertLessEqual(len(result["configs"][other]), helper.MAX_PROBE_PROFILES_PER_HOME)
@@ -9769,6 +9770,20 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual([c["text"] for c in mine], ['{"hooks": {}}\n'])
         self.assertTrue(mine[0]["sha256"])
 
+    def test_claude_is_not_said_to_be_set_up_with_profiles_left_to_look_at(self):
+        self.put(".swarmbar/swarmbar-remote-hook.sh", "#!/bin/sh\n")
+        for n in range(helper.MAX_PROBE_PROFILES_PER_HOME):
+            self.put(".claude-%02d/settings.json" % n, '"swarmbar-remote-hook.sh"\n')
+            os.makedirs(os.path.join(self.home, ".claude-%02d" % n, "projects"))
+        self.assertEqual(self.probe()["installed"][self.home], ["claude"])
+        os.makedirs(os.path.join(self.home, ".claude-more", "projects"))
+        result = self.probe()
+        self.assertEqual((result["installed"][self.home], result["installed_unknown"][self.home]), ([], ["claude"]))
+        # One that is known to lack its hooks decides it.
+        self.put(".claude-00/settings.json", "{}\n")
+        result = self.probe()
+        self.assertEqual((result["installed"][self.home], result["installed_unknown"][self.home]), ([], []))
+
     def test_huge_files_in_one_home_never_fail_the_probe(self):
         # A user's 1 TiB sparse helper copy and config. Read whole, either
         # would fail the root probe for every home on the host.
@@ -9780,10 +9795,10 @@ class ProbeTests(unittest.TestCase):
         for relative in (".swarmbar/swarmbar-helper", ".kimi-code/config.toml"):
             with open(os.path.join(self.home, relative), "r+b") as handle:
                 handle.truncate(1 << 40)
-        started = time.monotonic()
+        started = time.perf_counter()
         with mock.patch.dict(os.environ, {"SWARMBAR_HELPER_HOMES": self.home + ":" + other}):
             result = self.probe()
-        self.assertLess(time.monotonic() - started, 15)
+        self.assertLess(time.perf_counter() - started, 15)
         self.assertTrue(result["ok"])
         mine = os.path.join(self.home, ".swarmbar", "swarmbar-helper")
         self.assertIn({"path": mine, "sha256": None}, result["helper"])
@@ -10448,6 +10463,255 @@ class OthersProbeTests(ProbeTests):
         self.assertEqual(replies[0]["installed_unknown"][self.home], ["claude", "kimi", "bearcode", "opencode"])
         self.assertTrue(all(b.get("unreadable") for b in replies[0]["bridges"][self.home]))
         self.assertEqual(replies[0]["tools"][self.home], ["claude", "bearcode"])
+
+
+class ProbeTimeTests(unittest.TestCase):
+    """However long one home takes to look at, the probe is over while the
+    Mac still waits, every other home is whole, and nothing that there was no
+    time for reads as not there."""
+
+    MAC_SECONDS = 20
+
+    def setUp(self):
+        self.base = os.path.realpath(tempfile.mkdtemp(prefix="swarmbar-probe-time-"))
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.now = [1000.0]
+        self.looks = collections.Counter()
+        # How long a look takes, by home.
+        self.slow = {}
+        patches = [mock.patch.object(helper.time, "monotonic", lambda: self.now[0]),
+                   mock.patch.object(helper, "run_command", FakeRunner(ps=""))]
+        for name in ("look_for_profiles", "look_where", "look_at", "look_into"):
+            patches.append(mock.patch.object(helper.HomeLook, name, self.slowed(name)))
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def slowed(self, name):
+        real = getattr(helper.HomeLook, name)
+
+        def look(its, path):
+            self.looks[name, path] += 1
+            self.now[0] += self.slow.get(its.home, 0)
+            return real(its, path)
+        look.__name__ = name
+        return look
+
+    def homes(self, *names):
+        """These homes, each with every tool, two profiles and all set up."""
+        paths = [os.path.join(self.base, name) for name in names]
+        for home in paths:
+            for relative in (".codex", ".grok", ".gemini/antigravity-cli", ".local/share/opencode",
+                             ".claude/projects", ".claude-work/projects"):
+                os.makedirs(os.path.join(home, relative))
+            for relative in (".claude/settings.json", ".claude-work/settings.json") + helper.ALLOWED[1:5]:
+                for path in (relative, relative + helper.BACKUP_SUFFIX):
+                    self.put(os.path.join(home, path), "%s swarmbar-remote\n" % path)
+            for relative in helper.BRIDGE_PATHS + (helper.USER_HELPER, ".claude.json"):
+                self.put(os.path.join(home, relative), relative)
+        env = mock.patch.dict(os.environ, {"SWARMBAR_HELPER_HOMES": ":".join(paths)})
+        env.start()
+        self.addCleanup(env.stop)
+        return paths
+
+    def put(self, path, text):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as handle:
+            handle.write(text)
+
+    def probe(self):
+        """(result, seconds of the clock it took)"""
+        began = self.now[0]
+        self.looks.clear()
+        return helper.probe(), self.now[0] - began
+
+    def said(self, result, home):
+        """All that a probe says of one home."""
+        tables = dict((key, value[home]) for key, value in result.items()
+                      if isinstance(value, dict) and home in value)
+        self.assertEqual(len(tables), 7)
+        return dict(tables, helper=[each for each in result["helper"] if each["path"].startswith(home + "/")])
+
+    def modes(self):
+        """For the homes of this process's own user, and of another."""
+        return (mock.patch.object(helper, "cross_user", return_value=owner) for owner in (None, os.geteuid()))
+
+    def test_a_slow_home_costs_no_other_home_its_look(self):
+        homes = self.homes("a", "b", "c", "d")
+        self.assertLess(helper.PROBE_SECONDS + helper.SUDO_SECONDS, self.MAC_SECONDS - 1)
+        for mode in self.modes():
+            with mode:
+                self.slow = {}
+                whole, took = self.probe()
+                self.assertEqual((took, whole["warnings"]), (0, []))
+                for slow in homes:
+                    self.slow = {slow: 0.7}
+                    result, took = self.probe()
+                    self.assertLessEqual(took, helper.PROBE_HOMES_SECONDS + 0.7)
+                    self.assertEqual([home["path"] for home in result["homes"]], homes)
+                    self.assertEqual([w for w in result["warnings"] if "out of time" in w],
+                                     ["home %s only partly looked at, and the rest reads as could not tell: "
+                                      "out of time" % slow])
+                    for home in homes:
+                        self.assertEqual(self.said(result, home) == self.said(whole, home), home != slow)
+
+    def test_a_home_goes_on_with_the_time_that_the_others_leave(self):
+        # Cut at an even part of it, an honest home on a slow disk was never
+        # whole however little the rest had needed, and there is no next time
+        # for it to come first.
+        homes = self.homes("a", "b", "c", "d", "e")
+        for mode in self.modes():
+            with mode:
+                self.slow = {}
+                whole, _ = self.probe()
+                needs = sum(1 for _, path in self.looks if path.startswith(homes[0] + "/"))
+                self.slow = {homes[0]: 0.9 * helper.PROBE_HOMES_SECONDS / needs}
+                result, took = self.probe()
+                self.assertGreater(took, 0.8 * helper.PROBE_HOMES_SECONDS)
+                self.assertEqual(result, whole)
+                # Nor is anything looked at twice for it, but for the file
+                # that it was reading when its first turn ended.
+                self.assertLessEqual(sum(self.looks.values()) - len(self.looks), 1)
+
+    def test_homes_that_take_all_they_get_leave_the_last_its_part(self):
+        homes = self.homes(*["h%02d" % index for index in range(20)])
+        whole, _ = self.probe()
+        self.slow = dict((home, 0.3) for home in homes[:-1])
+        result, took = self.probe()
+        self.assertLessEqual(took, helper.PROBE_HOMES_SECONDS + 0.3 * len(homes))
+        self.assertEqual(self.said(result, homes[-1]), self.said(whole, homes[-1]))
+        self.assertEqual(sum("out of time" in w for w in result["warnings"]), len(homes) - 1)
+
+    def test_the_homes_have_what_the_processes_leave(self):
+        home, _ = self.homes("a", "b")
+        self.slow = {home: 0.1}
+
+        def processes(*args, **kwargs):
+            self.now[0] += 9
+            return []
+        with mock.patch.object(helper, "agent_processes", processes):
+            result, took = self.probe()
+        self.assertLessEqual(took, helper.PROBE_SECONDS + 0.1)
+        self.assertGreater(took, helper.PROBE_SECONDS - 0.2)
+
+    def assert_nothing_is_missed(self, said, truth, fits):
+        """That what a probe cut short said of a home plans no file over one
+        that is there, and leaves none behind on Undo that names a file which
+        Undo takes away."""
+        self.assertTrue(set(truth["tools"]) <= set(said["tools"]), fits)
+        told = set(said["installed"]) | set(said["installed_unknown"])
+        self.assertTrue(set(said["installed"]) <= set(truth["installed"]) <= told, fits)
+        sums = dict((entry["path"], entry["sha256"]) for entry in truth["configs"] + truth["bridges"])
+        for entry in said["configs"] + said["bridges"]:
+            self.assertIn(entry["sha256"], (None, sums.get(entry["path"])), (fits, entry))
+            self.assertNotIn(".claude.json", entry["path"])
+        for entry in said["bridges"]:
+            self.assertTrue(entry["sha256"] or entry.get("unreadable"), (fits, entry))
+        for entry in truth["configs"]:
+            # Listed, or stood for by another of its tool's that could not be
+            # read.
+            mine = [each for each in said["configs"] if each["tool"] == entry["tool"]]
+            self.assertTrue([each for each in mine if entry["path"] == each["path"] or each["sha256"] is None],
+                            (fits, entry["path"]))
+        settings = dict((entry["path"], entry["settings"]) for entry in truth["claude_dirs"])
+        for entry in said["claude_dirs"]:
+            self.assertIn(entry["settings"], ("unreadable", settings[entry["path"]]), fits)
+
+    def test_what_there_was_no_time_for_never_reads_as_not_there(self):
+        # Wherever the time ends.
+        home, _ = self.homes("a", "b")
+        shutil.rmtree(os.path.join(home, ".bearcode"))
+        self.put(os.path.join(home, ".config/opencode/opencode.json"), "{}\n")
+        bare = os.path.join(home, ".claude-xyz", "projects")
+        for mode, installed in zip(list(self.modes()) * 2, (["claude", "kimi", "opencode"],) * 2
+                                   + (["kimi", "opencode"],) * 2):
+            if "claude" not in installed:
+                os.makedirs(bare, exist_ok=True)
+            with mode:
+                self.slow = {}
+                truth = self.said(self.probe()[0], home)
+                self.assertEqual((truth["installed"], truth["installed_unknown"]), (installed, []))
+                looks = sum(1 for _, path in self.looks if (path + "/").startswith(home + "/"))
+                whole = 0
+                for fits in range(looks + 3):
+                    # So many looks in all, half of them in the first turn,
+                    # and one or two for what that was cut in.
+                    self.slow = {home: helper.PROBE_HOMES_SECONDS / (fits + 0.5)}
+                    result, _ = self.probe()
+                    said = self.said(result, home)
+                    cut = any("out of time" in warning for warning in result["warnings"])
+                    self.assertEqual(said == truth, not cut, fits)
+                    self.assert_nothing_is_missed(said, truth, fits)
+                    whole += not cut
+                self.assertGreater(whole, 0)
+                self.assertGreater(looks, 2 * whole)
+
+    def test_a_read_ends_with_the_time_for_its_home(self):
+        # 32 profiles of 16 MB files that take no disk took root as long as
+        # it takes to read a gigabyte, for one account of however many.
+        home, other = self.homes("a", "b")
+        block = helper.PROBE_READ_BLOCK
+        with open(os.path.join(home, ".kimi-code", "config.toml"), "r+b") as handle:
+            handle.truncate(helper.PROBE_READ_MAX)
+        real, blocks = helper.bounded_digest, []
+
+        def reading(handle, limit=None, over=None):
+            def passing():
+                if os.fstat(handle.fileno()).st_size == helper.PROBE_READ_MAX:
+                    self.now[0] += 1
+                    blocks.append(1)
+                return over is not None and over()
+            return real(handle, limit, passing)
+        with mock.patch.object(helper, "bounded_digest", reading):
+            result, took = self.probe()
+        self.assertLess(len(blocks), 2 * helper.PROBE_READ_MAX // block)
+        self.assertLessEqual(took, helper.PROBE_HOMES_SECONDS + 2)
+        config = [c for c in result["configs"][home] if c["tool"] == "kimi"][0]
+        self.assertEqual((config["sha256"], config["text"]), (None, None))
+        self.assertIn("kimi", result["installed_unknown"][home])
+        self.assertIn("kimi", result["installed"][other])
+
+    def test_a_home_that_waits_for_its_turn_holds_no_more_than_the_reply_has_room_for(self):
+        home, _ = self.homes("a", "b")
+        whole, _ = self.probe()
+        # Cut in its first turn, half of the time, after some of its reads.
+        needs = sum(1 for _, path in self.looks if path.startswith(home + "/"))
+        self.slow = {home: 0.9 * helper.PROBE_HOMES_SECONDS / needs}
+        for room, again in ((helper.PROBE_TEXT_PER_HOME, False), (60, True)):
+            held, real = [], helper.HomeLook.turn
+
+            @contextlib.contextmanager
+            def turn(look, seconds, last):
+                try:
+                    with real(look, seconds, last):
+                        yield
+                finally:
+                    held.append(sum(len(found.data or b"") for found in look.found.values()
+                                    if isinstance(found, helper.Contents)))
+            with mock.patch.object(helper, "PROBE_TEXT_PER_HOME", room), \
+                    mock.patch.object(helper.HomeLook, "turn", turn):
+                result, _ = self.probe()
+            self.assertEqual(len(held), 3)
+            self.assertLessEqual(held[0], room)
+            # More than the one read that it was cut in.
+            self.assertEqual(sum(self.looks.values()) - len(self.looks) > 1, again)
+            self.assertEqual(result == whole, not again)
+
+    def test_a_home_whose_look_raises_is_left_out_and_named(self):
+        home, other = self.homes("a", "b")
+        whole, _ = self.probe()
+        real = helper.HomeLook.read
+
+        def read(look, where):
+            if look.home == home:
+                raise RuntimeError("hostile tree")
+            return real(look, where)
+        with mock.patch.object(helper.HomeLook, "read", read):
+            result, _ = self.probe()
+        self.assertEqual([each["path"] for each in result["homes"]], [other])
+        self.assertEqual(result["warnings"], ["home %s not looked at: RuntimeError" % home])
+        self.assertEqual(self.said(result, other), self.said(whole, other))
+        self.assertFalse([key for key, value in result.items() if isinstance(value, dict) and home in value])
 
 
 def sha(text):
