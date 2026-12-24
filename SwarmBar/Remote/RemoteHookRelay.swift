@@ -158,7 +158,7 @@ final class RemoteHookRelay {
         _ event: HelperEvent, mirror: RemoteMirror
     ) async -> RemoteHookOrigin.Attribution? {
         guard event.name == "hook",
-              let object = (try? JSONSerialization.jsonObject(with: event.payload)) as? [String: Any],
+              let object = StrictJSONObject.parsed(event.payload) as? [String: Any],
               let home = object["home"] as? String,
               let body = object["body"] as? [String: Any],
               let raw = body["session_id"] as? String
@@ -176,9 +176,12 @@ final class RemoteHookRelay {
         }
         // From a process already gone: whatever it held is gone too.
         if event.generation != 0 && event.generation <= exitedGeneration { return }
-        guard let object = (try? JSONSerialization.jsonObject(with: event.payload)) as? [String: Any],
+        guard let object = StrictJSONObject.parsed(event.payload) as? [String: Any],
               let rid = object["rid"] as? String
-        else { return }
+        else {
+            letGo(event)
+            return
+        }
         switch event.name {
         case "hook":
             relay(object, rid: rid, attribution: attribution)
@@ -187,6 +190,19 @@ final class RemoteHookRelay {
         default:
             break
         }
+    }
+
+    /// Answers {} to a request the helper is holding whose body was not
+    /// read: one account wrote it, and read whole it could have ended the
+    /// app or stalled every host's hooks. The envelope around it is the
+    /// helper's own, so the agent still gets to show its own prompt now
+    /// rather than once the hold runs out.
+    private func letGo(_ event: HelperEvent) {
+        struct Envelope: Decodable { let rid: String, held: Bool }
+        guard let envelope = try? JSONDecoder().decode(Envelope.self, from: event.payload), envelope.held
+        else { return }
+        let replier = replier
+        Task { try? await replier.sendHookReply(rid: envelope.rid, body: .object([:])) }
     }
 
     private func relay(

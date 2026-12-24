@@ -18,6 +18,7 @@ struct NotificationsBlockedNotice: View {
     @AppStorage("notifySound") private var notifySound = true
     @AppStorage("dismissedNotificationsBlocked") private var dismissed = false
 
+    @Environment(\.notificationsAllowed) private var notificationsAllowed
     @State private var systemAllows: Bool?
 
     /// Only worth saying when SwarmBar is actually trying to send
@@ -63,8 +64,15 @@ struct NotificationsBlockedNotice: View {
     /// it also clears a previous dismissal, so the notice is available
     /// again if it is ever revoked a second time.
     private func refresh() async {
-        let allowed = await AgentNotifier.isAllowed()
+        let allowed = if let notificationsAllowed { notificationsAllowed } else { await AgentNotifier.isAllowed() }
         systemAllows = allowed
         if allowed { dismissed = false }
     }
+}
+
+extension EnvironmentValues {
+    /// The answer to whether macOS delivers alerts, in place of asking it. A
+    /// seam for tests, which must not turn on what this Mac allows; nil in
+    /// the app.
+    @Entry var notificationsAllowed: Bool?
 }

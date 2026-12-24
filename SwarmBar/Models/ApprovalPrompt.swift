@@ -97,15 +97,29 @@ struct ApprovalPrompt: Equatable, Sendable, ExpressibleByStringLiteral {
     /// and a decoy the tool ignores (a `command` or `path` on Antigravity's
     /// run_command) took it from the command that runs, while the real
     /// command sank into the sorted lines, past the collapsed preview.
+    ///
+    /// `ignoringCase` is for an agent whose decoder matches names whatever
+    /// their case. A `commandline` with no `CommandLine` beside it is then
+    /// the command, so it keeps that argument's place rather than sinking
+    /// below the others as something the tool ignores. It goes there as a
+    /// `key: value` line under the name the call gave it, never beside the
+    /// tool's name: the row then says what is so whether or not the agent
+    /// does read it that way. Refusing it instead would cost Approve for
+    /// every call to a tool that changed the case of a name in this table.
     static func describe(
-        tool: String, arguments: [String: Any], acting: [String: [String]]
+        tool: String, arguments: [String: Any], acting: [String: [String]], ignoringCase: Bool = false
     ) -> String {
         var rest = arguments
         var head = tool
         var lines: [String] = []
-        for (position, key) in (acting[tool] ?? []).enumerated() {
+        for (position, name) in (acting[tool] ?? []).enumerated() {
+            var key = name
+            if ignoringCase, rest[name] == nil {
+                let folded = StrictJSONObject.caseFolded(name)
+                key = rest.keys.first { StrictJSONObject.caseFolded($0) == folded } ?? name
+            }
             guard let value = rest.removeValue(forKey: key) else { continue }
-            if position == 0, let string = value as? String, !hasLineFeed(string) {
+            if position == 0, key == name, let string = value as? String, !hasLineFeed(string) {
                 head += " " + string
             } else {
                 lines.append(describeArgument(key, value))

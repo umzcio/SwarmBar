@@ -236,6 +236,38 @@ struct RemoteHookRelayTests {
         #expect(!prompt.offersApprove)
     }
 
+    /// OpenCode says when a request was answered, wherever that was. The row
+    /// stops asking then, as it does for the other tools, and not only once
+    /// a poll comes round.
+    @Test func anOpenCodeRequestAnsweredElsewhereStopsAsking() throws {
+        let (store, server) = rig()
+        let mirror = try makeMirror()
+        var answers: [Data] = []
+        let body: [String: Any] = [
+            "id": "per_1", "sessionID": "ses_abc", "permission": "bash", "directory": "/home/u/web",
+            "call": ["sessionID": "ses_abc", "tool": "bash", "input": ["command": "ls -la"]],
+        ]
+        func send(_ event: String, held: Bool) {
+            server.handleRemote(
+                event: event, body: body, accountLabel: nil, origin: origin(mirror: mirror, peer: []),
+                rid: "r1", held: held) { json, _ in answers.append(json) }
+        }
+        let id = RemoteIdentity.sessionID(hostID: hostID, home: home, localID: StableID.uuid(for: "ses_abc"))
+        send("OpenCodePermission", held: true)
+        #expect(store.attention.map(\.id) == [id])
+        send("OpenCodeReplied", held: false)
+        #expect(!server.isHolding(sessionID: id))
+        #expect(answers.map(isEmptyAnswer) == [true])
+        #expect(store.attention.isEmpty)
+        #expect(store.sessions.first { $0.id == id }?.status == .working(activity: "Working…"))
+
+        // Approved from here, the row already says what is running.
+        send("OpenCodePermission", held: true)
+        store.approve(try #require(store.sessions.first { $0.id == id }))
+        send("OpenCodeReplied", held: false)
+        #expect(store.sessions.first { $0.id == id }?.status == .runningTool(activity: "Running ls"))
+    }
+
     // MARK: - Never held
 
     @Test func grokPeerIsNeverHeld() throws {
@@ -866,10 +898,12 @@ struct RemoteHookRelayTests {
     @Test func pathLikeIdsAreNoTool() throws {
         let mirror = try makeMirror()
         let home = try #require(mirror.local(self.home))
-        for raw in ["../x", "a/b", ".", "..", "/etc/passwd", ""] {
+        let longest = String(repeating: "a", count: Int(NAME_MAX))
+        for raw in ["../x", "a/b", ".", "..", "/etc/passwd", "", longest + "a"] {
             #expect(HookServer.originTool(rawSessionID: raw, home: home) == nil, "\(raw)")
         }
         #expect(HookServer.originTool(rawSessionID: UUID().uuidString, home: home) == .claudeCode)
+        #expect(HookServer.originTool(rawSessionID: longest, home: home) == .claudeCode)
 
         let (store, server) = rig()
         var answers: [Data] = []

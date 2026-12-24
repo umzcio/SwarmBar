@@ -67,9 +67,10 @@ struct HookRequestReader {
         guard available >= header.contentLength else { return .incomplete }
         let bodyStart = buffer.startIndex + header.end
         let bodySlice = Data(buffer[bodyStart..<(bodyStart + header.contentLength)])
-        let parsed = (try? JSONSerialization.jsonObject(with: bodySlice)) as? [String: Any]
+        let parsed = StrictJSONObject.parsed(bodySlice) as? [String: Any]
         // An empty body is legitimate for some events; a non-empty body that is
         // not a JSON object is not, and must not be routed as if it were empty.
+        // Nor is one that could end the app or stall it if it were read.
         if parsed == nil, !bodySlice.isEmpty { return .malformed }
         return .complete(HookServer.Request(
             path: header.path, accountLabel: header.account, token: header.token,
