@@ -388,9 +388,9 @@ final class SessionStore {
     /// store has settled after a change (as alerts are), so a poll's passing
     /// flicker does not restart the clock, and a different request, or the
     /// same text asked again, does.
-    @ObservationIgnored private var approvalShownAt: [UUID: ApprovalShown] = [:]
+    private var approvalShownAt: [UUID: ApprovalShown] = [:]
 
-    private struct ApprovalShown {
+    private struct ApprovalShown: Equatable {
         let prompt: ApprovalPrompt
         let eventID: String?
         var at: Date
@@ -424,7 +424,7 @@ final class SessionStore {
             }
             shown[session.id] = last
         }
-        approvalShownAt = shown
+        if approvalShownAt != shown { approvalShownAt = shown }
         attentionShown = rows.map { ($0.id, $0.status) }
     }
 
@@ -455,6 +455,12 @@ final class SessionStore {
               shown.prompt == prompt, shown.eventID == session.attentionEventID
         else { return false }
         return clock().timeIntervalSince(shown.at) >= approveSettleInterval
+    }
+
+    /// Since when the row's Approve has been waiting to count, for the
+    /// button to look it. Nil once it does.
+    func approveWaitsSince(_ session: AgentSession) -> Date? {
+        approvalHasSettled(session) ? nil : approvalShownAt[session.id]?.at
     }
 
     /// Local sessions whose keystroke answer is on its way. A second click

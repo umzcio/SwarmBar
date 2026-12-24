@@ -37,7 +37,8 @@ struct ApprovalRowPlacementTests {
         }
     }
 
-    /// The middle of a button as it is drawn, to within a point.
+    /// The middle of a button as it is drawn, to within a point: a faint one
+    /// measures a hair smaller.
     private struct Spot: Equatable {
         let x: CGFloat, y: CGFloat
         static func == (one: Spot, other: Spot) -> Bool {
@@ -108,8 +109,8 @@ struct ApprovalRowPlacementTests {
 
         /// Every Approve as it is drawn, top first, found by its color: the
         /// only orange wider than a letter, beside Claude Code's chip, which
-        /// rows drawn here leave out.
-        func drawnApproves() throws -> [Spot] {
+        /// rows drawn here leave out. `strength` is how orange it is.
+        func drawnApproves() throws -> [(spot: Spot, strength: CGFloat)] {
             layout()
             // Two pixels to a point on any screen, or none.
             let scale: CGFloat = 2
@@ -120,13 +121,13 @@ struct ApprovalRowPlacementTests {
             bitmap.size = host.bounds.size
             host.cacheDisplay(in: host.bounds, to: bitmap)
             let bytes = try #require(bitmap.bitmapData), step = bitmap.samplesPerPixel
-            /// Red less blue: nearly 1 for orange, 0.2 for the line around a
-            /// request, and 0 for any gray.
+            /// Red less blue: nearly 1 for orange, 0.38 where that is faint,
+            /// 0.2 for the line around a request, and 0 for any gray.
             func orange(_ x: Int, _ y: Int) -> CGFloat {
                 let pixel = bytes + y * bitmap.bytesPerRow + x * step
                 return CGFloat(Int(pixel[0]) - Int(pixel[2])) / 255
             }
-            var found: [CGRect] = []
+            var found: [(frame: CGRect, strength: CGFloat)] = []
             for y in 0..<bitmap.pixelsHigh {
                 var x = 0
                 while x < bitmap.pixelsWide {
@@ -135,18 +136,20 @@ struct ApprovalRowPlacementTests {
                     let width = CGFloat(x - start) / scale
                     if width >= 15 {
                         let line = CGRect(x: CGFloat(start) / scale, y: CGFloat(y) / scale, width: width, height: 1 / scale)
+                        let strength = orange((start + x) / 2, y)
                         // The label breaks the lines through its middle, and
                         // no button is as tall as this.
-                        if let last = found.indices.last, line.maxY - found[last].minY < 28 {
-                            found[last] = found[last].union(line)
+                        if let last = found.indices.last, line.maxY - found[last].frame.minY < 28 {
+                            found[last].frame = found[last].frame.union(line)
+                            found[last].strength = max(found[last].strength, strength)
                         } else {
-                            found.append(line)
+                            found.append((line, strength))
                         }
                     }
                     x += 1
                 }
             }
-            return found.map { Spot(x: $0.midX, y: $0.midY) }
+            return found.map { (Spot(x: $0.frame.midX, y: $0.frame.midY), $0.strength) }
         }
 
         /// Scrolls to the end of the list, as a person would.
@@ -234,12 +237,12 @@ struct ApprovalRowPlacementTests {
         popover.store.approvalResponder = nil
         popover.store.remoteActions = panes
         popover.store.noteRemotePanesChanged()
-        let before = try popover.drawnApproves()
+        let before = try popover.drawnApproves().map(\.spot)
         popover.wait(600)
 
         panes.unreachable = []
         popover.store.noteRemotePanesChanged()
-        let after = try popover.drawnApproves()
+        let after = try popover.drawnApproves().map(\.spot)
         try #require(before.count == 1 && after.count == 2)
         #expect((before[0] == after[1]) == popover.store.approvalHasSettled(below), "\(before) to \(after)")
         #expect(popover.store.approvalHasSettled(below) == compact)
@@ -289,12 +292,12 @@ struct ApprovalRowPlacementTests {
         var row = approval("ls", tool: .codex)
         row.lastActivityAt = .now - 310
         let popover = Popover([row], compact: true, scale: scale)
-        let place = try #require(try popover.drawnApproves().first)
+        let place = try #require(try popover.drawnApproves().first).spot
         let longest: TimeInterval = 100 * 3_600 - 1
         for age in [0, 9, 10, 59, 60, 70, 599, 3_599, 3_600, 28_799, longest, 45] {
             row.lastActivityAt = .now - age
             popover.store.sync(tool: .codex, sessions: [row])
-            #expect(try popover.drawnApproves() == [place], "\(ElapsedTimeText.format(age))")
+            #expect(try popover.drawnApproves().map(\.spot) == [place], "\(ElapsedTimeText.format(age))")
         }
         #expect(popover.approves(row))
         let font = NSFont.monospacedDigitSystemFont(ofSize: SwarmText.meta.size * scale.factor, weight: .regular)
@@ -312,10 +315,10 @@ struct ApprovalRowPlacementTests {
         let popover = Popover([row], compact: compact, animations: false)
         try #require(popover.list).scrollerStyle = .legacy
         for rows in [working, []] {
-            let before = try #require(try popover.drawnApproves().first).x
+            let before = try #require(try popover.drawnApproves().first).spot.x
             popover.wait(600)
             popover.store.sync(tool: .antigravity, sessions: rows)
-            let after = try #require(try popover.drawnApproves().first).x
+            let after = try #require(try popover.drawnApproves().first).spot.x
             guard compact else {
                 #expect(abs(after - before) < 1)
                 #expect(popover.store.approvalHasSettled(row))
@@ -340,10 +343,10 @@ struct ApprovalRowPlacementTests {
         let row = approval("ls", tool: .codex)
         let working = (1...30).map { session(.working(activity: "Step \($0)"), tool: .antigravity) }
         let popover = Popover([row], compact: compact, animations: false)
-        let place = try popover.drawnApproves()
+        let place = try popover.drawnApproves().map(\.spot)
         for rows in [working, [], working] {
             popover.store.sync(tool: .antigravity, sessions: rows)
-            #expect(try popover.drawnApproves() == place)
+            #expect(try popover.drawnApproves().map(\.spot) == place)
             let bar = rows.isEmpty ? 0 : NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy)
             #expect(popover.list?.contentView.frame.width == 380 - bar)
         }
@@ -356,10 +359,10 @@ struct ApprovalRowPlacementTests {
     @Test(arguments: [false, true]) func aRowThatGrowsMovesTheRowsBelowIt(compact: Bool) throws {
         let rows = ["ls", "ls -l", "make"].map { approval($0, tool: .codex) }
         let popover = Popover(rows, compact: compact)
-        let before = try popover.drawnApproves()
+        let before = try popover.drawnApproves().map(\.spot)
         // Two or three lines about what was sent, or one compact one.
         popover.store.noteKeysAnswered(rows[1].id, allow: true)
-        let after = try popover.drawnApproves()
+        let after = try popover.drawnApproves().map(\.spot)
         try #require(before.count == 3 && after.count == 2)
         #expect(popover.store.attention.map(\.id) == rows.map(\.id))
         #expect(after[0] == before[0])
@@ -410,6 +413,28 @@ struct ApprovalRowPlacementTests {
                 #expect(popover.approves(row), "not scrolled")
             }
         }
+    }
+
+    /// A click the store would refuse lands on a button that looks it, and
+    /// one that counts on a button that looks like it does: from the moment
+    /// the popover opens on a request that has waited.
+    @Test(arguments: [false, true]) func approveIsFaintUntilItCounts(compact: Bool) async throws {
+        let rows = [approval("ls", tool: .codex), approval("make", tool: .codex)]
+        let popover = Popover(rows, compact: compact, animations: false)
+        let full = try popover.drawnApproves().map(\.strength)
+        #expect(full.count == 2 && full.allSatisfy { $0 > 0.6 }, "\(full)")
+
+        popover.store.deny(rows[0])
+        let faint = try popover.drawnApproves().map(\.strength)
+        #expect(faint.count == 1 && faint.allSatisfy { $0 < 0.6 * full[0] }, "\(faint) after \(full)")
+
+        popover.wait(SessionStore.approveSettle)
+        let deadline = ContinuousClock.now + .seconds(10)
+        while try popover.drawnApproves().map(\.strength) != [full[1]], ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(try popover.drawnApproves().map(\.strength) == [full[1]])
+        #expect(popover.approves(rows[1]))
     }
 
     /// What one account on a watched host can post for a session of its own,
