@@ -1,28 +1,49 @@
 #!/bin/sh
 """:"
 # sh reads these lines and python sees one string. The narrow sudo rule has
-# the kernel run this file as root, so the python that runs it is chosen
-# here, before any python can run. On macOS /usr/bin/python3 only launches
-# the python of the selected developer directory, which may be an Xcode a
-# user owns, so root runs the Command Line Tools' own python instead, and
-# only while every file of it, and every directory above it, is root's and
-# writable by nobody else. Each program is named by absolute path: sudo on
-# macOS passes the caller's PATH through. root_python_framework_ok applies
-# the same rule before the sudo rule is installed.
-if [ "$(/usr/bin/id -u)" = 0 ] && [ "$(/usr/bin/uname -s)" = Darwin ]; then
-  f=/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework
-  above="/ /Library /Library/Developer /Library/Developer/CommandLineTools
-    /Library/Developer/CommandLineTools/Library
-    /Library/Developer/CommandLineTools/Library/Frameworks"
-  for d in $above; do
-    [ -z "$(/usr/bin/find "$d" -prune '(' '!' -user 0 -o -perm -0020 -o -perm -0002 ')' -print 2>&1)" ] || f=
-  done
-  if [ -n "$f" ] && [ -d "$f" ] && [ ! -L "$f" ] && [ -x "$f/Versions/Current/bin/python3" ] &&
-      [ -z "$(/usr/bin/find "$f" '(' '!' -user 0 -o '(' '!' -type l '(' -perm -0020 -o -perm -0002 ')' ')' ')' -print 2>&1)" ]; then
-    exec "$f/Versions/Current/bin/python3" -I "$0" "$@"
+# the kernel run this file as root, so the python that runs it, and the
+# environment it runs in, are chosen here, before any python can run. On
+# macOS /usr/bin/python3 only launches the python of the selected developer
+# directory, which may be an Xcode a user owns, so root runs the Command
+# Line Tools' own python instead, and only while every file of it, and every
+# directory above it, is root's and writable by nobody else. Each program is
+# named by absolute path: sudo on macOS passes the caller's PATH through.
+# root_python_framework_ok applies the same rule before the sudo rule is
+# installed.
+#
+# Where sudoers passes the rest of the caller's environment on, that is
+# theirs to choose too, and libraries read it as they load, before any line
+# of python could clear it: OPENSSL_CONF names a file that can name code to
+# load. So root's python starts from an empty environment. It keeps who
+# called sudo and the locale, unless that is a path, which would name a file
+# to load as well (sudo's own test: no "/" and no "%"), and gets a fixed
+# PATH. ROOT_ENVIRONMENT below lists the same names.
+if [ "$(/usr/bin/id -u)" = 0 ]; then
+  p=/usr/bin/python3
+  if [ "$(/usr/bin/uname -s)" = Darwin ]; then
+    f=/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework
+    above="/ /Library /Library/Developer /Library/Developer/CommandLineTools
+      /Library/Developer/CommandLineTools/Library
+      /Library/Developer/CommandLineTools/Library/Frameworks"
+    for d in $above; do
+      [ -z "$(/usr/bin/find "$d" -prune '(' '!' -user 0 -o -perm -0020 -o -perm -0002 ')' -print 2>&1)" ] || f=
+    done
+    if [ -n "$f" ] && [ -d "$f" ] && [ ! -L "$f" ] && [ -x "$f/Versions/Current/bin/python3" ] &&
+        [ -z "$(/usr/bin/find "$f" '(' '!' -user 0 -o '(' '!' -type l '(' -perm -0020 -o -perm -0002 ')' ')' ')' -print 2>&1)" ]; then
+      p="$f/Versions/Current/bin/python3"
+    else
+      echo "swarmbar: no python here that only root can change; install the Command Line Tools (xcode-select --install)" >&2
+      exit 1
+    fi
   fi
-  echo "swarmbar: no python here that only root can change; install the Command Line Tools (xcode-select --install)" >&2
-  exit 1
+  set -- "$p" -I "$0" "$@"
+  for kept in "SUDO_UID=$SUDO_UID" "SUDO_USER=$SUDO_USER" "LANG=$LANG" "LC_ALL=$LC_ALL" "LC_CTYPE=$LC_CTYPE"; do
+    case "$kept" in
+      *=|*/*|*%*) ;;
+      *) set -- "$kept" "$@" ;;
+    esac
+  done
+  exec /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin "$@"
 fi
 exec /usr/bin/python3 -I "$0" "$@"
 ":"""
@@ -59,6 +80,32 @@ import sys
 if sys.argv[1:2] == ["probe"]:
     sys.dont_write_bytecode = True
 
+import os
+
+# All a root helper keeps of the environment it was started with: who called
+# sudo, and the locale. An allowlist, because what any library reads is not
+# this file's to know: a variable left in could choose where root writes
+# (TMPDIR, TEMP, TMP) or what it loads (OPENSSL_CONF). The sh prologue keeps
+# the same names and sets the same PATH.
+ROOT_ENVIRONMENT = ("SUDO_UID", "SUDO_USER", "LANG", "LC_ALL", "LC_CTYPE")
+ROOT_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
+
+
+def drop_callers_environment():
+    """Leaves this process ROOT_ENVIRONMENT and ROOT_PATH. A value holding a
+    "/" or a "%" goes too: a locale named by a path is a file to load."""
+    for name, value in list(os.environ.items()):
+        if name not in ROOT_ENVIRONMENT or "/" in value or "%" in value:
+            del os.environ[name]
+    os.environ["PATH"] = ROOT_PATH
+
+
+# Before anything else is imported. The prologue has already done it for the
+# installed helper, but `sudo python3 -` (the probe) and `sudo python3 file
+# apply -` start here, and hashlib reads OpenSSL's configuration as it loads.
+if __name__ == "__main__" and os.geteuid() == 0:
+    drop_callers_environment()
+
 import base64
 import collections
 import errno
@@ -67,7 +114,6 @@ import fnmatch
 import hashlib
 import http.server
 import json
-import os
 import platform
 import queue
 import re
@@ -5667,6 +5713,59 @@ def doctor_identity(home, executable, found=None):
     return {"user": uid, "group": gid, "extra_groups": supplementary_groups(user, gid)}
 
 
+def same_entry(info, other):
+    return (info.st_dev, info.st_ino) == (other.st_dev, other.st_ino)
+
+
+def kimi_probe_home(readable):
+    """A new directory holding the probe config and nothing else, for doctor
+    to be pointed at, as its path. `readable` lets another user's doctor
+    read it: the config names a bogus event and nothing more, so there is
+    nothing in it to keep private. Raises OSError.
+
+    Root writes here, so once the directory is made it is only ever reached
+    through a descriptor, opened without following a link; the config is
+    created in it, never opened; and both get their modes through their
+    descriptors. Whoever could rename either, or put a link in its place,
+    then changes nothing outside. A directory of root's own moved into its
+    place would still be opened up to everyone, so it must also be as it
+    was made, empty and owned by whoever made the config. And if either
+    name no longer leads to what was made, doctor is not run on it."""
+    path = tempfile.mkdtemp(prefix="swarmbar-kimi-")
+    directory, config = os.open(path, DIRECTORY_FLAGS), None
+    try:
+        made = os.fstat(directory)
+        if os.listdir(directory):
+            raise OSError(errno.EPERM, "the directory made for it was replaced")
+        config = os.open("config.toml", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                         0o600, dir_fd=directory)
+        with os.fdopen(config, "w") as handle:
+            handle.write(KIMI_PROBE_CONFIG)
+            handle.flush()
+            if os.fstat(config).st_uid != made.st_uid:
+                raise OSError(errno.EPERM, "the directory made for it was replaced")
+            if readable:
+                os.fchmod(config, 0o644)
+                os.fchmod(directory, 0o755)
+            if not same_entry(os.fstat(config), os.stat("config.toml", dir_fd=directory,
+                                                        follow_symlinks=False)) \
+                    or not same_entry(made, os.lstat(path)):
+                raise OSError(errno.EPERM, "the directory made for it was replaced")
+    except BaseException:
+        # Only the entry made here goes, and the directory only once it is
+        # empty: what is in one that was put in its place is not this one's.
+        try:
+            if config is not None:
+                os.unlink("config.toml", dir_fd=directory)
+            os.rmdir(path)
+        except OSError:
+            pass
+        raise
+    finally:
+        os.close(directory)
+    return path
+
+
 def kimi_events(request):
     """{binary, home}: the hook event names that build accepts, asked as
     the owner of the home being configured, as {"events": [...]}, or
@@ -5691,16 +5790,11 @@ def kimi_events(request):
     ids = doctor_identity(home, executable, found)
     if ids is None:
         return {"events": None, "error": "will not run %s for %s" % (executable, home)}
-    temp = tempfile.mkdtemp(prefix="swarmbar-kimi-")
     try:
-        config = os.path.join(temp, "config.toml")
-        with open(config, "w") as handle:
-            handle.write(KIMI_PROBE_CONFIG)
-        if ids:
-            # Its owner must read the config. It names a bogus event and
-            # nothing else, so there is nothing in it to keep private.
-            os.chmod(temp, 0o755)
-            os.chmod(config, 0o644)
+        temp = kimi_probe_home(readable=bool(ids))
+    except OSError as error:
+        return {"events": None, "error": "cannot make a config for doctor: %s" % error_text(error)}
+    try:
         real_home = os.path.realpath(home)
         if ids:
             # Never root's PATH for another user: the system's, then the
@@ -6652,6 +6746,24 @@ def trusted_root_path(candidates=ROOT_PATH_CANDIDATES):
                     if real_directory(directory) and root_only_path(directory))
 
 
+def root_temporary_directory(candidates=("/tmp", "/var/tmp")):
+    """The first of `candidates` where root may make a file that nobody else
+    can rename or replace: root's own directory, reached through directories
+    only root can change, and sticky if others may write in it. None when
+    there is none."""
+    for path in candidates:
+        try:
+            real = os.path.realpath(path)
+            info = os.stat(real)
+        except OSError:
+            continue
+        if stat_module.S_ISDIR(info.st_mode) and info.st_uid == 0 \
+                and (info.st_mode & stat_module.S_ISVTX or only_owner_can_write(info)) \
+                and root_only_path(os.path.dirname(real)):
+            return real
+    return None
+
+
 def pin_root_path():
     """Replaces PATH with trusted_root_path() when this runs as root, before
     anything starts a program. Under sudo the caller's PATH can arrive
@@ -6659,17 +6771,18 @@ def pin_root_path():
     visudo, and whatever those start) would otherwise be the caller's
     choice of program, run as root.
 
-    The rest of what the helper reads from its environment goes too: the
-    SWARMBAR_HELPER_* test overrides, which name homes outright with no
-    owned_home check, and TMUX_TMPDIR, which names where servers are
-    looked for. A sudoers that passes the caller's environment would hand
-    every one of them to root."""
+    Everything else the caller's environment could choose goes too
+    (drop_callers_environment). That takes the SWARMBAR_HELPER_* test
+    overrides, which name homes outright with no owned_home check, and
+    TMUX_TMPDIR, which names where servers are looked for. Temporary files
+    go where only root can move them, never where a variable, or the
+    working directory python falls back on, would put them."""
     if os.geteuid() != 0:
         return
+    drop_callers_environment()
     os.environ["PATH"] = trusted_root_path() or "/usr/bin:/bin"
-    for name in list(os.environ):
-        if name.startswith("SWARMBAR_HELPER_") or name == "TMUX_TMPDIR":
-            del os.environ[name]
+    # Root's own directory on every system, if one it may not write in.
+    tempfile.tempdir = root_temporary_directory() or "/"
 
 
 def fsync_directory(directory):

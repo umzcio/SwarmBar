@@ -6470,6 +6470,115 @@ class KimiEventsTests(unittest.TestCase):
                     return handle.read().split(")")[-1].split()[0] == "Z"
             self.assertTrue(wait_until(gone, 5), keep)
 
+    def swapped(self, swap):
+        """kimi_events as root for this test's home, with `swap` called on
+        the directory it makes as soon as it exists, as whoever owns the
+        directory above it could. Returns the reply."""
+        real = tempfile.mkdtemp
+
+        def mkdtemp(*args, **kwargs):
+            made = real(*args, **dict(kwargs, dir=self.root))
+            swap(made)
+            return made
+        with mock.patch.object(os, "geteuid", return_value=os.geteuid()), \
+                mock.patch.object(helper, "doctor_identity",
+                                  return_value={"user": os.geteuid(), "group": os.getegid()}), \
+                mock.patch.object(helper.tempfile, "mkdtemp", mkdtemp), \
+                mock.patch.object(helper, "run_command",
+                                  mock.Mock(side_effect=AssertionError("ran"))):
+            return self.events()
+
+    def victim(self):
+        """A directory and a file in it only their owner can read."""
+        directory = os.path.join(self.root, "victim")
+        os.mkdir(directory, 0o700)
+        path = os.path.join(directory, "config.toml")
+        with open(path, "w") as handle:
+            handle.write("keep\n")
+        os.chmod(path, 0o600)
+        return directory, path
+
+    def assert_untouched(self, directory, path):
+        self.assertEqual(stat.S_IMODE(os.stat(directory).st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        self.assertEqual(os.listdir(directory), ["config.toml"])
+        with open(path) as handle:
+            self.assertEqual(handle.read(), "keep\n")
+
+    def test_a_probe_directory_swapped_for_a_link_redirects_nothing(self):
+        directory, path = self.victim()
+
+        def swap(made):
+            os.rename(made, made + ".aside")
+            os.symlink(directory, made)
+        result = self.swapped(swap)
+        self.assertIsNone(result["events"])
+        self.assertTrue(result["error"])
+        self.assert_untouched(directory, path)
+
+    def test_a_probe_directory_swapped_for_another_of_roots_opens_nothing(self):
+        # Not a link, and owned as the one that was made: whoever owns the
+        # directory above both can rename one over the other.
+        directory, path = self.victim()
+        moved = []
+
+        def swap(made):
+            os.rename(made, made + ".aside")
+            os.rename(directory, made)
+            moved.append(made)
+        result = self.swapped(swap)
+        self.assertIsNone(result["events"])
+        self.assertTrue(result["error"])
+        self.assertEqual(stat.S_IMODE(os.stat(moved[0]).st_mode), 0o700)
+        with open(os.path.join(moved[0], "config.toml")) as handle:
+            self.assertEqual(handle.read(), "keep\n")
+
+    def test_a_probe_config_swapped_for_a_link_redirects_nothing(self):
+        directory, path = self.victim()
+        # In place before the config is made.
+        result = self.swapped(lambda made: os.symlink(path, os.path.join(made, "config.toml")))
+        self.assertIsNone(result["events"])
+        self.assertTrue(result["error"])
+        self.assert_untouched(directory, path)
+        # And put there after, before its mode is set.
+        real, swaps = os.open, []
+
+        def opened(name, flags, mode=0o777, *, dir_fd=None):
+            fd = real(name, flags, mode, dir_fd=dir_fd)
+            if os.path.basename(str(name)) == "config.toml" and flags & os.O_CREAT:
+                swaps.append(name)
+                os.unlink(name, dir_fd=dir_fd)
+                os.symlink(path, name, dir_fd=dir_fd)
+            return fd
+        with mock.patch.object(helper.os, "open", opened):
+            result = self.swapped(lambda made: None)
+        self.assertEqual(len(swaps), 1)
+        self.assertIsNone(result["events"])
+        self.assertTrue(result["error"])
+        self.assert_untouched(directory, path)
+
+    def test_a_probe_directory_swapped_late_never_reaches_doctor(self):
+        directory, path = self.victim()
+        real = os.fchmod
+
+        def fchmod(fd, mode):
+            real(fd, mode)
+            for name in os.listdir(self.root):
+                if name.startswith("swarmbar-kimi-") and not os.path.islink(os.path.join(self.root, name)):
+                    os.rename(os.path.join(self.root, name), os.path.join(self.root, "aside"))
+                    os.symlink(directory, os.path.join(self.root, name))
+        with mock.patch.object(helper.os, "fchmod", fchmod):
+            result = self.swapped(lambda made: None)
+        self.assertIsNone(result["events"])
+        self.assertTrue(result["error"])
+        self.assert_untouched(directory, path)
+
+    def test_no_place_for_the_probe_is_an_answer(self):
+        with mock.patch.object(helper.tempfile, "mkdtemp", side_effect=OSError(28, "No space left")):
+            result = self.events()
+        self.assertIsNone(result["events"])
+        self.assertIn("No space left", result["error"])
+
     def test_root_home_vets_where_the_symlink_itself_lives(self):
         # The realpath is root's alone, but the name it was found by sits in
         # a directory someone else can write, who could point it anywhere.
@@ -6968,7 +7077,7 @@ class UnreapedChildTests(unittest.TestCase):
         self.assertFalse([w for w in warnings if self.b in w], warnings)
         client = post_hook(self.b, "Stop", {"session_id": "s"})
         self.addCleanup(client.close)
-        self.assertEqual(read_response(client)[2], {})
+        self.assertEqual(read_response(client, timeout=20)[2], {})
         # Every snapshot tries the home again. The children it leaves behind
         # are bounded, and past the bound none is started.
         for _ in range(helper.MAX_UNREAPED + 5):
@@ -7518,7 +7627,15 @@ class ApplyTests(unittest.TestCase):
 
 class RootPathTests(unittest.TestCase):
     """Under the narrow sudo rule the caller's PATH can reach the root
-    helper whole. Nothing it names may choose a program root runs."""
+    helper whole. Nothing it names may choose a program root runs. Nor may
+    anything else in their environment, where sudoers passes it on, choose
+    where root writes or what its libraries load."""
+
+    def setUp(self):
+        # pin_root_path chooses this for the whole process.
+        tempdir = mock.patch.object(tempfile, "tempdir", tempfile.tempdir)
+        tempdir.start()
+        self.addCleanup(tempdir.stop)
 
     def test_interpreter_is_named_by_absolute_path(self):
         path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "swarmbar-helper.py")
@@ -7571,7 +7688,8 @@ class RootPathTests(unittest.TestCase):
         shared = tempfile.mkdtemp(prefix="swarmbar-shared-")
         self.addCleanup(shutil.rmtree, shared, True)
         planted = {"SWARMBAR_HELPER_HOMES": shared, "SWARMBAR_HELPER_STEP_CHILD": "1",
-                   "SWARMBAR_HELPER_ANYTHING": "x", "TMUX_TMPDIR": shared}
+                   "SWARMBAR_HELPER_ANYTHING": "x", "TMUX_TMPDIR": shared,
+                   "TMPDIR": shared, "TEMP": shared, "TMP": shared}
         with mock.patch.dict(os.environ, planted), \
                 mock.patch.object(helper.os, "geteuid", return_value=0), \
                 mock.patch.object(helper, "trusted_root_path", return_value="/usr/bin:/bin"):
@@ -7579,6 +7697,11 @@ class RootPathTests(unittest.TestCase):
             for name in planted:
                 # Never assertNotIn: its message would print the environment.
                 self.assertFalse(name in os.environ, name)
+            # And what root makes for itself goes where only root can move
+            # it: root's own directory, sticky wherever others may write.
+            made = os.stat(tempfile.gettempdir())
+            self.assertEqual(made.st_uid, 0)
+            self.assertTrue(made.st_mode & stat.S_ISVTX or not made.st_mode & 0o022)
             with mock.patch.object(helper, "home_candidates", return_value=[shared]), \
                     mock.patch.object(helper, "owned_home", return_value=False):
                 self.assertEqual(helper.home_dirs(), [])
@@ -7590,6 +7713,103 @@ class RootPathTests(unittest.TestCase):
                 importlib.util.spec_from_file_location("swarmbar_helper_fresh", _spec.origin))
             fresh.__spec__.loader.exec_module(fresh)
         self.assertIsNone(fresh.STEP_CHILD)
+
+    # What a sudoers that keeps the caller's environment would hand to root.
+    # Each names a file or directory some library reads, or writes in.
+    PLANTED = {"TMPDIR": "/planted", "TEMP": "/planted", "TMP": "/planted",
+               "OPENSSL_CONF": "/planted/openssl.cnf", "OPENSSL_MODULES": "/planted",
+               "SSL_CERT_FILE": "/planted/ca.pem", "LOCPATH": "/planted", "TZ": ":/planted/zone",
+               "HOME": "/planted", "LD_PRELOAD": "/planted/x.so", "PATH": "/planted",
+               "SWARMBAR_HELPER_HOMES": "/planted", "TMUX_TMPDIR": "/planted", "SUDO_COMMAND": "x"}
+
+    def test_root_keeps_only_the_named_variables(self):
+        # An allowlist: the next variable some library turns out to read is
+        # already gone.
+        kept = {"SUDO_UID": "1000", "SUDO_USER": "a", "LANG": "en_US.UTF-8", "LC_CTYPE": "C.UTF-8"}
+        with mock.patch.dict(os.environ, dict(self.PLANTED, SOMETHING_NEW="/planted", **kept), clear=True), \
+                mock.patch.object(helper.os, "geteuid", return_value=0), \
+                mock.patch.object(helper, "trusted_root_path", return_value="/usr/bin:/bin"):
+            helper.pin_root_path()
+            self.assertEqual(dict(os.environ), dict(kept, PATH="/usr/bin:/bin"))
+        # A locale may be named by a path, which a library then loads.
+        for value in ("/planted/locale", "../planted", "%s"):
+            with mock.patch.dict(os.environ, {"LANG": value, "LC_ALL": value, "LC_CTYPE": "C"}, clear=True), \
+                    mock.patch.object(helper.os, "geteuid", return_value=0):
+                helper.pin_root_path()
+                self.assertEqual(sorted(os.environ), ["LC_CTYPE", "PATH"], value)
+
+    def test_roots_temporary_directory_is_one_only_root_controls(self):
+        mine = os.path.realpath(tempfile.mkdtemp(prefix="swarmbar-callers-"))
+        self.addCleanup(shutil.rmtree, mine, True)
+        with mock.patch.dict(os.environ, dict((name, mine) for name in ("TMPDIR", "TEMP", "TMP"))), \
+                mock.patch.object(helper.os, "geteuid", return_value=0), \
+                mock.patch.object(tempfile, "tempdir", None):
+            helper.pin_root_path()
+            chosen = tempfile.gettempdir()
+        info = os.stat(chosen)
+        self.assertNotEqual(os.path.realpath(chosen), mine)
+        self.assertEqual(info.st_uid, 0)
+        self.assertTrue(info.st_mode & stat.S_ISVTX or not info.st_mode & 0o022, oct(info.st_mode))
+        # Never one another user owns, or can write without the sticky bit,
+        # or could move out of the way. With none left root makes nothing.
+        loose = os.path.join(mine, "loose")
+        os.mkdir(loose)
+        os.chmod(loose, 0o777)
+        self.assertIsNone(helper.root_temporary_directory((mine, loose, mine + "/missing")))
+        real = os.stat
+        with mock.patch.object(helper.os, "stat", lambda path, *a, **k: os.stat_result(
+                [stat.S_IFDIR | 0o777, 0, 0, 2, 0, 0, 0, 0, 0, 0])
+                if path == loose else real(path, *a, **k)), \
+                mock.patch.object(helper, "root_only_path", return_value=True):
+            self.assertIsNone(helper.root_temporary_directory((loose,)))
+        with mock.patch.object(helper, "root_temporary_directory", return_value=None), \
+                mock.patch.object(helper.os, "geteuid", return_value=0), \
+                mock.patch.dict(os.environ, {"TMPDIR": mine}), \
+                mock.patch.object(tempfile, "tempdir", None):
+            helper.pin_root_path()
+            self.assertFalse(tempfile.gettempdir().startswith(mine))
+
+    def test_the_callers_environment_is_gone_before_any_library_loads(self):
+        # `sudo python3 -` and `sudo python3 file apply -` start without the
+        # prologue, and OpenSSL reads OPENSSL_CONF, which can name code to
+        # load, as soon as hashlib is imported.
+        watch = (
+            "import json, os, runpy, sys\n"
+            "os.geteuid = lambda: 0\n"
+            "seen = {}\n"
+            "class Watch(object):\n"
+            "    def find_spec(self, name, path=None, target=None):\n"
+            "        seen.setdefault(name, sorted(os.environ))\n"
+            "sys.meta_path.insert(0, Watch())\n"
+            "sys.modules.pop('hashlib', None); sys.modules.pop('_hashlib', None)\n"
+            "sys.argv = [sys.argv[1], 'apply', '']\n"
+            "try:\n"
+            "    runpy.run_path(sys.argv[0], run_name='__main__')\n"
+            "except SystemExit:\n"
+            "    pass\n"
+            "print(json.dumps([seen, sorted(os.environ)]))\n")
+        done = subprocess.run([sys.executable, "-I", "-B", "-c", watch, HELPER_PATH],
+                              env=dict(self.PLANTED, LANG="C.UTF-8", SUDO_UID="1000"),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+        self.assertEqual(done.returncode, 0, done.stderr.decode())
+        said, report = done.stdout.decode().splitlines()
+        self.assertIn("cannot read the setup operations", said)
+        seen, left = json.loads(report)
+        allowed = {"LANG", "PATH", "SUDO_UID"}
+        for name in ("hashlib", "_hashlib", "tempfile"):
+            if name in seen:
+                self.assertEqual(set(seen[name]) - allowed, set(), name)
+        self.assertIn("_hashlib", seen)
+        self.assertEqual(set(left) - allowed, set())
+
+    def test_a_login_users_environment_is_their_own(self):
+        if os.geteuid() == 0:
+            self.skipTest("runs as root")
+        with mock.patch.dict(os.environ, self.PLANTED, clear=True):
+            before = tempfile.tempdir
+            helper.pin_root_path()
+            self.assertEqual(dict(os.environ), self.PLANTED)
+            self.assertEqual(tempfile.tempdir, before)
 
     def test_login_user_keeps_their_path(self):
         with mock.patch.dict(os.environ, {"PATH": "/opt/mine/bin:/usr/bin"}):
@@ -7604,8 +7824,10 @@ class RootPathTests(unittest.TestCase):
 
 
 HELPER_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "swarmbar-helper.py")
-PROLOGUE_CONDITION = '[ "$(/usr/bin/id -u)" = 0 ] && [ "$(/usr/bin/uname -s)" = Darwin ]'
-PROLOGUE_EXEC = 'exec "$f/Versions/Current/bin/python3" -I "$0" "$@"'
+PROLOGUE_ROOT = '[ "$(/usr/bin/id -u)" = 0 ]'
+PROLOGUE_DARWIN = '[ "$(/usr/bin/uname -s)" = Darwin ]'
+PROLOGUE_EXEC = 'exec /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin "$@"'
+PROLOGUE_PLAIN = 'exec /usr/bin/python3 -I "$0" "$@"'
 PROLOGUE_ANCESTORS = ("/ /Library /Library/Developer /Library/Developer/CommandLineTools "
                       "/Library/Developer/CommandLineTools/Library "
                       "/Library/Developer/CommandLineTools/Library/Frameworks")
@@ -7638,16 +7860,22 @@ class RootInterpreterTests(unittest.TestCase):
         os.symlink("3.9", os.path.join(top, "Versions", "Current"))
         return top
 
-    def prologue(self, top=None, ancestors="", owner=None, condition="true"):
+    def prologue(self, top=None, ancestors="", owner=None, root=True, darwin=True,
+                 python=None, env=None, shell="/bin/sh"):
         """The helper's sh prologue, adjusted to run here: as this user, on
-        a synthetic framework, printing what it would exec."""
+        a synthetic framework, printing what it would exec. With `python`,
+        a stand-in for /usr/bin/python3, it really runs that instead."""
         with open(HELPER_PATH) as handle:
             text = handle.read()
         script = text[:text.index('\n":"""\n')] + "\n"
-        replacements = [(PROLOGUE_CONDITION, condition),
-                        (PROLOGUE_EXEC, PROLOGUE_EXEC.replace("exec", "echo", 1) + "; exit 0"),
-                        ('exec /usr/bin/python3 -I "$0" "$@"',
-                         'echo /usr/bin/python3 -I "$0" "$@"; exit 0')]
+        replacements = [(PROLOGUE_ROOT, "true" if root else "false"),
+                        (PROLOGUE_DARWIN, "true" if darwin else "false")]
+        if python is None:
+            replacements += [(PROLOGUE_EXEC, PROLOGUE_EXEC.replace("exec /usr/bin/env -i", "echo")
+                              + "; exit 0"),
+                             (PROLOGUE_PLAIN, PROLOGUE_PLAIN.replace("exec", "echo") + "; exit 0")]
+        else:
+            replacements.append(("p=/usr/bin/python3", "p='%s'" % python))
         if top is not None:
             replacements.append((helper.ROOT_PYTHON_FRAMEWORK, top))
         if owner is not None:
@@ -7661,8 +7889,51 @@ class RootInterpreterTests(unittest.TestCase):
         path = os.path.join(self.base, "prologue.sh")
         with open(path, "w") as handle:
             handle.write(script)
-        return subprocess.run(["/bin/sh", path, "serve"], stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE)
+        return subprocess.run([shell, path, "serve"], stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, env=env)
+
+    def chosen(self, done):
+        """The python and its first option, after the environment it gets."""
+        words = done.stdout.decode().split()
+        while words and "=" in words[0]:
+            words.pop(0)
+        return words[:2]
+
+    def test_roots_python_starts_from_an_empty_environment(self):
+        # OPENSSL_CONF alone would load code as python imports hashlib, so
+        # clearing it from python would be too late.
+        python = os.path.join(self.base, "a python")
+        with open(python, "w") as handle:
+            handle.write("#!%s -I\nimport json, os, sys\nprint(json.dumps([dict(os.environ), sys.argv[1:]]))\n"
+                         % sys.executable)
+        os.chmod(python, 0o755)
+        path = os.path.join(self.base, "prologue.sh")
+        kept = {"SUDO_UID": "1000", "SUDO_USER": "a * b", "LANG": "en_US.UTF-8", "LC_CTYPE": "C.UTF-8"}
+        for shell in ("/bin/sh", "/bin/dash", "/bin/bash", "/usr/bin/dash", "/usr/bin/bash"):
+            if not os.path.exists(shell):
+                continue
+            env = dict(RootPathTests.PLANTED, LC_ALL="/planted/locale", **dict(kept, **{"AN ODD NAME": "x"}))
+            done = self.prologue(darwin=False, python=python, env=env, shell=shell)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            seen, arguments = json.loads(done.stdout.decode())
+            # macOS gives every process this one, whatever it was started with.
+            seen.pop("__CF_USER_TEXT_ENCODING", None)
+            self.assertEqual(seen, dict(kept, PATH=helper.ROOT_PATH), shell)
+            self.assertEqual(arguments, ["-I", path, "serve"], shell)
+            # Nothing set is nothing passed, not an empty value: sudo's
+            # absence and an empty SUDO_UID are not the same to the helper.
+            done = self.prologue(darwin=False, python=python, env={"SUDO_UID": ""}, shell=shell)
+            seen, _ = json.loads(done.stdout.decode())
+            self.assertNotIn("SUDO_UID", seen, shell)
+            # python sets this one itself when it is started with no locale.
+            self.assertEqual(set(seen) - {"__CF_USER_TEXT_ENCODING", "LC_CTYPE"}, {"PATH"}, shell)
+
+    def test_the_prologue_and_python_keep_the_same_names(self):
+        with open(HELPER_PATH) as handle:
+            text = handle.read()
+        listed = " ".join('"%s=$%s"' % (name, name) for name in helper.ROOT_ENVIRONMENT)
+        self.assertIn("  for kept in %s; do\n" % listed, text)
+        self.assertIn("exec /usr/bin/env -i PATH=%s " % helper.ROOT_PATH, text)
 
     def test_the_prologue_names_the_framework_the_helper_checks(self):
         with open(HELPER_PATH) as handle:
@@ -7683,15 +7954,16 @@ class RootInterpreterTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
 
     def test_anyone_else_and_other_systems_keep_usr_bin_python3(self):
-        done = self.prologue(condition="false")
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(done.stdout.decode().split()[:2], ["/usr/bin/python3", "-I"])
+        for options in ({"root": False}, {"root": False, "darwin": False}, {"darwin": False}):
+            done = self.prologue(**options)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(self.chosen(done), ["/usr/bin/python3", "-I"], options)
 
     def test_a_framework_only_its_owner_can_change_runs(self):
         top = self.framework()
         done = self.prologue(top, owner=self.me)
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(done.stdout.decode().split()[:2],
+        self.assertEqual(self.chosen(done),
                          [os.path.join(top, "Versions", "Current", "bin", "python3"), "-I"])
         self.assertTrue(helper.root_python_framework_ok(top, owner=self.me, stop=self.base))
 
@@ -7744,7 +8016,7 @@ class RootInterpreterTests(unittest.TestCase):
     def test_this_macs_command_line_tools_python_qualifies(self):
         done = self.prologue()
         self.assertEqual(done.returncode, 0, done.stderr)
-        python = done.stdout.decode().split()[0]
+        python = self.chosen(done)[0]
         self.assertTrue(python.startswith(helper.ROOT_PYTHON_FRAMEWORK + "/"), python)
         self.assertTrue(helper.root_python_framework_ok())
 
