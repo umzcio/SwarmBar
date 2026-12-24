@@ -267,6 +267,8 @@ struct RemoteMirror: Sendable {
     /// each would lose its files to the other's spelling on every poll. So
     /// such a home is not written, swept (apply) or read
     /// (RemoteDiscovery.discover, `home`), whichever account came first.
+    /// One account's home under two names is not among them: the helper
+    /// lists it once (home_dirs in swarmbar-helper.py).
     ///
     /// One home inside another on the host too stays apart here as it does
     /// there. Everything a monitor reads in a home is beneath a dot
