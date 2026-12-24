@@ -8629,8 +8629,20 @@ class _QuietServer(socketserver.ThreadingUnixStreamServer):
     def service_actions(self):
         """Each time round the loop, at every poll and after every
         connection."""
+        self.hub.count()
         if self.ending:
             raise LoopEnded()
+
+    def get_request(self):
+        try:
+            return socketserver.ThreadingUnixStreamServer.get_request(self)
+        except OSError:
+            # Most likely there is no descriptor to spare, and on Linux the
+            # connection then goes on waiting. Without a rest the loop would
+            # be back for it at once, over and over, and its home would pay
+            # for what others had used up.
+            self.hub.stopped.wait(REFUSAL_SECONDS)
+            raise
 
     def verify_request(self, request, client_address):
         if self.hub.refuses():
@@ -8730,7 +8742,7 @@ class BrokerHandler(socketserver.BaseRequestHandler):
         if not hub.add_follower(conn):
             return
         try:
-            for line in read_lines(conn, lambda: hub.closing, MAX_REPLY_LINE):
+            for line in read_lines(conn, hub.stop_waiting, MAX_REPLY_LINE):
                 with hub.turn:
                     message = parse_line(line)
                 if message and message.get("type") == "reply":
@@ -8820,6 +8832,16 @@ class HookHome(object):
         now = thread_seconds()
         spent, self.counted.seconds = now - getattr(self.counted, "seconds", 0), now
         self.relay.charge(self.home, work=spent)
+
+    def stop_waiting(self):
+        """Whether a thread that waits for something from this home is to
+        stop, which it asks each time it wakes with nothing to do. It pays for
+        having woken there and then, and what the home earns meanwhile covers
+        that many times over. Left until something came, a few microseconds
+        each time were seconds after a day, and a home's first requests after
+        a quiet weekend were turned away for them."""
+        self.count()
+        return self.closing
 
     def refuses(self):
         """Whether this home owes time, so that whoever is asking for some
@@ -8926,6 +8948,8 @@ class HookHome(object):
                 self.read_broker(conn)
                 if self.take_over():
                     return
+            # Each round is paid for as it is made: see stop_waiting.
+            self.count()
             if self.stopped.wait(LOCK_RETRY_SECONDS):
                 return
 
@@ -8977,7 +9001,7 @@ class HookHome(object):
         is dropped for that, since an owner sends no more than its home may,
         and what it does send may come bunched together."""
         try:
-            for line in read_lines(conn, lambda: self.closing, MAX_RELAYED_EVENT):
+            for line in read_lines(conn, self.stop_waiting, MAX_RELAYED_EVENT):
                 self.relay.charge(self.home, size=len(line))
                 message = parse_line(line)
                 if message is not None:
@@ -9340,6 +9364,8 @@ class HookHome(object):
                 break
             if held.done.wait(min(HOLD_POLL_SECONDS, remaining)):
                 break
+            # Each look is paid for as it is made: see stop_waiting.
+            self.count()
             if client_gone(held.conn):
                 gone = True
                 break

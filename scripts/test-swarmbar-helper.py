@@ -8987,6 +8987,199 @@ class WatchedLock(object):
         self.release()
 
 
+class HomeOverTimeTests(unittest.TestCase):
+    """What a home owes for the time its threads take must come of what is
+    sent there, never of how long the helper has been up. Its loops wake a
+    few times every few seconds whether or not anything comes, and what that
+    takes adds up to seconds a day. Here days pass by the relay's own clock,
+    and each thread is said to have had the part of them that waking takes."""
+
+    # Twenty microseconds, twice a second, as measured.
+    WAKING = 40e-6
+
+    def setUp(self):
+        self.home = os.path.realpath(tempfile.mkdtemp(dir="/tmp", prefix="sbt-"))
+        self.addCleanup(shutil.rmtree, self.home, True)
+        os.makedirs(os.path.join(self.home, ".swarmbar"))
+        open(os.path.join(self.home, ".swarmbar", "swarmbar-remote-hook.sh"), "w").close()
+        self.clock, self.waking, self.paid = FakeClock(), self.WAKING, {}
+        begin, count = threading.Thread.start, helper.HookHome.count
+
+        def beginning(thread):
+            thread.began = self.clock()
+            begin(thread)
+
+        def seconds():
+            now = self.clock()
+            return (now - getattr(threading.current_thread(), "began", now)) * self.waking
+
+        def paying(hub):
+            now = self.clock()
+            count(hub)
+            self.paid[threading.current_thread()] = now
+        for patch in (
+                mock.patch.dict(os.environ, {"SWARMBAR_HELPER_HOMES": self.home}),
+                mock.patch.object(helper, "LOCK_RETRY_SECONDS", 0.05),
+                mock.patch.object(helper, "SERVE_POLL_SECONDS", 0.05),
+                mock.patch.object(helper, "HOLD_POLL_SECONDS", 0.05),
+                mock.patch.object(helper, "BROKER_SEND_TIMEOUT", 0.2),
+                mock.patch.object(helper, "agent_processes", return_value=[]),
+                mock.patch.object(threading.Thread, "start", beginning),
+                mock.patch.object(helper, "thread_seconds", seconds),
+                mock.patch.object(helper.HookHome, "count", paying)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.relays = []
+
+    def relay(self):
+        """One more Mac's relay, once it serves the home or follows there."""
+        sink = EventSink()
+        relay = helper.HookRelay(emit=sink, clock=self.clock)
+        self.addCleanup(relay.close)
+        self.assertEqual(relay.refresh(), [])
+        self.relays.append(relay)
+        if len(self.relays) > 1:
+            self.assertTrue(wait_until(lambda: self.owner.follower_count() == len(self.relays) - 1))
+        return relay, sink
+
+    @property
+    def owner(self):
+        return self.relays[0].hubs[self.home]
+
+    def time_passes(self, seconds, waiting):
+        """The clock goes on by `seconds`, and the `waiting` threads that
+        only wait for something have all woken since, as they would many times
+        over. They are not waited for for long: one that does not pay when it
+        wakes never says that it woke."""
+        self.clock.advance(seconds)
+        now = self.clock()
+        for relay in self.relays:
+            relay.heard()
+        wait_until(lambda: sum(thread.is_alive() and at >= now for thread, at in list(self.paid.items()))
+                   >= waiting, 5)
+
+    def days_pass(self, days, waiting, each=lambda: None):
+        for _ in range(days):
+            # A day in one step is charged for in one step, so the home has a
+            # minute after it, in which it earns what it does all along.
+            self.time_passes(86400, waiting)
+            self.time_passes(60, 0)
+            each()
+
+    def assert_nothing_is_lost(self, sinks, answers_with):
+        """That a request made now is held, that every Mac hears of it, and
+        that the answer one of them gives is the one its agent gets. And that
+        what comes right behind it is heard as well."""
+        name = os.urandom(8).hex()
+        client = post_hook(self.home, "OpenCodePermission", {"sessionID": name})
+        self.addCleanup(client.close)
+        others = [post_hook(self.home, "Stop", {"session_id": name, "n": n}) for n in range(5)]
+        for other in others:
+            self.addCleanup(other.close)
+        for sink in sinks:
+            asked = sink.wait_for(lambda e: e.get("held") and e["body"].get("sessionID") == name)
+            self.assertIsNotNone(asked, "a Mac was not told")
+            self.assertTrue(wait_until(lambda: len(sink.matching(
+                lambda e: e.get("event") == "hook" and e["body"].get("session_id") == name)) == 5))
+        self.assertFalse(answered_within(client, 0.05))
+        self.assertEqual(answers_with.handle_reply({"rid": asked["rid"], "body": {"by": name}}), {"ok": True})
+        self.assertEqual(read_response(client)[2], {"by": name})
+        for relay in self.relays:
+            self.assertEqual(relay.owed(self.home), 0)
+            self.assertEqual(relay.dropped_warnings(), [])
+
+    def test_a_home_left_alone_for_a_week_owes_nothing(self):
+        # Its first requests after a quiet weekend were turned away for what
+        # its loops had used since the last one, and no Mac heard of them.
+        relay, sink = self.relay()
+        self.days_pass(7, waiting=2)
+        self.assert_nothing_is_lost([sink], relay)
+
+    def test_a_home_in_use_for_a_week_loses_nothing_when_a_second_mac_comes(self):
+        # Another Mac's connection was the first the broker's loop had had in
+        # all that time, and the home paid for the week in the next minutes.
+        relay, sink = self.relay()
+        self.days_pass(7, waiting=2, each=lambda: self.assert_nothing_is_lost([sink], relay))
+        second, heard = self.relay()
+        self.assert_nothing_is_lost([sink, heard], second)
+        self.assert_nothing_is_lost([sink, heard], relay)
+
+    def test_two_macs_that_heard_nothing_for_a_week_hear_what_comes(self):
+        # Each end of the connection between them wakes as well: the one was
+        # read no further for as long as its home then owed, and the home
+        # itself was turned away for the other.
+        relay, sink = self.relay()
+        second, heard = self.relay()
+        self.days_pass(7, waiting=4)
+        self.assert_nothing_is_lost([sink, heard], second)
+        self.days_pass(3, waiting=4)
+        # And one of them goes, unheard all the while.
+        self.relays.remove(second)
+        second.close()
+        self.assertTrue(wait_until(lambda: self.owner.follower_count() == 0))
+        self.assert_nothing_is_lost([sink], relay)
+
+    def test_a_follower_with_nobody_to_follow_for_a_week_reads_the_next_at_once(self):
+        # Somebody has the home's lock and does not answer. Trying again and
+        # again is what takes this one's time.
+        import fcntl
+        lock = os.open(os.path.join(self.home, ".swarmbar", "hook.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, lock)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        relay, sink = self.relay()
+        self.days_pass(7, waiting=1)
+        broker = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(broker.close)
+        broker.settimeout(10)
+        broker.bind(os.path.join(self.home, ".swarmbar", "broker.sock"))
+        broker.listen(1)
+        conn = broker.accept()[0]
+        self.addCleanup(conn.close)
+        conn.sendall(helper.encode_lines(
+            {"event": "hook", "rid": "r%d" % n, "path": "/hook/Stop", "body": {}} for n in range(20)))
+        self.assertTrue(wait_until(lambda: len(sink.events) == 20))
+        self.assertEqual(relay.dropped_warnings(), [])
+
+    def test_a_request_is_paid_for_while_it_waits(self):
+        # As long as one may, at a cost for waking that a slow host of many
+        # homes might have. In one sum at the end it is the home's next
+        # request that would have to pay.
+        relay, sink = self.relay()
+        self.waking = 0.05
+        client = post_hook(self.home, "OpenCodePermission", {"sessionID": "s"})
+        self.addCleanup(client.close)
+        asked = sink.wait_for(lambda e: e.get("held"))
+        for _ in range(11):
+            self.time_passes(30, waiting=3)
+        self.assertFalse(answered_within(client, 0.05))
+        self.assertEqual(relay.handle_reply({"rid": asked["rid"], "body": {}}), {"ok": True})
+        self.assertEqual(read_response(client)[2], {})
+        self.assert_nothing_is_lost([sink], relay)
+
+    def test_a_loop_that_cannot_accept_does_not_spin(self):
+        # With no descriptor to spare on Linux the connection goes on
+        # waiting, and the loop was back for it at once, over and over, at
+        # the expense of a home that others had left without one.
+        relay, _ = self.relay()
+        rests, tries = [], []
+        stopped, self.owner.stopped = self.owner.stopped, mock.Mock()
+        self.addCleanup(setattr, self.owner, "stopped", stopped)
+        self.owner.stopped.wait.side_effect = rests.append
+        full = OSError(errno.EMFILE, "Too many open files")
+
+        def accept(server):
+            tries.append(1)
+            if len(tries) < 20:
+                raise full
+            return real(server)
+        real = helper.socketserver.UnixStreamServer.get_request
+        with mock.patch.object(helper.socketserver.UnixStreamServer, "get_request", accept):
+            client = post_hook(self.home, "Stop", {})
+            self.addCleanup(client.close)
+            self.assertEqual(read_response(client)[2], {})
+        self.assertEqual(rests, [helper.REFUSAL_SECONDS] * 19)
+
+
 # A whole helper whose child that binds one home's sockets is held up until a
 # file is there. argv: the helper, that home, where the child is to write its
 # pid, and the file it waits for.
