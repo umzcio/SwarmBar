@@ -15,6 +15,28 @@ struct RemoteHostRegistryTests {
         #expect(registry.hosts.first?.approvalsOff == [])
     }
 
+    /// Watched as every user once, a host has root's helper on it until
+    /// someone takes it off, whichever way it is picked after and whatever
+    /// copy of it is written back.
+    @Test func aHostOnceWatchedAsEveryUserIsRememberedSo() {
+        let json = #"[{"id":"6F9619FF-8B86-D011-B42D-00C04FC964FF","alias":"devbox","displayName":"devbox","isEnabled":true}]"#
+        defaults.set(Data(json.utf8), forKey: RemoteHostStore.defaultsKey)
+        let registry = RemoteHostRegistry(defaults: defaults)
+        #expect(registry.hosts[0].rootHelper == nil)
+        var host = registry.hosts[0]
+        host.watchAs = .loginUser
+        registry.upsert(host)
+        host.rootHelper = false
+        registry.upsert(host.settingApprovals(false, for: .codex))
+        #expect(registry.hosts[0].rootHelper == true)
+        #expect(RemoteHostRegistry(defaults: defaults).hosts[0].rootHelper == true)
+        // One that never was isn't.
+        let other = RemoteHost(alias: "devbox-b", watchAs: .loginUser)
+        registry.upsert(other)
+        registry.upsert(other.settingApprovals(false, for: .codex))
+        #expect(registry.host(id: other.id)?.rootHelper == nil)
+    }
+
     @Test func upsertPersistsAndNotifies() {
         let registry = RemoteHostRegistry(defaults: defaults)
         var fired = 0

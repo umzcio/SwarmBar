@@ -41,10 +41,12 @@ protocol RemoteWizardServices: AnyObject {
     /// each row can stop its spinner on its own. Ending the stream early
     /// stops the probes still running.
     func probeAll(_ aliases: [String]) -> AsyncStream<(String, HostAssessmentInput)>
-    /// `loginEUID` and `loginUser` always come from the login user's own
-    /// probe, since `probe` may be root's view, which says nothing about
-    /// who will run the setup command.
-    func plan(probe: ProbeResult, watchAs: WatchAs, loginEUID: Int, loginUser: String) throws -> SetupPlan
+    /// `loginEUID`, `loginUser` and `loginSudoOK` always come from the login
+    /// user's own probe, since `probe` may be root's view, which says
+    /// nothing about who will run the setup command.
+    func plan(
+        probe: ProbeResult, watchAs: WatchAs, loginEUID: Int, loginUser: String, loginSudoOK: Bool
+    ) throws -> SetupPlan
     func undoPlan(probe: ProbeResult, watchAs: WatchAs, loginEUID: Int, loginUser: String) throws -> SetupPlan
     /// Makes the plan's changes over a one-shot helper channel, reporting
     /// each change's outcome by its index in `plan.changes`.
@@ -53,9 +55,13 @@ protocol RemoteWizardServices: AnyObject {
     ) async
     /// The release the setup command downloads the helper from.
     var helperVersion: String { get }
-    /// The helper's sha256, which the setup command checks. nil when the
-    /// app bundle has no helper, so there is no command to show.
+    /// The helper's sha256, which the setup command checks and an installed
+    /// root helper is judged by. nil when the app bundle has no helper, so
+    /// there is no command to show.
     var helperSHA256: String? { get }
+    /// The bridge files a plan writes, which the ones on a host are judged
+    /// by. nil when the app bundle has none.
+    var bundledBridges: BundledBridges? { get }
 }
 
 /// The remote hosts wizard as a state machine: intro, checking, the pick,
@@ -136,7 +142,13 @@ final class RemoteWizardModel {
     static let nothingToInstall = "Nothing to install. Answers are keystrokes in tmux."
     /// ps failed, so which sessions are in tmux is unknown, not none.
     static let tmuxUnknown = "SwarmBar couldn't list the processes on this host, so it can't tell which sessions are in tmux."
-    static let sudoersPath = "/etc/sudoers.d/swarmbar"
+    /// A plan that isn't for every home the host is watched for.
+    static let homesLeftOut = "This plan leaves out homes with too many agent profiles to set up at once."
+    static let homesLeftOutOfUndo = "This plan leaves out homes that SwarmBar couldn't read, or with too many agent "
+        + "profiles to undo at once. Its changes may still be in them."
+    static let otherHomesNotUndone =
+        "SwarmBar can't look at the other users' homes right now. Its changes may still be in them."
+    nonisolated static let sudoersPath = "/etc/sudoers.d/swarmbar"
     /// Answered with keystrokes or walked by label, so nothing is installed
     /// for them.
     static let keystrokeTools: [AgentTool] = [.codex, .grokBuild, .antigravity]
@@ -150,7 +162,7 @@ final class RemoteWizardModel {
     }
 
     static func noHomeMessage(user: String) -> String {
-        "Couldn't find a home folder for \(user) on this host."
+        DisplayText.line("Couldn't find a home folder for \(user) on this host.")
     }
 
     private(set) var step: Step = .intro
@@ -232,7 +244,7 @@ final class RemoteWizardModel {
     @ObservationIgnored private var generation = 0
 
     private struct Artifacts {
-        var command: Result<String, SetupCommand.Unavailable>
+        var command: Result<SetupCommand.Command, SetupCommand.Unavailable>
         var prompt: SetupCommand.Prompt
     }
 
@@ -493,33 +505,83 @@ final class RemoteWizardModel {
     /// do and why SwarmBar can't. A skipped change is not one: nothing is
     /// needed there, so it stays in its tool's group.
     func handEdits(for alias: String) -> [String] {
-        plans[alias]?.changes.filter { $0.action == .byHand }.map(\.description) ?? []
+        WizardCopy.listedEdits(plans[alias]?.changes.filter { $0.action == .byHand }.map(\.description) ?? [])
     }
 
     /// Every change but the hand edits, grouped by tool in AgentTool order,
     /// with a line for each keystroke tool the host has, since those need
     /// nothing installed. The command also installs the helper and the sudo
-    /// rule, which no PlannedChange stands for, so its list says so too.
+    /// rule, which no PlannedChange stands for, so its list says so too, and
+    /// leaves out what it has no room for.
     func changeGroups(for alias: String, forCommand: Bool = false) -> [ChangeGroup] {
         guard let plan = plans[alias] else { return [] }
         let present = presentTools(alias)
+        let noRoom = forCommand ? commandOmitted(alias) : []
+        let changes = plan.changes.indices.filter { plan.changes[$0].action != .byHand && !noRoom.contains($0) }
+            .map { plan.changes[$0] }
         var groups: [ChangeGroup] = []
         for tool in AgentTool.allCases {
-            var lines = plan.changes.filter { $0.tool == tool && $0.action != .byHand }.map(\.description)
+            var lines = changes.filter { $0.tool == tool }.map(\.description)
             if Self.keystrokeTools.contains(tool) && present.contains(tool) {
                 lines.append(Self.nothingToInstall)
             }
-            if !lines.isEmpty { groups.append(ChangeGroup(title: tool.label, lines: lines)) }
+            if !lines.isEmpty { groups.append(ChangeGroup(title: tool.label, lines: WizardCopy.listed(lines))) }
         }
-        var shared = plan.changes.filter { $0.tool == nil && $0.action != .byHand }.map(\.description)
-        if forCommand {
-            if plan.installHelper { shared.append("Install SwarmBar's helper at \(plan.helperDestination)") }
-            if let user = plan.sudoersUser {
-                shared.append("Let \(user) run SwarmBar's helper as root, in \(Self.sudoersPath)")
-            }
-        }
-        if !shared.isEmpty { groups.append(ChangeGroup(title: "Shared", lines: shared)) }
+        let shared = changes.filter { $0.tool == nil }.map(\.description)
+            + (forCommand ? commandOnlyChanges(for: alias) : [])
+        if !shared.isEmpty { groups.append(ChangeGroup(title: "Shared", lines: WizardCopy.listed(shared))) }
         return groups
+    }
+
+    /// What only the setup command can put in place, because it needs the
+    /// user's own password: root's helper, and the sudo rule that runs it.
+    func commandOnlyChanges(for alias: String) -> [String] {
+        guard let plan = plans[alias] else { return [] }
+        var lines: [String] = []
+        if plan.installHelper { lines.append("Install SwarmBar's helper at \(plan.helperDestination)") }
+        if let user = plan.sudoersUser {
+            lines.append("Let \(user) run SwarmBar's helper as root, in \(Self.sudoersPath)")
+        }
+        return lines
+    }
+
+    /// What the sheet says where a path has no change to list. Never that
+    /// the host needs none while the command has one the agent can't make,
+    /// or while there are homes the plan is not for.
+    func nothingListed(for alias: String) -> String {
+        if !commandOnlyChanges(for: alias).isEmpty { return "Nothing for the agent to change." }
+        return coversEveryHome(alias)
+            ? "Nothing to change on this host." : "Nothing to change in the homes this plan covers."
+    }
+
+    /// Whether the host's plan is for every home it is watched for. For
+    /// every user that takes root's view, or a login that is root itself:
+    /// planned from any other login's own, the rest were not looked at.
+    private func coversEveryHome(_ alias: String) -> Bool {
+        guard let plan = plans[alias], let input = inputs[alias], !plan.homesLeftOut else { return false }
+        return plan.watchAs == .loginUser || input.root != nil || input.user?.euid == 0
+    }
+
+    /// What setting this host up is for, as the pick says it. Some of it is
+    /// nothing the changes in step 3 could tell or clear, such as a home
+    /// that couldn't be read, and without it a host that never got done said
+    /// only that there was nothing to change. None of it holds up an undo.
+    func reasons(for alias: String) -> [String] {
+        guard mode == .setUp, case .needsSetup(let reasons)? = rows.first(where: { $0.id == alias })?.assessment?.status
+        else { return [] }
+        return reasons
+    }
+
+    /// What the host's plan doesn't cover, where `reasons` doesn't say it.
+    func planWarning(for alias: String) -> String? {
+        guard let plan = plans[alias], !coversEveryHome(alias) else { return nil }
+        switch mode {
+        case .setUp:
+            let isSaid = reasons(for: alias).contains(HostAssessment.homesLeftOutReason)
+            return plan.homesLeftOut && !isSaid ? Self.homesLeftOut : nil
+        case .undo:
+            return plan.homesLeftOut ? Self.homesLeftOutOfUndo : Self.otherHomesNotUndone
+        }
     }
 
     /// The probe a host is judged on as it is watched, and the account
@@ -649,7 +711,39 @@ final class RemoteWizardModel {
 
     /// The setup command, or why there is none. nil before there is a plan.
     func command(for alias: String) -> Result<String, SetupCommand.Unavailable>? {
-        artifacts[alias]?.command
+        artifacts[alias]?.command.map(\.text)
+    }
+
+    /// The changes the setup command has no room for.
+    private func commandOmitted(_ alias: String) -> Set<Int> {
+        guard case .success(let command)? = artifacts[alias]?.command else { return [] }
+        return Set(command.omitted)
+    }
+
+    /// Said beside a setup command that doesn't make every change.
+    func commandNotice(for alias: String) -> String? {
+        guard let plan = plans[alias] else { return nil }
+        let omitted = commandOmitted(alias).sorted().map { plan.changes[$0].description }
+        return omitted.isEmpty ? nil : WizardCopy.notice(WizardCopy.commandHasNoRoom, omitted)
+    }
+
+    /// Said beside the paste prompt: what it leaves out, under the way that
+    /// can make it here. SwarmBar can make all of it where it can make any,
+    /// but not all of it is always in the command.
+    func pasteNotices(for alias: String) -> [String] {
+        guard let plan = plans[alias], let prompt = prompt(for: alias) else { return [] }
+        let command = if case .success = command(for: alias) { true } else { false }
+        let noRoom = commandOmitted(alias).intersection(prompt.omitted)
+        func lines(_ isIncluded: (Int) -> Bool) -> [String] {
+            prompt.omitted.filter(isIncluded).map { plan.changes[$0].description }
+        }
+        let groups = canLetSwarmBarDoIt(alias)
+            ? [(WizardCopy.omissionsLead(letSwarmBar: true, command: command && noRoom.isEmpty),
+                pasteOmissions(for: alias) + commandOnlyChanges(for: alias))]
+            : [(WizardCopy.omissionsLead(letSwarmBar: false, command: command),
+                lines { !noRoom.contains($0) } + commandOnlyChanges(for: alias)),
+               (WizardCopy.commandHasNoRoom, lines(noRoom.contains))]
+        return groups.filter { !$0.1.isEmpty }.map { WizardCopy.notice($0.0, $0.1) }
     }
 
     func prompt(for alias: String) -> SetupCommand.Prompt? {
@@ -667,7 +761,7 @@ final class RemoteWizardModel {
     /// root view is still being taken, since the plan is about to change.
     /// A run that leaves the host not done returns to its step 3, which
     /// shows the fresh plan with all three paths: nothing is written that
-    /// the screen did not list first.
+    /// the screen did not list, or count, first.
     func makeChanges() async {
         guard !isBusy, let index = currentIndex, let alias = currentAlias, let plan = plans[alias],
               canLetSwarmBarDoIt(alias)
@@ -828,9 +922,7 @@ final class RemoteWizardModel {
             row.isChecking = false
             if row.problem != Self.unusableAlias { row.problem = nil }
         }
-        let suggested = watchAs[alias] != nil ? nil : HostAssessment.assess(
-            user: outcome.user, root: outcome.root, failure: outcome.failure, watchAs: nil
-        ).suggestedWatchAs
+        let suggested = watchAs[alias] != nil ? nil : assess(outcome, watchAs: nil).suggestedWatchAs
         if let suggested {
             seed { watchAs[alias] = suggested }
             watchAsChanged(alias, byUser: false)
@@ -850,12 +942,18 @@ final class RemoteWizardModel {
 
     private func reassess(_ alias: String) {
         guard let input = inputs[alias] else { return }
-        let assessment = HostAssessment.assess(
-            user: input.user, root: input.root, failure: input.failure, watchAs: watchAs[alias])
+        let assessment = assess(input, watchAs: watchAs[alias])
         setRow(alias) { row in
             row.assessment = assessment
             if !Self.canCheck(row) { row.isChecked = false }
         }
+    }
+
+    /// Judged by what the plan and the command would install, so a host is
+    /// never told to run a command that has nothing for it.
+    private func assess(_ input: HostAssessmentInput, watchAs: WatchAs?) -> HostAssessment {
+        HostAssessment.assess(user: input.user, root: input.root, failure: input.failure, watchAs: watchAs,
+                              helperSHA256: services.helperSHA256, bridges: services.bundledBridges)
     }
 
     /// A host in step 3 is replanned whenever what it is judged on changes,
@@ -927,7 +1025,8 @@ final class RemoteWizardModel {
         do {
             let plan: SetupPlan = switch mode {
             case .setUp:
-                try services.plan(probe: probe, watchAs: chosen, loginEUID: user.euid, loginUser: user.user)
+                try services.plan(probe: probe, watchAs: chosen, loginEUID: user.euid, loginUser: user.user,
+                                  loginSudoOK: user.sudoOK)
             case .undo:
                 try services.undoPlan(probe: probe, watchAs: chosen, loginEUID: user.euid, loginUser: user.user)
             }
@@ -938,7 +1037,8 @@ final class RemoteWizardModel {
             restoringOrder[alias] = asked.isEmpty ? nil : asked
             setPlan(asked.isEmpty ? plan : plan.restoringOrder(), for: alias)
         } catch SetupPlanner.PlanError.noHome(let who) {
-            setRow(alias) { $0.problem = Self.noHomeMessage(user: who) }
+            let problem = probe.homesLeftOut ? HostAssessment.homesLeftOutReason : Self.noHomeMessage(user: who)
+            setRow(alias) { $0.problem = problem }
             return
         } catch {
             setRow(alias) { $0.problem = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription }
@@ -953,7 +1053,7 @@ final class RemoteWizardModel {
     private func setPlan(_ plan: SetupPlan?, for alias: String) {
         plans[alias] = plan
         artifacts[alias] = plan.map { plan in
-            let command: Result<String, SetupCommand.Unavailable> = services.helperSHA256.map {
+            let command: Result<SetupCommand.Command, SetupCommand.Unavailable> = services.helperSHA256.map {
                 SetupCommand.command(plan: plan, system: plan.system, version: services.helperVersion,
                                      helperSHA256: $0)
             } ?? .failure(.helperMissing)
@@ -990,14 +1090,16 @@ final class RemoteWizardModel {
 
     /// Setting up is done when the assessment says Ready, which knows
     /// nothing of the order the person asked to have back. Undoing is done
-    /// when a fresh look leaves nothing for the helper to remove.
+    /// when a fresh look at every watched home leaves nothing to take out:
+    /// not one that missed a home, nor one that leaves a config for the
+    /// person to edit, which still runs what an undo is to remove.
     private func isFinished(_ alias: String) -> Bool {
         switch mode {
         case .setUp:
             return rows.first { $0.id == alias }?.assessment?.status == .ready && restoringOrder[alias] == nil
         case .undo:
-            guard let plan = plans[alias] else { return false }
-            return !plan.changes.contains(where: \.isSent)
+            guard let plan = plans[alias], coversEveryHome(alias) else { return false }
+            return plan.leavesNothingToRemove
         }
     }
 
@@ -1029,7 +1131,7 @@ final class LiveRemoteWizardServices: RemoteWizardServices {
     static let helperMissing = HostProblem.other(SetupCommand.Unavailable.helperMissing.reason)
 
     private let runner: ProbeRunner?
-    private let bundled: BundledBridges?
+    let bundledBridges: BundledBridges?
     private let sshDirectory: URL
     private let home: URL
     let helperVersion: String
@@ -1044,7 +1146,7 @@ final class LiveRemoteWizardServices: RemoteWizardServices {
             .flatMap { try? Data(contentsOf: $0) }
         runner = helper.map { ProbeRunner(helperSource: $0) }
         helperSHA256 = helper.map(HelperInstaller.sha256)
-        bundled = BundledBridges.load(from: bundle)
+        bundledBridges = BundledBridges.load(from: bundle)
         helperVersion = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
     }
 
@@ -1150,10 +1252,13 @@ final class LiveRemoteWizardServices: RemoteWizardServices {
     /// writes its full list. That list is the one the local toggle writes on
     /// every Kimi and BearCode build, and every name in it is in both
     /// engines' enums.
-    func plan(probe: ProbeResult, watchAs: WatchAs, loginEUID: Int, loginUser: String) throws -> SetupPlan {
-        guard let bundled else { throw RemoteWizardError.bridgesMissing }
-        return try SetupPlanner.plan(probe: probe, watchAs: watchAs, bundled: bundled, kimiEvents: [:],
-                                     loginEUID: loginEUID, loginUser: loginUser)
+    func plan(
+        probe: ProbeResult, watchAs: WatchAs, loginEUID: Int, loginUser: String, loginSudoOK: Bool
+    ) throws -> SetupPlan {
+        guard let bundledBridges else { throw RemoteWizardError.bridgesMissing }
+        return try SetupPlanner.plan(probe: probe, watchAs: watchAs, bundled: bundledBridges, kimiEvents: [:],
+                                     loginEUID: loginEUID, loginUser: loginUser, loginSudoOK: loginSudoOK,
+                                     helperSHA256: helperSHA256)
     }
 
     func undoPlan(probe: ProbeResult, watchAs: WatchAs, loginEUID: Int, loginUser: String) throws -> SetupPlan {

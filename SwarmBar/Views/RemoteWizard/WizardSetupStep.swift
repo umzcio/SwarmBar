@@ -27,6 +27,11 @@ struct WizardSetupStep: View {
                 Text("Takes SwarmBar's hooks back out of this host. The host stays watched.")
                     .wizardMuted()
             }
+            let reasons = model.reasons(for: alias)
+            if !reasons.isEmpty {
+                Text(verbatim: reasons.joined(separator: "\n"))
+                    .wizardMuted()
+            }
             if row.isChecking {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
@@ -43,6 +48,9 @@ struct WizardSetupStep: View {
                 watchSection(alias, row)
             }
             if let warning = model.everyUserWarning(for: alias) {
+                WizardNotice(text: warning)
+            }
+            if let warning = model.planWarning(for: alias) {
                 WizardNotice(text: warning)
             }
             if let problem = row.problem {
@@ -192,7 +200,7 @@ struct WizardSetupStep: View {
             ) {
                 model.path[alias] = .swarmBar
             } detail: {
-                WizardChangeList(groups: model.changeGroups(for: alias))
+                WizardChangeList(groups: model.changeGroups(for: alias), empty: model.nothingListed(for: alias))
             }
             SettingsDivider()
             radio(
@@ -229,12 +237,7 @@ struct WizardSetupStep: View {
         if let prompt = model.prompt(for: alias) {
             WizardCodeBlock(text: prompt.text, copyLabel: "Copy prompt", maxHeight: 150)
         }
-        let omitted = model.pasteOmissions(for: alias)
-        if !omitted.isEmpty {
-            let command = if case .success = model.command(for: alias) { true } else { false }
-            WizardNotice(text: WizardCopy.omissionsLead(letSwarmBar: model.canLetSwarmBarDoIt(alias), command: command)
-                + "\n" + omitted.map { "• \($0)" }.joined(separator: "\n"))
-        }
+        ForEach(model.pasteNotices(for: alias), id: \.self) { WizardNotice(text: $0) }
         disclosure(alias, "paste", model.changeGroups(for: alias))
     }
 
@@ -247,6 +250,9 @@ struct WizardSetupStep: View {
                 .wizardMuted()
             WizardCodeBlock(text: text, copyLabel: "Copy command")
         }
+        if let notice = model.commandNotice(for: alias) {
+            WizardNotice(text: notice)
+        }
         disclosure(alias, "command", model.changeGroups(for: alias, forCommand: true))
     }
 
@@ -256,7 +262,7 @@ struct WizardSetupStep: View {
             get: { expanded.contains(key) },
             set: { if $0 { expanded.insert(key) } else { expanded.remove(key) } })
         ) {
-            WizardChangeList(groups: groups)
+            WizardChangeList(groups: groups, empty: model.nothingListed(for: alias))
                 .padding(.top, 4)
         } label: {
             Text("Show what it will change")

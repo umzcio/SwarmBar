@@ -55,9 +55,17 @@ struct WizardOutcomeList: View {
 
     var body: some View {
         let firstPending = changes.indices.first { progress[$0] == nil }
+        let drawn = WizardCopy.outcomesDrawn(progress, of: changes.count)
         VStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(changes.enumerated()), id: \.offset) { offset, change in
-                line(change.description, progress[offset], running: isWorking && offset == firstPending)
+            ForEach(drawn, id: \.self) { index in
+                line(DisplayText.line(changes[index].description), progress[index],
+                     running: isWorking && index == firstPending)
+            }
+            if let rest = WizardCopy.outcomesNotDrawn(progress, of: changes.count, drawn: drawn.count) {
+                Text(verbatim: rest)
+                    .wizardMuted()
+                    .padding(.leading, 37)
+                    .padding(.vertical, 5)
             }
             checkLine(allReported: firstPending == nil)
         }
@@ -73,7 +81,7 @@ struct WizardOutcomeList: View {
                     .swarmFont(.body)
                     .foregroundStyle(outcome == nil && !running ? .secondary : .primary)
                     .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityLabel("\(description), \(Self.state(outcome, running: running))")
+                    .accessibilityLabel(Text(verbatim: "\(description), \(Self.state(outcome, running: running))"))
                 if let text = Self.outcomeText(outcome) {
                     Text(verbatim: text)
                         .wizardMuted()

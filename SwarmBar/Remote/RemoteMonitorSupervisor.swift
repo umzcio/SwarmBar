@@ -39,6 +39,8 @@ final class RemoteMonitorSupervisor {
         var hiddenUsers: [String]
         /// Tools with state or a running agent in the view being watched.
         var tools: Set<AgentTool>
+        /// Root's installed helper was there, however the host is watched.
+        var rootHelper = false
     }
 
     @ObservationIgnored let store: SessionStore
@@ -208,7 +210,21 @@ final class RemoteMonitorSupervisor {
         let outcome = await prober(host.alias)
         // Removed, or pointed somewhere else, while the probe ran.
         guard let current = registry.host(id: id), current.alias == host.alias else { return }
-        checks[id] = Self.check(outcome, alias: current.alias, watchAs: current.watchAs)
+        publish(outcome, for: current)
+    }
+
+    /// Publishes a look at a host, and keeps with the host what it said of
+    /// root's helper: the check itself is gone with the next one that fails,
+    /// a change of pick, or the app.
+    private func publish(_ outcome: ProbeRunner.Outcome, for host: RemoteHost) {
+        let check = Self.check(outcome, alias: host.alias, watchAs: host.watchAs)
+        checks[host.id] = check
+        guard check.loginUser != nil, host.watchAs == .loginUser,
+              check.rootHelper ? host.rootHelper != true : host.rootHelper == nil
+        else { return }
+        var host = host
+        host.rootHelper = check.rootHelper
+        registry.upsert(host)
     }
 
     /// Every host, at most as many at once as the wizard probes.
@@ -248,11 +264,39 @@ final class RemoteMonitorSupervisor {
     enum Cleanup: Equatable {
         /// SwarmBar's own files are gone. `kept` names what stayed, such as
         /// a ~/.swarmbar still holding a bridge script Undo never removed.
-        case cleaned(kept: [String])
+        /// `rootUnknown` is that root's helper may have too, and that
+        /// nothing said.
+        case cleaned(kept: [String], rootUnknown: Bool = false)
         /// Another Mac is still watching, so nothing there was touched.
         case shared
         /// Nothing was removed on the host, and why.
         case failed(String)
+    }
+
+    /// What is known of root's helper on a host, and of the sudo rule for it.
+    enum RootFiles: Equatable {
+        /// Never put there, and a look found none.
+        case absent
+        /// There once, or never looked for, and the last look doesn't say.
+        case unknown
+        case there
+    }
+
+    /// One watched as every user has them. One that was, before it was
+    /// switched to the login user, may still: nothing took them off it then.
+    func rootFiles(_ host: RemoteHost) -> RootFiles {
+        if host.watchAs == .everyUser || checks[host.id]?.rootHelper == true { return .there }
+        return host.rootHelper == false ? .absent : .unknown
+    }
+
+    /// Whether the last poll heard from the host's helper. One that needs
+    /// setup answers too: what it needs is a newer helper, and until it has
+    /// one the old helper still runs, and can still delete itself.
+    private static func answers(_ reachability: RemoteReachability?) -> Bool {
+        switch reachability {
+        case .reachable?, .needsSetup?: true
+        case .connecting?, .unreachable?, nil: false
+        }
     }
 
     /// Hosts being removed right now.
@@ -272,34 +316,61 @@ final class RemoteMonitorSupervisor {
         }
         guard host.isEnabled else { return .failed("it wasn't being watched, so it wasn't asked") }
         guard let connection = connection(forHostID: id),
-              store.remoteReachability[host.displayName] == .reachable
+              Self.answers(store.remoteReachability[host.displayName])
         else { return .failed("it couldn't be reached") }
+        // Root's own helper answers for itself.
+        let rootFiles = host.watchAs == .loginUser ? rootFiles(host) : .absent
         do {
             let reply = try await requester(connection).request("uninstall", [:], timeout: .seconds(30))
-            return Self.cleanup(from: reply)
+            return Self.cleanup(from: reply, watchAs: host.watchAs, rootFiles: rootFiles)
         } catch {
             return .failed("it didn't answer")
         }
     }
 
+    /// The most of an uninstall reply that is read. It names a few paths a
+    /// home at most, and it is read on the main actor.
+    static let maxCleanupBytes = 1024 * 1024
+    /// Where the login user's own helper is, in that user's home.
+    nonisolated static let ownHelper = "/.swarmbar/swarmbar-helper"
+
     /// Pure: the helper's uninstall reply. Only an explicit success counts.
-    static func cleanup(from data: Data) -> Cleanup {
-        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-            return .failed("its reply couldn't be read")
-        }
+    /// The words and paths in it are the host's, and the note shows them.
+    ///
+    /// `rootFiles` is what is known of root's helper on a host watched as the
+    /// login user, from when it was watched as every user. The login user's
+    /// helper can't delete that one and says nothing about it, so unless the
+    /// reply names it, that is still all there is to know.
+    static func cleanup(
+        from data: Data, watchAs: WatchAs = .everyUser, rootFiles: RootFiles = .absent
+    ) -> Cleanup {
+        guard data.count <= maxCleanupBytes,
+              let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else { return .failed("its reply couldn't be read") }
         guard object["ok"] as? Bool == true else {
-            return .failed(object["error"] as? String ?? "it refused")
+            return .failed(DisplayText.line(object["error"] as? String ?? "it refused"))
         }
         if object["shared"] as? Bool == true { return .shared }
-        let kept = (object["kept"] as? [[String: Any]] ?? []).compactMap { $0["path"] as? String }
-        return .cleaned(kept: kept)
+        var kept = (object["kept"] as? [[String: Any]] ?? []).compactMap { $0["path"] as? String }
+        let named = kept + (object["removed"] as? [String] ?? [])
+        // The helper that answered runs from the login user's own home, the
+        // first it goes through. A root login's deletes the one in
+        // /usr/local/lib and not that one, and says only that its folder is
+        // still in use.
+        if watchAs == .loginUser, !named.contains(where: { $0.hasSuffix(ownHelper) }),
+           let folder = kept.first(where: { $0.hasSuffix("/.swarmbar") }) {
+            kept.append(folder + "/swarmbar-helper")
+        }
+        let isRootNamed = named.contains(HelperLaunch.rootHelperPath)
+        if rootFiles == .there && !isRootNamed { kept.append(HelperLaunch.rootHelperPath) }
+        return .cleaned(kept: kept.map { DisplayText.line($0) }, rootUnknown: rootFiles == .unknown && !isRootNamed)
     }
 
     /// The wizard's last look at a host it just finished with, taken the
     /// same way a check is, so there is no reason to look again.
     func adopt(_ outcome: ProbeRunner.Outcome, alias: String) {
         guard let host = registry.hosts.first(where: { $0.alias == alias }) else { return }
-        checks[host.id] = Self.check(outcome, alias: host.alias, watchAs: host.watchAs)
+        publish(outcome, for: host)
     }
 
     /// Drops a host's check, for when the wizard is about to change the
@@ -338,7 +409,8 @@ final class RemoteMonitorSupervisor {
             }
         }
         return HostCheck(assessment: assessment, alias: alias, watchAs: watchAs, loginUser: user.user,
-                         hiddenUsers: hidden, tools: tools)
+                         hiddenUsers: hidden, tools: tools,
+                         rootHelper: user.helper.contains { $0.path == HelperLaunch.rootHelperPath })
     }
 
     private func stop(_ id: UUID, deletingMirror: Bool) {

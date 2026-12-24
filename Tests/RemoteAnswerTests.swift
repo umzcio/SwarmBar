@@ -1023,13 +1023,185 @@ struct RemoteAnswerTests {
         #expect(old.registry.hosts.isEmpty)
     }
 
+    /// A host whose helper is out of date reads as needing setup while that
+    /// helper goes on answering, as root. Removing it asked nothing of it,
+    /// so the old helper and its sudo rule stayed, on the very hosts where
+    /// they most needed to go.
+    @Test func removingAHostThatNeedsSetupStillAsksItsHelper() async throws {
+        let needs = RemoteReachability.needsSetup(HelperInstaller.updateNeedsSetupMessage)
+        let rig = Rig(replies: [
+            "uninstall": #"{"ok":true,"shared":false,"removed":["/usr/local/lib/swarmbar-helper","/etc/sudoers.d/swarmbar"],"kept":[]}"#,
+        ])
+        rig.store.noteRemoteReachability(host: "devbox", needs)
+        #expect(await rig.supervisor.remove(hostID: rig.host.id) == .cleaned(kept: []))
+        #expect(await rig.helper.commands == ["uninstall"])
+        #expect(rig.registry.hosts.isEmpty)
+
+        let kept = Rig(replies: [
+            "uninstall": #"{"ok":true,"shared":false,"removed":[],"kept":[{"path":"/etc/sudoers.d/swarmbar","reason":"not the rule SwarmBar writes"}]}"#,
+        ])
+        kept.store.noteRemoteReachability(host: "devbox", needs)
+        #expect(await kept.supervisor.remove(hostID: kept.host.id) == .cleaned(kept: ["/etc/sudoers.d/swarmbar"]))
+
+        // An old helper may not know the command, and one that has gone
+        // quiet says nothing. Neither is a helper that is gone.
+        let old = Rig(replies: ["uninstall": #"{"ok":false,"error":"unknown command: uninstall"}"#])
+        old.store.noteRemoteReachability(host: "devbox", needs)
+        #expect(await old.supervisor.remove(hostID: old.host.id) == .failed("unknown command: uninstall"))
+        let quiet = Rig()
+        quiet.store.noteRemoteReachability(host: "devbox", needs)
+        #expect(await quiet.supervisor.remove(hostID: quiet.host.id) == .failed("it didn't answer"))
+        #expect(await quiet.helper.commands == ["uninstall"])
+        #expect(quiet.registry.hosts.isEmpty)
+    }
+
+    /// A probe of the login user's own, with or without root's helper there.
+    private static func login(rootHelper: Bool) -> ProbeRunner.Outcome {
+        (RemoteWizardModelTests.probe(
+            "devbox", helper: rootHelper ? [.init(path: HelperLaunch.rootHelperPath, sha256: nil)] : []), nil, nil)
+    }
+
+    private static let ownIsGone =
+        #"{"ok":true,"shared":false,"removed":["/home/u/.swarmbar/swarmbar-helper"],"kept":[]}"#
+
+    /// A host once watched as every user and since as just the login user
+    /// still has root's helper and its rule. The helper that answers now is
+    /// the login user's own: it can delete neither, and names neither.
+    @Test func removingAHostSaysWhenRootsHelperIsStillThere() async throws {
+        for (rootHelper, expected) in [(true, [HelperLaunch.rootHelperPath]), (false, [])] {
+            let rig = Rig(replies: ["uninstall": Self.ownIsGone])
+            rig.registry.remove(id: rig.host.id)
+            let host = RemoteHost(alias: "devbox", watchAs: .loginUser)
+            rig.registry.upsert(host)
+            rig.supervisor.reconcile()
+            rig.supervisor.prober = { _ in Self.login(rootHelper: rootHelper) }
+            await rig.supervisor.checkAgain(hostID: host.id)
+            rig.store.noteRemoteReachability(host: "devbox", .reachable)
+            let now = try #require(rig.registry.host(id: host.id))
+            #expect(rig.supervisor.rootFiles(now) == (rootHelper ? .there : .absent))
+            #expect(await rig.supervisor.remove(hostID: host.id) == .cleaned(kept: expected))
+        }
+        // Watched as every user, its files are root's whatever a check saw,
+        // and root's own helper says what it did with them.
+        let every = Rig(replies: ["uninstall": #"{"ok":true,"shared":false,"removed":[],"kept":[]}"#])
+        #expect(every.supervisor.rootFiles(every.host) == .there)
+        every.store.noteRemoteReachability(host: "devbox", .reachable)
+        #expect(await every.supervisor.remove(hostID: every.host.id) == .cleaned(kept: []))
+        // A root login's helper does delete root's copy, and says so.
+        let gone = Data(#"{"ok":true,"shared":false,"removed":["/usr/local/lib/swarmbar-helper"],"kept":[]}"#.utf8)
+        let stayed = Data(#"{"ok":true,"shared":false,"removed":[],"kept":[{"path":"/usr/local/lib/swarmbar-helper","reason":"x"}]}"#.utf8)
+        for known in [RemoteMonitorSupervisor.RootFiles.there, .unknown] {
+            #expect(RemoteMonitorSupervisor.cleanup(from: gone, rootFiles: known) == .cleaned(kept: []))
+            #expect(RemoteMonitorSupervisor.cleanup(from: stayed, rootFiles: known)
+                == .cleaned(kept: [HelperLaunch.rootHelperPath]))
+        }
+    }
+
+    /// The helper a login user watched as such runs is in that user's own
+    /// home. A root login's deletes the one in /usr/local/lib instead, and
+    /// says of its own only that the folder has something in it.
+    @Test func removingAHostSaysWhenTheHelperThatAnsweredIsStillThere() async throws {
+        func remove(_ removed: String, _ kept: String) async -> RemoteMonitorSupervisor.Cleanup? {
+            let rig = Rig(replies: ["uninstall": #"{"ok":true,"shared":false,"removed":[\#(removed)],"kept":[\#(kept)]}"#])
+            rig.registry.remove(id: rig.host.id)
+            rig.registry.upsert(RemoteHost(alias: "devbox", watchAs: .loginUser))
+            rig.supervisor.reconcile()
+            rig.supervisor.adopt(Self.login(rootHelper: false), alias: "devbox")
+            rig.store.noteRemoteReachability(host: "devbox", .reachable)
+            return await rig.supervisor.remove(hostID: rig.registry.hosts[0].id)
+        }
+        func inUse(_ folder: String) -> String { #"{"path":"\#(folder)","reason":"other files are still in it"}"# }
+        #expect(await remove("", inUse("/root/.swarmbar") + "," + inUse("/home/v/.swarmbar"))
+            == .cleaned(kept: ["/root/.swarmbar", "/home/v/.swarmbar", "/root/.swarmbar/swarmbar-helper"]))
+        // Said to be gone, by itself or with its folder, or said to be kept.
+        #expect(await remove(#""/home/u/.swarmbar/swarmbar-helper""#, inUse("/home/u/.swarmbar"))
+            == .cleaned(kept: ["/home/u/.swarmbar"]))
+        #expect(await remove(#""/home/u/.swarmbar/swarmbar-helper","/home/u/.swarmbar""#, "") == .cleaned(kept: []))
+        #expect(await remove("", inUse("/home/u/.swarmbar/swarmbar-helper"))
+            == .cleaned(kept: ["/home/u/.swarmbar/swarmbar-helper"]))
+        // Root's helper, watching every user, answers from where it deletes.
+        let every = Rig(replies: ["uninstall": #"{"ok":true,"shared":false,"removed":["/usr/local/lib/swarmbar-helper"],"kept":[\#(inUse("/home/v/.swarmbar"))]}"#])
+        every.store.noteRemoteReachability(host: "devbox", .reachable)
+        #expect(await every.supervisor.remove(hostID: every.host.id) == .cleaned(kept: ["/home/v/.swarmbar"]))
+    }
+
+    /// Whether root's helper is there was known only from the last check,
+    /// and that is gone with one that fails, with a change of pick, and with
+    /// the app. The note then said all of SwarmBar was off a host that root's
+    /// helper and its rule were still on.
+    @Test func rootsHelperIsNotForgottenWithTheCheckThatSawIt() async throws {
+        let unsure = RemoteMonitorSupervisor.Cleanup.cleaned(kept: [], rootUnknown: true)
+        let rig = Rig(replies: ["uninstall": Self.ownIsGone])
+        rig.registry.onChange = { [supervisor = rig.supervisor] in supervisor.reconcile() }
+        func files() -> RemoteMonitorSupervisor.RootFiles? {
+            rig.registry.host(id: rig.host.id).map(rig.supervisor.rootFiles)
+        }
+        // Picked the other way, and not looked at since.
+        var host = rig.host
+        host.watchAs = .loginUser
+        rig.registry.upsert(host)
+        #expect(files() == .unknown)
+        rig.supervisor.prober = { _ in Self.login(rootHelper: true) }
+        await rig.supervisor.checkAgain(hostID: host.id)
+        #expect(files() == .there)
+        // The next look can't connect, and then the host is back.
+        rig.supervisor.prober = { _ in (nil, nil, .timedOut) }
+        await rig.supervisor.checkAgain(hostID: host.id)
+        #expect(files() == .unknown)
+        rig.store.noteRemoteReachability(host: "devbox", .reachable)
+        #expect(rig.supervisor.checks.isEmpty)
+        #expect(files() == .unknown)
+        // Not seen this time is not that it was never there.
+        rig.supervisor.prober = { _ in Self.login(rootHelper: false) }
+        await rig.supervisor.checkAgain(hostID: host.id)
+        #expect(files() == .unknown)
+        #expect(await rig.supervisor.remove(hostID: host.id) == unsure)
+
+        // A look that finds it on a host never watched as every user is kept
+        // as well, and so is one that finds none, for a host as for the app.
+        for (rootHelper, after) in [(true, RemoteMonitorSupervisor.RootFiles.unknown), (false, .absent)] {
+            let defaults = UserDefaults(suiteName: "test-\(UUID())")!
+            let registry = RemoteHostRegistry(defaults: defaults)
+            let host = RemoteHost(alias: "devbox", watchAs: .loginUser)
+            registry.upsert(host)
+            let supervisor = RemoteMonitorSupervisor(store: rig.store, registry: registry) { _ in (IdleMonitor(), nil) }
+            #expect(supervisor.rootFiles(host) == .unknown)
+            // As the wizard hands over its last look.
+            supervisor.adopt((nil, nil, .timedOut), alias: "devbox")
+            #expect(registry.host(id: host.id)?.rootHelper == nil)
+            supervisor.adopt(Self.login(rootHelper: rootHelper), alias: "devbox")
+            #expect(registry.host(id: host.id).map(supervisor.rootFiles) == (rootHelper ? .there : .absent))
+            let relaunched = RemoteHostRegistry(defaults: defaults)
+            let next = RemoteMonitorSupervisor(store: rig.store, registry: relaunched) { _ in (IdleMonitor(), nil) }
+            #expect(relaunched.host(id: host.id).map(next.rootFiles) == after)
+        }
+    }
+
+    /// The wizard closed after the pick was changed, before it finished.
+    @Test func rootsHelperIsNotForgottenWithTheWizard() async throws {
+        let rig = Rig()
+        rig.registry.onChange = { [supervisor = rig.supervisor] in supervisor.reconcile() }
+        let services = FakeWizardServices()
+        services.outcomes = ["devbox": [Self.login(rootHelper: false)]]
+        let model = RemoteWizardModel(services: services, registry: rig.registry)
+        await model.startSetUp(alias: "devbox")
+        model.watchAs["devbox"] = .loginUser
+        model.cancel()
+        let host = try #require(rig.registry.host(id: rig.host.id))
+        #expect(host.watchAs == .loginUser)
+        #expect(rig.supervisor.rootFiles(host) == .unknown)
+    }
+
     /// An unreachable host is still removed from the list; it is just not
     /// asked anything.
     @Test func removingAnUnreachableHostSendsNothing() async throws {
-        let rig = Rig(replies: ["uninstall": #"{"ok":true,"shared":false,"removed":[],"kept":[]}"#])
-        #expect(await rig.supervisor.remove(hostID: rig.host.id) == .failed("it couldn't be reached"))
-        #expect(await rig.helper.commands.isEmpty)
-        #expect(rig.registry.hosts.isEmpty)
+        for reachability in [nil, .connecting, .unreachable("timed out")] as [RemoteReachability?] {
+            let rig = Rig(replies: ["uninstall": #"{"ok":true,"shared":false,"removed":[],"kept":[]}"#])
+            if let reachability { rig.store.noteRemoteReachability(host: "devbox", reachability) }
+            #expect(await rig.supervisor.remove(hostID: rig.host.id) == .failed("it couldn't be reached"))
+            #expect(await rig.helper.commands.isEmpty)
+            #expect(rig.registry.hosts.isEmpty)
+        }
     }
 
     /// A host turned off has no connection, and saying it was unreachable

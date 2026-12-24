@@ -64,7 +64,10 @@ actor ProbeRunner {
         self.runner = runner ?? ProbeRunner.sshRunner
     }
 
-    func probe(alias: String) async -> Outcome {
+    /// Not on the actor: a reply is read where it arrives, and one host's is
+    /// as long as that host likes. Read here one after another, it kept
+    /// every other host waiting.
+    nonisolated func probe(alias: String) async -> Outcome {
         // An alias that ssh could read as an option never reaches an argv.
         guard SSHConfigParser.isSafeAlias(alias) else { return (nil, nil, .other("unsafe alias")) }
         let user: ProbeResult
@@ -132,23 +135,27 @@ actor ProbeRunner {
         if let line = jsonLine(in: run.stdout) {
             let decoder = JSONDecoder()
             if let envelope = try? decoder.decode(ProbeResult.Envelope.self, from: line), !envelope.ok {
-                if let python = envelope.python, !supportsHelper(python: python) {
+                // The host's own words, which a row shows as they are.
+                if let python = DisplayText.line(envelope.python), !supportsHelper(python: python) {
                     return .failed(.pythonTooOld(python))
                 }
-                return .failed(.other(envelope.error ?? "The probe failed on the host"))
+                let said = DisplayText.line(envelope.error ?? "")
+                return .failed(.other(said.allSatisfy(\.isWhitespace) ? "The probe failed on the host" : said))
             }
             if var result = try? decoder.decode(ProbeResult.self, from: line) {
                 result.alias = alias
                 // The probe itself may run on an older python and still
                 // answer, but the helper that would be installed needs 3.9.
-                guard supportsHelper(python: result.python) else {
-                    return .failed(.pythonTooOld(result.python))
+                let python = DisplayText.line(result.python)
+                guard supportsHelper(python: python) else {
+                    return .failed(.pythonTooOld(python))
                 }
                 // Before any assessment or plan is made of it.
-                if let excess = result.excess() {
-                    return .failed(.other("The host's reply was too large to use: \(excess)"))
+                do {
+                    return .answered(try result.usable())
+                } catch {
+                    return .failed(.other(error.reason))
                 }
-                return .answered(result)
             }
         }
         if run.status == 0 && stderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -165,13 +172,22 @@ actor ProbeRunner {
         return (major, minor) >= (3, 9)
     }
 
+    /// The first line that opens with a brace, looked for a line at a time:
+    /// cut up front, 32 MB of one-letter lines were 16 million pieces.
     private static func jsonLine(in data: Data) -> Data? {
-        for line in data.split(separator: UInt8(ascii: "\n")) {
-            if let first = line.first(where: { $0 != UInt8(ascii: " ") }), first == UInt8(ascii: "{") {
-                return Data(line)
+        data.withUnsafeBytes { bytes in
+            guard let base = bytes.baseAddress else { return nil }
+            var start = 0
+            while start < bytes.count {
+                let newline = memchr(base + start, Int32(UInt8(ascii: "\n")), bytes.count - start)
+                let end = newline.map { base.distance(to: UnsafeRawPointer($0)) } ?? bytes.count
+                if bytes[start..<end].first(where: { $0 != UInt8(ascii: " ") }) == UInt8(ascii: "{") {
+                    return Data(bytes: base + start, count: end - start)
+                }
+                start = end + 1
             }
+            return nil
         }
-        return nil
     }
 
     // MARK: The real ssh

@@ -37,6 +37,22 @@ import Testing
             configs: configs, bridges: bridges, claudeDirs: claudeDirs, realHomes: realHomes)
     }
 
+    /// Letters and digits in no order, the same ones each time for a seed:
+    /// text a JSON string holds as it is and deflate can do little with.
+    static func noise(_ count: Int, seed: Int = 0) -> String {
+        let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".utf8)
+        var state = 0x9E37_79B9_7F4A_7C15 ^ (UInt64(seed) &* 0xBF58_476D_1CE4_E5B9)
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(count)
+        for _ in 0..<count {
+            state ^= state << 13
+            state ^= state >> 7
+            state ^= state << 17
+            bytes.append(alphabet[Int(state >> 58)])
+        }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
     static func missing(_ dirs: String...) -> [ProbeResult.ClaudeDir] {
         dirs.map { ProbeResult.ClaudeDir(path: $0, settings: "missing") }
     }
@@ -65,7 +81,7 @@ import Testing
     }
 
     static func command(_ plan: SetupPlan, system: String = "Linux") throws -> String {
-        try SetupCommand.command(plan: plan, system: system, version: "0.2.0", helperSHA256: helperSHA).get()
+        try SetupCommand.command(plan: plan, system: system, version: "0.2.0", helperSHA256: helperSHA).get().text
     }
 
     // MARK: Planning
@@ -246,15 +262,265 @@ import Testing
             claudeDirs: Dictionary(uniqueKeysWithValues: paths.map { ($0, missing("\($0)/.claude")) }))
     }
 
-    @Test func planHasABoundedNumberOfChanges() throws {
-        // find_018b9whYS6yNkUYXuNYFBgUL: one change per home per tool and per
-        // missing profile, with no cap, from a reply a few megabytes long.
-        #expect(throws: SetupPlanner.PlanError.self) {
-            try Self.plan(Self.manyHomes(SetupPlanner.maxChanges / 3 + 1))
+    /// The root view of `probe` once `plan`'s changes are made in it.
+    private static func afterMaking(_ changes: [PlannedChange], in probe: ProbeResult) -> ProbeResult {
+        var probe = probe
+        for change in changes {
+            guard let home = change.home?.path, let text = newText(change) else { continue }
+            if change.path.hasSuffix(".sh") || change.path.hasSuffix(".js") {
+                probe.bridges = probe.bridges ?? [:]
+                probe.bridges?[home, default: []].append(.init(path: change.path, sha256: sha(text)))
+            } else {
+                let tool = change.path.hasSuffix("settings.json") ? "claude" : "opencode"
+                probe.configs[home, default: []].removeAll { $0.path == change.path }
+                probe.configs[home, default: []].append(config(tool, change.path, text))
+                probe.claudeDirs?[home]?.removeAll { "\($0.path)/settings.json" == change.path }
+            }
         }
+        return probe
+    }
+
+    /// One change per home per tool and per missing profile, from a reply a
+    /// few megabytes long. Past the ceiling the rest is for the next plan,
+    /// and never costs the host what it needs besides: a plan thrown away
+    /// whole took the replacement for root's old helper with it.
+    @Test func planHasABoundedNumberOfChanges() throws {
+        let homes = SetupPlanner.maxChanges / 4 + 100
+        var view = Self.manyHomes(homes)
+        view.sudoOK = false
+        view.selfSHA256 = String(repeating: "2", count: 64)
+        let first = try Self.planFromRoot(view)
+        #expect(first.installHelper)
+        #expect(first.homesLeftOut)
+        #expect(first.changes.count == SetupPlanner.maxChanges)
+        // Whole homes, each with all of its changes.
+        let perHome = Dictionary(grouping: first.changes) { $0.home?.path ?? "" }.mapValues(\.count)
+        #expect(perHome.count == SetupPlanner.maxChanges / 4)
+        #expect(perHome.values.allSatisfy { $0 == 4 })
+        // Those made, the next one has the homes that were left.
+        let second = try Self.planFromRoot(Self.afterMaking(first.changes, in: view))
+        #expect(second.changes.count == 4 * 100)
+        #expect(!second.homesLeftOut)
+        #expect(second.changes.allSatisfy { perHome[$0.home?.path ?? ""] == nil })
+
         // Undo removes two bridge files a home.
-        #expect(throws: SetupPlanner.PlanError.self) {
-            try SetupPlanner.undoPlan(probe: Self.manyHomes(SetupPlanner.maxChanges / 2 + 1), watchAs: .everyUser)
+        let removals = Self.manyHomes(SetupPlanner.maxChanges / 2 + 1)
+        let undo = try SetupPlanner.undoPlan(probe: removals, watchAs: .everyUser)
+        #expect(undo.changes.count == SetupPlanner.maxChanges)
+        #expect(undo.homesLeftOut)
+        #expect(try !SetupPlanner.undoPlan(probe: Self.manyHomes(40), watchAs: .everyUser).homesLeftOut)
+    }
+
+    /// A home the plan has no room for is left out whole, the order of its
+    /// OpenCode rules included, and is offered that along with the rest.
+    @Test func aHomeLeftOutForRoomIsNotOfferedItsOrder() throws {
+        let home = "/home/last"
+        let config = "\(home)/.config/opencode/opencode.json"
+        func add(to probe: ProbeResult) throws -> ProbeResult {
+            var probe = probe
+            probe.homes.append(RemoteHome(path: home, user: "last"))
+            probe.tools[home] = ["claude", "opencode"]
+            probe.claudeDirs?[home] = Self.missing("\(home)/.claude-a", "\(home)/.claude-b", "\(home)/.claude-c")
+            probe.configs[home] = [Self.config(
+                "opencode", config, try ReorderedOpenCodeConfig.rewritten(plugins: [SetupPlanner.pluginSpec(home: home)]),
+                backup: ReorderedOpenCodeConfig.original)]
+            return probe
+        }
+        let full = try Self.planFromRoot(add(to: Self.manyHomes(SetupPlanner.maxChanges / 4 - 1)))
+        #expect(full.homesLeftOut)
+        #expect(full.changes.count == SetupPlanner.maxChanges - 4)
+        #expect(full.orderRestores.isEmpty && full.ordersByHand.isEmpty)
+        #expect(try Self.planFromRoot(add(to: Self.manyHomes(1))).orderRestores.map(\.path) == [config])
+    }
+
+    /// One home may list tens of thousands of configs, and its owner decides
+    /// how many. Past any real number that home is left out, before a single
+    /// one is rewritten on the main actor, and every other is planned.
+    @Test func aHomeThatListsTooMuchIsLeftOutAlone() throws {
+        let script = "/home/v/.swarmbar/swarmbar-remote-hook.sh"
+        let hooked = try ClaudeHookTransform.install("{}\n", scriptPath: script, family: .remote)
+        func probe(_ count: Int, _ text: String, dirs: Int = 0) -> ProbeResult {
+            let sha = Self.sha(text)
+            return Self.probe(
+                homes: ["/home/u": "u", "/home/v": "v"], tools: ["/home/u": ["claude"], "/home/v": ["claude"]],
+                configs: ["/home/u": [Self.config("claude", "/home/u/.claude/settings.json", text)],
+                          "/home/v": (0..<count).map {
+                              .init(tool: "claude", path: "/home/v/.claude-\($0)/settings.json", sha256: sha, text: text)
+                          }],
+                claudeDirs: ["/home/v": (0..<dirs).map { .init(path: "/home/v/.claude-dir\($0)", settings: "missing") }])
+        }
+        let most = SetupPlanner.maxHomeEntries
+        for (count, dirs, isPlanned) in [(most, 0, true), (0, most, true), (most, 1, false), (0, 4_200, false), (49_000, 0, false)] {
+            let plan = try Self.plan(probe(count, "{}\n", dirs: dirs))
+            #expect(plan.homesLeftOut != isPlanned)
+            #expect(plan.changes.count == (isPlanned ? most + 1 : 0) + 2, "\(count) and \(dirs)")
+            #expect(plan.changes.contains { $0.path == "/home/u/.claude/settings.json" && $0.isSent })
+        }
+        for (count, isPlanned) in [(most, true), (most + 1, false), (49_000, false)] {
+            let undo = try SetupPlanner.undoPlan(probe: probe(count, hooked), watchAs: .everyUser)
+            #expect(undo.homesLeftOut != isPlanned)
+            #expect(undo.changes.contains { $0.path == "/home/u/.claude/settings.json" && $0.isSent })
+            #expect(undo.changes.contains { $0.path.hasPrefix("/home/v/") } == isPlanned)
+        }
+        // Alone or not, and however it is watched.
+        var own = probe(most + 1, "{}\n")
+        own.homes = [RemoteHome(path: "/home/v", user: "v")]
+        own.user = "v"
+        let plan = try Self.plan(own, watchAs: .loginUser)
+        #expect(plan.changes.isEmpty && plan.homesLeftOut)
+        #expect(plan.helperDestination == "/home/v/.swarmbar/swarmbar-helper")
+
+        // Leaving it out costs next to nothing, however much it lists.
+        let small = probe(most, "{}\n"), large = probe(49_000, "{}\n")
+        let clock = ContinuousClock()
+        let full = (0..<3).map { _ in clock.measure { _ = try? Self.plan(small) } }.min() ?? .zero
+        let past = (0..<3).map { _ in clock.measure { _ = try? Self.plan(large) } }.min() ?? .zero
+        #expect(past <= full * 4 + .milliseconds(200), "\(past) against \(full)")
+    }
+
+    /// Accounts whose homes each list as much as a home may, and that come
+    /// first in the list, leave the other homes their place in the plan.
+    @Test func largeHomesNeverCrowdOutTheRestOfAPlan() throws {
+        let large = (0..<20).map { "/home/a\($0)" }
+        var view = Self.manyHomes(40)
+        view.homes = large.map { RemoteHome(path: $0, user: String($0.dropFirst(6))) } + view.homes
+        for home in large {
+            view.tools[home] = ["claude"]
+            view.claudeDirs?[home] = (0..<SetupPlanner.maxHomeEntries).map {
+                .init(path: "\(home)/.claude-\($0)", settings: "missing")
+            }
+        }
+        let plan = try Self.plan(view)
+        #expect(plan.homesLeftOut)
+        #expect(plan.changes.count <= SetupPlanner.maxChanges)
+        let perHome = Dictionary(grouping: plan.changes) { $0.home?.path ?? "" }.mapValues(\.count)
+        #expect((0..<40).allSatisfy { perHome["/home/u\($0)"] == 4 })
+        // As many of the large ones as there is room for, each of them whole.
+        let taken = large.compactMap { perHome[$0] }
+        #expect(taken.count == (SetupPlanner.maxChanges - 160) / (SetupPlanner.maxHomeEntries + 1))
+        #expect(taken.allSatisfy { $0 == SetupPlanner.maxHomeEntries + 1 })
+    }
+
+    /// Root's old helper is what makes the look, so one that finds no home
+    /// that can be used is no reason to keep it.
+    @Test func anOldRootHelperIsReplacedThoughItNamesNoHome() throws {
+        var view = Self.narrowRootView(ran: String(repeating: "2", count: 64))
+        view.homes = []
+        let plan = try Self.planFromRoot(view)
+        #expect(plan.changes.isEmpty && plan.installHelper && plan.homesLeftOut)
+        #expect(plan.sudoersUser == nil && !plan.isPartial && plan.useSudo)
+        #expect(try Self.operations(in: try Self.command(plan)).map { $0["op"] as? String } == ["install_helper"])
+        // With nothing to install either, no home is still an error.
+        view.selfSHA256 = Self.helperSHA
+        #expect(throws: SetupPlanner.PlanError.noHome(user: "root")) { try Self.planFromRoot(view) }
+        #expect(throws: SetupPlanner.PlanError.noHome(user: "root")) { try Self.planFromRoot(view, loginSudoOK: true) }
+    }
+
+    /// Which changes a command carries, by path, and which it leaves out.
+    private static func shared(_ plan: SetupPlan) throws -> (carried: [String], omitted: [String]) {
+        let command = try SetupCommand.command(plan: plan, system: "Linux", version: "0.2.0", helperSHA256: helperSHA).get()
+        #expect(try blob(in: command.text).utf8.count <= SetupCommand.maxBlobBytes)
+        return (try operations(in: command.text).compactMap { $0["path"] as? String },
+                command.omitted.map { plan.changes[$0].path })
+    }
+
+    /// Whose changes go in when there isn't room for all of them.
+    @Test func aCommandTakesOwnHomesFirstAndPassesOverWhatDoesNotFit() throws {
+        func json(_ text: String) -> String { "{\"x\": \"\(text)\"}\n" }
+        func settings(_ home: String, _ name: String = ".claude") -> String { "\(home)/\(name)/settings.json" }
+        // Another account's home is the smaller, and would take a command
+        // nearly whole. Root's and the login user's own still come first.
+        for own in ["root", "u"] {
+            let home = own == "root" ? "/root" : "/home/u"
+            var view = Self.probe(homes: [home: own, "/home/a": "a"], tools: [home: ["claude"], "/home/a": ["claude"]])
+            view.configs[home] = (1...7).map {
+                Self.config("claude", settings(home, ".claude-\($0)"), json(Self.noise(9_500, seed: $0)))
+            }
+            view.configs["/home/a"] = [Self.config("claude", settings("/home/a"), json(Self.noise(60 * 1024)))]
+            let plan = try Self.planFromRoot(view, loginSudoOK: true)
+            let (carried, omitted) = try Self.shared(plan)
+            #expect(omitted == [settings("/home/a")], "\(own)")
+            #expect(carried.count == plan.changes.count - 1, "\(own)")
+        }
+        // One that doesn't fit is passed over: what comes after it does.
+        var view = Self.probe(homes: ["/root": "root", "/home/a": "a", "/home/b": "b"],
+                              tools: ["/root": ["claude"], "/home/a": ["claude"], "/home/b": ["claude"]])
+        view.configs["/root"] = [Self.config("claude", settings("/root"), json(Self.noise(40_000, seed: 1)))]
+        view.configs["/home/a"] = [Self.config("claude", settings("/home/a"), json(Self.noise(65 * 1024)))]
+        view.configs["/home/b"] = [Self.config("claude", settings("/home/b"), json(String(repeating: "b", count: 90 * 1024)))]
+        let (carried, omitted) = try Self.shared(try Self.planFromRoot(view, loginSudoOK: true))
+        #expect(omitted == [settings("/home/a")])
+        #expect(carried.contains(settings("/home/b")))
+    }
+
+    /// A change never goes in without the one it waits for: an undo that
+    /// can't take a plugin out of a big config leaves its file there too.
+    @Test func aCommandLeavesOutWhatWaitsForAChangeItLeavesOut() throws {
+        func home(_ path: String, _ text: String) throws -> ([ProbeResult.ConfigFile], [ProbeResult.BridgeFile]) {
+            let script = SetupPlanner.claudeScript(home: path)
+            let hooked = try ClaudeHookTransform.install("{\"x\": \"\(text)\"}\n", scriptPath: script, family: .remote)
+            return ([Self.config("claude", "\(path)/.claude/settings.json", hooked)], [.init(path: script, sha256: "ab")])
+        }
+        let small = try home("/root", "x"), big = try home("/home/v", Self.noise(110 * 1024))
+        let probe = Self.probe(homes: ["/root": "root", "/home/v": "v"], tools: ["/root": ["claude"], "/home/v": ["claude"]],
+                               configs: ["/root": small.0, "/home/v": big.0], bridges: ["/root": small.1, "/home/v": big.1])
+        let plan = try SetupPlanner.undoPlan(probe: probe, watchAs: .everyUser, loginEUID: 1000, loginUser: "u")
+        let (carried, omitted) = try Self.shared(plan)
+        #expect(carried == ["/root/.claude/settings.json", SetupPlanner.claudeScript(home: "/root")])
+        #expect(omitted == ["/home/v/.claude/settings.json", SetupPlanner.claudeScript(home: "/home/v")])
+    }
+
+    /// A command every home's changes don't fit in carries what does: the
+    /// helper always, then root's and the login user's own homes, then the
+    /// rest from the smallest. A home that is too much for it costs only
+    /// itself, and each round of running it and looking again gets further.
+    @Test func oneHomesBigFilesNeverCostAnotherItsPlaceInTheCommand() throws {
+        let settings = "{\"x\": \"\(Self.noise(3_000))\"}\n"
+        let honest = (0..<20).map { "/home/u\($0)" }
+        var homes = Dictionary(uniqueKeysWithValues: honest.map { ($0, String($0.dropFirst(6))) })
+        homes["/root"] = "root"
+        homes["/home/a"] = "a"
+        homes["/home/z"] = "z"
+        var view = Self.probe(user: "root", euid: 0, sudo: false, homes: homes,
+                              tools: homes.mapValues { _ in ["claude"] })
+        view.selfSHA256 = String(repeating: "2", count: 64)
+        for home in honest { view.configs[home] = [Self.config("claude", "\(home)/.claude/settings.json", settings)] }
+        // Root's own is not small, and comes first all the same.
+        view.configs["/root"] = [Self.config("claude", "/root/.claude/settings.json", "{\"x\": \"\(Self.noise(9_000))\"}\n")]
+        // One that fits in no command, and one that would take a whole one.
+        view.configs["/home/a"] = [Self.config("claude", "/home/a/.claude/settings.json", "{\"x\": \"\(Self.noise(110 * 1024))\"}\n")]
+        view.configs["/home/z"] = [Self.config("claude", "/home/z/.claude/settings.json", "{\"x\": \"\(Self.noise(70 * 1024))\"}\n")]
+
+        func made() throws -> (plan: SetupPlan, command: SetupCommand.Command, homes: Set<String>) {
+            let plan = try Self.planFromRoot(view)
+            let command = try SetupCommand.command(
+                plan: plan, system: "Linux", version: "0.2.0", helperSHA256: Self.helperSHA).get()
+            #expect(try Self.blob(in: command.text).utf8.count <= SetupCommand.maxBlobBytes)
+            let operations = try Self.operations(in: command.text)
+            #expect((operations.first?["op"] as? String == "install_helper") == plan.installHelper)
+            let paths = operations.compactMap { $0["path"] as? String }
+            let carried = plan.changes.indices.filter { !command.omitted.contains($0) }
+            #expect(paths.count == carried.count && Set(paths) == Set(carried.map { plan.changes[$0].path }))
+            for index in carried {
+                #expect(plan.changes[index].dependsOn.allSatisfy(carried.contains), "\(plan.changes[index].path)")
+            }
+            let whole = Set(plan.changes.compactMap(\.home?.path)).subtracting(command.omitted.compactMap { plan.changes[$0].home?.path })
+            view = Self.afterMaking(carried.map { plan.changes[$0] }, in: view)
+            return (plan, command, whole)
+        }
+        let first = try made()
+        #expect(first.plan.installHelper)
+        #expect(first.homes == Set(honest + ["/root"]))
+        view.selfSHA256 = Self.helperSHA
+        let second = try made()
+        #expect(second.homes == ["/home/z"])
+        // What is left is too much for a command of its own.
+        let last = try Self.planFromRoot(view)
+        #expect(last.changes.map(\.path) == ["/home/a/.claude/settings.json"])
+        guard case .failure(.tooLarge) = SetupCommand.command(
+            plan: last, system: "Linux", version: "0.2.0", helperSHA256: Self.helperSHA) else {
+            Issue.record("a config too big for any command was put in one")
+            return
         }
     }
 
@@ -287,6 +553,54 @@ import Testing
         #expect(!prompt.omitted.isEmpty)
     }
 
+    /// An agent is told to stop at the first check that fails, as `apply`
+    /// does by itself, so neither gets to an account that could make one
+    /// fail before root's and the login user's own changes are made.
+    @Test func onesOwnChangesAreMadeFirst() throws {
+        let homes = ["/home/a": "a", "/home/u": "u", "/home/z": "z", "/root": "root"]
+        let probe = Self.probe(homes: homes, tools: homes.mapValues { _ in ["claude", "kimi"] },
+                               claudeDirs: Dictionary(uniqueKeysWithValues: homes.keys.map { ($0, Self.missing("\($0)/.claude")) }))
+        let plan = try SetupPlanner.plan(probe: probe, watchAs: .everyUser, bundled: Self.bridges, kimiEvents: [:],
+                                         loginEUID: 1000, loginUser: "u")
+        #expect(plan.changes.first?.path.hasPrefix("/home/a/") == true)
+        let prompt = SetupCommand.prompt(plan: plan, hostName: "devbox").text
+        let pasted = prompt.components(separatedBy: "\n").filter { $0.hasPrefix("File: '") }.map { String($0.dropFirst(7).dropLast()) }
+        let run = try Self.operations(in: try Self.command(plan)).compactMap { $0["path"] as? String }
+        for made in [pasted, run] {
+            #expect(made.count == 16 && Set(made) == Set(plan.changes.map(\.path)))
+            #expect(made.prefix(8).allSatisfy { $0.hasPrefix("/root/") || $0.hasPrefix("/home/u/") })
+            // Within each half as planned, so a file is there before the
+            // config that names it.
+            for half in [made.prefix(8), made.suffix(8)] {
+                #expect(Array(half) == plan.changes.map(\.path).filter(half.contains))
+            }
+        }
+    }
+
+    /// The total was handed out in the order the host lists its homes, so
+    /// one early in the list with a few big files left less for the rest.
+    @Test func oneHomesBigFilesNeverUseUpThePrompt() throws {
+        let honest = (0..<11).map { "/home/u\($0)" }
+        let homes = Dictionary(uniqueKeysWithValues: (honest + ["/home/a", "/root"]).map { ($0, String($0.split(separator: "/").last!)) })
+        var view = Self.probe(homes: homes, tools: homes.mapValues { _ in ["claude"] })
+        view.tools["/home/a"] = ["claude", "kimi", "bearcode", "opencode"]
+        func json(_ count: Int) -> String { "{\"x\": \"\(Self.noise(count))\"}\n" }
+        for home in honest + ["/root"] { view.configs[home] = [Self.config("claude", "\(home)/.claude/settings.json", json(13_500))] }
+        view.configs["/home/a"] = [
+            Self.config("claude", "/home/a/.claude/settings.json", json(16_000)),
+            Self.config("kimi", "/home/a/.kimi-code/config.toml", "# \(Self.noise(16_000))\n"),
+            Self.config("bearcode", "/home/a/.bearcode/config.toml", "# \(Self.noise(16_000))\n"),
+            Self.config("opencode", "/home/a/.config/opencode/opencode.json", json(16_000)),
+        ]
+        let plan = try SetupPlanner.plan(probe: view, watchAs: .everyUser, bundled: Self.bridges, kimiEvents: [:],
+                                         loginEUID: 1000, loginUser: "u0")
+        let prompt = SetupCommand.prompt(plan: plan, hostName: "devbox")
+        #expect(!prompt.omitted.isEmpty)
+        #expect(prompt.omitted.allSatisfy { plan.changes[$0].home?.path == "/home/a" })
+        // What there was no room for says so, and nothing waits on it.
+        #expect(prompt.text.components(separatedBy: SetupCommand.tooLargeToPaste).count == prompt.omitted.count + 1)
+    }
+
     @Test func rootsViewNeverPlansTheRuleFromRootsOwnSudo() throws {
         // find_014Pt1W83LrNxA39rzqW4KMR: a root view exists only once sudo or
         // the rule already works for the login, so root's own `sudo -n true`
@@ -309,6 +623,93 @@ import Testing
         let prompt = SetupCommand.prompt(plan: plan, hostName: "devbox").text
         #expect(prompt.contains("sudo -u 'v' -- sh -s"))
         #expect(!prompt.contains("chown 'v'"))
+    }
+
+    /// Root's view as its installed helper gives it under the narrow rule:
+    /// `ran` is the hash it reports for itself, `listed` the one it reads
+    /// off the installed file.
+    private static func narrowRootView(
+        ran: String?, listed: String? = nil, tools: [String: [String]] = [:],
+        claudeDirs: [String: [ProbeResult.ClaudeDir]]? = nil
+    ) -> ProbeResult {
+        var view = probe(user: "root", euid: 0, sudo: false, homes: ["/root": "root", "/home/v": "v"],
+                         tools: tools, claudeDirs: claudeDirs)
+        view.selfSHA256 = ran
+        view.helper = [.init(path: HelperLaunch.rootHelperPath, sha256: listed)]
+        return view
+    }
+
+    private static func planFromRoot(
+        _ view: ProbeResult, watchAs: WatchAs = .everyUser, loginSudoOK: Bool? = false
+    ) throws -> SetupPlan {
+        try SetupPlanner.plan(probe: view, watchAs: watchAs, bundled: bridges, kimiEvents: [:], loginEUID: 1000,
+                              loginUser: "u", loginSudoOK: loginSudoOK, helperSHA256: helperSHA)
+    }
+
+    /// Nothing but the setup command can replace root's helper on a host
+    /// without passwordless sudo, and it was only ever installed there once:
+    /// planned from the view the old helper itself gave, the command left it
+    /// out, or there was no command at all, and every flaw fixed since that
+    /// helper stayed on the host for its users to find.
+    @Test func anOldRootHelperIsReplacedThoughNothingElseChanges() throws {
+        let old = String(repeating: "2", count: 64)
+        for view in [Self.narrowRootView(ran: old, listed: old), Self.narrowRootView(ran: old),
+                     Self.narrowRootView(ran: nil, listed: old), Self.narrowRootView(ran: Self.helperSHA, listed: old),
+                     // One that does not say which it is, is not known to be current.
+                     Self.narrowRootView(ran: nil)] {
+            let plan = try Self.planFromRoot(view)
+            #expect(plan.changes.isEmpty)
+            #expect(plan.installHelper)
+            // The rule is there already, or there would be no such view.
+            #expect(plan.sudoersUser == nil)
+            #expect(!plan.isPartial)
+            let command = try Self.command(plan)
+            #expect(command.contains("| sudo python3 "))
+            let operations = try Self.operations(in: command)
+            #expect(operations.count == 1)
+            #expect(operations[0]["op"] as? String == "install_helper")
+            #expect(operations[0]["dest"] as? String == HelperLaunch.rootHelperPath)
+            #expect(operations[0]["expect_sha256"] as? String == Self.helperSHA)
+        }
+        // Told nothing of the login's sudo, it is not taken to have any.
+        #expect(try Self.planFromRoot(Self.narrowRootView(ran: old), loginSudoOK: nil).installHelper)
+    }
+
+    @Test func aCurrentRootHelperOrOneSwarmBarCanPushIsLeftOutOfTheCommand() throws {
+        for view in [Self.narrowRootView(ran: Self.helperSHA, listed: Self.helperSHA),
+                     Self.narrowRootView(ran: Self.helperSHA), Self.narrowRootView(ran: nil, listed: Self.helperSHA)] {
+            let plan = try Self.planFromRoot(view)
+            #expect(!plan.installHelper)
+            #expect(throws: SetupCommand.Unavailable.nothingToRun) { try Self.command(plan) }
+        }
+        // With passwordless sudo the view comes from the probe on python's
+        // stdin, which has no hash, and SwarmBar pushes the helper itself.
+        let old = String(repeating: "2", count: 64)
+        #expect(try !Self.planFromRoot(Self.narrowRootView(ran: nil, listed: old), loginSudoOK: true).installHelper)
+        // Watched as the login user, root's helper is not used at all.
+        var own = Self.probe(user: "u", sudo: false, homes: ["/home/u": "u"])
+        own.helper = [.init(path: HelperLaunch.rootHelperPath, sha256: old)]
+        #expect(try !Self.plan(own, watchAs: .loginUser).installHelper)
+    }
+
+    /// Replacing the helper adds one operation to the plan and nothing else:
+    /// the prompt still has root act in no home that isn't its own.
+    @Test func replacingTheHelperKeepsThePromptsOwnerIsolation() throws {
+        let view = Self.narrowRootView(
+            ran: String(repeating: "2", count: 64), tools: ["/root": ["claude"], "/home/v": ["claude"]],
+            claudeDirs: ["/root": Self.missing("/root/.claude"), "/home/v": Self.missing("/home/v/.claude")])
+        let plan = try Self.planFromRoot(view)
+        #expect(plan.installHelper && plan.sudoersUser == nil && !plan.isPartial)
+        let operations = try Self.operations(in: try Self.command(plan)).map { $0["op"] as? String }
+        #expect(operations == ["install_helper", "write_file", "write_file", "write_file", "write_file"])
+        let prompt = SetupCommand.prompt(plan: plan, hostName: "devbox")
+        #expect(prompt.omitted.isEmpty)
+        #expect(prompt.text.contains("sudo -u 'v' -- sh -s"))
+        #expect(!prompt.text.contains("chown 'v'"))
+        // An agent is never asked to put a root helper in place.
+        #expect(prompt.text.contains("SwarmBar's helper is not part of this. Install it with the setup command instead."))
+        // Undoing never installs one.
+        #expect(try !SetupPlanner.undoPlan(probe: view, watchAs: .everyUser, loginEUID: 1000, loginUser: "u").installHelper)
     }
 
     @Test func promptNeverActsByPathInAnotherUsersHome() throws {
@@ -1101,7 +1502,8 @@ import Testing
         #expect(plan.changes.map(\.action) == [.byHand])
         let result = SetupCommand.command(plan: plan, system: "Linux", version: "0.2.0", helperSHA256: Self.helperSHA)
         #expect(result == .failure(.nothingToRun))
-        #expect(!SetupCommand.Unavailable.nothingToRun.reason.isEmpty)
+        // Said of the plan, which may not be for every home on the host.
+        #expect(SetupCommand.Unavailable.nothingToRun.reason == "There's nothing for the setup command to change.")
     }
 
     @Test func commandRefusesAnOversizedBlob() {
@@ -1685,6 +2087,61 @@ import Testing
             configs: [home.path: configs], bridges: bridges.map { [home.path: $0] })
     }
 
+    /// The real helper's probe of `home`, read as an ssh's answer is. It is
+    /// given no PATH, so it finds no ps or sudo and looks at nothing on this
+    /// Mac but that home.
+    private static func look(at home: Home) async throws -> ProbeResult {
+        let run = await ProbeRunner.runProcess(
+            executable: "/usr/bin/env",
+            arguments: ["-i", "HOME=\(home.path)", "PATH=/nonexistent", "SWARMBAR_HELPER_HOMES=\(home.path)",
+                        python, "-B", "-", "probe"],
+            stdin: try #require(HelperInstaller.bundledHelper), deadline: 60)
+        guard case .answered(var result) = ProbeRunner.interpret(run, alias: "devbox") else {
+            Issue.record("the helper's own probe was refused")
+            throw CancellationError()
+        }
+        #expect(result.processesFailed && !result.sudoOK)
+        result.processesFailed = false
+        return result
+    }
+
+    /// The whole way round with the helper this build bundles: what it
+    /// reports is taken, what is planned from it is applied, and the hashes
+    /// it reports then are the ones the app compares with.
+    @MainActor
+    @Test func aHomeSetUpByThisBuildReadsReadyUntilOneOfItsFilesIsOld() async throws {
+        try #require(FileManager.default.isExecutableFile(atPath: Self.python))
+        let home = try Home()
+        defer { try? FileManager.default.removeItem(at: home.url) }
+        _ = try home.put(".claude/projects/x/none", "")
+        _ = try home.put(".kimi-code/config.toml", "[providers]\n")
+        _ = try home.put(".local/share/opencode/none", "")
+        func status() async throws -> HostAssessment.Status {
+            HostAssessment.assess(user: try await Self.look(at: home), root: nil, failure: nil, watchAs: .loginUser).status
+        }
+        func setUp() async throws -> [String] {
+            let plan = try SetupPlanner.plan(probe: try await Self.look(at: home), watchAs: .loginUser,
+                                             bundled: try #require(BundledBridges.inApp), kimiEvents: [:])
+            let outcomes = try await Self.apply(plan, home: home)
+            #expect(outcomes.count == plan.changes.count && outcomes.values.allSatisfy { $0 == .done })
+            return plan.changes.map(\.path)
+        }
+        let tools: [AgentTool] = [.claudeCode, .kimiCode, .openCode]
+        #expect(try await status() == .needsSetup(tools.map(HostAssessment.missingBridgeReason)))
+        #expect(try await setUp().count == 6)
+        #expect(try await status() == .ready)
+
+        for tool in tools {
+            let file = try #require(BundledBridges.path(for: tool, home: home.path))
+            let current = try home.read(file)
+            try (current + "\n").write(toFile: file, atomically: false, encoding: .utf8)
+            #expect(try await status() == .needsSetup([HostAssessment.outdatedBridgeReason(tool)]))
+            #expect(try await setUp() == [file])
+            #expect(try home.read(file) == current)
+            #expect(try await status() == .ready)
+        }
+    }
+
     @MainActor
     @Test func changedFileStopsOnlyThatFile() async throws {
         let home = try Home()
@@ -1765,20 +2222,12 @@ import Testing
         #expect(FileManager.default.fileExists(atPath: script))
     }
 
-    /// The command's blob, run through the real helper's `apply`, which
-    /// is the only reader that matters for Foundation's raw deflate.
-    @Test func commandBlobAppliesWithTheRealHelper() throws {
-        try #require(FileManager.default.isExecutableFile(atPath: Self.python))
+    /// The command's own pipe, run by a real shell and the real helper's
+    /// `apply`, for these homes and no other.
+    private static func run(_ plan: SetupPlan, homes: [Home]) throws -> (status: Int32, said: String) {
+        try #require(FileManager.default.isExecutableFile(atPath: python))
         let script = try #require(Bundle.main.url(forResource: "swarmbar-helper", withExtension: "py"))
-        let home = try Home()
-        defer { try? FileManager.default.removeItem(at: home.url) }
-
-        let probe = SetupPlannerTests.probe(
-            user: NSUserName(), sudo: false, homes: [home.path: NSUserName()], tools: [home.path: ["claude"]],
-            claudeDirs: [home.path: SetupPlannerTests.missing("\(home.path)/.claude")])
-        let plan = try SetupPlanner.plan(
-            probe: probe, watchAs: .loginUser, bundled: try #require(BundledBridges.load()), kimiEvents: [:])
-        let command = try SetupCommand.command(plan: plan, system: "Darwin", version: "0.2.0", helperSHA256: "x").get()
+        let command = try SetupCommand.command(plan: plan, system: "Darwin", version: "0.2.0", helperSHA256: "x").get().text
         // The command's own pipe, run by a real shell, with the downloaded
         // copy standing in as the bundled script.
         let start = try #require(command.range(of: #"printf '%s\n' '"#))
@@ -1791,18 +2240,58 @@ import Testing
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         process.arguments = ["-c", pipeline]
-        process.environment = ["SWARMBAR_HELPER_HOMES": home.path, "HOME": home.path, "PATH": "/usr/bin:/bin"]
+        process.environment = ["SWARMBAR_HELPER_HOMES": homes.map(\.path).joined(separator: ":"),
+                               "HOME": homes[0].path, "PATH": "/usr/bin:/bin"]
         let output = Pipe()
         process.standardOutput = output
         try process.run()
         process.waitUntilExit()
         let said = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        #expect(process.terminationStatus == 0, "\(said)")
+        return (process.terminationStatus, said)
+    }
+
+    /// The command's blob, run through the real helper's `apply`, which
+    /// is the only reader that matters for Foundation's raw deflate.
+    @Test func commandBlobAppliesWithTheRealHelper() throws {
+        let home = try Home()
+        defer { try? FileManager.default.removeItem(at: home.url) }
+        let probe = SetupPlannerTests.probe(
+            user: NSUserName(), sudo: false, homes: [home.path: NSUserName()], tools: [home.path: ["claude"]],
+            claudeDirs: [home.path: SetupPlannerTests.missing("\(home.path)/.claude")])
+        let plan = try SetupPlanner.plan(
+            probe: probe, watchAs: .loginUser, bundled: try #require(BundledBridges.load()), kimiEvents: [:])
+        let (status, said) = try Self.run(plan, homes: [home])
+        #expect(status == 0, "\(said)")
         #expect(said.components(separatedBy: "\n").filter { $0.hasPrefix("ok: write_file") }.count == 2)
         let settings = try home.read("\(home.path)/.claude/settings.json")
         #expect(settings.contains("\(home.path)/.swarmbar/swarmbar-remote-hook.sh"))
         let attributes = try FileManager.default.attributesOfItem(atPath: "\(home.path)/.swarmbar/swarmbar-remote-hook.sh")
         #expect((attributes[.posixPermissions] as? Int) == 0o700)
+    }
+
+    /// `apply` stops at the first change that fails, and anyone can see to
+    /// it that one in their own home does. Whatever they do there, root's
+    /// and the login user's own changes have been made by then.
+    @Test func anotherAccountsHomeCannotStopTheCommandBeforeOnesOwn() throws {
+        let other = try Home(), own = try Home()
+        defer { for home in [other, own] { try? FileManager.default.removeItem(at: home.url) } }
+        // Listed first, as an account name that sorts first is.
+        var probe = SetupPlannerTests.probe(
+            homes: [other.path: "a", own.path: "u"], tools: [other.path: ["claude"], own.path: ["claude"]],
+            claudeDirs: [other.path: SetupPlannerTests.missing("\(other.path)/.claude"),
+                         own.path: SetupPlannerTests.missing("\(own.path)/.claude")])
+        probe.homes.sort { $0.user < $1.user }
+        let plan = try SetupPlanner.plan(probe: probe, watchAs: .everyUser, bundled: SetupPlannerTests.bridges,
+                                         kimiEvents: [:], loginEUID: 1000, loginUser: "u", loginSudoOK: true)
+        #expect(plan.changes.first?.home?.user == "a")
+        // The script the plan was to put there turns up on its own.
+        _ = try other.put(".swarmbar/swarmbar-remote-hook.sh", "#!/bin/sh\n")
+        var unprivileged = plan
+        unprivileged.useSudo = false
+        let (status, said) = try Self.run(unprivileged, homes: [other, own])
+        #expect(status == 1, "\(said)")
+        #expect(try own.read("\(own.path)/.claude/settings.json").contains("swarmbar-remote-hook.sh"))
+        #expect(!FileManager.default.fileExists(atPath: "\(other.path)/.claude/settings.json"))
     }
 
     /// The prompt's lines, run by a real shell: the write goes through a
