@@ -3825,7 +3825,8 @@ class FakeTable(object):
     stdin, and in fds the descriptors past that, {number: (path, "r", "w" or
     "u" for both), or None for closed}. Left out, every process leads its
     own group, the newest one on a terminal is in front, and all of them
-    read their terminal and print to it."""
+    read their terminal and print to it. One whose stat is Z or X has ended,
+    and a name is all that is left of it."""
 
     def __init__(self, text, facts=None):
         self.text = text
@@ -3871,6 +3872,11 @@ class FakeTable(object):
         for row in rows:
             name = row["comm"].split("/")[-1]
             row = dict({"ucomm": name[:16], "fname": name[:8], "command": row["args"]}, **row)
+            if ended(row):
+                # Beside the name for comm on Linux, in most versions, and in
+                # its place on Darwin. Never for fname or ucomm.
+                word = "<defunct>" if helper.platform.system() == "Darwin" else name + " <defunct>"
+                row.update(comm=word, args=word, command=word)
             if columns[-1] != "comm=":
                 row["comm"] = row["comm"][:16]
             lines.append(" ".join("%6s" % row[column[:-1]] for column in columns) + "\n")
@@ -3885,7 +3891,7 @@ class FakeTable(object):
             how = self.held(pid)[int(name[len("fdinfo/"):])][1]
             return ("pos:\t0\nflags:\t010%d00%d\nmnt_id:\t25\n" % (4, "rwu".index(how))).encode()[:limit]
         data = {
-            "cmdline": lambda: row["args"].replace(" ", "\0") + "\0",
+            "cmdline": lambda: "" if ended(row) else row["args"].replace(" ", "\0") + "\0",
             "comm": lambda: row["comm"] + "\n",
             "stat": lambda: "%s (%s) %s %s %s %s 34818 %s 0 %s" % (
                 pid, row["comm"], row["stat"][0], row["ppid"], row["pgid"], row["sess"], row["tpgid"],
@@ -3901,6 +3907,9 @@ class FakeTable(object):
         row = self.find(pid)
         if row is None:
             raise FileNotFoundError(2, "No such file or directory")
+        if ended(row):
+            # Linux gives what is left of it to root.
+            raise PermissionError(13, "Permission denied")
         terminal = "/dev/null" if row["tty"].startswith("?") else "/dev/" + row["tty"]
         held = {0: (row["stdin"], "u") if row["stdin"] else None, 1: (terminal, "u"), 2: (terminal, "u")}
         held.update(row.get("fds", {}))
@@ -3938,6 +3947,11 @@ class FakeTable(object):
         if number not in held:
             raise FileNotFoundError(2, "No such file or directory")
         return held[number][0]
+
+
+def ended(row):
+    """Whether this process of a FakeTable has ended."""
+    return row["stat"][:1] in ("Z", "X")
 
 
 def on_linux(table):
@@ -4150,6 +4164,8 @@ class ProcessCostTests(unittest.TestCase):
             else:
                 self.assertEqual(set(asked), {"process_table", "on_terminal"})
                 self.assertFalse(DEAR_COLUMNS & set(each[:-1] for columns in asked.values() for each in columns))
+                # The name asked for instead does not say that one has ended.
+                self.assertTrue(all({"fname=", "stat="} <= columns for columns in asked.values()), asked)
 
     def test_a_name_ps_cut_short_is_read_whole_only_where_it_matters(self):
         # fname shows 8 characters. Three agents' names are as long or
@@ -4184,6 +4200,47 @@ class ProcessCostTests(unittest.TestCase):
                 mock.patch.object(helper, "proc_bytes", out_of_descriptors):
             self.assertIsNone(helper.agent_processes([], owners={1001}))
             self.assertIsNone(helper.on_terminal("/dev/pts/30", 1001, 5))
+
+    def test_an_agent_that_has_ended_is_none(self):
+        # It keeps its name until whoever started it takes note, which a
+        # program that runs `codex exec` and forgets about it never does.
+        # Read as live for as long, its open files were ones that could not
+        # be read, by then only root's to look at, and every Codex row of
+        # that home stood still.
+        table = ("  500   1 1001 a ?     python3   python3 run.py\n"
+                 "  700 500 1001 a pts/3 claude    claude --resume s1\n"
+                 "  710 500 1001 a ?     codex     codex exec x\n"
+                 "  720 500 1001 a ?     kimi-code /x/kimi-code\n"
+                 "  730 500 1001 a ?     node      node /src/bearcode-cli/apps/kimi-code/dist/main.mjs\n"
+                 "  800 500 1001 a pts/4 claude    claude --resume s2\n"
+                 "  810 500 1001 a pts/5 codex     codex\n")
+        facts = {700: {"stat": "Zs+"}, 710: {"stat": "Z"}, 720: {"stat": "X"}, 730: {"stat": "ZN"},
+                 # Suspended is not ended.
+                 800: {"stat": "T"}, 810: {"stat": "Sl+"}}
+        for system, patched in on_each_system(FakeTable(table, facts)):
+            runner, warnings, read = FakeRunner(ps=table, facts=facts), [], []
+
+            def links(pid, limit=None):
+                read.append(pid)
+                return None if ended(runner.table.find(pid)) else []
+            with self.subTest(system=system), patched, mock.patch.object(helper, "run_command", runner), \
+                    mock.patch.object(helper, "proc_fd_links", links):
+                found = helper.agent_processes(warnings, owners={1001})
+                self.assertEqual([(p["pid"], p["comm"], "open_failed" in p) for p in found],
+                                 [(800, "claude", False), (810, "codex", False)])
+                self.assertEqual(warnings, [])
+                self.assertEqual(read, [] if system == "Darwin" else [810])
+
+    def test_what_nobody_reaped_crowds_nobody_out(self):
+        # A container whose first process reaps nothing gathers thousands,
+        # most of them root's, whose agents are looked for in the same rows.
+        crowd = self.crowd(50, uid=1001, comm="curl")
+        facts = dict((pid, {"stat": "Z"}) for pid in range(10000, 10050))
+        runner, warnings = FakeRunner(ps=crowd + self.MINE, facts=facts), []
+        with on_linux(runner.table), mock.patch.object(helper, "run_command", runner), \
+                mock.patch.object(helper, "MAX_ROWS_PER_USER", 20):
+            self.assertEqual([p["pid"] for p in helper.agent_processes(warnings, owners={1001})], [700])
+        self.assertEqual(warnings, [])
 
     def test_a_programs_file_name_cannot_add_rows(self):
         # Darwin prints a line break in that name as it is, and the kernel

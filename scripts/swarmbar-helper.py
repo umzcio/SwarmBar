@@ -2925,7 +2925,9 @@ MAX_ROWS = 131072
 # gigabytes for every listing and every key press. fname is the start of the
 # same name, from what ps reads of a process whatever it is asked (as are the
 # other columns asked for here: looked up in procps 3.3.17, 4.0.2, 4.0.4,
-# 4.0.5 and what followed). Darwin's ps reads arguments only to print them.
+# 4.0.5 and what followed). It does not mark a process that has ended, as comm
+# does in most of those, so wherever it is asked for the state is as well.
+# Darwin's ps reads arguments only to print them.
 LINUX_NAME = ",fname="
 LINUX_NAME_SHOWN = 8
 
@@ -2983,10 +2985,17 @@ def process_table():
     break in it: a program named for the purpose got a second row, which
     could give anybody's process another parent or user. So no name is asked
     for there. Agents are told by their arguments (agent_rows), and what
-    else needs a name asks for it apart from all this (pids_named)."""
+    else needs a name asks for it apart from all this (pids_named).
+
+    A process that has ended keeps its name until its parent takes note,
+    which some never do. On Linux that alone made an agent of it: a session
+    long over read as live, and its open files, by then only root's to look
+    at, as ones that could not be read. So there the state is asked for as
+    well, and one that has ended is left out. Darwin's ps has <defunct>
+    where its arguments were."""
     columns = "pid=,ppid=,uid=,ruid=,user=,tty="
     if platform.system() != "Darwin":
-        columns += LINUX_NAME
+        columns += ",stat=" + LINUX_NAME
     try:
         # -axo is portable; GNU long flags are not, nor is its user:64= width.
         done = run_command(["ps", "-axo", columns], timeout=TABLE_SECONDS,
@@ -2998,7 +3007,7 @@ def process_table():
             done.returncode, done.stderr[:WORDS_MAX].decode("utf-8", "replace").strip()))
     table, total = ProcessTable(), 0
     for at, line in enumerate(done.stdout.split(b"\n")):
-        parts = line.decode("utf-8", "replace").split(None, 6)
+        parts = line.decode("utf-8", "replace").split(None, 7)
         if len(parts) < 6:
             continue
         try:
@@ -3006,10 +3015,12 @@ def process_table():
         except ValueError:
             continue
         table.names.setdefault(uid, parts[4])
-        if ruid in table.crowded:
+        # Linux's two. A name may be empty.
+        state, name = (parts[6:] + ["", ""])[:2]
+        if ruid in table.crowded or state[:1] in ("Z", "X"):
             continue
         try:
-            name = whole_name(pid, parts[6].strip().split("/")[-1]) if len(parts) > 6 else ""
+            name = whole_name(pid, name.strip().split("/")[-1])
         except OSError as error:
             raise TableUnread("cannot read the name of process %d: %s" % (pid, error.strerror))
         mine = table.rows.setdefault(ruid, [])
