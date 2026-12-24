@@ -1042,8 +1042,11 @@ def has_magic(part):
 
 # How many directory entries one snapshot examines in any one home. A real
 # agent tree holds a few thousand; past this the rest of that home's
-# directories are reported as not looked at, and no other home waits.
+# directories are reported as not looked at, and no other home waits. Each
+# is held as a whole path, which its owner can make thousands of characters
+# long, so an entry counts once for every so many its directory's path has.
 MAX_WALK_ENTRIES = 100000
+WALK_ENTRY_PATH = 256
 
 # How many of a home's directories a walk keeps open at once, enough for
 # every agent's own layout.
@@ -1112,6 +1115,8 @@ class HomeWalk(object):
         finally:
             self.used = max(self.used, (time.monotonic() - began) / share)
             self.close()
+            # As many as the home has directories, so no home's outlast it.
+            self.places = {self.home: ((), 0, 0)}
 
     def going(self):
         """Whether more of the home may be looked at this snapshot."""
@@ -1303,28 +1308,29 @@ class HomeWalk(object):
         if self.left <= 0:
             self.unreadable[directory] = "over its home's walk budget, not looked at"
             return []
+        weight = 1 + len(directory) // WALK_ENTRY_PATH
         try:
             names, read, whole = self.read_names(
                 directory if self.foreign is None else self.directory(self.place(directory)[0]),
-                directories)
+                directories, self.left // weight)
         except OSError as error:
             self.missed(directory, "list", error)
             return []
-        self.left -= read + 1
+        self.left -= (read + 1) * weight
         if not whole:
             self.unreadable[directory] = "over its home's walk budget, only partly looked at"
         return sorted(names)
 
-    def read_names(self, directory, directories):
+    def read_names(self, directory, directories, limit):
         """(names, read, whole): names from a directory, a path or a
-        descriptor, how many entries that read, at most `left` and no more
+        descriptor, how many entries that read, at most `limit` and no more
         once the home's time is up, and whether that was all of them.
         Whether an entry is a directory comes with it, where the file
         system says so."""
         names, read = [], 0
         with os.scandir(directory) as entries:
             for entry in entries:
-                if read >= self.left or (read % 256 == 255 and not self.going()):
+                if read >= limit or (read % 256 == 255 and not self.going()):
                     return names, read, False
                 read += 1
                 if not directories or is_real_directory(entry):

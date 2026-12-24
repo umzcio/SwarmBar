@@ -1218,6 +1218,48 @@ class SnapshotBudgetTests(unittest.TestCase):
         self.assertEqual(len(note), 1)
         self.assertIn("walk budget", note[0]["reason"])
 
+    def test_a_long_path_draws_more_on_the_walk_budget(self):
+        # Every name found is held as a whole path, and going by descriptor
+        # there is no limit to how long that is: a hundred thousand names
+        # twenty directories down were hundreds of megabytes.
+        sessions = os.path.join(self.a, ".codex", "sessions")
+        short, long = os.path.join(sessions, "s"), os.path.join(sessions, *["d" * 200] * 3)
+        for directory in (short, long):
+            for index in range(60):
+                self.put(os.path.join(directory, "rollout-%02d.jsonl" % index), b'{"x":1}\n')
+        sizes, real = [], helper.HomeWalk.list
+
+        def sized(walk, directory, directories=False):
+            names = real(walk, directory, directories)
+            sizes.append((directory, len(names)))
+            return names
+        with mock.patch.object(helper.HomeWalk, "list", sized), \
+                mock.patch.object(helper, "MAX_WALK_ENTRIES", 100):
+            for directory, whole in ((short, True), (long, False)):
+                walk = helper.HomeWalk(self.a)
+                found = helper.matching(directory, "rollout-*", walk)
+                self.assertEqual(len(found) == 60, whole)
+                self.assertLessEqual(sum(len(path) for path in found), 100 * 512)
+                self.assertEqual(directory in walk.unreadable, not whole)
+            snap = helper.snapshot()
+        # Read in part or not at all, and said to be.
+        self.assertTrue([item for item in snap["omitted"] if "walk budget" in item["reason"]])
+        # At the real budget nothing of either is missed.
+        self.assertEqual(len(helper.snapshot()["files"]), 60 + 60 * helper.mirrorable(
+            os.path.join(long, "rollout-00.jsonl")))
+
+    def test_what_a_walk_worked_out_goes_with_its_home(self):
+        self.put(os.path.join(self.a, ".claude", "projects", "p", "s.jsonl"), b'{"x":1}\n')
+        walks, real = [], helper.HomeWalk.turn
+
+        def turn(walk, *args):
+            walks.append(walk)
+            return real(walk, *args)
+        with mock.patch.object(helper, "cross_user", return_value=os.geteuid()), \
+                mock.patch.object(helper.HomeWalk, "turn", turn):
+            self.assertTrue(helper.snapshot()["files"])
+        self.assertEqual([len(walk.places) for walk in walks if walk.home == self.a], [1, 1])
+
     def mac_records(self, snap):
         """RemoteSnapshot.decode's count, which must stay within 200,000."""
         return (len(snap["homes"]) + len(snap["files"]) + len(snap["dirs"])
@@ -1974,8 +2016,8 @@ class SnapshotTimeTests(unittest.TestCase):
         names = ["c%06d.lock" % index for index in range(helper.MAX_WALK_ENTRIES)]
         real_names, real_stat, tried = helper.HomeWalk.read_names, os.stat, []
 
-        def read_names(walk, directory, directories):
-            found = real_names(walk, directory, directories)
+        def read_names(walk, directory, directories, limit):
+            found = real_names(walk, directory, directories, limit)
             return found if directory != presence and found[0] != ["planted"] else (names, len(names), False)
 
         def stat(path, *args, **kwargs):
