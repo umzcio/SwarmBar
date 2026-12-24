@@ -9137,9 +9137,10 @@ def server_frame(code, payload, last=True, reserved=0, masked=False):
 class CodexLayout(object):
     """A home and the folder its Codex server's socket goes in, laid out as
     Codex lays them out, under a short folder of the test's own: a socket's
-    path may hold 103 bytes, and its name alone is 64."""
+    path may hold 103 bytes, and its name alone is 64. `older` is as Codex did
+    it before 0.156, with the socket in the home itself."""
 
-    def __init__(self, base=None, home="home"):
+    def __init__(self, base=None, home="home", older=False):
         while base is None:
             # Stands in for /tmp.
             base = os.path.join(os.path.realpath("/tmp"), "s" + os.urandom(3).hex())
@@ -9157,6 +9158,9 @@ class CodexLayout(object):
         self.folder = "%s/codex-daemon-%d" % (base, os.geteuid())
         self.socket = self.folder + "/" + hashlib.sha256(self.link.encode("utf-8")).hexdigest()
         os.makedirs(self.control, 0o700)
+        if older:
+            self.socket = self.link
+            return
         os.makedirs(self.folder, 0o700, exist_ok=True)
         os.symlink(self.socket, self.link)
 
@@ -10063,8 +10067,8 @@ class CodexExchangeTests(unittest.TestCase):
         listens."""
         return codex.exchange(self.ask(layout, **ask), lambda: self.fail("answered"), base or layout.base, SHORT)
 
-    def laid_out(self):
-        layout = CodexLayout()
+    def laid_out(self, **how):
+        layout = CodexLayout(**how)
         self.addCleanup(layout.remove)
         return layout
 
@@ -10080,6 +10084,14 @@ class CodexExchangeTests(unittest.TestCase):
         # While its folder is empty it does not matter how open that is.
         layout = self.laid_out()
         os.chmod(layout.folder, 0o755)
+        self.assertEqual(self.found(layout), "no_server")
+        # A socket in the home itself outlives its server, and the host's next
+        # start, and Codex clears it away only to start another. A person may
+        # have opened the folder up since.
+        layout = self.laid_out(older=True)
+        layout.listen().close()
+        self.assertEqual(self.found(layout), "no_server")
+        os.chmod(layout.control, 0o755)
         self.assertEqual(self.found(layout), "no_server")
 
     # The name of some other home's socket.
@@ -10148,13 +10160,17 @@ class CodexExchangeTests(unittest.TestCase):
         def another_homes(layout):
             layout.relink(CodexLayout(layout.base, "other").socket)
 
-        def a_socket(layout):
-            os.unlink(layout.link)
-            layout.listen(layout.link).close()
-
         def a_file(layout):
             os.unlink(layout.link)
             open(layout.link, "w").close()
+
+        def a_pipe(layout):
+            os.unlink(layout.link)
+            os.mkfifo(layout.link, 0o600)
+
+        def a_folder(layout):
+            os.unlink(layout.link)
+            os.mkdir(layout.link, 0o700)
 
         def a_folder_link(layout):
             os.rename(layout.folder, layout.base + "/moved")
@@ -10166,7 +10182,8 @@ class CodexExchangeTests(unittest.TestCase):
             os.chmod(layout.folder, 0o700)
         for name, change in (
                 ("a link to another home's server", another_homes),
-                ("a socket where the link should be", a_socket), ("a file where the link should be", a_file),
+                ("a file where the link should be", a_file), ("a pipe where the link should be", a_pipe),
+                ("a folder where the link should be", a_folder),
                 ("a relative link", lambda layout: layout.relink("../../.." + layout.socket[len(layout.base):])),
                 ("a folder others can enter", lambda layout: os.chmod(layout.folder, 0o755)),
                 ("a folder that is a link", a_folder_link), ("a folder that is a file", a_file_for_the_folder)):
@@ -10187,11 +10204,11 @@ class CodexExchangeTests(unittest.TestCase):
                 info = real(path)
                 return os.stat_result(info[:4] + (info.st_uid + 1,) + info[5:]) if path == place else info
             return lstat
-        for place in ("folder", "socket"):
-            server = FakeCodex()
+        for place, older in (("folder", False), ("socket", False), ("socket", True)):
+            server = FakeCodex(layout=CodexLayout(older=older))
             with mock.patch.object(codex.os, "lstat", owned_by_another(getattr(server.layout, place))):
-                self.assertEqual(self.exchange(server), "misplaced", place)
-            self.assertFalse(server.finish().connected, place)
+                self.assertEqual(self.exchange(server), "misplaced", (place, older))
+            self.assertFalse(server.finish().connected, (place, older))
 
     @unittest.skipIf(os.geteuid() == 0, "root can look anywhere")
     def test_a_place_that_cannot_be_read_is_not_nothing(self):
@@ -10222,6 +10239,20 @@ class CodexExchangeTests(unittest.TestCase):
         os.chmod(closed.base, 0)
         self.addCleanup(os.chmod, closed.base, 0o700)
         self.assertEqual(self.found(layout, closed.base), "misplaced")
+        # A socket in the home itself, or one by a path longer than any
+        # socket's may be, which its server knew by a shorter one.
+        server = FakeCodex(layout=CodexLayout(older=True))
+        os.chmod(server.layout.control, 0)
+        word = self.exchange(server)
+        os.chmod(server.layout.control, 0o700)
+        self.assertEqual(word, "unchecked")
+        self.assertFalse(server.finish().connected)
+        layout = CodexLayout(home="h" * 80, older=True)
+        self.addCleanup(layout.remove)
+        os.symlink(layout.control, layout.base + "/short")
+        layout.listen(layout.base + "/short/app-server-control.sock").close()
+        self.assertTrue(stat.S_ISSOCK(os.lstat(layout.socket).st_mode))
+        self.assertEqual(self.found(layout), "unchecked")
 
     def test_a_server_with_no_room_for_another_client_is_not_gone(self):
         # So Linux says that its queue is full. macOS says of that what it
@@ -10236,22 +10267,55 @@ class CodexExchangeTests(unittest.TestCase):
     def test_a_stranger_on_the_socket_is_told_nothing(self):
         # The process at the other end must be the home's owner's own.
         for stranger in (os.geteuid() + 1, 0 if os.geteuid() else 1, None):
-            server = FakeCodex(lambda visitor: visitor.read())
-            with mock.patch.object(codex, "peer_owner", lambda sock: stranger):
-                self.assertEqual(self.exchange(server), "misplaced")
-            server.finish()
-            self.assertTrue(server.connected)
-            self.assertEqual(server.messages, [])
+            for older in (False, True):
+                server = FakeCodex(lambda visitor: visitor.read(), CodexLayout(older=older))
+                with mock.patch.object(codex, "peer_owner", lambda sock: stranger):
+                    self.assertEqual(self.exchange(server), "misplaced")
+                server.finish()
+                self.assertTrue(server.connected)
+                self.assertEqual(server.messages, [])
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as alone:
             self.assertIn(codex.peer_owner(alone), (None, (1 << 32) - 1))
 
     def test_a_codex_home_of_somebody_elses_is_not_this_homes(self):
         # Root's own ~/.codex may be a link into a user's home. Everything
         # there would be in order, and root would be talking to their server.
-        server = FakeCodex()
-        with mock.patch.object(codex.os, "geteuid", return_value=os.geteuid() + 1):
-            self.assertEqual(self.exchange(server), "misplaced")
-        self.assertFalse(server.finish().connected)
+        somebody_else = mock.patch.object(codex.os, "geteuid", return_value=os.geteuid() + 1)
+        for older in (False, True):
+            server = FakeCodex(layout=CodexLayout(older=older))
+            with somebody_else:
+                self.assertEqual(self.exchange(server), "misplaced")
+            self.assertFalse(server.finish().connected)
+
+    def test_a_server_from_before_the_link_is_answered_where_it_is(self):
+        # A plain `codex` of then joins one that runs, so its sessions have no
+        # terminal to be answered in either. All that is checked of a later
+        # one is checked of it.
+        for allow, ended in ((True, codex_ended("completed")), (False, codex_turn_ended("interrupted"))):
+            server = FakeCodex(lambda visitor: visitor.serve(
+                answered=lambda each: each.send(codex_resolved(), ended)), CodexLayout(older=True))
+            self.assertEqual(self.exchange(server, allow=allow), "answered")
+            self.assertEqual(server.finish().answers, [codex_answered("accept" if allow else "cancel")])
+        for expected, play in (("not_loaded", {"reads": [codex_session({"type": "notLoaded"})]}),
+                               ("different", {"asks": [codex_asks(cwd="/")]})):
+            server = FakeCodex(lambda visitor: visitor.serve(**play), CodexLayout(older=True))
+            self.assertEqual(self.exchange(server), expected)
+            self.assertEqual(server.finish().answers, [])
+        # Another home's, by its folder linked to or by its socket moved here,
+        # says whose it is.
+        for by_link in (True, False):
+            other = CodexLayout(home="other", older=True)
+            server = FakeCodex(layout=other)
+            mine = CodexLayout(other.base, "mine", older=True)
+            if by_link:
+                os.rmdir(mine.control)
+                os.symlink(other.control, mine.control)
+            else:
+                os.rename(other.socket, mine.socket)
+            self.assertEqual(codex.exchange(self.ask(mine), lambda: self.fail("answered"), mine.base, PATIENT),
+                             "misplaced", by_link)
+            self.assertTrue(server.finish().connected)
+            self.assertEqual(len(server.messages), 1)
 
     def test_a_home_reached_through_a_link_is_the_same_home(self):
         # Codex names the socket after the home's real path, and says that
@@ -10367,6 +10431,19 @@ class CodexAnswerTests(unittest.TestCase):
                 self.assertEqual(self.answer(home=layout.home), self.said(helper.CODEX_REASONS[reason], reason))
             server.thread.join(10)
             server.listener.close()
+
+    def test_a_host_with_an_older_codex_is_answered_too(self):
+        # And once its server is gone, the socket it left in the home sends
+        # nobody away from the terminal.
+        layout = CodexLayout(self.layout.base, "home-d", older=True)
+        server = FakeCodex(layout=layout)
+        with mock.patch.dict(os.environ, {"SWARMBAR_HELPER_HOMES": layout.home}):
+            self.assertEqual(self.answer(home=layout.home), self.said("answered"))
+            server.thread.join(10)
+            server.listener.close()
+            self.assertEqual(server.answers, [codex_answered()])
+            self.assertTrue(os.path.exists(layout.socket))
+            self.assertEqual(self.answer(home=layout.home), self.said("not_served", "no_server"))
 
     def test_the_reasons_are_a_closed_list(self):
         # The Mac has a sentence for each, and the exchange can end in no

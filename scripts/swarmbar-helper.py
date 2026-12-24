@@ -4590,9 +4590,12 @@ def is_server(row):
 def is_codex_server(row):
     """Whether this is the server Codex runs the sessions of a Codex home in,
     where a second client can reach it (CODEX_SOURCE): `codex app-server` told
-    to listen at `unix://`, which without a path is the socket the home links
-    to. One that an editor starts speaks to that editor alone, over a pipe, and
-    `app-server daemon` and `app-server proxy` are no servers themselves."""
+    to listen at `unix://`, which without a path is the home's own place for
+    it. One that an editor starts speaks to that editor alone, over a pipe, and
+    `app-server daemon` and `app-server proxy` are no servers themselves.
+
+    One of before 0.150 looks the same from here, and every answer through it
+    is refused: its requests do not say what `kind` they are."""
     said = " ".join(server_words(row) or ()).replace("--listen=", "--listen ") + " "
     return agent_name(row) == "codex" and said.startswith("app-server ") and " --listen unix:// " in said
 
@@ -6393,10 +6396,11 @@ def remove_file(request):
 # Answering a Codex request through Codex's own server.
 #
 # Since 0.157 a plain `codex` runs its sessions in one server per Codex home,
-# a process in the background with no terminal. No pane has it, so there is
-# nowhere to type an answer. The server takes answers itself: a second client
-# that joins the session is sent the request that waits, with its exact
-# command and folder, and answers it by its number.
+# a process in the background with no terminal, and an earlier one does where
+# somebody started such a server. No pane has it, so there is nowhere to type
+# an answer. The server takes answers itself: a second client that joins the
+# session is sent the request that waits, with its exact command and folder,
+# and answers it by its number.
 #
 # CODEX_SOURCE is SwarmBar/Monitors/CodexServer.swift, which does the same on
 # the Mac, in python: the same checks in the same order, ending the same ways
@@ -6882,7 +6886,8 @@ def locate(home, base):
     user's own, and leaves a link to it in the home. The socket is named after
     the link: the hash of the link's own path with every link before it
     followed. So a link that points anywhere else, at another home's server
-    included, is not the one Codex made."""
+    included, is not the one Codex made. Before 0.156 there was no link: the
+    socket itself was there."""
     real = followed(home)
     link = followed(real + "/app-server-control") + "/app-server-control.sock"
     try:
@@ -6894,7 +6899,12 @@ def locate(home, base):
             raise Stop("misplaced")
         target = os.readlink(link)
     except OSError as error:
-        raise Stop("misplaced") if error.errno == errno.EINVAL else failed(error)
+        if error.errno != errno.EINVAL:
+            raise failed(error)
+        # No link, so the socket itself, of a server from before 0.156. One
+        # that was killed, or whose host restarted, leaves it in the home for
+        # good, and whether anyone still listens only connecting tells.
+        return own_socket(link, owner), real
     root, name = followed(base), hashlib.sha256(os.fsencode(link)).hexdigest()
     expected = "%s/codex-daemon-%d" % (root, owner)
     path = expected + "/" + name
@@ -6912,14 +6922,22 @@ def locate(home, base):
     # own, closed to everyone else, vouches for what is in it.
     try:
         around = os.lstat(expected)
-        if not stat.S_ISDIR(around.st_mode) or around.st_mode & 0o777 != 0o700 or around.st_uid != owner:
-            raise Stop("misplaced")
+    except OSError as error:
+        raise failed(error)
+    if not stat.S_ISDIR(around.st_mode) or around.st_mode & 0o777 != 0o700 or around.st_uid != owner:
+        raise Stop("misplaced")
+    return own_socket(path, owner), real
+
+
+def own_socket(path, owner):
+    """`path`, if a socket of the home's owner is there."""
+    try:
         found = os.lstat(path)
     except OSError as error:
         raise failed(error)
     if not stat.S_ISSOCK(found.st_mode) or found.st_uid != owner:
         raise Stop("misplaced")
-    return path, real
+    return path
 
 
 def absent(name, around):
