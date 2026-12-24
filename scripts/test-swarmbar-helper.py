@@ -3962,8 +3962,18 @@ def on_linux(table):
                     mock.patch.object(helper, "proc_link", table.proc_link))
 
 
+def no_proc(*_):
+    raise FileNotFoundError(2, "No such file or directory")
+
+
 def on_darwin():
-    return Together(mock.patch.object(helper.platform, "system", return_value="Darwin"))
+    """Patches the helper to run as on Darwin, which has no /proc. The
+    machine that runs these tests may have one, and in it processes of its
+    own by the numbers made up here."""
+    return Together(mock.patch.object(helper.platform, "system", return_value="Darwin"),
+                    mock.patch.object(helper, "proc_bytes", no_proc),
+                    mock.patch.object(helper, "proc_names", no_proc),
+                    mock.patch.object(helper, "proc_link", no_proc))
 
 
 def on_each_system(table):
@@ -4138,7 +4148,8 @@ class ProcessCostTests(unittest.TestCase):
         me = os.geteuid()
         ps = PS_SAMPLE.replace(" 1000 ", " %d " % me)
         pane = {"socket": "/tmp/tmux-x/default", "id": "%3", "uid": me}
-        for system, patched in on_each_system(FakeTable(ps)):
+        table = FakeTable(ps)
+        for system, patched in on_each_system(table):
             runner, asked = TmuxRecorder(ps=ps, panes={"/tmp/tmux-x/default": "%3 610\n"}), {}
 
             def run(argv, timeout=5, **options):
@@ -4146,7 +4157,10 @@ class ProcessCostTests(unittest.TestCase):
                     columns = next(arg for arg in argv if arg.endswith("=")).split(",")
                     asked.setdefault(sys._getframe(1).f_code.co_name, set()).update(columns)
                 return runner(argv, timeout, **options)
-            with self.subTest(system=system), patched, mock.patch.object(helper, "run_command", run), \
+            # Under it a /proc with such processes, as the machine that runs
+            # this may have.
+            with self.subTest(system=system), mock.patch.object(helper, "proc_bytes", table.proc_bytes), \
+                    patched, mock.patch.object(helper, "run_command", run), \
                     mock.patch.object(helper, "tmux_socket", return_value=[(pane["socket"], me)]), \
                     mock.patch.object(helper, "peer_pid", return_value=700), \
                     mock.patch.object(helper, "peer_uid", return_value=me):
@@ -7217,6 +7231,7 @@ class TmuxBudgetTests(unittest.TestCase):
                                side_effect=lambda uids=None, only=None, skipped=None, **options:
                                skipped.extend(["/tmp/tmux-1000/x"]) or {}), \
                 mock.patch.object(helper, "process_cwd", return_value="/work"), \
+                mock.patch.object(helper, "real_uids", return_value={}), \
                 mock.patch("pwd.getpwuid", side_effect=KeyError("no such uid")), \
                 mock.patch.object(helper, "run_command", runner):
             warnings = []
@@ -10174,6 +10189,7 @@ class ProbeTests(unittest.TestCase):
         with mock.patch.object(helper, "tmux_sockets",
                                return_value=[("/tmp/tmux-1000/default", 1000)]), \
                 mock.patch.object(helper, "tmux_identity", return_value={}), \
+                mock.patch.object(helper, "real_uids", return_value={}), \
                 mock.patch.object(helper, "process_cwd", return_value="/work"):
             result = self.probe(runner)
         self.assertFalse(any("capture-pane" in call for call in runner.calls))
