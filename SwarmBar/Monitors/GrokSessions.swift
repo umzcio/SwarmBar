@@ -18,20 +18,22 @@ enum GrokPrompt {
         /// The call it is about, which Grok 1.0 does not write.
         var callID: String?
         var asked: Date?
-        var started: Started?
+        var message: Message?
     }
 
-    /// The start of the tool a prompt is about, which tells its call from the
-    /// ones before it: when, in milliseconds since 1970, and how many tools
-    /// were started since, that one included. A call that runs without
-    /// asking takes less than a millisecond to start.
-    struct Started: Equatable {
+    /// The message of the model's that holds the call a prompt is about,
+    /// which tells that call from the ones before it: when Grok asked for the
+    /// message, in milliseconds since 1970, and how many of its tools were
+    /// started, the one asked about last. Grok starts them one after another,
+    /// each once the one before is answered.
+    struct Message: Equatable {
         var at: Int64
-        var count: Int
+        var tools: Int
     }
 
     /// What follows a prompt, or its answer, is a record or two, and some for
-    /// each tool server. Past this many Grok did not write the file.
+    /// each tool server, and what a message holds before one is five for each
+    /// call. Past this many it is not looked for.
     private static let maxRecords = 1_000
 
     /// The prompt of the session in `directory`, from the end of its events:
@@ -46,11 +48,11 @@ enum GrokPrompt {
         // Without a hole, which only a host's mirror has.
         let isWhole = lines.count >= size && !lines.contains(0)
         var request: Request?
-        for (position, record) in BoundedRead.Records(lines).enumerated() {
+        var tools = 0
+        records: for (position, record) in BoundedRead.Records(lines).enumerated() {
             guard position < maxRecords, let line = BoundedRead.json(record) as? [String: Any] else {
-                return request.map { .open(started(nil, in: $0)) } ?? .unknown
+                return request.map { .open($0) } ?? .unknown
             }
-            func milliseconds() -> Int64? { time(line).map { Int64(($0.timeIntervalSince1970 * 1000).rounded()) } }
             switch BoundedRead.name(line["type"]) {
             case "permission_requested" where request == nil:
                 request = Request(
@@ -64,28 +66,18 @@ enum GrokPrompt {
             case "permission_resolved" where request == nil, "turn_started" where request == nil,
                  "turn_ended" where request == nil:
                 return .none
-            case "tool_started":
-                guard let found = request, let at = milliseconds() else { continue }
-                if let first = found.started {
-                    guard at >= first.at else { return .open(found) }
-                    request?.started?.count += 1
-                } else if BoundedRead.name(line["tool_name"]) == found.tool {
-                    request?.started = Started(at: at, count: 1)
-                } else {
-                    return .open(found)
+            case "tool_started" where request != nil:
+                tools += 1
+            case "phase_changed" where BoundedRead.name(line["phase"]) == "waiting_for_model":
+                request?.message = time(line).map {
+                    Message(at: Int64(($0.timeIntervalSince1970 * 1000).rounded()), tools: tools)
                 }
+                break records
             default:
                 continue
             }
         }
-        guard let request else { return isWhole ? .none : .unknown }
-        return .open(isWhole ? request : started(nil, in: request))
-    }
-
-    private static func started(_ started: Started?, in request: Request) -> Request {
-        var request = request
-        request.started = started
-        return request
+        return request.map { .open($0) } ?? (isWhole ? .none : .unknown)
     }
 
     private static func time(_ line: [String: Any]) -> Date? {

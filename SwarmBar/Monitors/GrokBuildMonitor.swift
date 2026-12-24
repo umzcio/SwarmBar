@@ -124,7 +124,7 @@ struct GrokBuildMonitor: SessionMonitor {
         }
         return GrokUpdatesParser.pendingToolCall(
             tail: updates.text, tool: tool, callID: request.callID,
-            fromStart: updates.fromStart, started: request.started)
+            fromStart: updates.fromStart, message: request.message)
     }
 
     /// updates.jsonl for finding a gated call: the whole file up to the
