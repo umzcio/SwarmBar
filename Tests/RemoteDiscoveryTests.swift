@@ -431,6 +431,15 @@ struct RemoteDiscoveryMirrorTests {
         #expect(pid(owner: decomposed, running: composed) == nil)
     }
 
+    /// The same for whose processes the helper left out over its budget:
+    /// only their own homes keep an old reading for it.
+    @Test func aLikeNamedUserOverTheProcessBudgetFreezesOnlyTheirHome() {
+        let composed = "ren\u{E9}e", decomposed = "rene\u{301}e"
+        let homes = [RemoteHome(path: "/home/a", user: composed), RemoteHome(path: "/home/b", user: decomposed)]
+        #expect(discover(snapshot(homes: homes, processes: [], over: [composed])).frozenHomes == ["/home/a"])
+        #expect(discover(snapshot(homes: homes, processes: [], over: [decomposed])).frozenHomes == ["/home/b"])
+    }
+
     /// find_01BavP8BeTkYG8rvykxoMueh: a Grok session that died at its
     /// prompt leaves its pid in active_sessions.json. Another agent that
     /// later holds the number, or a newer grok, must not lend the row a pid.

@@ -120,7 +120,7 @@ enum RemoteProcessBinding {
         else { return nil }
         return processes.first {
             $0.pid == bound.agent.pid && names(for: tool).contains($0.comm)
-                && $0.started == bound.agent.start && $0.user == owner
+                && $0.started == bound.agent.start && $0.isRun(by: owner)
         }
     }
 

@@ -554,6 +554,15 @@ struct RemoteAnswerTests {
         #expect(found(first, host, [record(4242, user: "root")]) == nil)
         #expect(RemoteProcessBinding.record(
             for: first, hostID: host, tool: .kimiCode, in: [record(4242)], homes: []) == nil)
+        // By the name's own bytes: accents composed another way are another
+        // account's name on the host, though the Strings are equal.
+        let composed = "ren\u{E9}e", decomposed = "rene\u{301}e"
+        for (owner, runner) in [(composed, composed), (composed, decomposed), (decomposed, composed)] {
+            let theirs = RemoteProcessBinding.record(
+                for: first, hostID: host, tool: .kimiCode, in: [record(4242, user: runner)],
+                homes: [RemoteHome(path: "/home/u", user: owner)]) != nil
+            #expect(theirs == owner.utf8.elementsEqual(runner.utf8))
+        }
 
         // The same process raising a prompt for another session (after
         // /new) takes the binding with it.
@@ -902,6 +911,21 @@ struct RemoteAnswerTests {
         connection.noteLost()
         rig.land(try Self.snapshot(pid: 4242, pane: Self.pane, comm: "claude", homes: homes, user: "u"))
         #expect(!rig.supervisor.canReply(claude))
+    }
+
+    /// The owner is matched as the host spells them. Two names that differ
+    /// only in how an accent is composed are two accounts there.
+    @Test func aLikeNamedUsersProcessTakesNoKeysOrReply() async throws {
+        let composed = "ren\u{E9}e", decomposed = "rene\u{301}e"
+        for (owner, isTheirs) in [(composed, false), (decomposed, true)] {
+            let rig = Rig()
+            rig.land(try Self.snapshot(
+                pid: 4242, pane: Self.pane, comm: "grok", homes: Self.grokHomes, user: decomposed))
+            let row = try grokRow(rig, pending: "rm -rf build").row
+            rig.connection?.noteRead([row.id: owner])
+            #expect(rig.supervisor.canReply(row) == isTheirs)
+            #expect(rig.supervisor.answerability(for: row) == (isTheirs ? .keystrokes : .terminalOnly))
+        }
     }
 
     /// find_01BavP8BeTkYG8rvykxoMueh: a row's keys and reply go only to a

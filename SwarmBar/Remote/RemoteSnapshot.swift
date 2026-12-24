@@ -155,6 +155,11 @@ struct RemoteProcessRecord: Sendable, Equatable {
     /// holds it on this Mac. Nil from an older helper, or when the helper
     /// could not read it.
     var startedAt: TimeInterval? = nil
+
+    /// Whether `owner` runs this process. By the names' bytes, as the host
+    /// tells accounts apart: a String equals another whose accents are
+    /// composed differently, and that is another account's.
+    func isRun(by owner: String) -> Bool { user.utf8.elementsEqual(owner.utf8) }
 }
 
 extension RemoteProcessRecord: Decodable {

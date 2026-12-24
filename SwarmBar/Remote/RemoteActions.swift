@@ -474,9 +474,9 @@ extension RemoteMonitorSupervisor: RemoteActing {
                 in: processes, homes: snapshot.homes)
         } else {
             guard let pid = session.pid, !sharesPid(session) else { return nil }
-            process = processes.first { $0.pid == Int(pid) && $0.user == owner }
+            process = processes.first { $0.pid == Int(pid) && $0.isRun(by: owner) }
         }
-        guard let process, process.user == owner, let pane = process.pane,
+        guard let process, process.isRun(by: owner), let pane = process.pane,
               ProbeResult.tool(forProcess: process.comm) == session.tool,
               !Self.pidFromOwnRecord(session.tool) || process.startedAt != nil
         else { return nil }

@@ -177,7 +177,8 @@ enum RemoteDiscovery {
         var frozen = Set<String>()
         var frozenTools: [String: Set<AgentTool>] = [:]
         var owners: [UUID: String] = [:]
-        let over = Set(snapshot.processesOver ?? [])
+        // By their bytes, as RemoteProcessRecord.isRun compares names.
+        let over = Set((snapshot.processesOver ?? []).map { Array($0.utf8) })
         let read = RemoteStateVouch.index(snapshot, mirror: mirror)
         let refused = RefusedPaths()
         let shared = mirror.sharedHomes(in: snapshot)
@@ -198,7 +199,7 @@ enum RemoteDiscovery {
             // so liveness here was not looked at. Read without them, every
             // session would end; the home keeps its last reading instead,
             // and only this home, so one user cannot freeze the others.
-            if over.contains(home.user) {
+            if over.contains(Array(home.user.utf8)) {
                 warnings.append("processes of \(home.ownerLabel) were not listed, so sessions in "
                     + "\(DisplayText.line(home.path)) keep their last reading")
                 frozen.insert(home.path)
@@ -214,10 +215,8 @@ enum RemoteDiscovery {
             }
             // Only the home's own user's processes. A root process sharing
             // a working directory with a session under /home/u must not
-            // mark that session alive or lend it a pid. By bytes, as the
-            // host tells accounts apart: a String equals another whose
-            // accents are composed differently.
-            let records = snapshot.processes.filter { $0.user.utf8.elementsEqual(home.user.utf8) }
+            // mark that session alive or lend it a pid.
+            let records = snapshot.processes.filter { $0.isRun(by: home.user) }
             let facts = RemoteProcessFacts(
                 processes: records, failed: snapshot.processesFailed, mirror: mirror)
             warnings += facts.unreadablePids.map {
