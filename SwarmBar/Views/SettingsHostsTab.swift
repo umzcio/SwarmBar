@@ -111,9 +111,15 @@ enum HostRowText {
 
     /// What Settings says once a host is gone, about the host itself. The
     /// backups are named because they are the one thing removing never
-    /// deletes: they are the user's own configs.
-    static func removalNote(name: String, _ cleanup: RemoteMonitorSupervisor.Cleanup) -> String {
-        switch cleanup {
+    /// deletes: they are the user's own configs. Whenever the helper or its
+    /// sudo rule stays, or may have, it says how to delete them: the rule
+    /// lets an account act as root until someone does. `rootFiles` is
+    /// whether they are root's (RemoteMonitorSupervisor.hasRootFiles).
+    static func removalNote(
+        name: String, _ cleanup: RemoteMonitorSupervisor.Cleanup, rootFiles: Bool
+    ) -> String {
+        let byHand = rootFiles ? rootByHand : ownByHand
+        return switch cleanup {
         case .cleaned(let kept) where kept.isEmpty:
             "Removed \(name). SwarmBar's helper and its files are gone from it. "
                 + "Any .backup-swarmbar copies of your configs are still there."
@@ -121,16 +127,26 @@ enum HostRowText {
             // Not "the helper is gone": it may be one of the things kept.
             "Removed \(name). SwarmBar cleared what it could from it. "
                 + "Left in place: \(DisplayText.line(kept.joined(separator: ", ")))."
+                + (kept.contains(where: rootPaths.contains) ? rootByHand
+                   : kept.contains { $0.hasSuffix("/.swarmbar/swarmbar-helper") } ? ownByHand : "")
         case .shared:
             // A connection, not necessarily another Mac: one this Mac left
             // half-open counts too, and nothing on the host can tell them apart.
             "Removed \(name) from this Mac. Another SwarmBar is still connected to it, "
-                + "so its files there were left in place."
+                + "so its files there were left in place." + byHand
         case .failed(let why):
             // "May": a cleanup cut short has already removed some of them.
-            "Removed \(name) from this Mac, but SwarmBar's files may still be on it: \(why)."
+            "Removed \(name) from this Mac, but SwarmBar's files may still be on it: \(why)." + byHand
         }
     }
+
+    private static let rootPaths = [HelperLaunch.rootHelperPath, RemoteWizardModel.sudoersPath]
+    /// Commands to run, so only SwarmBar's own words, whatever the host said
+    /// it kept. `-f`, since either file may not be there.
+    private static let rootByHand = " If no other SwarmBar watches it, delete SwarmBar's root helper and sudo rule "
+        + "by running this on the host: sudo rm -f \(rootPaths.joined(separator: " "))"
+    private static let ownByHand = " If no other SwarmBar watches it, delete SwarmBar's helper "
+        + "by running this on the host: rm -f ~/.swarmbar/swarmbar-helper"
 
     /// A check that could not connect is wrong about a host the monitor is
     /// connected to right now, so it is set aside rather than shown.
@@ -178,9 +194,12 @@ struct HostsSettingsTab: View {
                     SettingsCardList {
                         if registry.hosts.isEmpty {
                             emptyState
+                            lastRemoval
                         } else {
                             hostList(registry, supervisor, now: context.date)
-                            footer(supervisor)
+                            lastRemoval
+                            footerButtons(supervisor)
+                                .padding(.top, 10)
                         }
                     }
                 }
@@ -216,17 +235,18 @@ struct HostsSettingsTab: View {
         }
     }
 
-    private func footer(_ supervisor: RemoteMonitorSupervisor) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if let removalNote {
-                Text(verbatim: removalNote)
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            footerButtons(supervisor)
+    /// Whether or not a host is left: removing the only one said nothing of
+    /// what had stayed on it. Selectable, since it can hold a command to run
+    /// there.
+    @ViewBuilder private var lastRemoval: some View {
+        if let removalNote {
+            Text(verbatim: removalNote)
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 10)
         }
-        .padding(.top, 10)
     }
 
     private func footerButtons(_ supervisor: RemoteMonitorSupervisor) -> some View {
@@ -330,10 +350,10 @@ private struct HostSettingsRow: View {
             titleVisibility: .visible
         ) {
             Button("Remove", role: .destructive) {
-                let name = host.displayName
+                let name = host.displayName, rootFiles = supervisor.hasRootFiles(host)
                 Task {
                     if let cleanup = await supervisor.remove(hostID: host.id) {
-                        reportRemoval(HostRowText.removalNote(name: name, cleanup))
+                        reportRemoval(HostRowText.removalNote(name: name, cleanup, rootFiles: rootFiles))
                     }
                 }
             }

@@ -319,7 +319,7 @@ struct ProbeReplyTests {
                 continue
             }
             Self.expectShowable(paths)
-            let note = HostRowText.removalNote(name: "devbox", cleanup).unicodeScalars.count
+            let note = HostRowText.removalNote(name: "devbox", cleanup, rootFiles: true).unicodeScalars.count
             #expect(note < 3 * DisplayText.maxScalars)
         }
         #expect(SetupApplier.outcome(of: Data(#"{"ok":false,"error":"not allowed"}"#.utf8)) == .failed("not allowed"))

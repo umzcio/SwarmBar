@@ -39,6 +39,8 @@ final class RemoteMonitorSupervisor {
         var hiddenUsers: [String]
         /// Tools with state or a running agent in the view being watched.
         var tools: Set<AgentTool>
+        /// Root's installed helper was there, however the host is watched.
+        var rootHelper = false
     }
 
     @ObservationIgnored let store: SessionStore
@@ -255,6 +257,23 @@ final class RemoteMonitorSupervisor {
         case failed(String)
     }
 
+    /// Whether the host has, or was last seen to have, a helper that runs as
+    /// root and perhaps the sudo rule for it. One watched as every user does.
+    /// So does one that was, before it was switched to the login user.
+    func hasRootFiles(_ host: RemoteHost) -> Bool {
+        host.watchAs == .everyUser || checks[host.id]?.rootHelper == true
+    }
+
+    /// Whether the last poll heard from the host's helper. One that needs
+    /// setup answers too: what it needs is a newer helper, and until it has
+    /// one the old helper still runs, and can still delete itself.
+    private static func answers(_ reachability: RemoteReachability?) -> Bool {
+        switch reachability {
+        case .reachable?, .needsSetup?: true
+        case .connecting?, .unreachable?, nil: false
+        }
+    }
+
     /// Hosts being removed right now.
     private(set) var removing: Set<UUID> = []
 
@@ -272,11 +291,12 @@ final class RemoteMonitorSupervisor {
         }
         guard host.isEnabled else { return .failed("it wasn't being watched, so it wasn't asked") }
         guard let connection = connection(forHostID: id),
-              store.remoteReachability[host.displayName] == .reachable
+              Self.answers(store.remoteReachability[host.displayName])
         else { return .failed("it couldn't be reached") }
+        let rootHelperSeen = host.watchAs == .loginUser && hasRootFiles(host)
         do {
             let reply = try await requester(connection).request("uninstall", [:], timeout: .seconds(30))
-            return Self.cleanup(from: reply)
+            return Self.cleanup(from: reply, rootHelperSeen: rootHelperSeen)
         } catch {
             return .failed("it didn't answer")
         }
@@ -288,7 +308,12 @@ final class RemoteMonitorSupervisor {
 
     /// Pure: the helper's uninstall reply. Only an explicit success counts.
     /// The words and paths in it are the host's, and the note shows them.
-    static func cleanup(from data: Data) -> Cleanup {
+    ///
+    /// `rootHelperSeen` is for a host watched as the login user where a check
+    /// found root's helper as well, from when it was watched as every user.
+    /// The login user's helper can't delete that one and says nothing about
+    /// it, so unless the reply names it, it is still there.
+    static func cleanup(from data: Data, rootHelperSeen: Bool = false) -> Cleanup {
         guard data.count <= maxCleanupBytes,
               let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         else { return .failed("its reply couldn't be read") }
@@ -296,7 +321,9 @@ final class RemoteMonitorSupervisor {
             return .failed(DisplayText.line(object["error"] as? String ?? "it refused"))
         }
         if object["shared"] as? Bool == true { return .shared }
-        let kept = (object["kept"] as? [[String: Any]] ?? []).compactMap { $0["path"] as? String }
+        var kept = (object["kept"] as? [[String: Any]] ?? []).compactMap { $0["path"] as? String }
+        let named = kept + (object["removed"] as? [String] ?? [])
+        if rootHelperSeen && !named.contains(HelperLaunch.rootHelperPath) { kept.append(HelperLaunch.rootHelperPath) }
         return .cleaned(kept: kept.map { DisplayText.line($0) })
     }
 
@@ -343,7 +370,8 @@ final class RemoteMonitorSupervisor {
             }
         }
         return HostCheck(assessment: assessment, alias: alias, watchAs: watchAs, loginUser: user.user,
-                         hiddenUsers: hidden, tools: tools)
+                         hiddenUsers: hidden, tools: tools,
+                         rootHelper: user.helper.contains { $0.path == HelperLaunch.rootHelperPath })
     }
 
     private func stop(_ id: UUID, deletingMirror: Bool) {

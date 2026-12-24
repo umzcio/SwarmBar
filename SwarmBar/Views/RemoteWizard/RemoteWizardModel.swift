@@ -139,7 +139,7 @@ final class RemoteWizardModel {
     static let nothingToInstall = "Nothing to install. Answers are keystrokes in tmux."
     /// ps failed, so which sessions are in tmux is unknown, not none.
     static let tmuxUnknown = "SwarmBar couldn't list the processes on this host, so it can't tell which sessions are in tmux."
-    static let sudoersPath = "/etc/sudoers.d/swarmbar"
+    nonisolated static let sudoersPath = "/etc/sudoers.d/swarmbar"
     /// Answered with keystrokes or walked by label, so nothing is installed
     /// for them.
     static let keystrokeTools: [AgentTool] = [.codex, .grokBuild, .antigravity]
