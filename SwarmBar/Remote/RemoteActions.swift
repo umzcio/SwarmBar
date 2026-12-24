@@ -51,6 +51,9 @@ private enum ReplyMessage {
     static func noPane(_ host: String) -> String {
         "This session isn't in tmux on \(host), so reply in its terminal."
     }
+    static func inServer(_ host: String) -> String {
+        "Codex runs this session in its background server, so SwarmBar can't tell which terminal on \(host) it is open in. Reply there."
+    }
     static func sharedPane(_ host: String) -> String {
         "Another agent on \(host) is in the same tmux pane, so SwarmBar can't tell which of them would get this. Reply in its terminal."
     }
@@ -165,8 +168,7 @@ extension RemoteMonitorSupervisor: RemoteActing {
         let host = session.host ?? "?"
         guard let target = paneTarget(for: session) else {
             remoteAnswerLog.notice("reply: \(session.tool.rawValue, privacy: .public) on \(host, privacy: .public) has no pane of its own, nothing sent")
-            if sharesPane(session) { return .failed(ReplyMessage.sharedPane(host)) }
-            return .failed(sharesPid(session) ? ReplyMessage.sharedPid(host) : ReplyMessage.noPane(host))
+            return .failed(whyNoPane(session, on: host))
         }
         // The helper strips these anyway. Stripping first means the probe
         // looked for on screen is cut from what actually lands.
@@ -674,10 +676,13 @@ extension RemoteMonitorSupervisor: RemoteActing {
         return (process, pane, connection)
     }
 
-    /// Whether another agent in its pane is why nothing is typed for this
-    /// row.
-    private func sharesPane(_ session: AgentSession) -> Bool {
-        process(for: session).map { $0.connection.agentsSharingAPane.contains($0.process.pid) } ?? false
+    /// Why a reply to this row has no pane to go to.
+    private func whyNoPane(_ session: AgentSession, on host: String) -> String {
+        guard let (process, connection) = process(for: session) else {
+            return sharesPid(session) ? ReplyMessage.sharedPid(host) : ReplyMessage.noPane(host)
+        }
+        if process.isServer { return ReplyMessage.inServer(host) }
+        return connection.agentsSharingAPane.contains(process.pid) ? ReplyMessage.sharedPane(host) : ReplyMessage.noPane(host)
     }
 
     /// Tools whose session names its process by pid in a record of its

@@ -1370,7 +1370,7 @@ struct RemoteAnswerTests {
             #expect(rig.supervisor.answerability(for: shown) == .keystrokes, "\(tool)")
             let omitted = try asking.snapshot(omittingFiles: true)
             rig.supervisor.freshState = { connection, _ in
-                try? connection.mirror.apply(omitted)
+                _ = try? connection.mirror.apply(omitted)
                 connection.noteVouched([])
                 return true
             }

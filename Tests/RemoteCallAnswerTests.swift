@@ -555,6 +555,9 @@ struct RemoteCallAnswerTests {
 
     // MARK: - Through Codex's own server
 
+    private static let repliedToAServer = SessionStore.ReplyResult.failed(
+        "Codex runs this session in its background server, so SwarmBar can't tell which terminal on devbox it is open in. Reply there.")
+
     /// A default launch of Codex runs its sessions in a server with no
     /// terminal. There was no pane to type into, and Approve was not offered.
     @Test(arguments: [true, false], [false, true])
@@ -568,8 +571,7 @@ struct RemoteCallAnswerTests {
         #expect(rig.store.remoteAnswerability(for: row) == .server)
         // Nobody reads a terminal there, so a reply has nowhere to go.
         #expect(!rig.store.canReply(row))
-        #expect(await rig.supervisor.performReply(row, text: "go on") == .failed(
-            "This session isn't in tmux on devbox, so reply in its terminal."))
+        #expect(await rig.supervisor.performReply(row, text: "go on") == Self.repliedToAServer)
 
         #expect(await rig.supervisor.performAnswer(row, allow: allow))
         let calls = await rig.helper.calls
@@ -613,6 +615,7 @@ struct RemoteCallAnswerTests {
         rig.store.upsert(AgentSession(
             tool: .codex, projectName: "proj", status: .working(activity: "x"), pid: pid_t(AskingHost.pid), host: "devbox"))
         #expect(rig.supervisor.answerability(for: row) == .server)
+        #expect(await rig.supervisor.performReply(row, text: "go on") == Self.repliedToAServer)
         #expect(await rig.supervisor.performAnswer(row, allow: true))
         // In a terminal such a pid says nothing of which one is there.
         asking.inServer = false
