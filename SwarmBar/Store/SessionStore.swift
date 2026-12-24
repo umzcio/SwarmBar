@@ -231,6 +231,7 @@ final class SessionStore {
 
     func remove(id: UUID) {
         sessions.removeAll { $0.id == id }
+        noteApprovalsShown()
         refreshIconTicker()
     }
 
@@ -246,6 +247,7 @@ final class SessionStore {
         guard isEnabled(tool) else {
             if sessions.contains(where: { $0.tool == tool && $0.host == host }) {
                 sessions.removeAll { $0.tool == tool && $0.host == host }
+                noteApprovalsShown()
                 refreshIconTicker()
             }
             return
@@ -336,15 +338,17 @@ final class SessionStore {
     @ObservationIgnored private var answeredPrompts:
         [UUID: (eventID: String?, prompt: ApprovalPrompt, allow: Bool, tool: AgentTool)] = [:]
 
-    /// How long a request must have been on its row, unchanged, before
-    /// Approve is honoured for it. A held request answered by Approve can
-    /// be replaced by the agent's next one at once (two tool calls in one
-    /// message, the second gated as soon as the first is allowed), drawn in
-    /// the same place with its Approve under the pointer, and the second
-    /// click of a double click, or a click just as the row swapped, then
-    /// allowed a command nobody had read. A second is longer than a double
-    /// click and shorter than reading any command. Deny allows nothing, so
-    /// it is never held back.
+    /// How long a request must have been on its row, unchanged and in one
+    /// place, before Approve is honoured for it. A held request answered by
+    /// Approve can be replaced by the agent's next one at once (two tool
+    /// calls in one message, the second gated as soon as the first is
+    /// allowed), drawn in the same place with its Approve under the
+    /// pointer, and the second click of a double click, or a click just as
+    /// the row swapped, then allowed a command nobody had read. So does a
+    /// row that has waited for minutes, once the one above it is answered
+    /// or goes and it slides up to where the pointer is. A second is longer
+    /// than a double click and shorter than reading any command. Deny
+    /// allows nothing, so it is never held back.
     nonisolated static let approveSettle: TimeInterval = 1
 
     /// The store's clock. A seam for tests.
@@ -354,32 +358,60 @@ final class SessionStore {
     /// approve a row it has just made. Never changed by the app.
     @ObservationIgnored var approveSettleInterval: TimeInterval = SessionStore.approveSettle
 
-    /// When each approvable request was first on its row, with what makes
-    /// it that request: its text and its event id. Recorded once the store
-    /// has settled after a change (as alerts are), so a poll's passing
+    /// When each approvable request last came to where it now is, with what
+    /// makes it that request: its text and its event id. Recorded once the
+    /// store has settled after a change (as alerts are), so a poll's passing
     /// flicker does not restart the clock, and a different request, or the
     /// same text asked again, does.
     @ObservationIgnored private var approvalShownAt:
         [UUID: (prompt: ApprovalPrompt, eventID: String?, at: Date)] = [:]
 
+    /// Needs you as it last stood: which rows, in what order, showing what.
+    /// That section is the first in the popover, so together with the rows'
+    /// own heights (`noteRowsMoved`) this is everything above a row.
+    @ObservationIgnored private var attentionShown: [(id: UUID, status: SessionStatus)] = []
+
     private func noteApprovalsShown() {
         let now = clock()
+        let rows = attention
         var shown: [UUID: (prompt: ApprovalPrompt, eventID: String?, at: Date)] = [:]
-        for session in sessions {
+        // True while every row so far is the one that stood there before,
+        // showing the same thing, and so has not moved the next one. A poll
+        // that changes nothing above a request leaves its time alone, and
+        // so does anything below it; otherwise a busy list could never be
+        // answered.
+        var still = true
+        for (index, session) in rows.enumerated() {
+            still = still && index < attentionShown.count
+                && attentionShown[index] == (session.id, session.status)
             guard case .waitingApproval(let prompt) = session.status, prompt.offersApprove else { continue }
-            if let last = approvalShownAt[session.id],
-               last.prompt == prompt, last.eventID == session.attentionEventID {
+            if still, let last = approvalShownAt[session.id], last.eventID == session.attentionEventID {
                 shown[session.id] = last
             } else {
                 shown[session.id] = (prompt, session.attentionEventID, now)
             }
         }
         approvalShownAt = shown
+        attentionShown = rows.map { ($0.id, $0.status) }
     }
 
-    /// Whether the request this row shows has been on screen long enough
-    /// for an Approve to be the answer to it. The row must be the store's
-    /// current request (see `isStillAsking`), with the same event id.
+    /// The row `row` and every one under it, or all of them when it is nil,
+    /// were just drawn somewhere they were not before, so each Approve among
+    /// them starts its wait again. The popover reports here what the store
+    /// cannot see: a row that changed height (a request opened in full, a
+    /// note in it) or whose Approve has only now appeared, and the whole
+    /// list moving. A row not in the list says nothing about which ones
+    /// moved, so it counts as all.
+    func noteRowsMoved(from row: UUID? = nil) {
+        let now = clock()
+        let first = row.flatMap { id in attentionShown.firstIndex { $0.id == id } } ?? 0
+        for moved in attentionShown[first...] { approvalShownAt[moved.id]?.at = now }
+    }
+
+    /// Whether the request this row shows has been on screen, in one place,
+    /// long enough for an Approve to be the answer to it. The row must be
+    /// the store's current request (see `isStillAsking`), with the same
+    /// event id.
     func approvalHasSettled(_ session: AgentSession) -> Bool {
         guard case .waitingApproval(let prompt) = session.status,
               let shown = approvalShownAt[session.id],
@@ -879,10 +911,17 @@ final class SessionStore {
             if session.host == nil, session.projectPath != nil { openInTerminal(session) }
             return
         }
-        // Only a request that has been on the row long enough to read, on
-        // every route: a click this soon after the row changed was aimed
-        // at what was there before.
+        // Only a request that has been on the row long enough to read, in
+        // a row that has stood still for as long, on every route: a click
+        // this soon after either changed was aimed at what was there
+        // before.
         guard approvalHasSettled(session) else { return }
+        // This row is about to go, and the person may be halfway through a
+        // double click. What comes under the pointer can be a row from
+        // above as well as from below, where the list was scrolled to its
+        // end and slides back, so every other Approve waits, wherever its
+        // row is.
+        noteRowsMoved()
         if approvalResponder?.resolveApproval(sessionID: session.id, allow: true) == true {
             noteAnswered(session.id, command: command, allow: true)
             return
@@ -905,6 +944,8 @@ final class SessionStore {
     func deny(_ session: AgentSession) {
         guard case .waitingApproval(let command) = session.status else { return }
         guard isStillAsking(session) else { return }
+        // As for Approve: the next click must not be taken for one.
+        noteRowsMoved()
         if approvalResponder?.resolveApproval(sessionID: session.id, allow: false) == true {
             noteAnswered(session.id, command: command, allow: false)
             return

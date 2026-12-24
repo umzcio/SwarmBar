@@ -25,6 +25,9 @@ struct PopoverRootView: View {
             if let id = store.replyingTo,
                let session = store.sessions.first(where: { $0.id == id }) {
                 ReplyComposer(session: session) { store.replyingTo = nil }
+                    // Closed, or its session is gone: the list comes back
+                    // under a pointer that was on Send or Back.
+                    .onDisappear { store.noteRowsMoved() }
             } else {
                 sessionList
             }
@@ -38,8 +41,14 @@ struct PopoverRootView: View {
 
     private var sessionList: some View {
         VStack(spacing: 0) {
-            PopoverHeader()
-            NotificationsBlockedNotice()
+            VStack(spacing: 0) {
+                PopoverHeader()
+                NotificationsBlockedNotice()
+            }
+            // The notice comes and goes, and every row with it.
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { old, new in
+                if old != new { store.noteRowsMoved() }
+            }
 
             ScrollView {
                 VStack(spacing: 0) {
@@ -100,11 +109,27 @@ struct PopoverRootView: View {
                 }
             }
             .frame(height: min(contentHeight, 480 * scale))
+            // A list scrolled to its end that gets shorter slides down, every
+            // row of it, even when what went was below them all. Scrolling by
+            // hand moves the offset and leaves the reach alone.
+            .onScrollGeometryChange(for: ListScroll.self) { geometry in
+                ListScroll(
+                    offset: geometry.contentOffset.y,
+                    reach: max(0, geometry.contentSize.height - geometry.containerSize.height))
+            } action: { old, new in
+                if new.reach < old.reach, new.offset > new.reach { store.noteRowsMoved() }
+            }
 
             PopoverFooter()
         }
         .frame(width: 380 * scale)
     }
+}
+
+/// How far down the list is scrolled, and the furthest it can be.
+private struct ListScroll: Equatable {
+    let offset: CGFloat
+    let reach: CGFloat
 }
 
 struct PopoverHeader: View {
