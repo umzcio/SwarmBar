@@ -75,7 +75,7 @@ struct GrokBuildMonitor: SessionMonitor {
     /// says whether it is at least a Grok process of this user. Such an
     /// entry keeps its row alive and reports no pid (activeSessions).
     nonisolated static func discover(
-        root: URL, now: Date, isLive: (Int, Date?) -> Bool = defaultIsLive,
+        root: URL, now: Date, isLive: @escaping (Int, Date?) -> Bool = defaultIsLive,
         isNamed: (Int) -> Bool = defaultIsNamed, isLeftOut: @escaping (String) -> Bool = { _ in false }
     ) -> [AgentSession] {
         let active = activeSessions(root: root, isLive: isLive, isNamed: isNamed)
@@ -390,7 +390,7 @@ enum GrokAnswerCheck {
     /// directory cannot be found.
     nonisolated static func waiting(
         sessionID: UUID, root: URL = GrokBuildMonitor.defaultRoot(),
-        isLive: (Int, Date?) -> Bool = GrokBuildMonitor.defaultIsLive
+        isLive: @escaping (Int, Date?) -> Bool = GrokBuildMonitor.defaultIsLive
     ) -> WaitingCall? {
         let sessions = GrokSessions(root: root, isLive: isLive)
         guard let (dir, id) = GrokBuildMonitor.session(id: sessionID, among: sessions) else { return nil }

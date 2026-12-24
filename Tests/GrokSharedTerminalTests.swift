@@ -541,6 +541,58 @@ struct GrokSharedTerminalTests {
         }
     }
 
+    /// Every row of a home may have the same crowd of subagents behind it,
+    /// and the list of open sessions may name thousands. Each row once walked
+    /// through all of both for itself, and on a host that kept every other
+    /// home waiting. One pass looks at each of them once.
+    @Test func whatRowsShareIsLookedAtOnce() throws {
+        let count = 300
+        func id(_ kind: Int, _ number: Int) -> String {
+            String(format: "01a2a63c-0000-7000-8000-%04d%08d", kind, number)
+        }
+        func cost(isShared: Bool) throws -> (seconds: TimeInterval, offered: Int) {
+            let asking = (0..<count).map { number in
+                GrokTree.Session(
+                    id: id(1, number), events: Lines.asks(at: 60_000), updates: [Lines.call("c1", "make test", at: 60_000)],
+                    subagents: isShared ? [id(2, 0): "completed"] : [:])
+            }
+            let crowd = Dictionary(uniqueKeysWithValues: (1..<count).map { (id(2, $0), "completed") })
+            let quiet = (0..<count).map { number in
+                Self.child(id(2, number), events: [Lines.ended(at: 40_000)], subagents: number == 0 ? crowd : [:])
+            }
+            // Open in no process that is named, as an old Grok lists them.
+            let listed = (0..<(isShared ? 50_000 : 0)).map { "x\($0)" } + asking.map(\.id)
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent("grok-cost-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: root) }
+            try GrokTree(
+                sessions: asking + quiet, active: nil,
+                extra: ["active_sessions.json": try JSONSerialization.data(withJSONObject: listed)]).write(to: root)
+            var rows: [AgentSession] = []
+            let seconds = processorSeconds {
+                rows = GrokBuildMonitor.discover(root: root, now: .now, isLive: { _, _ in true }, isNamed: { _ in false })
+            }
+            return (seconds, rows.filter { $0.status == .waitingApproval(command: Self.shown) }.count)
+        }
+        let apart = try cost(isShared: false), together = try cost(isShared: true)
+        #expect(apart.offered == count && together.offered == count)
+        #expect(together.seconds < 3 * apart.seconds + 1, "\(together.seconds) s, against \(apart.seconds) s")
+    }
+
+    /// Subagents of each other are none that Grok wrote down, nor is one
+    /// below another as far as anybody cares to go.
+    @Test func aTangleOfSubagentsMayBeAsking() throws {
+        let quiet = [Lines.ended(at: 40_000)]
+        func ids(_ count: Int) -> [String] { (0..<count).map { String(format: "01a2a63c-0000-7000-8000-%012d", 100 + $0) } }
+        func seen(_ line: [String], last: [String: String] = [:]) throws -> GrokTree.Seen {
+            try GrokTree(sessions: [GrokTree.asking(subagents: [line[0]: "completed"])] + line.enumerated().map { index, id in
+                Self.child(id, events: quiet, subagents: index + 1 < line.count ? [line[index + 1]: "completed"] : last)
+            }).read()
+        }
+        #expect(try seen(ids(5)).all(Self.shown))
+        #expect(try seen(ids(5), last: [ids(5)[1]: "completed"]).all(Self.behindSubagent))
+        #expect(try seen(ids(100)).all(Self.behindSubagent))
+    }
+
     /// Which sessions a process has is told from a file as well.
     @Test func aSessionListThatCannotBeReadSaysNothing() throws {
         let tree = GrokTree(sessions: [GrokTree.asking()])

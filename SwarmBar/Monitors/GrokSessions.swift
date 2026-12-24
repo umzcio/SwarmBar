@@ -20,14 +20,15 @@ enum GrokPrompt {
         var asked: Date?
         var started: Started?
 
-        /// Whether it can be on a screen of a process that began at
-        /// `began`. A Grok that is killed writes nothing more, so its prompt
-        /// stays open in its events for good. The session goes on in a new
-        /// process, and nothing asked before that began is still asked.
-        func isShown(sinceProcessBegan began: Date?) -> Bool {
-            guard let asked, let began else { return true }
-            return asked >= began.addingTimeInterval(-ProcessIdentity.slack)
-        }
+    }
+
+    /// Whether a prompt from `asked` can be on a screen of a process that
+    /// began at `began`. A Grok that is killed writes nothing more, so its
+    /// prompt stays open in its events for good. The session goes on in a new
+    /// process, and nothing asked before that began is still asked.
+    static func isShown(_ asked: Date?, sinceProcessBegan began: Date?) -> Bool {
+        guard let asked, let began else { return true }
+        return asked >= began.addingTimeInterval(-ProcessIdentity.slack)
     }
 
     /// The start of the tool a prompt is about, which tells its call from the
@@ -124,6 +125,9 @@ final class GrokSessions {
     /// anybody's subagents. One not read may be asking.
     static let passBytes = 16 << 20
     private static let window = 4 << 10
+    /// How far down subagents are looked for. Grok lists those of a subagent
+    /// with the session a person opened as well.
+    private static let maxNesting = 16
 
     /// Every session's directory, by the project it was started in.
     let projects: [[URL]]
@@ -131,27 +135,24 @@ final class GrokSessions {
     /// subagent may run in another folder than its parent, so its directory
     /// can be under any project.
     private let named: [String: [URL]]
-    /// Nil when the list of open sessions cannot be read.
-    private let active: [Active]?
+    /// The list of open sessions, by each one's id and by its process. Nil
+    /// when it cannot be read.
+    private let active: (byID: [String?: [GrokBuildMonitor.ActiveEntry]], byProcess: [Int?: [GrokBuildMonitor.ActiveEntry]])?
+    private let isLive: (Int, Date?) -> Bool
     private let isLeftOut: (String) -> Bool
     private let budget: BoundedRead.Budget
-    /// What the events of another session said, by its directory's path. Read
-    /// once a pass, however many rows ask.
-    private var others: [String: GrokPrompt] = [:]
-
-    private struct Active {
-        var id: String?
-        var pid: Int?
-        var processBegan: Date?
-        /// Left by a process that is gone and whose number this one got.
-        var isLeftBehind: Bool
-    }
+    /// `lastAsked` of the sessions looked at, by their directory's path, and
+    /// `askers` by the process. Every row of a home may have the same ones
+    /// behind it, and what a home holds is for whoever owns it to say, so
+    /// each is worked out once a pass.
+    private var asked: [String: Date?] = [:]
+    private var askersByProcess: [Int: Set<String?>] = [:]
 
     /// `isLive` is asked whether a listed pid is still the Grok process that
     /// opened the session then. `isLeftOut` says which files and directories
     /// the caller's look at a host left out (DiscoveryContext.isLeftOut).
     init(
-        root: URL, isLive: (Int, Date?) -> Bool, isLeftOut: @escaping (String) -> Bool = { _ in false },
+        root: URL, isLive: @escaping (Int, Date?) -> Bool, isLeftOut: @escaping (String) -> Bool = { _ in false },
         bytes: Int = GrokSessions.passBytes
     ) {
         let files = FileManager.default
@@ -162,11 +163,10 @@ final class GrokSessions {
         let projects = directories(in: root.appendingPathComponent("sessions")).map(directories)
         self.projects = projects
         named = Dictionary(grouping: projects.joined(), by: \.lastPathComponent)
-        active = GrokBuildMonitor.activeEntries(root: root)?.map { entry in
-            Active(id: entry.id, pid: entry.pid, processBegan: entry.processBegan, isLeftBehind: entry.pid.map { pid in
-                entry.openedAt.map { !isLive(pid, $0) } ?? false
-            } ?? false)
+        active = GrokBuildMonitor.activeEntries(root: root).map {
+            (Dictionary(grouping: $0, by: \.id), Dictionary(grouping: $0, by: \.pid))
         }
+        self.isLive = isLive
         self.isLeftOut = isLeftOut
         budget = BoundedRead.Budget(bytes: bytes)
     }
@@ -174,45 +174,83 @@ final class GrokSessions {
     /// The request waiting in the session in `directory`, or nil when it is
     /// at no prompt. `id` is the session's own, where its summary names one.
     func waiting(in directory: URL, id: String?) -> WaitingCall? {
-        let ids = Set([directory.lastPathComponent, id].compactMap { $0 })
-        let entries = active?.filter { $0.id.map(ids.contains) ?? false } ?? []
-        // The earliest, should it be listed twice: the fewer prompts are
-        // taken for old ones, the better.
-        let began = entries.contains { $0.processBegan == nil } ? nil : entries.compactMap(\.processBegan).min()
-        guard case .open(let request) = GrokPrompt.read(in: directory), request.isShown(sinceProcessBegan: began)
+        let ids = Set<String?>([directory.lastPathComponent, id ?? directory.lastPathComponent])
+        let entries = ids.flatMap { active?.byID[$0] ?? [] }
+        let began = Self.processBegan(entries)
+        guard case .open(let request) = GrokPrompt.read(in: directory),
+              GrokPrompt.isShown(request.asked, sinceProcessBegan: began)
         else { return nil }
         let call = GrokBuildMonitor.call(of: request, in: directory)
         guard call.prompt.offersApprove else { return call }
-        if subagentMayBeAsking(of: directory, processBegan: began) { return .unreadable(Self.subagentReason) }
-        guard let active else { return .unreadable(Self.otherSessionReason) }
-        let processes = Set(entries.compactMap(\.pid))
-        let isAlone = active.allSatisfy { other in
-            guard let pid = other.pid, processes.contains(pid), !other.isLeftBehind else { return true }
-            guard let id = other.id else { return false }
-            if ids.contains(id) { return true }
-            guard let found = named[id] else { return false }
-            return !found.contains {
-                mayBeAsking($0, processBegan: began) || subagentMayBeAsking(of: $0, processBegan: began)
-            }
+        if let below = lastAskedBelow(directory, depth: 0), GrokPrompt.isShown(below, sinceProcessBegan: began) {
+            return .unreadable(Self.subagentReason)
         }
-        return isAlone ? call : .unreadable(Self.otherSessionReason)
+        guard active != nil, Set(entries.compactMap(\.pid)).allSatisfy({ askers(of: $0).isSubset(of: ids) })
+        else { return .unreadable(Self.otherSessionReason) }
+        return call
     }
 
-    /// Whether a subagent of the session in `directory` may have a prompt
-    /// open, or one of theirs. Grok 1.0 lists those with the session a
-    /// person opened as well; each one's own list is looked at all the same.
-    private func subagentMayBeAsking(of directory: URL, processBegan: Date?) -> Bool {
-        var parents = [directory]
-        var seen = Set<String>()
-        while let parent = parents.popLast() {
-            guard let subagents = subagents(of: parent) else { return true }
-            for id in subagents where seen.insert(id).inserted {
-                guard let found = named[id], !found.contains(where: { mayBeAsking($0, processBegan: processBegan) })
-                else { return true }
-                parents += found
+    /// When the process of a session began, as every entry of it says. The
+    /// earliest, should they differ: the fewer prompts are taken for old
+    /// ones, the better.
+    private static func processBegan(_ entries: [GrokBuildMonitor.ActiveEntry]) -> Date? {
+        entries.contains { $0.processBegan == nil } ? nil : entries.compactMap(\.processBegan).min()
+    }
+
+    /// The sessions open in a process that may have a prompt in its terminal,
+    /// of their own or a subagent's. Nil among them is an entry that names no
+    /// session.
+    private func askers(of pid: Int) -> Set<String?> {
+        if let known = askersByProcess[pid] { return known }
+        // An entry can be left by a process that is gone and whose number
+        // this one got.
+        let entries = (active?.byProcess[pid] ?? []).filter { $0.openedAt.map { isLive(pid, $0) } ?? true }
+        let askers = Dictionary(grouping: entries, by: \.id).filter { id, entries in
+            guard let id, let found = named[id] else { return true }
+            let began = Self.processBegan(entries)
+            return found.contains { directory in
+                lastAsked(in: directory).map { GrokPrompt.isShown($0, sinceProcessBegan: began) } ?? false
             }
         }
-        return false
+        askersByProcess[pid] = Set(askers.keys)
+        return Set(askers.keys)
+    }
+
+    /// When the newest prompt still open in the session in `directory`, or in
+    /// a subagent of its however far down, was asked. Nil when there is none,
+    /// and the distant future where one may be and nothing says when.
+    private func lastAsked(in directory: URL, depth: Int = 0) -> Date? {
+        if let known = asked[directory.path] { return known }
+        // Until it is known. A session that is its own subagent is not one
+        // that Grok wrote down.
+        asked[directory.path] = .distantFuture
+        let last = [own(directory), lastAskedBelow(directory, depth: depth)].compactMap { $0 }.max()
+        asked.updateValue(last, forKey: directory.path)
+        return last
+    }
+
+    /// The same of its subagents alone.
+    private func lastAskedBelow(_ directory: URL, depth: Int) -> Date? {
+        guard depth < Self.maxNesting, let subagents = subagents(of: directory) else { return .distantFuture }
+        var last: Date?
+        for id in subagents {
+            guard let found = named[id] else { return .distantFuture }
+            last = ([last] + found.map { lastAsked(in: $0, depth: depth + 1) }).compactMap { $0 }.max()
+            if last == .distantFuture { break }
+        }
+        return last
+    }
+
+    /// The same of the session alone.
+    private func own(_ directory: URL) -> Date? {
+        guard !isLeftOut(path(of: directory) + "/events.jsonl") else { return .distantFuture }
+        var prompt = GrokPrompt.read(in: directory, window: Self.window, budget: budget)
+        if case .unknown = prompt { prompt = GrokPrompt.read(in: directory, budget: budget) }
+        return switch prompt {
+        case .open(let request): request.asked ?? .distantFuture
+        case .none: nil
+        case .unknown: .distantFuture
+        }
     }
 
     /// The ids of a session's subagents, by the directory Grok keeps on each,
@@ -234,20 +272,5 @@ final class GrokSessions {
     /// mirror of a host spells what is above them is its own affair.
     private func path(of directory: URL) -> String {
         ".grok/sessions/\(directory.deletingLastPathComponent().lastPathComponent)/\(directory.lastPathComponent)"
-    }
-
-    private func mayBeAsking(_ directory: URL, processBegan: Date?) -> Bool {
-        let prompt = others[directory.path] ?? {
-            guard !isLeftOut(path(of: directory) + "/events.jsonl") else { return .unknown }
-            let last = GrokPrompt.read(in: directory, window: Self.window, budget: budget)
-            guard case .unknown = last else { return last }
-            return GrokPrompt.read(in: directory, budget: budget)
-        }()
-        others[directory.path] = prompt
-        return switch prompt {
-        case .open(let request): request.isShown(sinceProcessBegan: processBegan)
-        case .none: false
-        case .unknown: true
-        }
     }
 }
