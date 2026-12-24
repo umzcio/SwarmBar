@@ -6892,11 +6892,6 @@ def locate(home, base):
     link = followed(real + "/app-server-control") + "/app-server-control.sock"
     try:
         owner = os.stat(real).st_uid
-        # This runs as whoever the session is. A home of theirs may be a link
-        # into somebody else's, whose server is not theirs to talk to; root
-        # above all would be let in there.
-        if owner != os.geteuid():
-            raise Stop("misplaced")
         target = os.readlink(link)
     except OSError as error:
         if error.errno != errno.EINVAL:
@@ -6930,7 +6925,13 @@ def locate(home, base):
 
 
 def own_socket(path, owner):
-    """`path`, if a socket of the home's owner is there."""
+    """`path`, if a socket of the home's owner is there and that is who this
+    runs as."""
+    # This runs as whoever the session is. A home of theirs may be a link into
+    # somebody else's, whose server is not theirs to talk to; root above all
+    # would be let in there.
+    if owner != os.geteuid():
+        raise Stop("misplaced")
     try:
         found = os.lstat(path)
     except OSError as error:

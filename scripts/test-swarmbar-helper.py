@@ -10286,6 +10286,15 @@ class CodexExchangeTests(unittest.TestCase):
             with somebody_else:
                 self.assertEqual(self.exchange(server), "misplaced")
             self.assertFalse(server.finish().connected)
+        # Where nobody has a server there is none to keep from, and the
+        # sessions are in their terminals.
+        layout = self.laid_out()
+        with somebody_else:
+            self.assertEqual(self.found(layout), "no_server")
+            layout.relink("%s/codex-daemon-%d/%s" % (layout.base, os.getuid(), self.NAME))
+            self.assertEqual(self.found(layout), "no_server")
+            os.unlink(layout.link)
+            self.assertEqual(self.found(layout), "no_server")
 
     def test_a_server_from_before_the_link_is_answered_where_it_is(self):
         # A plain `codex` of then joins one that runs, so its sessions have no
