@@ -28,7 +28,7 @@ import Foundation
 /// of that the answer is "may be": a file past the ceiling, a line past its
 /// own, a line that does not parse, a NUL (a hole in a remote mirror where
 /// the helper shipped nothing, or the mirror trimmed before this read it),
-/// a read that fails, or a pass that ran out of its byte budget. Progress
+/// a read that fails, or a pass that ran out of its budget. Progress
 /// already made is kept, so a spent budget only puts the answer off to a
 /// later pass.
 ///
@@ -309,10 +309,7 @@ enum CodexCellLedger {
         _ line: UnsafeRawBufferPointer, into entry: inout Entry
     ) -> LineOutcome {
         if let nul = index(of: 0, in: line, from: 0) { return .hole(at: nul) }
-        if contains(turnContextMarker, in: line),
-           let reviewer = CodexSessionParser.reviewer(inTurnContext: Substring(String(decoding: line, as: UTF8.self))) {
-            entry.reviewer = reviewer
-        }
+        if contains(turnContextMarker, in: line), let reviewer = reviewer(in: line) { entry.reviewer = reviewer }
         guard mayCarryCell(line) else { return .weighed }
         guard let record = (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any]
         else { return .unreadable }
@@ -328,6 +325,14 @@ enum CodexCellLedger {
     /// In every turn_context record. Quoted in another record's text it
     /// carries a backslash before each quote, so few other lines hold it.
     nonisolated static let turnContextMarker = Array("\"turn_context\"".utf8)
+
+    /// The reviewer `line` names when it is a turn_context that names one.
+    /// Cut short, past any real name, since it is kept for as long as the
+    /// rollout is.
+    nonisolated static func reviewer(in line: some Collection<UInt8>) -> String? {
+        CodexSessionParser.reviewer(inTurnContext: Substring(String(decoding: line, as: UTF8.self)))
+            .map { String(decoding: $0.utf8.prefix(64), as: UTF8.self) }
+    }
 
     private nonisolated static func mayCarryCell(_ line: UnsafeRawBufferPointer) -> Bool {
         markers.contains { contains($0, in: line) }

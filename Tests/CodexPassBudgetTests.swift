@@ -217,10 +217,22 @@ struct CodexPassBudgetTests {
             try rollout(dir, Self.session, askingBehindTheTail(Self.session, reviewer: "user"), age: 60)
             try rollout(dir, Self.other, askingBehindTheTail(Self.other, reviewer: "user"), age: 120)
         }) { home in
-            // Enough for one of the two that ask, not for the long one.
+            // Enough for one of the two that ask.
             let one = pass(home, bytes(700_000))
             #expect(one[Self.sessionID]?.status == .waitingApproval(command: "ls"))
             #expect(one[Self.otherID]?.offersApprove == false)
+        }
+        // Enough for both, and not for the long one, which was written last.
+        try inHome({ dir in
+            try rollout(dir, Self.child, long)
+            try rollout(dir, Self.session, askingBehindTheTail(Self.session, reviewer: "user"), age: 60)
+            try rollout(dir, Self.other, askingBehindTheTail(Self.other, reviewer: "user"), age: 120)
+        }) { home in
+            let both = bytes(3 * mega + 100_000)
+            let rows = pass(home, both)
+            #expect(rows[Self.sessionID]?.status == .waitingApproval(command: "ls"))
+            #expect(rows[Self.otherID]?.status == .waitingApproval(command: "ls"))
+            #expect(both.spent > 2 * mega, "the ledger has the rest")
         }
     }
 
@@ -287,6 +299,41 @@ struct CodexPassBudgetTests {
             // Given the bytes, each is found to have nothing waiting.
             #expect(pass(home, Budget(uptime: Self.still), open: [Self.session] + ids)[Self.sessionID]?.status
                 == .waitingApproval(command: "ls"))
+        }
+    }
+
+    /// A remote row's directory is on its host. Looking it up here found
+    /// nothing, slowly: /home on a Mac is an automount point, and asking it
+    /// took 23 ms a row.
+    @Test func aRowsDirectoryIsNotLookedUp() throws {
+        let path = "/nowhere-\(UUID().uuidString)/demo"
+        let meta = CodexLines.line(
+            "session_meta", #"{"id":"\#(Self.session)","session_id":"\#(Self.session)","cwd":"\#(path)"}"#)
+        try inHome({ dir in try rollout(dir, Self.session, [meta, CodexLines.ended]) }) { home in
+            let row = pass(home, Budget(uptime: Self.still))[Self.sessionID]
+            #expect(row?.projectPath?.path == path)
+            #expect(row?.projectName == "demo")
+            #expect(row?.projectPath?.hasDirectoryPath == true, "said to be one, though it is not here")
+        }
+    }
+
+    /// What a head says is kept for as long as its rollout is, and gone over
+    /// at every pass, so nothing no path or id could be is kept. A thread
+    /// whose session's id was refused may belong to any.
+    @Test func whatAHeadSaysIsBounded() throws {
+        let long = String(repeating: "x", count: 100_000)
+        let asking = CodexOpenRolloutTests.asking(id: Self.child, session: long)
+        let wide = CodexLines.line(
+            "session_meta", #"{"id":"\#(Self.other)","session_id":"\#(Self.other)","cwd":"/\#(long)"}"#)
+        try inHome({ dir in
+            try rollout(dir, Self.session, CodexOpenRolloutTests.parent)
+            try rollout(dir, Self.other, [wide, CodexLines.ended])
+        }) { home in
+            let budget = { Budget(uptime: Self.still) }
+            #expect(pass(home, budget())[Self.otherID]?.projectPath == nil)
+            #expect(pass(home, budget())[Self.sessionID]?.offersApprove == true)
+            try rollout(home.appendingPathComponent(".codex/sessions/2026/08/01"), Self.child, asking)
+            #expect(pass(home, budget())[Self.sessionID]?.offersApprove == false)
         }
     }
 

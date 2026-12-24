@@ -97,6 +97,19 @@ struct CodexReviewerScanTests {
         #expect(seen.read <= long + 2 * mega)
     }
 
+    /// The name is kept for as long as the rollout is, by the scan's cache
+    /// and by the ledger, so no more of it is than a real one takes.
+    @Test func anEndlessReviewerNameIsCut() throws {
+        try withFile({ handle in
+            try handle.write(contentsOf: Data((context(String(repeating: "x", count: mega)) + "\n" + call + "\n").utf8))
+        }) { file in
+            let scanned = try #require(scan(file).reviewer)
+            #expect(!scanned.isEmpty && scanned.utf8.count <= 64)
+            _ = CodexCellLedger.mayHaveRunningCell(file, budget: CodexCellLedger.Budget())
+            #expect(scan(file) == (scanned, 0))
+        }
+    }
+
     /// Past its reach the scan gives the reviewer up as unknown.
     @Test func theScanHasAReach() throws {
         let seen = try withFile({ handle in

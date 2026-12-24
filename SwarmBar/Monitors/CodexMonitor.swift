@@ -297,9 +297,7 @@ struct CodexMonitor: SessionMonitor {
                     else { return "" }
                     text = whole
                 }
-                if let reviewer = CodexSessionParser.reviewer(inTurnContext: Substring(String(decoding: text, as: UTF8.self))) {
-                    return reviewer
-                }
+                if let reviewer = CodexCellLedger.reviewer(in: text) { return reviewer }
             }
             if hole { return "" }
             end = start
@@ -445,7 +443,11 @@ struct CodexMonitor: SessionMonitor {
             }
             let id = meta.sessionId.flatMap(UUID.init(uuidString:))
                 ?? fallbackId(for: file.lastPathComponent)
-            let projectPath = meta.cwd.map { URL(fileURLWithPath: $0) }
+            // Said to be a directory rather than looked up. A remote row's
+            // is on its host, and on a Mac /home is an automount point that
+            // takes some 23 ms to find nothing in: twelve seconds a pass
+            // for a home of five hundred sessions.
+            let projectPath = meta.cwd.map { URL(fileURLWithPath: $0, isDirectory: true) }
             let pid = holders?["\(id.uuidString.lowercased()).jsonl"]
             sessions.append(AgentSession(
                 id: id,
@@ -483,6 +485,13 @@ struct CodexMonitor: SessionMonitor {
         return sessions.sorted { $0.startedAt > $1.startedAt }
     }
 
+    /// The longest working directory kept (Linux's PATH_MAX, the longer of
+    /// the two), and the longest session id, which is a UUID. Both are held
+    /// for as long as the rollout is and gone over at every pass, and a
+    /// head may run to a megabyte.
+    private nonisolated static let maxDirectoryBytes = 4096
+    private nonisolated static let maxSessionIDBytes = 128
+
     /// A rollout's session_meta, read once per file version, or an empty one
     /// when the pass's budget ran out first, which is not remembered.
     private nonisolated static func cachedMeta(
@@ -494,7 +503,8 @@ struct CodexMonitor: SessionMonitor {
                 guard let head = headText(of: file, paying: budget.take) else { return nil }
                 let raw = CodexSessionParser.meta(head: head)
                 return CachedMeta(
-                    cwd: raw.cwd, sessionId: raw.sessionId,
+                    cwd: raw.cwd.flatMap { $0.utf8.count <= maxDirectoryBytes ? $0 : nil },
+                    sessionId: raw.sessionId.flatMap { $0.utf8.count <= maxSessionIDBytes ? $0 : nil },
                     isSubagent: CodexSessionParser.isSubagent(head: head))
             }
         ) ?? CachedMeta(cwd: nil, sessionId: nil, isSubagent: false)
