@@ -17,6 +17,11 @@ struct ElapsedTimeText: View {
         }
     }
 
+    /// How wide a row makes this where buttons stand before it: room for
+    /// anything under a hundred hours, so that they stay where they are
+    /// whatever it says. Unscaled.
+    static let slot: CGFloat = 50
+
     /// Past this the timer stops counting. A session's dates come from
     /// tool state files, local or a remote host's, so the interval can be
     /// anything at all, and Int(_:) traps on a Double outside Int's range.

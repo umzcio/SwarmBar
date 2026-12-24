@@ -408,6 +408,12 @@ final class SessionStore {
         for moved in attentionShown[first...] { approvalShownAt[moved.id]?.at = now }
     }
 
+    /// The same for one row's Approve, which has just been drawn further
+    /// left or right in it.
+    func noteApproveMoved(_ id: UUID) {
+        approvalShownAt[id]?.at = clock()
+    }
+
     /// Whether the request this row shows has been on screen, in one place,
     /// long enough for an Approve to be the answer to it. The row must be
     /// the store's current request (see `isStillAsking`), with the same

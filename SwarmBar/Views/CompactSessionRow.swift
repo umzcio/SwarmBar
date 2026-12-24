@@ -143,6 +143,7 @@ struct CompactSessionRow: View {
                         .lineLimit(1)
                 } else if approvesInline {
                     MicroButton(.approve, help: "Approve") { store.approve(session) }
+                        .countsOnceStill(session)
                     MicroButton(.deny, help: "Deny") { store.deny(session) }
                 } else if approvalPrompt?.offersApprove ?? false {
                     MicroButton(.review, help: reviewing ? "Hide request" : "Review request") {
@@ -163,7 +164,13 @@ struct CompactSessionRow: View {
                 MicroButton(.reply, help: "Reply") { store.replyingTo = session.id }
             }
 
+            // The end of the line, so its width is where the buttons stand.
+            // Anything written to the transcript takes it from minutes back
+            // to seconds, and Approve slid to where Deny had been, under a
+            // click meant for Deny.
             ElapsedTimeText(since: session.elapsedAnchor, ago: session.status.timerReadsAgo)
+                .lineLimit(1)
+                .frame(width: session.status.needsAttention ? ElapsedTimeText.slot * scale : nil, alignment: .trailing)
         }
     }
 }

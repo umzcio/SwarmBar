@@ -7,6 +7,15 @@ struct PopoverRootView: View {
 
     private var scale: CGFloat { PopoverScale.stored(scaleSetting).factor }
 
+    /// What a scroll bar that is always shown takes from the width of the
+    /// list. Every row gives it up whether or not there is one just now: the
+    /// bar comes and goes with any row at all, a host's included, and each
+    /// time the buttons at the end of every compact row moved.
+    private var gutter: CGFloat {
+        NSScroller.preferredScrollerStyle == .legacy
+            ? NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy) : 0
+    }
+
     // MenuBarExtra windows size to their content's ideal height, which
     // collapses a ScrollView to zero; measure the content instead.
     @State private var contentHeight: CGFloat = 100
@@ -102,6 +111,8 @@ struct PopoverRootView: View {
                     }
                 }
                 .padding(.bottom, 6)
+                .frame(maxWidth: 380 * scale - gutter)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .onGeometryChange(for: CGFloat.self) { proxy in
                     proxy.size.height
                 } action: { height in

@@ -15,6 +15,7 @@ struct ApprovalActions: View {
                 Button("Approve") { store.approve(session) }
                     .buttonStyle(ActionPill.approve)
                     .accessibilityLabel("Approve")
+                    .countsOnceStill(session)
                 Button("Deny") { store.deny(session) }
                     .buttonStyle(ActionPill.deny)
                     .accessibilityLabel("Deny")
@@ -31,5 +32,27 @@ struct ApprovalActions: View {
                     .accessibilityLabel("Open terminal")
             }
         }
+    }
+}
+
+extension View {
+    /// For Approve, wherever a row draws it. A click on it counts only once
+    /// the row has stood still for a moment (SessionStore.approveSettle), so
+    /// it says when it moves sideways, which neither the store nor the height
+    /// of a row can tell.
+    func countsOnceStill(_ session: AgentSession) -> some View {
+        modifier(CountsOnceStill(session: session))
+    }
+}
+
+private struct CountsOnceStill: ViewModifier {
+    @Environment(SessionStore.self) private var store
+    let session: AgentSession
+
+    func body(content: Content) -> some View {
+        content
+            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minX } action: { old, new in
+                if old != new { store.noteApproveMoved(session.id) }
+            }
     }
 }

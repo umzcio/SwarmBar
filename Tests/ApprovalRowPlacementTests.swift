@@ -4,10 +4,11 @@ import Testing
 @testable import SwarmBar
 
 /// The store holds Approve back after a row has moved, and only the popover
-/// knows about some moves: a row that grew, the whole list pushed down, a
-/// scrolled list that got shorter. These lay the real popover out, in a
-/// window that is never shown, and ask what a click would then do. Layout
-/// runs when told to, and what it reports has arrived once it returns.
+/// knows about some moves: a row that grew, a button that slid along its
+/// line, the whole list pushed down, a scrolled list that got shorter. These
+/// lay the real popover out, in a window that is never shown, and ask where
+/// Approve is drawn and what a click on it would then do. Layout runs when
+/// told to, and what it reports has arrived once it returns.
 @MainActor
 struct ApprovalRowPlacementTests {
     private final class RecordingResponder: ApprovalResponding {
@@ -36,6 +37,14 @@ struct ApprovalRowPlacementTests {
         }
     }
 
+    /// The middle of a button as it is drawn, to within a point.
+    private struct Spot: Equatable {
+        let x: CGFloat, y: CGFloat
+        static func == (one: Spot, other: Spot) -> Bool {
+            abs(one.x - other.x) < 1 && abs(one.y - other.y) < 1
+        }
+    }
+
     /// A popover over a store whose rows have all been in place for longer
     /// than Approve asks.
     @MainActor private final class Popover {
@@ -46,12 +55,20 @@ struct ApprovalRowPlacementTests {
         private let window: NSWindow
         private let host: NSHostingView<AnyView>
 
-        /// `rows` top first.
-        init(_ rows: [AgentSession], compact: Bool = false, notificationsAllowed: Bool = true) {
+        /// `rows` top first. Without `animations` a row that leaves is gone
+        /// at the next layout, for a test that looks at what is drawn.
+        init(
+            _ rows: [AgentSession], compact: Bool = false, scale: PopoverScale = .medium,
+            notificationsAllowed: Bool = true, animations: Bool = true
+        ) {
             defaults.set(compact as Any?, forKey: "compactRows")
+            defaults.set(scale.rawValue as Any?, forKey: "popoverScale")
+            // Hung from the top, as from the menu bar.
             host = NSHostingView(rootView: AnyView(
                 PopoverRootView().environment(store).defaultAppStorage(defaults)
-                    .environment(\.notificationsAllowed, notificationsAllowed)))
+                    .environment(\.notificationsAllowed, notificationsAllowed)
+                    .transaction { $0.disablesAnimations = !animations }
+                    .frame(maxHeight: .infinity, alignment: .top)))
             // A scroll view sizes what it scrolls only inside a window.
             window = NSWindow(
                 contentRect: NSRect(x: 0, y: 0, width: 380, height: 700),
@@ -89,6 +106,49 @@ struct ApprovalRowPlacementTests {
 
         var offset: CGFloat { list?.contentView.bounds.origin.y ?? 0 }
 
+        /// Every Approve as it is drawn, top first, found by its color: the
+        /// only orange wider than a letter, beside Claude Code's chip, which
+        /// rows drawn here leave out.
+        func drawnApproves() throws -> [Spot] {
+            layout()
+            // Two pixels to a point on any screen, or none.
+            let scale: CGFloat = 2
+            let bitmap = try #require(NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: Int(host.bounds.width * scale),
+                pixelsHigh: Int(host.bounds.height * scale), bitsPerSample: 8, samplesPerPixel: 4,
+                hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+            bitmap.size = host.bounds.size
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            let bytes = try #require(bitmap.bitmapData), step = bitmap.samplesPerPixel
+            /// Red less blue: nearly 1 for orange, 0.2 for the line around a
+            /// request, and 0 for any gray.
+            func orange(_ x: Int, _ y: Int) -> CGFloat {
+                let pixel = bytes + y * bitmap.bytesPerRow + x * step
+                return CGFloat(Int(pixel[0]) - Int(pixel[2])) / 255
+            }
+            var found: [CGRect] = []
+            for y in 0..<bitmap.pixelsHigh {
+                var x = 0
+                while x < bitmap.pixelsWide {
+                    let start = x
+                    while x < bitmap.pixelsWide, orange(x, y) > 0.3 { x += 1 }
+                    let width = CGFloat(x - start) / scale
+                    if width >= 15 {
+                        let line = CGRect(x: CGFloat(start) / scale, y: CGFloat(y) / scale, width: width, height: 1 / scale)
+                        // The label breaks the lines through its middle, and
+                        // no button is as tall as this.
+                        if let last = found.indices.last, line.maxY - found[last].minY < 28 {
+                            found[last] = found[last].union(line)
+                        } else {
+                            found.append(line)
+                        }
+                    }
+                    x += 1
+                }
+            }
+            return found.map { Spot(x: $0.midX, y: $0.midY) }
+        }
+
         /// Scrolls to the end of the list, as a person would.
         func scrollToTheEnd() {
             guard let list, let content = list.documentView else { return }
@@ -107,8 +167,8 @@ struct ApprovalRowPlacementTests {
             status: status, processAlive: true, host: host)
     }
 
-    private func approval(_ command: String = "git status") -> AgentSession {
-        session(.waitingApproval(command: ApprovalPrompt(command)))
+    private func approval(_ command: String = "git status", tool: AgentTool = .claudeCode) -> AgentSession {
+        session(.waitingApproval(command: ApprovalPrompt(command)), tool: tool)
     }
 
     /// Held back now, and until a whole interval has passed.
@@ -215,6 +275,75 @@ struct ApprovalRowPlacementTests {
                 expectHeldBack(row, size, "text size, compact \(compact)")
             }
         }
+    }
+
+    /// The elapsed time ends a compact line, so its width decides where the
+    /// buttons before it stand. Anything written to the transcript while a
+    /// prompt waits takes it from minutes back to seconds, and Approve then
+    /// slid to where Deny had been, under a click meant for Deny.
+    @Test(arguments: PopoverScale.allCases) func theElapsedTimeDoesNotMoveApprove(scale: PopoverScale) throws {
+        var row = approval("ls", tool: .codex)
+        row.lastActivityAt = .now - 310
+        let popover = Popover([row], compact: true, scale: scale)
+        let place = try #require(try popover.drawnApproves().first)
+        let longest: TimeInterval = 100 * 3_600 - 1
+        for age in [0, 9, 10, 59, 60, 70, 599, 3_599, 3_600, 28_799, longest, 45] {
+            row.lastActivityAt = .now - age
+            popover.store.sync(tool: .codex, sessions: [row])
+            #expect(try popover.drawnApproves() == [place], "\(ElapsedTimeText.format(age))")
+        }
+        #expect(popover.approves(row))
+        let font = NSFont.monospacedDigitSystemFont(ofSize: SwarmText.meta.size * scale.factor, weight: .regular)
+        let width = (ElapsedTimeText.format(longest) as NSString).size(withAttributes: [.font: font]).width
+        #expect(width <= ElapsedTimeText.slot * scale.factor)
+    }
+
+    /// Scroll bars that are always shown, as macOS has them once a mouse is
+    /// plugged in, take their width from the list. One that comes or goes
+    /// with a row below moves the buttons at the end of a compact line, and
+    /// leaves those of a comfortable row where they were.
+    @Test(arguments: [false, true]) func aScrollBarComingAndGoingMovesApproveSideways(compact: Bool) throws {
+        let row = approval("ls", tool: .codex)
+        let working = (1...30).map { session(.working(activity: "Step \($0)"), tool: .antigravity) }
+        let popover = Popover([row], compact: compact, animations: false)
+        try #require(popover.list).scrollerStyle = .legacy
+        for rows in [working, []] {
+            let before = try #require(try popover.drawnApproves().first).x
+            popover.wait(600)
+            popover.store.sync(tool: .antigravity, sessions: rows)
+            let after = try #require(try popover.drawnApproves().first).x
+            guard compact else {
+                #expect(abs(after - before) < 1)
+                #expect(popover.store.approvalHasSettled(row))
+                continue
+            }
+            #expect(abs(after - before) > 10, "\(before) to \(after)")
+            #expect(!popover.store.approvalHasSettled(row), "\(before) to \(after)")
+            popover.wait(SessionStore.approveSettle)
+            #expect(popover.store.approvalHasSettled(row))
+        }
+    }
+
+    /// Where every scroll bar is always shown the rows leave room for one,
+    /// so none of this happens. The setting is this Mac's, so it is put in
+    /// place of, for as long as the popover takes to lay out.
+    @Test(arguments: [false, true]) func roomIsKeptForAScrollBarThatIsAlwaysShown(compact: Bool) throws {
+        let setting = try #require(class_getClassMethod(NSScroller.self, NSSelectorFromString("preferredScrollerStyle")))
+        let always: @convention(block) (AnyObject) -> Int = { _ in NSScroller.Style.legacy.rawValue }
+        let own = method_setImplementation(setting, imp_implementationWithBlock(always))
+        defer { method_setImplementation(setting, own) }
+
+        let row = approval("ls", tool: .codex)
+        let working = (1...30).map { session(.working(activity: "Step \($0)"), tool: .antigravity) }
+        let popover = Popover([row], compact: compact, animations: false)
+        let place = try popover.drawnApproves()
+        for rows in [working, [], working] {
+            popover.store.sync(tool: .antigravity, sessions: rows)
+            #expect(try popover.drawnApproves() == place)
+            let bar = rows.isEmpty ? 0 : NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy)
+            #expect(popover.list?.contentView.frame.width == 380 - bar)
+        }
+        #expect(popover.approves(row))
     }
 
     /// A list scrolled to its end slides down when it gets shorter, whatever
