@@ -10768,8 +10768,10 @@ class PeerChainTests(unittest.TestCase):
 
 
 FAKE_PS = """#!/bin/sh
-# Stands in for ps in the probe's own process: one synthetic claude.
+# Stands in for ps in the probe's own process: one synthetic claude. Linux's
+# is asked for its state as well.
 case "$*" in
+  *-axo*stat=*) echo "  4242     1 $(id -u) $(id -u) someone  ttys001  S  claude" ;;
   *-axo*) echo "  4242     1 $(id -u) $(id -u) someone  ttys001  claude" ;;
   *args=*) echo " 4242 claude --resume s1" ;;
   *ruid=*) echo " 4242 $(id -u)" ;;
