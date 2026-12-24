@@ -76,7 +76,9 @@ struct EquivalentArgumentNameTests {
 
     @MainActor private final class Replier: RemoteHookReplying {
         var replies: [(rid: String, body: JSONValue)] = []
-        func sendHookReply(rid: String, body: JSONValue) async throws { replies.append((rid, body)) }
+        func sendHookReply(rid: String, body: JSONValue, to generation: Int) async throws {
+            replies.append((rid, body))
+        }
     }
 
     /// A store and server that read no real home and drive no terminal.

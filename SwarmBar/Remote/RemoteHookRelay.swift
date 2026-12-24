@@ -51,12 +51,14 @@ struct RemoteHookOrigin: Sendable {
 /// Sends a decision back for a request the helper is holding. The channel
 /// in the app, a recorder in tests.
 protocol RemoteHookReplying: Sendable {
-    func sendHookReply(rid: String, body: JSONValue) async throws
+    /// `generation` is the helper process that asked (HelperEvent). Only
+    /// that one can take the answer, so this throws once it has gone.
+    func sendHookReply(rid: String, body: JSONValue, to generation: Int) async throws
 }
 
 extension SSHChannel: RemoteHookReplying {
-    func sendHookReply(rid: String, body: JSONValue) async throws {
-        let line = try await request("hook_reply", ["rid": .string(rid), "body": body])
+    func sendHookReply(rid: String, body: JSONValue, to generation: Int) async throws {
+        let line = try await request("hook_reply", ["rid": .string(rid), "body": body], only: generation)
         // `request` hands back any answer, and a refused reply landed
         // nowhere, so it counts as undelivered.
         let object = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any]
@@ -189,7 +191,7 @@ final class RemoteHookRelay {
         }
         switch event.name {
         case "hook":
-            relay(object, rid: rid, attribution: attribution)
+            relay(object, rid: rid, generation: event.generation, attribution: attribution)
         case "hook_resolved":
             hookServer.cancelRemote(rid: rid)
         default:
@@ -206,12 +208,12 @@ final class RemoteHookRelay {
         struct Envelope: Decodable { let rid: String, held: Bool }
         guard let envelope = try? JSONDecoder().decode(Envelope.self, from: event.payload), envelope.held
         else { return }
-        let replier = replier
-        Task { try? await replier.sendHookReply(rid: envelope.rid, body: .object([:])) }
+        let replier = replier, generation = event.generation
+        Task { try? await replier.sendHookReply(rid: envelope.rid, body: .object([:]), to: generation) }
     }
 
     private func relay(
-        _ object: [String: Any], rid: String, attribution: RemoteHookOrigin.Attribution?
+        _ object: [String: Any], rid: String, generation: Int, attribution: RemoteHookOrigin.Attribution?
     ) {
         // Only a request the helper is holding can take a reply. Anything
         // else it has already answered {}, and must be left alone.
@@ -221,13 +223,16 @@ final class RemoteHookRelay {
             let body = (try? JSONDecoder().decode(JSONValue.self, from: json)) ?? .object([:])
             Task { @MainActor in
                 do {
-                    try await replier.sendHookReply(rid: rid, body: body)
+                    try await replier.sendHookReply(rid: rid, body: body, to: generation)
                     completion?(true)
                 } catch {
                     // A decision that never landed leaves the agent at its
-                    // own prompt, which the row then says.
+                    // own prompt, which the row then says. So does a {} that
+                    // nobody chose, but no row waits for the fate of that,
+                    // and a host can have any number of them fail.
+                    guard let completion else { return }
                     SwarmLog.log("SwarmBar: hook_reply for \(rid) failed: \(error)")
-                    completion?(false)
+                    completion(false)
                 }
             }
         }

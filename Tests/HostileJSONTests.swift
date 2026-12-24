@@ -19,7 +19,7 @@ struct HostileJSONTests {
         private let lock = NSLock()
         private var _replies: [(rid: String, body: JSONValue)] = []
         var replies: [(rid: String, body: JSONValue)] { lock.withLock { _replies } }
-        func sendHookReply(rid: String, body: JSONValue) async throws {
+        func sendHookReply(rid: String, body: JSONValue, to generation: Int) async throws {
             lock.withLock { _replies.append((rid, body)) }
         }
     }

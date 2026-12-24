@@ -886,7 +886,19 @@ actor SSHChannel {
         _ command: String, _ arguments: [String: JSONValue] = [:],
         timeout: Duration = .seconds(30)
     ) async throws -> Data {
-        let reply = try await exchange(command, arguments, timeout: timeout)
+        line(of: try await exchange(command, arguments, timeout: timeout))
+    }
+
+    /// The same about something that one helper process is holding, for that
+    /// process alone. Throws `.notRunning` once it has gone.
+    func request(
+        _ command: String, _ arguments: [String: JSONValue],
+        timeout: Duration = .seconds(30), only generation: Int
+    ) async throws -> Data {
+        line(of: try await exchange(command, arguments, timeout: timeout, only: generation))
+    }
+
+    private func line(of reply: Reply) -> Data {
         // Only `ok: true` is an answer worth the name. A helper that meets
         // every request with an error is alive but not working.
         if reply.ok { noteAnswered(generation: reply.generation) }
@@ -926,22 +938,25 @@ actor SSHChannel {
         let generation: Int
     }
 
-    /// `starting` is whether a helper is started when none is running, for
-    /// a request that means something to any helper and not only to the one
-    /// it is about.
+    /// Starts a helper when none is running, except for a request that is
+    /// about something one process is holding and so names it with `only`.
+    /// That one gets it or nobody does. A new one has never heard of the
+    /// thing, and starting it would let a host that asks and then goes be
+    /// started again as often as it asks, whatever wait its failures had
+    /// come to.
     private func exchange(
-        _ command: String, _ arguments: [String: JSONValue], timeout: Duration, starting: Bool = true
+        _ command: String, _ arguments: [String: JSONValue], timeout: Duration, only asking: Int? = nil
     ) async throws -> Reply {
         try Task.checkCancellation()
-        if starting {
+        if let asking {
+            guard asking == generation, process?.isRunning == true else { throw SSHChannelError.notRunning }
+        } else {
             do {
                 try start()
             } catch {
                 noteFailure(String(describing: error))
                 throw error
             }
-        } else if process?.isRunning != true {
-            throw SSHChannelError.notRunning
         }
 
         let id = nextID
@@ -1225,16 +1240,13 @@ actor SSHChannel {
 
     /// Answers a held request nobody here will see with {}, so its agent
     /// falls back to its own prompt now rather than when the hold runs out.
-    /// Only the process holding it can take that, so none is started to
-    /// hear it: a new one has never heard of the request.
     private func letGo(_ rid: String, generation: Int) {
         guard lettingGo < Self.maxLettingGo else { return }
         lettingGo += 1
         Task {
             defer { lettingGo -= 1 }
-            guard generation == self.generation else { return }
             _ = try? await exchange(
-                "hook_reply", ["rid": .string(rid), "body": .object([:])], timeout: .seconds(30), starting: false)
+                "hook_reply", ["rid": .string(rid), "body": .object([:])], timeout: .seconds(30), only: generation)
         }
     }
 

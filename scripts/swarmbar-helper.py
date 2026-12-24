@@ -6187,6 +6187,7 @@ def handle_tmux(request):
 STEP_SOURCE = r'''
 import base64
 import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -6288,15 +6289,27 @@ def step_clear(directory, umask_lock):
     ~/.swarmbar. Anything else in it, such as a bridge script Undo has not
     removed, stays, and so does the directory, which is reported as an
     error so root never has to look inside the home to learn it. Returns
-    []."""
+    [].
+
+    Nothing goes while anyone holds the lock. That is a helper which has come
+    since, and it would go on serving sockets that no agent could find."""
     try:
         dir_fd = os.open(directory, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0))
     except FileNotFoundError:
         return []
+    lock_fd = None
     try:
         info = os.fstat(dir_fd)
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
             raise StepError(".swarmbar is not this user's own directory")
+        try:
+            lock_fd = os.open(HOOK_LOCK, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise StepError("another SwarmBar is using it")
+        except OSError:
+            # None there, or nothing a helper could have locked.
+            pass
         for name in (HOOK_SOCKET, BROKER_SOCKET, HOOK_LOCK):
             try:
                 entry = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
@@ -6307,6 +6320,8 @@ def step_clear(directory, umask_lock):
         left = os.listdir(dir_fd)
     finally:
         os.close(dir_fd)
+        if lock_fd is not None:
+            os.close(lock_fd)
     if left:
         raise StepError("other files are still in it")
     os.rmdir(directory)
@@ -6701,8 +6716,14 @@ MAX_HOLDS = 32
 HOLD_POLL_SECONDS = 0.5
 # How often a follower whose owner has gone tries the lock.
 LOCK_RETRY_SECONDS = 2.0
-# How long a server's loop can take to notice it was shut down.
+# How long a server's loop can take to notice that it is to end.
 SERVE_POLL_SECONDS = 0.5
+# How long that is waited for, for a home that is taken down. Nothing holds an
+# honest one up, but a home's owner can: their own step made the socket, and
+# another process of theirs that has it too can take the connection a loop
+# was about to, which leaves the loop waiting for the next. A helper that
+# waited with it would keep the lock of every home it had yet to let go of.
+STOP_SECONDS = 2
 # The peer and its ancestors, at most this many names.
 PEER_DEPTH = 8
 # A process name is a file name, at most 255 bytes. A longer one is a
@@ -7369,25 +7390,33 @@ def supplementary_groups(user, gid):
 STEP_NAME = "step"
 
 
-def spawn_step(owner, kind, directory, child):
+def spawn_step(owner, kind, directory, child, *held):
     """A step child: STEP_SOURCE run with `kind`, or CODEX_SOURCE for
     CODEX_STEP, as the owner when this is root (uid, gid and the owner's
     groups, always all three), in a session of its own, umask 177, no
     environment to speak of and nothing on stdio. `child` is its end of the
-    socketpair."""
+    socketpair, and `held` are descriptors it has open for as long as it
+    lives."""
     user, uid, gid = owner
     ids = {}
     if os.geteuid() == 0:
         ids = {"user": uid, "group": gid, "extra_groups": supplementary_groups(user, gid)}
     source = CODEX_SOURCE if kind == CODEX_STEP else STEP_SOURCE
-    # A copy, since start_child closes what it passes on in its own time.
-    passed = os.dup(child.fileno())
+    # Copies, since start_child closes what it passes on in its own time.
+    passed = []
+    try:
+        for fd in (child.fileno(),) + held:
+            passed.append(os.dup(fd))
+    except OSError:
+        for fd in passed:
+            os.close(fd)
+        raise
     return start_child(
-        [sys.executable, "-I", "-S", "-c", source, kind, directory, str(passed)],
+        [sys.executable, "-I", "-S", "-c", source, kind, directory, str(passed[0])],
         USER_STEP_SECONDS, (uid, STEP_NAME),
         umask=0o177, cwd="/", env={"PATH": "/usr/bin:/bin"},
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL, pass_fds=(passed,), close_fds=True,
+        stderr=subprocess.DEVNULL, pass_fds=passed, close_fds=True,
         start_new_session=True, **ids)
 
 
@@ -7442,7 +7471,7 @@ def end_step(proc, key):
         kill_child(proc, key)
 
 
-def run_as_user(owner, kind, directory):
+def run_as_user(owner, kind, directory, *held):
     """Runs one step ("prepare", "bind", "connect" or "clear") as the home's owner
     and returns the descriptors it produced.
 
@@ -7450,6 +7479,10 @@ def run_as_user(owner, kind, directory):
     started as the owner, which passes the descriptors back over a
     socketpair. Otherwise the helper already is the owner and runs the same
     step in-process, or the home is not its to serve.
+
+    The child may outlive this process, so whatever has to stay locked until
+    the step is over is in `held`: it has those descriptors too, and a lock
+    on one lasts until the last of them is closed.
     """
     user, uid, gid = owner
     root = os.geteuid() == 0
@@ -7469,7 +7502,7 @@ def run_as_user(owner, kind, directory):
     parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         try:
-            proc = spawn_step(owner, kind, directory, child)
+            proc = spawn_step(owner, kind, directory, child, *held)
         except (OSError, subprocess.SubprocessError, ValueError) as error:
             raise HookHomeError("cannot start a step as the owner: %s" % error_text(error))
         finally:
@@ -9155,6 +9188,10 @@ class CountedReader(object):
         self.stream.close()
 
 
+class LoopEnded(Exception):
+    """Raised in a server's loop to leave it."""
+
+
 class _QuietServer(socketserver.ThreadingUnixStreamServer):
     """One home's socket. `limit` is how many connections it serves at
     once; one past it is closed as it is accepted, before any thread or
@@ -9170,6 +9207,42 @@ class _QuietServer(socketserver.ThreadingUnixStreamServer):
         socketserver.ThreadingUnixStreamServer.__init__(self, *args, **kwargs)
         self.active = 0
         self.active_lock = threading.Lock()
+        # The thread its loop runs on, once that has begun, and whether the
+        # loop is to end. Not shutdown(): that waits, with no limit, for a
+        # loop that may be held up or may never have begun.
+        self.loop = None
+        self.ending = False
+
+    def serve(self):
+        """Begins the loop."""
+        loop = threading.Thread(target=self.run_loop, name="swarmbar-hook-server")
+        loop.daemon = True
+        loop.start()
+        self.loop = loop
+
+    def run_loop(self):
+        try:
+            self.serve_forever(poll_interval=SERVE_POLL_SECONDS)
+        except LoopEnded:
+            pass
+
+    def service_actions(self):
+        """Each time round the loop, at every poll and after every
+        connection."""
+        self.hub.count()
+        if self.ending:
+            raise LoopEnded()
+
+    def get_request(self):
+        try:
+            return socketserver.ThreadingUnixStreamServer.get_request(self)
+        except OSError:
+            # Most likely there is no descriptor to spare, and on Linux the
+            # connection then goes on waiting. Without a rest the loop would
+            # be back for it at once, over and over, and its home would pay
+            # for what others had used up.
+            self.hub.stopped.wait(REFUSAL_SECONDS)
+            raise
 
     def verify_request(self, request, client_address):
         if self.hub.refuses():
@@ -9269,7 +9342,7 @@ class BrokerHandler(socketserver.BaseRequestHandler):
         if not hub.add_follower(conn):
             return
         try:
-            for line in read_lines(conn, lambda: hub.closing, MAX_REPLY_LINE):
+            for line in read_lines(conn, hub.stop_waiting, MAX_REPLY_LINE):
                 with hub.turn:
                     message = parse_line(line)
                 if message and message.get("type") == "reply":
@@ -9299,6 +9372,15 @@ class Held(object):
 thread_seconds = time.thread_time
 
 
+# The relay's locks, in the order a thread may take them: a home's
+# `transition`, its `turn`, its `lock`, the send lock of one of its followers
+# or `broker_send`, and last the relay's own. Something is waited for, each
+# time with a limit, with only three of them held: a step with `transition`,
+# and the other end of a connection with the two for sending. Neither a step
+# nor another helper needs any of them. Every other lock is for looking
+# something up, or for parsing, and is let go of before a thread, a socket, a
+# child or the Mac is waited for. What is waited for may need it, and then
+# neither comes back, nor does anybody else who asks for that lock.
 class HookHome(object):
     """The hook socket for one home, as its owner or as a follower."""
 
@@ -9351,6 +9433,16 @@ class HookHome(object):
         spent, self.counted.seconds = now - getattr(self.counted, "seconds", 0), now
         self.relay.charge(self.home, work=spent)
 
+    def stop_waiting(self):
+        """Whether a thread that waits for something from this home is to
+        stop, which it asks each time it wakes with nothing to do. It pays for
+        having woken there and then, and what the home earns meanwhile covers
+        that many times over. Left until something came, a few microseconds
+        each time were seconds after a day, and a home's first requests after
+        a quiet weekend were turned away for them."""
+        self.count()
+        return self.closing
+
     def refuses(self):
         """Whether this home owes time, so that whoever is asking for some
         goes unheard. Each that does is counted as an event dropped."""
@@ -9399,34 +9491,47 @@ class HookHome(object):
             return False
 
     def become_owner(self):
-        """Binds and serves both sockets. Only the lock holder ever gets
-        here, so the stale ones its step removes are never a live owner's.
-        The caller holds `transition`."""
+        """Binds and serves both sockets, or neither: a home with a loop for
+        only one of them would seem to be served and never be tried again.
+        Only the lock holder ever gets here, and its step holds the lock with
+        it, so the stale ones that removes are never a live owner's, even
+        when this helper has gone before the step is done. The caller holds
+        `transition`."""
         if self.closing:
             return
-        fds = run_as_user(self.owner(), "bind", self.directory)
+        fds = run_as_user(self.owner(), "bind", self.directory, self.lock_fd)
         servers = []
-        for fd, name, handler in zip(fds, (HOOK_SOCKET, BROKER_SOCKET),
-                                     (HookHandler, BrokerHandler)):
-            server = _QuietServer(os.path.join(self.directory, name), handler,
-                                  bind_and_activate=False)
-            server.socket.close()
-            server.socket = socket.socket(fileno=fd)
-            server.hub = self
-            server.limit = MAX_HOOK_CONNECTIONS if handler is HookHandler else MAX_FOLLOWERS
-            servers.append(server)
+        try:
+            for name, handler in ((HOOK_SOCKET, HookHandler), (BROKER_SOCKET, BrokerHandler)):
+                server = _QuietServer(os.path.join(self.directory, name), handler,
+                                      bind_and_activate=False)
+                servers.append(server)
+                server.socket.close()
+                server.socket = socket.socket(fileno=fds.pop(0))
+                server.hub = self
+                server.limit = MAX_HOOK_CONNECTIONS if handler is HookHandler else MAX_FOLLOWERS
+            for server in servers:
+                server.serve()
+        except (OSError, RuntimeError) as error:
+            # No descriptor to spare, or no thread.
+            for fd in fds:
+                os.close(fd)
+            self.take_down(servers)
+            raise HookHomeError(error_text(error))
         with self.lock:
             self.servers = servers
             self.role = "owner"
             self.error = None
-        # Started inside `transition`: shutdown() waits on a serve loop, so
-        # close() must never see a server whose loop was not started.
+
+    def take_down(self, servers):
+        """Ends the loops of `servers` and closes their sockets."""
         for server in servers:
-            thread = threading.Thread(
-                target=server.serve_forever, kwargs={"poll_interval": SERVE_POLL_SECONDS},
-                name="swarmbar-hook-server")
-            thread.daemon = True
-            thread.start()
+            server.ending = True
+        deadline = time.monotonic() + STOP_SECONDS
+        for server in servers:
+            if server.loop is not None:
+                server.loop.join(max(deadline - time.monotonic(), 0))
+            server.server_close()
 
     # Follower
 
@@ -9443,6 +9548,8 @@ class HookHome(object):
                 self.read_broker(conn)
                 if self.take_over():
                     return
+            # Each round is paid for as it is made: see stop_waiting.
+            self.count()
             if self.stopped.wait(LOCK_RETRY_SECONDS):
                 return
 
@@ -9494,7 +9601,7 @@ class HookHome(object):
         is dropped for that, since an owner sends no more than its home may,
         and what it does send may come bunched together."""
         try:
-            for line in read_lines(conn, lambda: self.closing, MAX_RELAYED_EVENT):
+            for line in read_lines(conn, self.stop_waiting, MAX_RELAYED_EVENT):
                 self.relay.charge(self.home, size=len(line))
                 message = parse_line(line)
                 if message is not None:
@@ -9664,18 +9771,23 @@ class HookHome(object):
         with self.lock:
             return len(self.followers)
 
-    def broadcast(self, lines):
+    def broadcast(self, lines, wait=True):
         """Sends encoded lines to every follower in one write each. One that
-        cannot take them in BROKER_SEND_TIMEOUT is dropped, and reconnects."""
+        cannot take them in BROKER_SEND_TIMEOUT is dropped, and reconnects.
+        Without `wait`, one that cannot take them now goes without."""
         with self.lock:
             followers = list(self.followers.items())
         for conn, send_lock in followers:
             failed = False
-            with send_lock:
-                try:
+            if not send_lock.acquire(blocking=wait):
+                continue
+            try:
+                if wait or can_write(conn):
                     conn.sendall(lines)
-                except OSError:
-                    failed = True
+            except OSError:
+                failed = True
+            finally:
+                send_lock.release()
             if failed:
                 drop_connection(conn)
                 self.remove_follower(conn)
@@ -9852,6 +9964,8 @@ class HookHome(object):
                 break
             if held.done.wait(min(HOLD_POLL_SECONDS, remaining)):
                 break
+            # Each look is paid for as it is made: see stop_waiting.
+            self.count()
             if client_gone(held.conn):
                 gone = True
                 break
@@ -9901,7 +10015,10 @@ class HookHome(object):
             broker = self.broker
         self.stopped.set()
         if dropped:
-            self.broadcast(encode_lines([self.resolved(rid) for rid, _ in dropped]))
+            # Whoever has no room for it finds out when the connection goes,
+            # which is next. Waited for, a few followers of one home's owner
+            # that never read would keep every home after it as it is.
+            self.broadcast(encode_lines([self.resolved(rid) for rid, _ in dropped]), wait=False)
         with self.transition:
             with self.lock:
                 servers, self.servers = self.servers, []
@@ -9919,14 +10036,7 @@ class HookHome(object):
             drop_connection(conn)
         if broker is not None:
             drop_connection(broker)
-        # Each shutdown waits out its loop's poll, so they run side by side.
-        stoppers = [threading.Thread(target=server.shutdown) for server in servers]
-        for stopper in stoppers:
-            stopper.start()
-        for stopper in stoppers:
-            stopper.join()
-        for server in servers:
-            server.server_close()
+        self.take_down(servers)
 
 
 class HomeShare(object):
@@ -10201,10 +10311,15 @@ class HookRelay(object):
             finally:
                 self.setting_up = None
             with self.lock:
-                if self.closed:
-                    hub.close()
-                    return warnings
-                self.hubs[home] = hub
+                late = self.closed
+                if not late:
+                    self.hubs[home] = hub
+            if late:
+                # The Mac has gone meanwhile. Not under the lock: taking a
+                # home down waits for its accept loops, and those ask the
+                # relay about every connection.
+                hub.close()
+                return warnings
         return warnings
 
     def handle_reply(self, request):

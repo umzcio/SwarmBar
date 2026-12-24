@@ -22,6 +22,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import linecache
 import os
 import random
 import re
@@ -9802,6 +9803,685 @@ class FollowerRelayTests(unittest.TestCase):
         self.assertEqual(self.sent, [])
 
 
+class LockWatch(object):
+    """Stands in for `threading` in the helper. Its locks go by the name of
+    what holds them, and it knows which ones each thread has. Two threads
+    that could each keep the other waiting need not meet for that to show: it
+    is enough that one took a lock with another held, or waited for something
+    with one held, at any time and however it ended."""
+
+    # The order they may be taken in, and what may be waited for with which.
+    ORDER = ("HookHome.transition", "HookHome.turn", "HookHome.lock", "send_lock",
+             "HookHome.broker_send", "HookRelay.lock")
+    MAY_WAIT = {("HookHome.transition", "a child"), ("HookHome.transition", "a socket"),
+                ("send_lock", "a socket"), ("HookHome.broker_send", "a socket")}
+
+    def __init__(self, test):
+        self.mine = threading.local()
+        self.orders, self.waits, self.endless = set(), set(), set()
+        for name in ("_UMASK_LOCK", "_UNREAPED_LOCK", "_LATE_LOCK"):
+            self.patch(test, helper, name, self.Lock(name))
+        for call in ("accept", "connect", "recv", "recvmsg", "sendall"):
+            self.patch(test, socket.socket, call, self.waiting(getattr(socket.socket, call), "a socket"))
+        self.patch(test, subprocess.Popen, "wait", self.waiting(subprocess.Popen.wait, "a child"))
+        self.patch(test, helper, "threading", self)
+
+    def patch(self, test, *args):
+        patch = mock.patch.object(*args)
+        patch.start()
+        test.addCleanup(patch.stop)
+
+    def __getattr__(self, name):
+        return getattr(threading, name)
+
+    def held(self):
+        if not hasattr(self.mine, "held"):
+            self.mine.held = []
+        return self.mine.held
+
+    def wait(self, what, but=None):
+        """Something is waited for, with every lock this thread has still
+        held but the one that the wait itself lets go of."""
+        for lock in self.held():
+            if lock is not but:
+                self.waits.add((lock.name, what))
+
+    def waiting(self, real, what):
+        def call(*args, **kwargs):
+            self.wait(what)
+            return real(*args, **kwargs)
+        return call
+
+    def Lock(self, name=None):
+        return WatchedLock(self, name or self.name_of_new())
+
+    def name_of_new(self):
+        """What the lock being made is for, from the line that makes it."""
+        frame = sys._getframe(1)
+        while frame.f_globals is not vars(helper):
+            frame = frame.f_back
+        kept_by, name = re.match(r" *(self\.)?(\w+) = ", linecache.getline(
+            helper.__file__, frame.f_lineno)).groups()
+        return "%s.%s" % (type(frame.f_locals["self"]).__name__, name) if kept_by else name
+
+    def Condition(self, lock=None):
+        condition = threading.Condition(lock or self.Lock())
+        wait = condition.wait
+        condition.wait = lambda timeout=None: (self.wait("an event", lock), wait(timeout))[1]
+        return condition
+
+    def Event(self):
+        event = threading.Event()
+        event.wait = self.waiting(event.wait, "an event")
+        return event
+
+    def Thread(self, *args, **kwargs):
+        thread = threading.Thread(*args, **kwargs)
+        join = thread.join
+
+        def joining(timeout=None):
+            self.wait("a thread")
+            if timeout is None:
+                self.endless.add(thread.name)
+            join(timeout)
+        thread.join = joining
+        return thread
+
+
+class WatchedLock(object):
+    def __init__(self, watch, name):
+        self.watch, self.name, self.lock = watch, name, threading.Lock()
+
+    def acquire(self, blocking=True, timeout=-1):
+        if blocking:
+            self.watch.orders.update((held.name, self.name) for held in self.watch.held())
+        got = self.lock.acquire(blocking, timeout)
+        if got:
+            self.watch.held().append(self)
+        return got
+
+    def release(self):
+        self.watch.held().remove(self)
+        self.lock.release()
+
+    def locked(self):
+        return self.lock.locked()
+
+    __enter__ = acquire
+
+    def __exit__(self, *error):
+        self.release()
+
+
+class HomeOverTimeTests(unittest.TestCase):
+    """What a home owes for the time its threads take must come of what is
+    sent there, never of how long the helper has been up. Its loops wake a
+    few times every few seconds whether or not anything comes, and what that
+    takes adds up to seconds a day. Here days pass by the relay's own clock,
+    and each thread is said to have had the part of them that waking takes."""
+
+    # Twenty microseconds, twice a second, as measured.
+    WAKING = 40e-6
+
+    def setUp(self):
+        self.home = os.path.realpath(tempfile.mkdtemp(dir="/tmp", prefix="sbt-"))
+        self.addCleanup(shutil.rmtree, self.home, True)
+        os.makedirs(os.path.join(self.home, ".swarmbar"))
+        open(os.path.join(self.home, ".swarmbar", "swarmbar-remote-hook.sh"), "w").close()
+        self.clock, self.waking, self.paid = FakeClock(), self.WAKING, {}
+        begin, count = threading.Thread.start, helper.HookHome.count
+
+        def beginning(thread):
+            thread.began = self.clock()
+            begin(thread)
+
+        def seconds():
+            now = self.clock()
+            return (now - getattr(threading.current_thread(), "began", now)) * self.waking
+
+        def paying(hub):
+            now = self.clock()
+            count(hub)
+            self.paid[threading.current_thread()] = now
+        for patch in (
+                mock.patch.dict(os.environ, {"SWARMBAR_HELPER_HOMES": self.home}),
+                mock.patch.object(helper, "LOCK_RETRY_SECONDS", 0.05),
+                mock.patch.object(helper, "SERVE_POLL_SECONDS", 0.05),
+                mock.patch.object(helper, "HOLD_POLL_SECONDS", 0.05),
+                mock.patch.object(helper, "BROKER_SEND_TIMEOUT", 0.2),
+                mock.patch.object(helper, "agent_processes", return_value=[]),
+                mock.patch.object(threading.Thread, "start", beginning),
+                mock.patch.object(helper, "thread_seconds", seconds),
+                mock.patch.object(helper.HookHome, "count", paying)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.relays = []
+
+    def relay(self):
+        """One more Mac's relay, once it serves the home or follows there."""
+        sink = EventSink()
+        relay = helper.HookRelay(emit=sink, clock=self.clock)
+        self.addCleanup(relay.close)
+        self.assertEqual(relay.refresh(), [])
+        self.relays.append(relay)
+        if len(self.relays) > 1:
+            self.assertTrue(wait_until(lambda: self.owner.follower_count() == len(self.relays) - 1))
+        return relay, sink
+
+    @property
+    def owner(self):
+        return self.relays[0].hubs[self.home]
+
+    def time_passes(self, seconds, waiting):
+        """The clock goes on by `seconds`, and the `waiting` threads that
+        only wait for something have all woken since, as they would many times
+        over. They are not waited for for long: one that does not pay when it
+        wakes never says that it woke."""
+        self.clock.advance(seconds)
+        now = self.clock()
+        for relay in self.relays:
+            relay.heard()
+        wait_until(lambda: sum(thread.is_alive() and at >= now for thread, at in list(self.paid.items()))
+                   >= waiting, 5)
+
+    def days_pass(self, days, waiting, each=lambda: None):
+        for _ in range(days):
+            # A day in one step is charged for in one step, so the home has a
+            # minute after it, in which it earns what it does all along.
+            self.time_passes(86400, waiting)
+            self.time_passes(60, 0)
+            each()
+
+    def assert_nothing_is_lost(self, sinks, answers_with):
+        """That a request made now is held, that every Mac hears of it, and
+        that the answer one of them gives is the one its agent gets. And that
+        what comes right behind it is heard as well."""
+        name = os.urandom(8).hex()
+        client = post_hook(self.home, "OpenCodePermission", {"sessionID": name})
+        self.addCleanup(client.close)
+        others = [post_hook(self.home, "Stop", {"session_id": name, "n": n}) for n in range(5)]
+        for other in others:
+            self.addCleanup(other.close)
+        for sink in sinks:
+            asked = sink.wait_for(lambda e: e.get("held") and e["body"].get("sessionID") == name)
+            self.assertIsNotNone(asked, "a Mac was not told")
+            self.assertTrue(wait_until(lambda: len(sink.matching(
+                lambda e: e.get("event") == "hook" and e["body"].get("session_id") == name)) == 5))
+        self.assertFalse(answered_within(client, 0.05))
+        self.assertEqual(answers_with.handle_reply({"rid": asked["rid"], "body": {"by": name}}), {"ok": True})
+        self.assertEqual(read_response(client)[2], {"by": name})
+        for relay in self.relays:
+            self.assertEqual(relay.owed(self.home), 0)
+            self.assertEqual(relay.dropped_warnings(), [])
+
+    def test_a_home_left_alone_for_a_week_owes_nothing(self):
+        # Its first requests after a quiet weekend were turned away for what
+        # its loops had used since the last one, and no Mac heard of them.
+        relay, sink = self.relay()
+        self.days_pass(7, waiting=2)
+        self.assert_nothing_is_lost([sink], relay)
+
+    def test_a_home_in_use_for_a_week_loses_nothing_when_a_second_mac_comes(self):
+        # Another Mac's connection was the first the broker's loop had had in
+        # all that time, and the home paid for the week in the next minutes.
+        relay, sink = self.relay()
+        self.days_pass(7, waiting=2, each=lambda: self.assert_nothing_is_lost([sink], relay))
+        second, heard = self.relay()
+        self.assert_nothing_is_lost([sink, heard], second)
+        self.assert_nothing_is_lost([sink, heard], relay)
+
+    def test_two_macs_that_heard_nothing_for_a_week_hear_what_comes(self):
+        # Each end of the connection between them wakes as well: the one was
+        # read no further for as long as its home then owed, and the home
+        # itself was turned away for the other.
+        relay, sink = self.relay()
+        second, heard = self.relay()
+        self.days_pass(7, waiting=4)
+        self.assert_nothing_is_lost([sink, heard], second)
+        self.days_pass(3, waiting=4)
+        # And one of them goes, unheard all the while.
+        self.relays.remove(second)
+        second.close()
+        self.assertTrue(wait_until(lambda: self.owner.follower_count() == 0))
+        self.assert_nothing_is_lost([sink], relay)
+
+    def test_a_follower_with_nobody_to_follow_for_a_week_reads_the_next_at_once(self):
+        # Somebody has the home's lock and does not answer. Trying again and
+        # again is what takes this one's time.
+        import fcntl
+        lock = os.open(os.path.join(self.home, ".swarmbar", "hook.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, lock)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        relay, sink = self.relay()
+        self.days_pass(7, waiting=1)
+        broker = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(broker.close)
+        broker.settimeout(10)
+        broker.bind(os.path.join(self.home, ".swarmbar", "broker.sock"))
+        broker.listen(1)
+        conn = broker.accept()[0]
+        self.addCleanup(conn.close)
+        conn.sendall(helper.encode_lines(
+            {"event": "hook", "rid": "r%d" % n, "path": "/hook/Stop", "body": {}} for n in range(20)))
+        self.assertTrue(wait_until(lambda: len(sink.events) == 20))
+        self.assertEqual(relay.dropped_warnings(), [])
+
+    def test_a_request_is_paid_for_while_it_waits(self):
+        # As long as one may, at a cost for waking that a slow host of many
+        # homes might have. In one sum at the end it is the home's next
+        # request that would have to pay.
+        relay, sink = self.relay()
+        self.waking = 0.05
+        client = post_hook(self.home, "OpenCodePermission", {"sessionID": "s"})
+        self.addCleanup(client.close)
+        asked = sink.wait_for(lambda e: e.get("held"))
+        for _ in range(11):
+            self.time_passes(30, waiting=3)
+        self.assertFalse(answered_within(client, 0.05))
+        self.assertEqual(relay.handle_reply({"rid": asked["rid"], "body": {}}), {"ok": True})
+        self.assertEqual(read_response(client)[2], {})
+        self.assert_nothing_is_lost([sink], relay)
+
+    def test_a_loop_that_cannot_accept_does_not_spin(self):
+        # With no descriptor to spare on Linux the connection goes on
+        # waiting, and the loop was back for it at once, over and over, at
+        # the expense of a home that others had left without one.
+        relay, _ = self.relay()
+        rests, tries = [], []
+        stopped, self.owner.stopped = self.owner.stopped, mock.Mock()
+        self.addCleanup(setattr, self.owner, "stopped", stopped)
+        self.owner.stopped.wait.side_effect = rests.append
+        full = OSError(errno.EMFILE, "Too many open files")
+
+        def accept(server):
+            tries.append(1)
+            if len(tries) < 20:
+                raise full
+            return real(server)
+        real = helper.socketserver.UnixStreamServer.get_request
+        with mock.patch.object(helper.socketserver.UnixStreamServer, "get_request", accept):
+            client = post_hook(self.home, "Stop", {})
+            self.addCleanup(client.close)
+            self.assertEqual(read_response(client)[2], {})
+        self.assertEqual(rests, [helper.REFUSAL_SECONDS] * 19)
+
+
+# A whole helper whose child that binds one home's sockets is held up until a
+# file is there. argv: the helper, that home, where the child is to write its
+# pid, and the file it waits for.
+BIND_HELD_UP = r"""
+import importlib.util, sys
+helper_path, home, said, go = sys.argv[1:]
+spec = importlib.util.spec_from_file_location("swarmbar_helper", helper_path)
+helper = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(helper)
+helper.STEP_SOURCE = helper.STEP_SOURCE.replace("def run_child(argv):\n", '''def run_child(argv):
+    if argv[1] == "bind" and argv[2].startswith(%r):
+        import time
+        with open(%r, "w") as out:
+            out.write("%%d\\n" %% os.getpid())
+        while not os.path.exists(%r):
+            time.sleep(0.01)
+''' % (home + "/", said, go))
+helper.main()
+"""
+
+
+class RelayEndsTests(unittest.TestCase):
+    """The end of a helper, or of one of its homes, in the middle of another
+    home's beginning. A helper that does not go keeps the lock of every home
+    it had yet to let go of, and the one that comes after it can serve none
+    of them: their agents' requests wait for an answer nobody is asked for."""
+
+    # What comes back at all comes back well inside this.
+    COMES_BACK = 20
+
+    def setUp(self):
+        self.base = os.path.realpath(tempfile.mkdtemp(dir="/tmp", prefix="sbe-"))
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.homes = [os.path.join(self.base, name) for name in ("a", "b")]
+        self.a, self.b = self.homes
+        for home in self.homes:
+            os.makedirs(os.path.join(home, ".swarmbar"))
+            open(os.path.join(home, ".swarmbar", "swarmbar-remote-hook.sh"), "w").close()
+        for patch in (
+                mock.patch.dict(os.environ, {"SWARMBAR_HELPER_HOMES": ":".join(self.homes)}),
+                mock.patch.object(helper, "LOCK_RETRY_SECONDS", 0.05),
+                mock.patch.object(helper, "SERVE_POLL_SECONDS", 0.05),
+                mock.patch.object(helper, "HOLD_POLL_SECONDS", 0.05),
+                mock.patch.object(helper, "agent_processes", return_value=[])):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.others = set(threading.enumerate())
+
+    def loops(self):
+        """The loops of this test's relays that are running."""
+        return [thread for thread in threading.enumerate()
+                if thread.name == "swarmbar-hook-server" and thread not in self.others]
+
+    def comes_back(self, work):
+        """work(), on a thread of its own, and what it returned. One that is
+        stuck fails the test instead of stopping it."""
+        result = []
+        thread = threading.Thread(target=lambda: result.append(work()))
+        thread.daemon = True
+        thread.start()
+        thread.join(self.COMES_BACK)
+        self.assertFalse(thread.is_alive(), "still not back")
+        return result[0] if result else None
+
+    def relay(self):
+        sink = EventSink()
+        relay = helper.HookRelay(emit=sink)
+
+        def close():
+            closing = threading.Thread(target=relay.close)
+            closing.daemon = True
+            closing.start()
+            # Not for good, or one that is stuck would stop the tests here.
+            closing.join(5)
+        self.addCleanup(close)
+        return relay, sink
+
+    def connect(self, home, name="hook.sock"):
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(client.close)
+        client.settimeout(5)
+        client.connect(os.path.join(home, ".swarmbar", name))
+        return client
+
+    def assert_served_by_the_next(self, homes):
+        """That a helper which comes now serves `homes` itself, and that what
+        is asked there reaches its Mac."""
+        relay, sink = self.relay()
+        self.assertEqual(self.comes_back(relay.refresh), [])
+        self.assertEqual([relay.hubs[home].role for home in homes], ["owner"] * len(homes))
+        self.assert_told(sink, homes)
+        return relay, sink
+
+    def assert_told(self, sink, homes):
+        """That a hook posted in each of `homes` now reaches this Mac."""
+        for home in homes:
+            body = {"session_id": os.urandom(8).hex()}
+            client = post_hook(home, "Stop", body)
+            self.assertEqual(read_response(client)[2], {})
+            client.close()
+            self.assertIsNotNone(sink.wait_for(lambda e: e.get("home") == home and e["body"] == body))
+
+    def test_a_home_whose_set_up_outlasts_the_relay_is_taken_down(self):
+        # Its accept loop asks the relay about each connection, and taking it
+        # down waits for the loop. Done with the relay's lock held, that was
+        # the end of everything here, the loop that reads the Mac's requests
+        # included, for whoever made a connection in that moment.
+        relay, _ = self.relay()
+        start, refuses, asked = helper.HookHome.start, helper.HookHome.refuses, threading.Event()
+
+        def outlasting(hub):
+            start(hub)
+            if hub.home == self.b:
+                # The Mac has gone meanwhile, and somebody connects.
+                relay.close()
+                self.connect(hub.home)
+                self.assertTrue(asked.wait(10))
+
+        def asking(hub):
+            if hub.home == self.b:
+                asked.set()
+                hub.stopped.wait(10)
+            return refuses(hub)
+        with mock.patch.object(helper.HookHome, "start", outlasting), \
+                mock.patch.object(helper.HookHome, "refuses", asking), \
+                mock.patch.object(helper, "STOP_SECONDS", 60, create=True):
+            self.assertEqual(self.comes_back(relay.refresh), [])
+        self.comes_back(relay.heard)
+        self.assertEqual(list(relay.hubs), [self.a])
+        self.assertEqual(self.loops(), [])
+        self.assert_served_by_the_next(self.homes)
+
+    def test_no_lock_is_held_while_what_may_need_it_is_waited_for(self):
+        # Whatever two threads here could keep each other waiting for, once
+        # they met. All that a home goes through is gone through, with two
+        # Macs, by the children root has do it.
+        watch = LockWatch(self)
+        for patch in (mock.patch.object(helper, "STEP_CHILD", True),
+                      mock.patch.object(helper, "USER_STEP_SECONDS", 20),
+                      mock.patch.object(helper, "peer_chain", return_value=["sh", "claude"]),
+                      mock.patch.object(helper, "_TURN", helper.OutputTurn())):
+            patch.start()
+            self.addCleanup(patch.stop)
+        late = os.path.join(self.b, ".swarmbar", "swarmbar-remote-hook.sh")
+        os.unlink(late)
+        relays, sinks = [], []
+        for _ in range(2):
+            relay, sink = self.relay()
+            relay.write = watch.waiting(relay.write, "the Mac")
+            relay.refresh()
+            relays.append(relay)
+            sinks.append(sink)
+        owner, follower = relays
+        self.assertTrue(wait_until(lambda: owner.hubs[self.a].follower_count() == 1))
+
+        def ask(home, sink):
+            name = os.urandom(8).hex()
+            client = post_hook(home, "PermissionRequest", {"session_id": name})
+            self.addCleanup(client.close)
+            asked = sink.wait_for(lambda e: e.get("held") and e["body"]["session_id"] == name)
+            self.assertIsNotNone(asked)
+            return client, asked["rid"]
+        for relay, sink in zip(relays, sinks):
+            client, rid = ask(self.a, sink)
+            self.assertEqual(relay.handle_reply({"rid": rid, "body": {}}), {"ok": True})
+            read_response(client)
+        # The owner goes with a request held, too suddenly to say so, and
+        # with another home not set up yet, and the follower takes over.
+        _, rid = ask(self.a, sinks[1])
+        owner.hubs[self.a].broadcast = lambda lines, wait=True: None
+        open(late, "w").close()
+        start = helper.HookHome.start
+
+        def outlasting(hub):
+            start(hub)
+            owner.close()
+        with mock.patch.object(helper.HookHome, "start", outlasting):
+            self.comes_back(owner.refresh)
+        self.assertIsNotNone(sinks[1].wait_for(is_resolved(rid)))
+        self.assertTrue(wait_until(lambda: follower.hubs[self.a].role == "owner"))
+        ask(self.a, sinks[1])
+        self.comes_back(follower.close)
+
+        order = watch.ORDER.index
+        wrong = [(held, taken) for held, taken in watch.orders
+                 if held not in watch.ORDER or taken in watch.ORDER and order(held) >= order(taken)]
+        self.assertEqual(wrong, [])
+        self.assertEqual(watch.waits - watch.MAY_WAIT, set())
+        self.assertEqual(watch.endless, set())
+        # And it did see them.
+        self.assertEqual(watch.MAY_WAIT - watch.waits, set())
+        self.assertLessEqual({("HookHome.transition", "HookRelay.lock"), ("HookHome.turn", "HookRelay.lock"),
+                              ("HookHome.transition", "HookHome.lock"), ("HookHome.lock", "send_lock")},
+                             watch.orders)
+
+    def test_a_loop_that_does_not_end_keeps_no_other_home(self):
+        # A home's sockets are made by a step that runs as its owner, and
+        # another process of theirs that has one as well can take a
+        # connection this loop was about to. The loop then waits for the next
+        # for as long as they like, and the end of it was waited for as long.
+        gate, stuck = threading.Event(), threading.Event()
+        self.addCleanup(gate.set)
+        accept = helper._QuietServer.get_request
+        relay, _ = self.relay()
+
+        def taken(server):
+            if server.hub.relay is relay and server.hub.home == self.a:
+                stuck.set()
+                gate.wait(60)
+            return accept(server)
+        with mock.patch.object(helper._QuietServer, "get_request", taken, create=True), \
+                mock.patch.object(helper, "STOP_SECONDS", 0.2, create=True):
+            self.assertEqual(relay.refresh(), [])
+            self.connect(self.a)
+            self.assertTrue(stuck.wait(10))
+            self.comes_back(relay.close)
+            self.assert_served_by_the_next(self.homes)
+
+    def test_a_step_that_outlives_its_helper_takes_nothing_from_the_next(self):
+        # The next helper had bound the home's sockets by the time this one's
+        # child got round to it. The child removed them as a dead owner's and
+        # made two that nobody listened on, so no hook of that home was heard
+        # again, and nothing said so.
+        said, go = os.path.join(self.base, "said"), os.path.join(self.base, "go")
+        self.addCleanup(lambda: os.path.isdir(self.base) and open(go, "w").close())
+        gone = subprocess.Popen(
+            [sys.executable, "-I", "-B", "-c", BIND_HELD_UP, helper.__file__, self.b, said, go],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+            env=dict(os.environ, SWARMBAR_HELPER_STEP_CHILD="1"))
+        self.addCleanup(gone.kill)
+        self.assertTrue(wait_until(lambda: os.path.exists(said) and os.path.getsize(said), 30))
+        with open(said) as handle:
+            child = int(handle.read())
+        gone.stdin.close()
+        gone.wait(30)
+        relay, sink = self.relay()
+        self.assertEqual(relay.refresh(), [])
+        self.assert_told(sink, [self.a])
+
+        def ended():
+            try:
+                os.kill(child, 0)
+                return False
+            except ProcessLookupError:
+                return True
+        self.assertFalse(ended())
+        # It gets round to it now, and goes.
+        open(go, "w").close()
+        self.assertTrue(wait_until(ended, 30))
+        self.assertTrue(wait_until(lambda: relay.hubs[self.b].role == "owner"))
+        self.assert_told(sink, self.homes)
+
+    def test_a_removal_leaves_the_sockets_of_a_helper_that_has_come_since(self):
+        # The same Mac back again, or another. It took each home over as soon
+        # as this helper let go of it, and served sockets that were then
+        # removed from under it.
+        def come(relay, seconds):
+            came.append(self.assert_served_by_the_next(self.homes))
+            return settle(relay, seconds)
+        settle = helper.settle_refresh
+        for child in (False, True):
+            relay, came = self.relay()[0], []
+            with mock.patch.object(helper, "STEP_CHILD", child), \
+                    mock.patch.object(helper, "USER_STEP_SECONDS", 20):
+                self.assertEqual(relay.refresh(), [])
+                with mock.patch.object(helper, "settle_refresh", come), \
+                        mock.patch.object(helper, "other_watchers", return_value=0), \
+                        mock.patch.object(helper, "remove_own_helper", return_value=(None, None)), \
+                        mock.patch.object(helper, "remove_sudoers_rule", return_value=(None, None)):
+                    result = helper.uninstall(relay)
+                self.assertEqual(result["removed"], [])
+                self.assertEqual(result["kept"], [
+                    {"path": home + "/.swarmbar", "reason": "another SwarmBar is using it"}
+                    for home in self.homes])
+                ((since, sink),) = came
+                self.assert_told(sink, self.homes)
+                self.comes_back(since.close)
+
+    def test_followers_that_do_not_read_keep_nobody_waiting_at_the_end(self):
+        # Anyone in the home can follow it, and leave no room for the word
+        # that its requests are over. Each was waited for before the home was
+        # let go of, and every home after it with them.
+        with mock.patch.object(helper, "BROKER_SEND_TIMEOUT", 60):
+            relay, sink = self.relay()
+            self.assertEqual(relay.refresh(), [])
+            hub = relay.hubs[self.a]
+            for _ in range(3):
+                self.connect(self.a, "broker.sock")
+            self.assertTrue(wait_until(lambda: hub.follower_count() == 3))
+            client = post_hook(self.a, "OpenCodePermission", {"sessionID": "s"})
+            self.addCleanup(client.close)
+            self.assertIsNotNone(sink.wait_for(lambda e: e.get("held")))
+            # And one that has a thread waiting for it already.
+            for conn in hub.followers:
+                for size in (4096, 1):
+                    try:
+                        while True:
+                            os.write(conn.fileno(), b"x" * size)
+                    except BlockingIOError:
+                        pass
+            sending = threading.Thread(target=hub.broadcast, args=(b"y",))
+            sending.daemon = True
+            sending.start()
+            self.assertTrue(wait_until(lambda: any(lock.locked() for lock in list(hub.followers.values()))))
+            self.comes_back(relay.close)
+            self.assertTrue(connection_dropped(client))
+        self.assert_served_by_the_next(self.homes)
+
+    def fail_to_start(self, name, spare):
+        """Lets only `spare` more threads called `name` start, until the
+        returned list is emptied."""
+        failing, start, left = [True], threading.Thread.start, [spare]
+
+        def starting(thread):
+            if failing and thread.name == name:
+                left[0] -= 1
+                if left[0] < 0:
+                    raise RuntimeError("can't start new thread")
+            start(thread)
+        patch = mock.patch.object(threading.Thread, "start", starting)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return failing
+
+    def test_a_home_there_is_no_thread_for_is_served_once_there_is(self):
+        # Half served, with a loop for one of its sockets and none for the
+        # other, it said nothing of it and was never tried again, and the end
+        # of the loop that had not begun was waited for for good.
+        for spare in (0, 1):
+            before = open_descriptors()
+            first, _ = self.relay()
+            self.assertEqual(first.refresh(), [])
+            second, sink = self.relay()
+            self.assertEqual(second.refresh(), [])
+            hub = second.hubs[self.a]
+            self.assertEqual(hub.role, "follower")
+            failing = self.fail_to_start("swarmbar-hook-server", spare)
+            self.comes_back(first.close)
+            self.assertTrue(wait_until(lambda: hub.error))
+            self.assertIn("thread", hub.error)
+            self.assertTrue([w for w in second.refresh() if self.a in w and "thread" in w])
+            self.assertEqual(hub.servers, [])
+            self.assertTrue(wait_until(lambda: not self.loops()))
+            failing.clear()
+            self.assertTrue(wait_until(lambda: all(
+                hub.role == "owner" for hub in second.hubs.values())))
+            self.assertEqual(second.refresh(), [])
+            self.assert_told(sink, self.homes)
+            self.comes_back(second.close)
+            self.assertTrue(wait_until(lambda: open_descriptors() <= before))
+
+    def test_a_home_there_is_no_descriptor_for_keeps_none(self):
+        # Bound by its step and served by nobody, a socket takes connections
+        # in for as long as it is open, and an agent waits for its answer.
+        make = helper._QuietServer
+        for spare in (0, 1):
+            before, made = open_descriptors(), []
+
+            def making(*args, **kwargs):
+                if len(made) == spare:
+                    raise OSError(errno.EMFILE, "Too many open files")
+                made.append(1)
+                return make(*args, **kwargs)
+            relay, sink = self.relay()
+            with mock.patch.object(helper, "_QuietServer", making):
+                warnings = relay.refresh()
+            self.assertEqual(len([w for w in warnings if "Too many open files" in w]), 2, warnings)
+            self.assertEqual((relay.hubs, self.loops(), open_descriptors()), ({}, [], before))
+            with self.assertRaises(ConnectionRefusedError):
+                self.connect(self.a)
+            self.assertEqual(relay.refresh(), [])
+            self.assert_told(sink, self.homes)
+            self.comes_back(relay.close)
+            self.assertEqual(self.loops(), [])
+
+
 class BridgeScriptTests(unittest.TestCase):
     """swarmbar-remote-hook.sh itself, with ps and curl replaced on PATH.
 
@@ -12187,7 +12867,7 @@ class StandInStep(object):
         self.thread = None
         self.sock = None
 
-    def __call__(self, owner, kind, directory, child):
+    def __call__(self, owner, kind, directory, child, *held):
         self.sock = child.dup()
         self.thread = threading.Thread(target=self.run)
         self.thread.daemon = True
@@ -12502,7 +13182,7 @@ class StuckStep(object):
         self.children = []
         self.ended = False
 
-    def __call__(self, owner, kind, directory, child):
+    def __call__(self, owner, kind, directory, child, *held):
         if not any(directory.startswith(home + "/") for home in self.stuck):
             fds = helper.STEP_BY_KIND[kind](directory, helper._UMASK_LOCK)
             socket.send_fds(child, [b"ok"], fds)
@@ -12884,12 +13564,12 @@ class UnreapedChildTests(unittest.TestCase):
         gate, begun, real = threading.Event(), threading.Event(), helper.spawn_step
         self.addCleanup(gate.set)
 
-        def spawn(owner, kind, directory, child):
+        def spawn(owner, kind, directory, child, *held):
             if directory.startswith(home + "/"):
                 begun.set()
                 gate.wait(20)
                 raise OSError(110, "the step was stopped")
-            return real(owner, kind, directory, child)
+            return real(owner, kind, directory, child, *held)
         patch = mock.patch.object(helper, "spawn_step", spawn)
         patch.start()
         self.addCleanup(patch.stop)
@@ -12948,11 +13628,11 @@ class UnreapedChildTests(unittest.TestCase):
         gate = threading.Event()
         self.addCleanup(gate.set)
 
-        def spawn(owner, kind, directory, child):
+        def spawn(owner, kind, directory, child, *held):
             if directory.startswith(self.a + "/") and kind == "bind" and not begun.is_set():
                 begun.set()
                 gate.wait(20)
-            return real(owner, kind, directory, child)
+            return real(owner, kind, directory, child, *held)
         for home in self.homes:
             os.unlink(os.path.join(home, ".swarmbar", "swarmbar-remote-hook.sh"))
         settle = helper.settle_refresh
