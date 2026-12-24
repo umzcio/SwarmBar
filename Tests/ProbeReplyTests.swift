@@ -391,6 +391,45 @@ struct ProbeReplyTests {
         #expect(plan.changes.filter(\.isSent).map(\.path).contains(openCode))
     }
 
+    /// A number that is read and can't be written back ended the app at each
+    /// plan for the host, for as long as one account there had it in its
+    /// settings. It costs that account a hand edit.
+    @Test func aNumberThatCantBeWrittenBackCostsOnlyItsOwnConfig() throws {
+        try #require(JSONText("{\"a\": -1e400}") == nil)
+        let homes = ["/home/u", "/home/v"], claude = homes.map { "\($0)/.claude/settings.json" }
+        let openCode = homes.map { "\($0)/.config/opencode/opencode.json" }
+        func made(_ change: (Int, String) throws -> String) throws -> ProbeResult {
+            var configs: [String: Any] = [:]
+            for (index, home) in homes.enumerated() {
+                let before = index == 0 ? "{\"a\": -1e400}\n" : "{\"a\": 1}\n"
+                let hooks = try change(index, before)
+                let plugins = try OpenCodeConfigTransform.install(
+                    "{\"a\": 1}\n", pluginSpec: SetupPlanner.pluginSpec(home: home), family: .remote)
+                configs[home] = [Self.config("claude", claude[index], hooks, backup: before),
+                                 Self.config("opencode", openCode[index], plugins, backup: before)]
+            }
+            return try Self.answered {
+                $0["homes"] = Self.homes(homes)
+                $0["tools"] = ["/home/u": ["claude", "opencode"], "/home/v": ["claude", "opencode"]]
+                $0["installed"] = $0["tools"]
+                $0["configs"] = configs
+            }
+        }
+        let plan = try SetupPlannerTests.plan(made { _, before in before })
+        let undo = try SetupPlanner.undoPlan(probe: made { index, before in
+            let hooked = try ClaudeHookTransform.install(
+                "{\"a\": 1}\n", scriptPath: SetupPlanner.claudeScript(home: homes[index]), family: .remote)
+            return index == 0 ? hooked.replacing("\"a\" : 1", with: "\"a\" : -1e400") : hooked
+        }, watchAs: .everyUser)
+        for made in [plan, undo] {
+            let change = SetupPlannerTests.change(made, at: claude[0])
+            #expect(change?.action == .byHand)
+            #expect(change?.description.hasPrefix("Edit by hand: \(claude[0]) isn't JSON that SwarmBar can edit. ") == true)
+            #expect(SetupPlannerTests.change(made, at: claude[1])?.isSent == true)
+        }
+        #expect(openCode.allSatisfy { SetupPlannerTests.change(undo, at: $0)?.isSent == true })
+    }
+
     /// Settings as people have them, a few KB written over many lines.
     private static func usual(_ rules: Int) -> String {
         let allow = (0..<rules).map { "      \"Bash(npm run test:\($0) --workspace packages/thing)\"" }.joined(separator: ",\n")

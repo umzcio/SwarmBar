@@ -192,6 +192,9 @@ enum SetupPlanner {
     /// Why an OpenCode config is a hand edit: comments, which SwarmBar does
     /// not read, or a plugin list it cannot be sure to change rightly.
     static let openCodeRefusal = "has comments or a plugin list that isn't plain names, or two plugin lists"
+    /// Of Claude Code's settings: a mistake in them, as a rule, or something
+    /// JSON allows that would not come out as it went in.
+    static let claudeRefusal = "isn't JSON that SwarmBar can edit"
     /// Agent configs can hold provider keys, so a new one is private.
     static let configMode = 0o600
     static let scriptMode = 0o700
@@ -318,7 +321,7 @@ enum SetupPlanner {
                         seed: "{}\n", seen: &seen,
                         description: "Add \(events.count) hook entries to \(target.path)",
                         instruction: "Add hooks for \(list(events)) that run bash '\(script)' <event>.",
-                        refusal: "isn't valid JSON"
+                        refusal: claudeRefusal
                     ) { try ClaudeHookTransform.install($0, scriptPath: script, family: .remote) }
                     if let change { configs.append(Pending(change: change, needs: [script])) }
                 }
@@ -503,7 +506,7 @@ enum SetupPlanner {
                 let (description, instruction, refusal): (String, String, String) = switch tool {
                 case .claudeCode:
                     ("Remove SwarmBar's hook entries from \(file.path)",
-                     "Remove the hooks that run \(bridge).", "isn't valid JSON")
+                     "Remove the hooks that run \(bridge).", claudeRefusal)
                 case .openCode:
                     ("Remove the SwarmBar plugin from \(file.path)",
                      "Remove \"file://\(bridge)\" from its \"plugin\" list.", openCodeRefusal)

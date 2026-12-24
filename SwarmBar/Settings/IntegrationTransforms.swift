@@ -170,15 +170,18 @@ enum ClaudeHookTransform {
         return root
     }
 
-    private static let notJSON = IntegrationTransformError.unparseable("settings.json is not valid JSON")
+    private static let notJSON = IntegrationTransformError.unparseable("settings.json is not JSON that SwarmBar can edit")
 
-    /// The settings, or nil when they are not one JSON object. What a host
-    /// says its settings are is read so that no choice of keys makes it slow
-    /// (JSONText.object), and is never longer than that takes. A file on
-    /// this Mac may be.
+    /// The settings, or nil when they are not one JSON object, or not one
+    /// that can be written back. What a host says its settings are is read
+    /// so that no choice of keys makes it slow (JSONText.object), and is
+    /// never longer than that takes. A file on this Mac may be.
     private static func read(_ text: String) -> [String: Any]? {
         guard text.utf8.count > JSONText.maxBytes else { return JSONText(text)?.object }
-        return (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any]
+        guard let root = try? JSONSerialization.jsonObject(with: Data(text.utf8)),
+              JSONSerialization.isValidJSONObject(root)
+        else { return nil }
+        return root as? [String: Any]
     }
 
     private static func serialize(_ root: [String: Any]) throws -> String {

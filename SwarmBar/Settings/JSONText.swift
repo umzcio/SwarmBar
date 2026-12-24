@@ -74,12 +74,18 @@ struct JSONText {
     /// them. It would put an object's keys in a table by a hash that anybody
     /// can work out, and a host chooses the keys: 256 KB of them picked to
     /// land in one place took a tenth of a second to read, each time.
+    ///
+    /// And nil for a text it could not write back. It reads -1e400 as minus
+    /// infinity, and to write that it raises an exception that nothing in
+    /// Swift can catch, so one such number on a host ended the app.
     init?(_ text: String) {
         guard text.utf8.count <= Self.maxBytes else { return nil }
         var reader = Reader(bytes: Array(text.utf8))
         guard let root = reader.object(), case .object(let members) = root.kind else { return nil }
         let trimmed = String(decoding: reader.lists, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let lists = try? JSONSerialization.jsonObject(with: Data(trimmed.utf8)) else { return nil }
+        guard let lists = try? JSONSerialization.jsonObject(with: Data(trimmed.utf8)),
+              JSONSerialization.isValidJSONObject(lists)
+        else { return nil }
         bytes = reader.bytes
         self.root = root
         self.members = members

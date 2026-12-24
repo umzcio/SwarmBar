@@ -414,10 +414,13 @@ enum HostileText {
 /// A file read for where its values are and the order of its keys. What
 /// counts as JSON, and what it says, is still for JSONSerialization to say.
 struct JSONTextTests {
-    /// What JSONSerialization makes of a whole text, its objects as objects.
+    /// What JSONSerialization makes of a whole text, its objects as objects,
+    /// where it could write that back.
     private func reference(_ text: String) -> NSDictionary? {
         let trimmed = Data(text.trimmingCharacters(in: .whitespacesAndNewlines).utf8)
-        return (try? JSONSerialization.jsonObject(with: trimmed)) as? NSDictionary
+        return (try? JSONSerialization.jsonObject(with: trimmed) as? NSDictionary).flatMap {
+            JSONSerialization.isValidJSONObject($0) ? $0 : nil
+        }
     }
 
     private func expectAgreement(_ text: String, sourceLocation: SourceLocation = #_sourceLocation) -> Bool {
@@ -475,6 +478,35 @@ struct JSONTextTests {
         let most = "{\"a\": \"" + String(repeating: "x", count: JSONText.maxBytes - 9) + "\"}"
         #expect(JSONText(most)?.members.count == 1)
         #expect(JSONText(most + " ") == nil)
+    }
+
+    /// It reads a number far enough below zero as minus infinity. To write
+    /// that back it raises an exception, which ended the app: one in the
+    /// settings of any account on a host, each time a plan was made for it.
+    @Test func aNumberThatCantBeWrittenBackIsRefused() throws {
+        let hook = "/x/.swarmbar/swarmbar-remote-hook.sh", plugin = "file:///x/swarmbar-remote.js"
+        let hooked = try ClaudeHookTransform.install("{}\n", scriptPath: hook, family: .remote)
+        let sorted = try ReorderedOpenCodeConfig.rewritten("{}\n", plugins: [plugin])
+        for number in ["-1e400", "-2807062.359E+358", "-7e326"] {
+            let read = try JSONSerialization.jsonObject(with: Data("[\(number)]".utf8)) as? [Double]
+            try #require(read == [-.infinity], "\(number)")
+            let long = "\"long\": \"\(String(repeating: "x", count: JSONText.maxBytes))\", "
+            for text in ["{\"a\": \(number)}", "{\"a\": [{\"b\": [\(number)]}], \"hooks\": {}}", "{\(long)\"a\": \(number)}"] {
+                try #require(JSONText(text) == nil, "\(number)")
+                #expect(throws: IntegrationTransformError.self) {
+                    try ClaudeHookTransform.install(text, scriptPath: hook, family: .remote)
+                }
+                #expect(throws: IntegrationTransformError.self) { try ClaudeHookTransform.uninstall(text, family: .remote) }
+                // One in the backup alone leaves that out of it.
+                #expect(try ClaudeHookTransform.undo(hooked, backup: text, family: .remote) == "{\n\n}\n")
+                #expect(try OpenCodeConfigTransform.undo(
+                    OpenCodeConfig(sorted), backup: OpenCodeConfig(text), family: .remote)
+                    == OpenCodeConfigTransform.uninstall(sorted, family: .remote))
+            }
+        }
+        // The largest there is on either side is a number like any other.
+        let most = "{\"a\": [-1.7976931348623157e308, 1.7976931348623157e308, -0.0, 1e-400]}"
+        #expect(try ClaudeHookTransform.install(most, scriptPath: hook).contains("-1.7976931348623157e+308"))
     }
 
     /// Two keys that are one to Swift and two to whatever reads the file
