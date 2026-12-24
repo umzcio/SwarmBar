@@ -220,9 +220,6 @@ struct GrokBuildMonitor: SessionMonitor {
         var id: String?
         var pid: Int?
         var openedAt: Date?
-        /// When the process it was opened in began, which Grok 1.0 gives as
-        /// `pid_start`, in microseconds.
-        var processBegan: Date?
     }
 
     /// The entries of active_sessions.json, or nil when it cannot be read.
@@ -234,8 +231,7 @@ struct GrokBuildMonitor: SessionMonitor {
             guard let entry = element as? [String: Any] else { return ActiveEntry(id: BoundedRead.name(element)) }
             return ActiveEntry(
                 id: ["id", "session_id", "sessionId", "sessionID"].lazy.compactMap { BoundedRead.name(entry[$0]) }.first,
-                pid: entry["pid"] as? Int, openedAt: openedAt(entry),
-                processBegan: (entry["pid_start"] as? Double).flatMap { PlausibleDate.epoch($0 / 1_000_000) })
+                pid: entry["pid"] as? Int, openedAt: openedAt(entry))
         }
     }
 

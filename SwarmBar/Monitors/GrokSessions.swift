@@ -21,15 +21,6 @@ enum GrokPrompt {
         var started: Started?
     }
 
-    /// Whether a prompt from `asked` can be on a screen of a process that
-    /// began at `began`. A Grok that is killed writes nothing more, so its
-    /// prompt stays open in its events for good. The session goes on in a new
-    /// process, and nothing asked before that began is still asked.
-    static func isShown(_ asked: Date?, sinceProcessBegan began: Date?) -> Bool {
-        guard let asked, let began else { return true }
-        return asked >= began.addingTimeInterval(-ProcessIdentity.slack)
-    }
-
     /// The start of the tool a prompt is about, which tells its call from the
     /// ones before it: when, in milliseconds since 1970, and how many tools
     /// were started since, that one included. A call that runs without
@@ -175,13 +166,11 @@ final class GrokSessions {
     func waiting(in directory: URL, id: String?) -> WaitingCall? {
         let ids = Set<String?>([directory.lastPathComponent, id ?? directory.lastPathComponent])
         let entries = ids.flatMap { active?.byID[$0] ?? [] }
-        let began = Self.processBegan(entries)
-        guard case .open(let request) = GrokPrompt.read(in: directory),
-              GrokPrompt.isShown(request.asked, sinceProcessBegan: began)
+        guard case .open(let request) = GrokPrompt.read(in: directory), isShown(request.asked, by: entries)
         else { return nil }
         let call = GrokBuildMonitor.call(of: request, in: directory)
         guard call.prompt.offersApprove else { return call }
-        if let below = lastAskedBelow(directory, depth: 0), GrokPrompt.isShown(below, sinceProcessBegan: began) {
+        if let below = lastAskedBelow(directory, depth: 0), isShown(below, by: entries) {
             return .unreadable(Self.subagentReason)
         }
         guard active != nil, Set(entries.compactMap(\.pid)).allSatisfy({ askers(of: $0).isSubset(of: ids) })
@@ -189,11 +178,20 @@ final class GrokSessions {
         return call
     }
 
-    /// When the process of a session began, as every entry of it says. The
-    /// earliest, should they differ: the fewer prompts are taken for old
-    /// ones, the better.
-    private static func processBegan(_ entries: [GrokBuildMonitor.ActiveEntry]) -> Date? {
-        entries.contains { $0.processBegan == nil } ? nil : entries.compactMap(\.processBegan).min()
+    /// Whether a prompt from `asked` can be on the screen of the process that
+    /// `entries`, all of one session's, name.
+    ///
+    /// A Grok that is killed writes nothing more, so its prompt stays open in
+    /// its events for good. The session goes on in a new process, and nothing
+    /// asked before that began is still asked. Only a process known to be the
+    /// one that opened the session, and not to have run when the prompt was
+    /// drawn, says so.
+    private func isShown(_ asked: Date?, by entries: [GrokBuildMonitor.ActiveEntry]) -> Bool {
+        guard let asked, !entries.isEmpty else { return true }
+        return entries.contains { entry in
+            guard let pid = entry.pid, let opened = entry.openedAt, isLive(pid, opened) else { return true }
+            return isLive(pid, asked)
+        }
     }
 
     /// The sessions open in a process that may have a prompt in its terminal,
@@ -206,10 +204,7 @@ final class GrokSessions {
         let entries = (active?.byProcess[pid] ?? []).filter { $0.openedAt.map { isLive(pid, $0) } ?? true }
         let askers = Dictionary(grouping: entries, by: \.id).filter { id, entries in
             guard let id, let found = named[id] else { return true }
-            let began = Self.processBegan(entries)
-            return found.contains { directory in
-                lastAsked(in: directory).map { GrokPrompt.isShown($0, sinceProcessBegan: began) } ?? false
-            }
+            return found.contains { lastAsked(in: $0).map { isShown($0, by: entries) } ?? false }
         }
         askersByProcess[pid] = Set(askers.keys)
         return Set(askers.keys)

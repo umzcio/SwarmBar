@@ -91,7 +91,6 @@ struct GrokTree {
         var id: String
         var pid: Int? = GrokTree.pid
         var opened: Any? = GrokLines.stamp(500)
-        var began: Any? = GrokLines.ms(0) * 1000
     }
 
     static let pid = 4242
@@ -110,8 +109,9 @@ struct GrokTree {
     var extra: [String: Data] = [:]
     /// What a host's helper says nothing of, by the same: too old to list.
     var unlisted: [String] = []
-    /// Whether that helper is one that lists nothing for being open: neither
-    /// an old session's events nor what became of a subagent.
+    /// Whether that helper is one that lists nothing for being open, neither
+    /// an old session's events nor what became of a subagent, and does not
+    /// say when a process began.
     var isOldHelper = false
 
     /// The row's session, at the gate of `make test`.
@@ -150,7 +150,6 @@ struct GrokTree {
             guard case .waitingApproval(let prompt)? = rows?.first(where: { $0.id == id })?.status else { return nil }
             return prompt
         }
-        // Grok's process began when it says it did, whichever entry asks.
         let isLive: (Int, Date?) -> Bool = { $0 == Self.pid && ($1 ?? .distantPast) >= GrokLines.began }
         let id = UUID(uuidString: Self.mine)!
         let rows = GrokBuildMonitor.discover(root: root, now: .now, isLive: isLive, isNamed: { _ in false })
@@ -179,7 +178,6 @@ struct GrokTree {
                 var object: [String: Any] = ["session_id": entry.id, "cwd": "/work/p"]
                 object["pid"] = entry.pid
                 object["opened_at"] = entry.opened
-                object["pid_start"] = entry.began
                 return object
             })
         }
@@ -228,15 +226,15 @@ struct GrokTree {
             },
             dirs: subagents.filter { !left.contains($0) }.map { RemoteDirRecord(path: grok + $0, mtime: now, created: nil) },
             omitted: leftOut.map { RemoteOmission(path: grok + $0, reason: "ships later") }, warnings: [],
-            processes: [Self.process()], processesFailed: false)
+            processes: [Self.process(began: isOldHelper ? nil : GrokLines.began)], processesFailed: false)
     }
 
     /// The process every one of these sessions is open in.
-    private static func process(of user: String = "a") -> RemoteProcessRecord {
+    private static func process(of user: String = "a", began: Date? = GrokLines.began) -> RemoteProcessRecord {
         RemoteProcessRecord(
             pid: pid, ppid: 1, user: user, comm: "grok", args: "grok", cwd: "/work/p", tty: "pts/1",
             pane: RemotePane(socket: "/tmp/tmux-1000/default", id: "%3"), open: [], openFailed: false, screen: nil,
-            startedAt: GrokLines.began.timeIntervalSince1970)
+            startedAt: began?.timeIntervalSince1970)
     }
 
     /// `snapshot` with that process and nothing else: the bundled helper
@@ -571,7 +569,7 @@ struct GrokSharedTerminalTests {
         }
         #expect(try seen(.init(id: GrokTree.other, events: gate), .init(id: GrokTree.other, pid: 77)).all(Self.shown))
         // An entry a crash left behind, whose number this process got.
-        let stale = GrokTree.Active(id: GrokTree.other, opened: Lines.stamp(-7_200_000), began: Lines.ms(-7_300_000) * 1000)
+        let stale = GrokTree.Active(id: GrokTree.other, opened: Lines.stamp(-7_200_000))
         #expect(try seen(.init(id: GrokTree.other, events: Lines.asks(at: -7_100_000)), stale).all(Self.shown))
     }
 
@@ -586,9 +584,10 @@ struct GrokSharedTerminalTests {
         ])
         tree.active = [.init(id: GrokTree.other, opened: Lines.stamp(200)), .init(id: GrokTree.mine)]
         #expect(try tree.read().all(Self.shown))
-        // Where the file does not say when the process began, it may be up.
-        tree.active = [.init(id: GrokTree.mine, began: nil)]
-        #expect(try tree.read().all(Self.behindSubagent))
+        // Where nothing says when the process began, it may be up.
+        tree.isOldHelper = true
+        let seen = try tree.read()
+        #expect(seen.row == Self.shown && seen.hostRow == Self.behindSubagent, "\(seen)")
 
         let own = try GrokTree(sessions: [GrokTree.asking(at: -60_000)]).read()
         #expect(own.all(nil), "\(own)")
