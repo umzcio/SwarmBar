@@ -86,10 +86,9 @@ enum RemoteStateVouch {
         var open = Set<String>()
         for process in snapshot.processes where process.comm == "codex" {
             for path in process.open {
-                // The owner by bytes, as the host tells accounts apart.
                 guard let below = path.range(of: "/.codex/sessions/", options: .literal),
-                      let owner = owners[String(path[..<below.upperBound])],
-                      owner.utf8.elementsEqual(process.user.utf8), isRollout(name(of: path))
+                      let owner = owners[String(path[..<below.upperBound])], process.isRun(by: owner),
+                      isRollout(name(of: path))
                 else { continue }
                 open.insert(path)
             }
