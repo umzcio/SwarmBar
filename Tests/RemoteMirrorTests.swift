@@ -1596,6 +1596,35 @@ struct RemoteMirrorTests {
         #expect(mirror.behind.isEmpty)
     }
 
+    /// A session's transcript grows by a little every poll. APFS gave each
+    /// such append an extent of 64 KB or more of its own, kept once the
+    /// file's times were set, so 82 KB of one took a megabyte in a minute
+    /// or two, and a home reached its share on nothing it had written.
+    @Test("a file that grows by a little takes only the blocks it needs")
+    func growthTakesOnlyItsBlocks() throws {
+        let mirror = makeMirror()
+        defer { try? mirror.reset() }
+        let path = "/home/u/.claude/projects/p/s.jsonl"
+        let head = "h\n", tail = "\n" + String(repeating: "t", count: 65_000) + "\n", far = 3 * Self.megabyte + 77
+        var size = far + tail.utf8.count, grown = ""
+        try mirror.apply(snapshot(files: [file(path, size: size, chunks: [(0, head), (far, tail)])]))
+        let local = try #require(mirror.local(path))
+        for poll in 0..<12 {
+            let line = "\(poll)" + String(repeating: "g", count: 700) + "\n"
+            try mirror.apply(snapshot(files: [
+                file(path, size: size + line.utf8.count, reset: false, chunks: [(size, line)])
+            ]))
+            size += line.utf8.count
+            grown += line
+        }
+        let data = try bytes(local)
+        #expect(data.count == size && data.suffix(tail.utf8.count + grown.utf8.count) == Data((tail + grown).utf8))
+        #expect(data.prefix(2) == Data(head.utf8) && data[2..<far].allSatisfy { $0 == 0 })
+        // The head's block, and the tail's and what it grew by.
+        let needed = 4096 * (1 + (tail.utf8.count + grown.utf8.count) / 4096 + 2)
+        #expect(try allocated(local) <= needed)
+    }
+
     @Test("a home past its share of bytes leaves out only its own files")
     func oneHomesBytesCostOnlyThatHome() throws {
         let mirror = mirror(.init(

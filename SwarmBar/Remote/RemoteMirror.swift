@@ -1186,11 +1186,20 @@ struct RemoteMirror: Sendable {
                         + "offset \(chunk.offset), \(chunk.data.count) bytes")
                     continue
                 }
-                let offset = UInt64(chunk.offset)
+                let offset = UInt64(chunk.offset), chunkEnd = offset + UInt64(chunk.data.count)
                 if offset > end { gaps.append((end, offset)) }
+                // What a file grows by is given its room before it is
+                // written. Past the file's end, APFS gives even a small
+                // write an extent of 64 KB or more, and keeps it once the
+                // times below are set (measured: 82 KB of a transcript took
+                // 1.1 MB after twelve such writes). Only for a chunk that
+                // ends the file, since room left after one is zero-filled.
+                if present, !record.reset, offset == end, chunkEnd == UInt64(record.size) {
+                    try handle.truncate(atOffset: chunkEnd)
+                }
                 try handle.seek(toOffset: offset)
                 try handle.write(contentsOf: chunk.data)
-                end = max(end, offset + UInt64(chunk.data.count))
+                end = max(end, chunkEnd)
             }
             // Extending leaves a hole, which reads back as zeros and costs
             // no disk.
