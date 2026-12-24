@@ -7948,6 +7948,42 @@ class UnreapedChildTests(unittest.TestCase):
         self.assertTrue(wait_until(lambda: helper.unreaped((me, "echo")) == 0))
         self.assertEqual(helper.run_command(["/bin/echo", "x"], timeout=5, user=me).stdout, b"x\n")
 
+    def test_a_late_start_never_passes_on_somebody_elses_descriptor(self):
+        # The caller closes its end as soon as the start is given up on. A
+        # child forked after that must still get the socket that was meant
+        # for it, never whatever has been given the same number since.
+        gate, passed = threading.Event(), []
+        self.addCleanup(gate.set)
+
+        class Late(subprocess.Popen):
+            def __init__(self, argv, **options):
+                gate.wait(30)
+                (fd,) = options["pass_fds"]
+                passed.append((os.fstat(fd), argv[-1] == str(fd)))
+                raise OSError("recorded")
+        left, right = socket.socketpair()
+        self.addCleanup(left.close)
+        meant, number = os.fstat(right.fileno()), right.fileno()
+        with mock.patch.object(subprocess, "Popen", Late), \
+                mock.patch.object(helper, "USER_STEP_SECONDS", 0.05), \
+                mock.patch.object(helper.os, "geteuid", return_value=0):
+            with self.assertRaises(subprocess.SubprocessError):
+                helper.spawn_step(("a", 1500, 1500), "prepare", "/home/a/.swarmbar", right)
+            right.close()
+            # Somebody else's, under the number that was free again.
+            others = [os.open(self.base, os.O_RDONLY)]
+            while number not in others and len(others) < 64:
+                others.append(os.open(self.base, os.O_RDONLY))
+            self.addCleanup(lambda: [os.close(fd) for fd in others])
+            self.assertIn(number, others)
+            before = open_descriptors()
+            gate.set()
+            self.assertTrue(wait_until(lambda: passed, 10))
+            self.assertTrue(wait_until(lambda: open_descriptors() == before - 1, 10))
+        ((info, named),) = passed
+        self.assertEqual((info.st_dev, info.st_ino), (meant.st_dev, meant.st_ino))
+        self.assertTrue(named)
+
     def test_a_program_that_cannot_run_as_the_user_is_still_an_oserror(self):
         with self.assertRaises(FileNotFoundError):
             helper.run_command([os.path.join(self.base, "missing")], user=os.geteuid())
@@ -8046,6 +8082,30 @@ class UnreapedChildTests(unittest.TestCase):
         with mock.patch.object(relay, "refresh", real):
             replies = self.requests(relay, {"id": 4, "cmd": "snapshot"})
         self.assertEqual([w for w in replies[4]["warnings"] if "hook" in w], [])
+        self.assertEqual(sorted(relay.hubs), self.homes)
+
+    def test_no_thread_to_spare_is_an_error_like_any_other(self):
+        # One root process serves every user, and what it cannot start for
+        # one of them must read as that, never end a request or the helper.
+        relay, me = self.relay(), os.geteuid()
+        left, right = socket.socketpair()
+        self.addCleanup(left.close)
+        self.addCleanup(right.close)
+        before = open_descriptors()
+        with mock.patch.object(helper.threading.Thread, "start",
+                               side_effect=RuntimeError("can't start new thread")):
+            with self.assertRaises(subprocess.SubprocessError):
+                helper.run_command(["/bin/echo", "x"], user=me)
+            with mock.patch.object(helper.os, "geteuid", return_value=0):
+                with self.assertRaises(subprocess.SubprocessError):
+                    helper.spawn_step(("a", 1500, 1500), "prepare", "/home/a/.swarmbar", right)
+            self.assertIsNone(helper.look_for(1500, lambda: 1, 1))
+            warnings = helper.refresh_hooks(relay)
+            self.assertTrue([w for w in warnings if "thread" in w], warnings)
+        self.assertEqual(open_descriptors(), before)
+        # Nothing is left thinking one is still running.
+        self.assertEqual(helper.look_for(1500, lambda: 1, 5), 1)
+        self.assertEqual(helper.refresh_hooks(relay), [])
         self.assertEqual(sorted(relay.hubs), self.homes)
 
     def test_the_first_request_waits_for_no_home(self):

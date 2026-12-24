@@ -1682,9 +1682,19 @@ def start_child(argv, seconds, key, **options):
     process may open the terminal of the session it is in, whatever its
     uid, and the setup command runs this helper in a terminal, so a child
     left in that session is one its user can take over to type into the
-    shell of whoever ran the command, often root's."""
+    shell of whoever ran the command, often root's.
+
+    Descriptors in `pass_fds` are this call's from here on, and closed once
+    the start is over. A caller that closed one while a late start was still
+    on its way would have that child inherit whatever had been given the
+    same number by then, which may be another user's."""
+    passed = options.get("pass_fds", ())
     if options.get("user") is None:
-        return subprocess.Popen(argv, **options)
+        try:
+            return subprocess.Popen(argv, **options)
+        finally:
+            for fd in passed:
+                os.close(fd)
     options["start_new_session"] = True
     # Made before it is started, so its pid can be read while it is.
     child = subprocess.Popen.__new__(subprocess.Popen)
@@ -1696,9 +1706,17 @@ def start_child(argv, seconds, key, **options):
             child.__init__(argv, **options)
         except BaseException as error:
             failed.append(error)
+        finally:
+            for fd in passed:
+                os.close(fd)
     thread = threading.Thread(target=start, name="swarmbar-start")
     thread.daemon = True
-    thread.start()
+    try:
+        thread.start()
+    except RuntimeError as error:
+        for fd in passed:
+            os.close(fd)
+        raise ChildrenStuck("cannot start %s: %s" % (key[1], error))
     thread.join(max(seconds, 0))
     late = thread.is_alive()
     if late:
@@ -1764,9 +1782,9 @@ def run_command(argv, timeout=5, input=None, **options):
     A child that was killed and still does not go is not waited for beyond
     REAP_SECONDS (kill_child), nor one that never reaches its program
     (start_child), and once MAX_UNREAPED of them are left, ChildrenStuck is
-    raised instead of starting another. They are counted
-    against the user the child runs as, or against `charge`, the uid whose
-    process it was asked about, since that is who can hold it up.
+    raised instead of starting another. They are counted against the user
+    the child runs as, or against `charge`, the uid whose process it was
+    asked about, since that is who can hold it up.
     """
     limits = options.pop("output_limit", CHILD_OUTPUT_MAX), options.pop("line_limit", None)
     sweep = options.pop("sweep", True)
@@ -1920,7 +1938,7 @@ _LOOKING_LOCK = threading.Lock()
 
 def look_for(uid, work, seconds):
     """work(), a read of `uid`'s processes through /proc, or None when it
-    raised, or did not finish in `seconds`.
+    raised, did not finish in `seconds`, or could not be begun.
 
     A process's arguments and environment are read out of its own memory,
     which its user can arrange not to have at hand, and unlike a child a
@@ -1939,8 +1957,11 @@ def look_for(uid, work, seconds):
             return None
         thread = threading.Thread(target=run, name="swarmbar-look")
         thread.daemon = True
+        try:
+            thread.start()
+        except RuntimeError:
+            return None
         _LOOKING[uid] = thread
-        thread.start()
     thread.join(max(seconds, 0))
     return result[0] if result else None
 
@@ -5609,9 +5630,12 @@ def process_row(pid, seconds, charge):
         # comm sits in parentheses and may hold spaces or a ")" itself.
         raw = stat[stat.find(b"(") + 1:stat.rfind(b")")].decode("utf-8", "replace")
         uids = [line.split() for line in status.split(b"\n") if line.startswith(b"Uid:")]
-        return {"pid": pid, "ppid": int(stat[stat.rfind(b")") + 1:].split()[1]),
-                # The effective one, as ps prints: real, effective, saved, fs.
-                "uid": int(uids[0][2]), "raw": raw, "comm": raw.split("/")[-1],
+        try:
+            # The effective uid, as ps prints: real, effective, saved, fs.
+            ppid, uid = int(stat[stat.rfind(b")") + 1:].split()[1]), int(uids[0][2])
+        except (IndexError, ValueError):
+            raise subprocess.SubprocessError("/proc did not describe process %d" % pid)
+        return {"pid": pid, "ppid": ppid, "uid": uid, "raw": raw, "comm": raw.split("/")[-1],
                 "args": proc_arguments(pid)}
     done = run_command(["ps", "-ww", "-o", "pid=,ppid=,uid=,user=,tty=,comm=,args=", "-p", str(pid)],
                        timeout=seconds, line_limit=ARGS_MAX, charge=charge)
@@ -5732,12 +5756,14 @@ def spawn_step(owner, kind, directory, child):
     ids = {}
     if os.geteuid() == 0:
         ids = {"user": uid, "group": gid, "extra_groups": supplementary_groups(user, gid)}
+    # A copy, since start_child closes what it passes on in its own time.
+    passed = os.dup(child.fileno())
     return start_child(
-        [sys.executable, "-I", "-S", "-c", STEP_SOURCE, kind, directory,
-         str(child.fileno())], USER_STEP_SECONDS, (uid, STEP_NAME),
+        [sys.executable, "-I", "-S", "-c", STEP_SOURCE, kind, directory, str(passed)],
+        USER_STEP_SECONDS, (uid, STEP_NAME),
         umask=0o177, cwd="/", env={"PATH": "/usr/bin:/bin"},
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL, pass_fds=(child.fileno(),), close_fds=True,
+        stderr=subprocess.DEVNULL, pass_fds=(passed,), close_fds=True,
         start_new_session=True, **ids)
 
 
@@ -7892,9 +7918,13 @@ def refresh_hooks(relay, seconds=None):
             warnings.extend(relay.refresh())
         except Exception as error:
             warnings.append("hook relay: %s" % error)
-    relay.refreshing = threading.Thread(target=refresh, name="swarmbar-refresh")
-    relay.refreshing.daemon = True
-    relay.refreshing.start()
+    thread = threading.Thread(target=refresh, name="swarmbar-refresh")
+    thread.daemon = True
+    try:
+        thread.start()
+    except RuntimeError as error:
+        return ["hook relay: %s" % error]
+    relay.refreshing = thread
     return warnings if settle_refresh(relay, deadline - time.monotonic()) else unfinished
 
 
