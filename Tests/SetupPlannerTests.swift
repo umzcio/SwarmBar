@@ -2,6 +2,13 @@ import Foundation
 import Testing
 @testable import SwarmBar
 
+extension ProbeResult.HomeTable {
+    init(_ entries: [String: Entry]) {
+        self = [:]
+        for (path, entry) in entries { self[path] = entry }
+    }
+}
+
 /// Synthetic probes only: every host, user and path here is made up.
 @Suite struct SetupPlannerTests {
     static let bridges = BundledBridges(
@@ -33,8 +40,9 @@ import Testing
             alias: "devbox", protocolVersion: 3, system: system, python: "3.12.3", hostname: "devbox",
             user: user, euid: euid ?? (user == "root" ? 0 : 1000), sudoOK: sudo,
             homes: homes.keys.sorted().map { RemoteHome(path: $0, user: homes[$0]!) },
-            processes: [], tools: tools, installed: installed, installedUnknown: unknown,
-            configs: configs, bridges: bridges, claudeDirs: claudeDirs, realHomes: realHomes)
+            processes: [], tools: .init(tools), installed: .init(installed), installedUnknown: .init(unknown),
+            configs: .init(configs), bridges: bridges.map { .init($0) }, claudeDirs: claudeDirs.map { .init($0) },
+            realHomes: realHomes.map { .init($0) })
     }
 
     /// Letters and digits in no order, the same ones each time for a seed:
@@ -268,12 +276,13 @@ import Testing
         for change in changes {
             guard let home = change.home?.path, let text = newText(change) else { continue }
             if change.path.hasSuffix(".sh") || change.path.hasSuffix(".js") {
+                let others = probe.bridges?[home] ?? []
                 probe.bridges = probe.bridges ?? [:]
-                probe.bridges?[home, default: []].append(.init(path: change.path, sha256: sha(text)))
+                probe.bridges?[home] = others + [.init(path: change.path, sha256: sha(text))]
             } else {
                 let tool = change.path.hasSuffix("settings.json") ? "claude" : "opencode"
-                probe.configs[home, default: []].removeAll { $0.path == change.path }
-                probe.configs[home, default: []].append(config(tool, change.path, text))
+                probe.configs[home] = (probe.configs[home] ?? []).filter { $0.path != change.path }
+                    + [config(tool, change.path, text)]
                 probe.claudeDirs?[home]?.removeAll { "\($0.path)/settings.json" == change.path }
             }
         }
@@ -1680,6 +1689,52 @@ import Testing
             configs: ["/home/a": [Self.config("claude", "/home/b/.claude/settings.json", installed)]])
         let plan = try SetupPlanner.undoPlan(probe: probe, watchAs: .everyUser)
         #expect(!plan.changes.contains { $0.path.hasPrefix("/home/b/") })
+    }
+
+    /// Where a path is goes by its bytes, for the helper that writes there
+    /// as for the host. To Swift a folder whose name spells an accent in the
+    /// other way is this one, and a config in it was planned here.
+    @Test func aPathIsPlacedAsTheHelperPlacesIt() throws {
+        let home = "/home/jos\u{E9}", twin = "/home/jose\u{301}"
+        try #require(home == twin)
+        #expect(SetupPlanner.relative("\(home)//.claude/settings.json", under: [twin, home]) == ".claude/settings.json")
+        #expect(SetupPlanner.relative("\(twin)/.claude/settings.json", under: [home]) == nil)
+        for path in [home, "\(home)/", "\(home)x/a", "\(home)/../a", "\(home)/./a", "home/a", "", "/"] {
+            #expect(SetupPlanner.relative(path, under: [home]) == nil, "\(path)")
+        }
+        // A mark goes on whatever comes before it, a slash or a name too.
+        #expect(SetupPlanner.relative("\(home)/\u{301}a/b", under: [home])?.utf8.elementsEqual("\u{301}a/b".utf8) == true)
+        for (place, isWritten) in [(".claude/settings.json", true), (".claude\u{301}/settings.json", true), (".claud\u{E9}/settings.json", false),
+                                   (".claude/\u{301}settings.json", false), (".claude/settings.json\u{301}", false), (".claude//settings.json", false)] {
+            #expect(SetupPlanner.isConfigShape(place, tool: .claudeCode) == isWritten, "\(place)")
+        }
+
+        let probe = Self.probe(
+            homes: [home: "u"], tools: [home: ["claude"]],
+            configs: [home: [Self.config("claude", "\(twin)/.claude/settings.json", "{}\n"),
+                             Self.config("claude", "\(home)/.claude/settings.json", "{}\n")]])
+        let plan = try Self.plan(probe)
+        #expect(plan.changes.count == 2 && plan.changes.allSatisfy { $0.path.utf8.starts(with: "\(home)/".utf8) })
+    }
+
+    /// Nor are two profiles one because their names read alike. The second
+    /// was passed over as planned already, without a word, and its host never
+    /// got done. SwarmBar writes no path with a mark in it, so that one is a
+    /// hand edit.
+    @Test func profilesThatReadAlikeAreEachInThePlan() throws {
+        let paths = ["/home/u/.claude-caf\u{E9}/settings.json", "/home/u/.claude-cafe\u{301}/settings.json"]
+        try #require(paths[0] == paths[1])
+        let script = SetupPlanner.claudeScript(home: "/home/u")
+        for isSetUp in [false, true] {
+            let text = isSetUp ? try ClaudeHookTransform.install("{}\n", scriptPath: script, family: .remote) : "{}\n"
+            let probe = Self.probe(
+                homes: ["/home/u": "u"], tools: ["/home/u": ["claude"]], installed: ["/home/u": isSetUp ? ["claude"] : []],
+                configs: ["/home/u": paths.map { Self.config("claude", $0, text) }],
+                bridges: ["/home/u": [.init(path: script, sha256: Self.sha(Self.bridges.claudeHook))]])
+            let plan = isSetUp ? try SetupPlanner.undoPlan(probe: probe, watchAs: .everyUser) : try Self.plan(probe)
+            #expect(plan.changes.map { Array($0.path.utf8) } == paths.map { Array($0.utf8) })
+            #expect(plan.changes.map(\.isSent) == [true, false])
+        }
     }
 
     /// The helper refuses to write in a folder whose name reads as a

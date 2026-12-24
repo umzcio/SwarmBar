@@ -24,9 +24,9 @@ import Testing
             user: user, euid: user == "root" ? 0 : 1000, sudoOK: sudo,
             homes: homes.map { RemoteHome(path: $0, user: $0 == "/root" ? "root" : "u") },
             processes: processes, processesFailed: processesFailed,
-            tools: Dictionary(uniqueKeysWithValues: homes.map { ($0, tools) }),
-            installed: Dictionary(uniqueKeysWithValues: homes.map { ($0, installed) }),
-            installedUnknown: Dictionary(uniqueKeysWithValues: homes.map { ($0, unknown) }),
+            tools: .init(Dictionary(uniqueKeysWithValues: homes.map { ($0, tools) })),
+            installed: .init(Dictionary(uniqueKeysWithValues: homes.map { ($0, installed) })),
+            installedUnknown: .init(Dictionary(uniqueKeysWithValues: homes.map { ($0, unknown) })),
             helper: helper, selfSHA256: selfSHA256)
     }
 
@@ -88,9 +88,9 @@ import Testing
                 probe.installed[state.home] = state.installed ? ["claude"] : []
                 probe.installedUnknown[state.home] = state.unknown ? ["claude"] : []
             }
-            probe.bridges = Dictionary(uniqueKeysWithValues: states.map {
+            probe.bridges = .init(Dictionary(uniqueKeysWithValues: states.map {
                 ($0.home, [.init(path: $0.home + script, sha256: $0.old ? "ab" : SetupPlannerTests.sha(SetupPlannerTests.bridges.claudeHook))])
-            })
+            }))
             return probe
         }
         func status(_ states: (home: String, installed: Bool, unknown: Bool, old: Bool)...) -> HostAssessment.Status {

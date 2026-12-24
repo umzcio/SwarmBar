@@ -62,4 +62,26 @@ enum DisplayText {
     nonisolated static func line(_ text: String?) -> String? {
         text.map { line($0) }
     }
+
+    /// Whether `line` gives the text back as it is. It only looks, and stops
+    /// at the first thing `line` would change, so it can be asked of every
+    /// name in a reply that holds tens of thousands.
+    nonisolated static func isLine(_ text: String) -> Bool {
+        var count = 0, marks = 0
+        for scalar in text.unicodeScalars {
+            count += 1
+            guard count <= maxScalars else { return false }
+            guard !(0x20...0x7E).contains(scalar.value) else {
+                marks = 0
+                continue
+            }
+            switch scalar.properties.generalCategory {
+            case .control, .format, .lineSeparator, .paragraphSeparator: return false
+            case .nonspacingMark, .enclosingMark: marks += 1
+            default: marks = 0
+            }
+            guard marks <= ApprovalPreviewText.maxMarkRun else { return false }
+        }
+        return true
+    }
 }

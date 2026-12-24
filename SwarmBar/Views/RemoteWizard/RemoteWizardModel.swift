@@ -601,12 +601,12 @@ final class RemoteWizardModel {
     private func presentTools(_ alias: String) -> Set<AgentTool> {
         guard let (probe, only) = watchedView(alias) else { return [] }
         var found = Set<AgentTool>()
-        for home in probe.homes where only == nil || home.user == only {
+        for home in probe.homes where only.map(home.isOwned) ?? true {
             for name in probe.tools[home.path] ?? [] {
                 if let tool = ProbeResult.tool(named: name) { found.insert(tool) }
             }
         }
-        for process in probe.processes where only == nil || process.user == only {
+        for process in probe.processes where only.map(process.isRun) ?? true {
             if let tool = ProbeResult.tool(forProcess: process.comm) { found.insert(tool) }
         }
         return found
@@ -622,7 +622,7 @@ final class RemoteWizardModel {
                                 otherUsers: [], otherSummary: "")
         }
         let others = user.processes.filter {
-            $0.user != user.user && ProbeResult.tool(forProcess: $0.comm) != nil
+            ProbeResult.tool(forProcess: $0.comm) != nil && !$0.isRun(by: user.user)
         }
         var counts: [AgentTool: Int] = [:]
         for process in others {
@@ -631,7 +631,7 @@ final class RemoteWizardModel {
         let summary = AgentTool.allCases.compactMap { tool in counts[tool].map { "\($0) \(tool.label)" } }
         return WatchContext(
             loginUser: user.user, sudoOK: user.sudoOK, otherSessions: others.count,
-            otherUsers: Set(others.map(\.user)).sorted(), otherSummary: summary.joined(separator: ", "))
+            otherUsers: ProbeResult.accounts(running: others), otherSummary: summary.joined(separator: ", "))
     }
 
     /// One line per tool whose sessions here are outside tmux, where a
@@ -641,7 +641,7 @@ final class RemoteWizardModel {
         guard let (probe, only) = watchedView(alias) else { return [] }
         if probe.processesFailed { return [Self.tmuxUnknown] }
         var counts: [AgentTool: Int] = [:]
-        for process in probe.processes where process.pane == nil && (only == nil || process.user == only) {
+        for process in probe.processes where process.pane == nil && (only.map(process.isRun) ?? true) {
             if let tool = ProbeResult.tool(forProcess: process.comm), Self.toolsNeedingTmux.contains(tool) {
                 counts[tool, default: 0] += 1
             }

@@ -398,13 +398,13 @@ final class RemoteMonitorSupervisor {
             ProbeResult.tool(forProcess: $0.comm) != nil
         }
         let hidden = watchAs == .loginUser
-            ? Set(agents.filter { $0.user != user.user }.map(\.user)).sorted() : []
+            ? ProbeResult.accounts(running: agents.filter { !$0.isRun(by: user.user) }) : []
         // Watching every user, root's view is the one that counts when there
         // is one. Watching the login user, only that user's agents show.
         let view = watchAs == .everyUser ? (outcome.root ?? user) : user
         var tools = Set(view.tools.values.joined().compactMap(ProbeResult.tool(named:)))
         if !view.processesFailed {
-            for process in view.processes where watchAs == .everyUser || process.user == user.user {
+            for process in view.processes where watchAs == .everyUser || process.isRun(by: user.user) {
                 if let tool = ProbeResult.tool(forProcess: process.comm) { tools.insert(tool) }
             }
         }

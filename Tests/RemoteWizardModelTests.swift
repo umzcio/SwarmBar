@@ -177,9 +177,9 @@ struct RemoteWizardModelTests {
             user: user, euid: user == "root" ? 0 : 1000, sudoOK: sudo,
             homes: homes.keys.sorted().map { RemoteHome(path: $0, user: homes[$0]!) },
             processes: processes,
-            tools: Dictionary(uniqueKeysWithValues: homes.keys.map { ($0, tools) }),
-            installed: Dictionary(uniqueKeysWithValues: homes.keys.map { ($0, installed) }),
-            configs: configs, bridges: bridges, helper: helper)
+            tools: .init(Dictionary(uniqueKeysWithValues: homes.keys.map { ($0, tools) })),
+            installed: .init(Dictionary(uniqueKeysWithValues: homes.keys.map { ($0, installed) })),
+            configs: .init(configs), bridges: bridges.map { .init($0) }, helper: helper)
     }
 
     static let settings = "/home/u/.claude/settings.json"
@@ -1267,7 +1267,7 @@ struct RemoteWizardModelTests {
                 ($0, $0 == "/root" ? try ReorderedOpenCodeConfig.rewritten(plugins: isUndo ? nil : [SetupPlanner.pluginSpec(home: $0)])
                     : isUndo ? "{}\n" : try OpenCodeConfigTransform.install("{}\n", pluginSpec: SetupPlanner.pluginSpec(home: $0), family: .remote))
             }))
-            if isUndo { view.bridges = Dictionary(uniqueKeysWithValues: homes.map { ($0, []) }) }
+            if isUndo { view.bridges = .init(Dictionary(uniqueKeysWithValues: homes.map { ($0, []) })) }
             return view
         }
         let login = try view("u", ["/home/u"])

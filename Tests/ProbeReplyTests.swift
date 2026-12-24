@@ -102,6 +102,103 @@ struct ProbeReplyTests {
             == .needsSetup([HostAssessment.homesLeftOutReason]))
     }
 
+    /// The same goes for accounts: one whose name spells an accent in the
+    /// other way is somebody else, whose agents are not the login's and
+    /// whose home it doesn't set up.
+    @MainActor
+    @Test func accountsThatOnlyDifferInHowTheySpellAnAccentAreTwo() async throws {
+        let login = "jos\u{E9}", other = "jose\u{301}"
+        try #require(login == other)
+        let probe = try Self.answered {
+            $0["user"] = login
+            $0["homes"] = [["path": "/home/a", "user": login], ["path": "/home/b", "user": other]]
+            $0["tools"] = ["/home/a": ["claude"], "/home/b": ["claude", "opencode"]]
+            $0["installed"] = ["/home/a": ["claude"]]
+            $0["processes"] = [(login, "codex"), (other, "grok"), (other, "codex")].enumerated().map { index, process in
+                ["pid": index + 2, "ppid": 1, "user": process.0, "comm": process.1, "args": "", "cwd": "", "tty": "", "open": [String]()]
+            }
+        }
+        #expect(HostAssessment.assess(user: probe, root: nil, failure: nil, watchAs: nil).suggestedWatchAs == nil)
+        let check = RemoteMonitorSupervisor.check((probe, nil, nil), alias: "devbox", watchAs: .loginUser)
+        #expect(check.assessment.status == .ready && check.assessment.hiddenSessions == 2)
+        #expect(check.tools == [.claudeCode, .codex, .openCode])
+        #expect(check.hiddenUsers.map { Array($0.utf8) } == [Array(other.utf8)])
+        for plan in [try SetupPlannerTests.plan(probe, watchAs: .loginUser), try SetupPlanner.undoPlan(probe: probe, watchAs: .loginUser)] {
+            #expect(!plan.changes.isEmpty && plan.changes.allSatisfy { $0.path.hasPrefix("/home/a/") })
+            #expect(probe.homes.map(plan.isLogins) == [true, false])
+        }
+
+        let services = FakeWizardServices()
+        services.outcomes = ["devbox": [(probe, nil, nil)]]
+        let registry = RemoteHostRegistry(defaults: TestPreferences())
+        registry.upsert(RemoteHost(alias: "devbox", watchAs: .loginUser))
+        let model = RemoteWizardModel(services: services, registry: registry)
+        await model.startSetUp(alias: "devbox")
+        #expect(model.watchContext(for: "devbox")?.otherSessions == 2)
+        #expect(model.watchContext(for: "devbox")?.otherUsers.map { Array($0.utf8) } == [Array(other.utf8)])
+        #expect(model.changeGroups(for: "devbox").map(\.title) == ["Claude Code", "Codex"])
+        #expect(model.notInTmuxLines(for: "devbox") == ["1 Codex session isn't in tmux: answer it in its terminal"])
+    }
+
+    /// Of a home's bridge files only SwarmBar's own three are looked for, so
+    /// no more than those are kept, where the host says exactly they are.
+    @Test func aHomesBridgeFilesAreTheThreeSwarmBarHas() throws {
+        let home = "/home/jos\u{E9}", twin = "/home/jose\u{301}", own = SetupPlanner.bridgePaths(home: "/home/jos\u{E9}")
+        #expect(own.count == 3 && own.allSatisfy(SetupPlanner.isBridge))
+        let probe = try Self.answered {
+            $0["homes"] = [["path": home, "user": "u"], ["path": "/home/v", "user": "v"]]
+            $0["bridges"] = [home: (SetupPlanner.bridgePaths(home: twin) + ["\(home)/x"] + own + own).map { ["path": $0, "sha256": "ab"] },
+                             "/home/v": [[String: Any]]()]
+        }
+        #expect(probe.bridges?[home]?.map { Array($0.path.utf8) } == own.map { Array($0.utf8) })
+        #expect(probe.bridges?["/home/v"]?.isEmpty == true && probe.bridges?["/home/w"] == nil)
+        #expect(probe.homes.count == 2 && !probe.homesLeftOut)
+    }
+
+    /// A name past ASCII takes up to a hundred times as long to look up, and
+    /// the decoder does it before anything is known of the reply. No host has
+    /// two megabytes of them, whether as names in the reply or as the paths,
+    /// realpaths and owners of its homes.
+    @Test(arguments: ["tables", "escaped", "fields", "homes", "realpaths", "owners"])
+    func aReplyThatIsMostlyNamesIsNotUsed(where place: String) throws {
+        // Ten letters each, as many homes as an honest reply has room for.
+        func reply(_ homes: Int, letters: Int) throws -> Data {
+            let name = String(repeating: "\u{4E2D}", count: letters), paths = (0..<homes).map { "/home/\(name)\($0)" }
+            let line = try Self.line {
+                switch place {
+                case "tables", "escaped":
+                    $0["homes"] = paths.map { ["path": $0, "user": "u"] }
+                    for table in ["tools", "installed", "installed_unknown", "configs", "bridges", "claude_dirs"] {
+                        $0[table] = Dictionary(uniqueKeysWithValues: paths.map { ($0, [String]()) })
+                    }
+                case "fields": for path in paths { $0[path] = 1 }
+                case "homes": $0["homes"] = paths.map { ["path": $0, "user": "u"] }
+                case "realpaths":
+                    $0["homes"] = paths.indices.map { ["path": "/home/\($0)", "user": "u"] }
+                    $0["real_homes"] = Dictionary(uniqueKeysWithValues: paths.indices.map { ("/home/\($0)", paths[$0]) })
+                default: $0["homes"] = paths.indices.map { ["path": "/home/\($0)", "user": "\(name)\($0)"] }
+                }
+            }
+            guard place == "escaped" else { return line }
+            // As python writes them.
+            return Data(String(decoding: line, as: UTF8.self).replacing("\u{4E2D}", with: "\\u4e2d").utf8)
+        }
+        guard case .answered(let probe) = Self.interpret(try reply(2_800, letters: 10)) else {
+            Issue.record("an honest host's names were too much")
+            return
+        }
+        #expect(probe.homes.count == (place == "fields" ? 1 : 2_800) && !probe.homesLeftOut)
+        let line = try reply(place == "tables" ? 1_300 : place == "escaped" ? 700 : 8_000, letters: 90)
+        var said: ProbeRunner.Reply?
+        let took = processorSeconds { said = Self.interpret(line) }
+        guard case .failed(.other(let why))? = said else {
+            Issue.record("a reply of \(line.count) bytes, mostly names, was used")
+            return
+        }
+        #expect(why == "The host's reply couldn't be read" || why.hasSuffix(" bytes of home names is over the limit"), "\(why)")
+        #expect(took < 2, "\(took)")
+    }
+
     // MARK: What a host may put on screen
 
     private static let huge = String(repeating: "x", count: 4 << 20)
@@ -229,7 +326,8 @@ struct ProbeReplyTests {
             $0["processes"] = [process(1, "u"), process(2, Self.huge), process(3, "a\nb"), process(4, Self.stacked)]
         }
         Self.expectShowable(odd.processes.map(\.user))
-        #expect(odd.processes[0].user == "u")
+        // One that is no account's name is called what a row calls it.
+        #expect(odd.processes.map(\.user) == ["u"] + Array(repeating: RemoteHome.unnamedOwner, count: 3))
         Self.expectShowable(await Self.linesShown(for: (odd, nil, nil)))
         // Nothing here reads a process's arguments, folder or files.
         let bare = odd.processes.allSatisfy { $0.args.isEmpty && $0.cwd.isEmpty && $0.open.isEmpty && $0.screen == nil }
@@ -391,6 +489,69 @@ struct ProbeReplyTests {
         #expect(plan.changes.filter(\.isSent).map(\.path).contains(openCode))
     }
 
+    /// The helper calls Claude Code set up only where every profile has the
+    /// hooks. Beside one that has none, a config that it read and whose text
+    /// it did not send, or this Mac left out, was passed over by an undo: the
+    /// script went, the config still ran it, and SwarmBar said that its
+    /// changes were removed.
+    @MainActor
+    @Test(arguments: ["nothing", "marks", "length", "no text"])
+    func anUndoNamesAClaudeConfigItHasNotReadWhileTheScriptIsThere(odd: String) async throws {
+        let home = "/home/u", script = SetupPlanner.claudeScript(home: "/home/u"), settings = "/home/u/.claude/settings.json"
+        let hooked = try ClaudeHookTransform.install(
+            "{\"env\": {\"A\": \"a\(odd == "marks" ? HostileText.marks(101) : "")\"}}", scriptPath: script, family: .remote)
+            + String(repeating: " ", count: odd == "length" ? JSONText.maxBytes : 0)
+        func outcome(hasScript: Bool) throws -> HostAssessmentInput {
+            (try Self.answered {
+                var config = Self.config("claude", settings, hooked)
+                if odd == "no text" { config["text"] = NSNull() }
+                $0["installed"] = [home: [String]()]
+                $0["configs"] = [home: [config, Self.config("claude", "/home/u/.claude-b/settings.json", "{}\n")]]
+                $0["bridges"] = [home: [["path": script, "sha256": hasScript ? "ab" : NSNull()]]]
+            }, nil, nil)
+        }
+        let probe = try #require(outcome(hasScript: true).user)
+        #expect(probe.configs[home]?.map { $0.text != nil } == [odd == "nothing", true])
+        let undo = try SetupPlanner.undoPlan(probe: probe, watchAs: .loginUser)
+        guard odd != "nothing" else {
+            #expect(undo.changes.map(\.path) == [settings, script] && undo.changes.allSatisfy(\.isSent))
+            return
+        }
+        #expect(undo.changes.map(\.action) == [.byHand])
+        #expect(undo.changes.map(\.description) == ["Edit by hand: SwarmBar couldn't read \(settings). "
+            + "Remove the hooks that run \(script). Then delete \(script)."])
+
+        // The host is not called undone over it until the script is gone.
+        let services = FakeWizardServices()
+        services.outcomes = ["devbox": [try outcome(hasScript: true), try outcome(hasScript: true), try outcome(hasScript: false)]]
+        let registry = RemoteHostRegistry(defaults: TestPreferences())
+        registry.upsert(RemoteHost(alias: "devbox", watchAs: .loginUser))
+        let model = RemoteWizardModel(services: services, registry: registry)
+        await model.startUndo(alias: "devbox")
+        #expect(!model.isUndone("devbox"))
+        await model.confirmPastedOrRan()
+        #expect(!model.isUndone("devbox") && model.handEdits(for: "devbox") == undo.changes.map(\.description))
+        await model.confirmPastedOrRan()
+        #expect(model.isUndone("devbox") && model.step == .done)
+    }
+
+    /// The other tools have one config each, or one that decides, so there
+    /// the helper's word is enough: Kimi's own, too long to send, runs
+    /// nothing of SwarmBar's, and holds up no undo of BearCode's hooks.
+    @Test func anUndoTakesTheHelpersWordForAToolWithOneConfig() throws {
+        let home = "/home/u", script = SetupPlanner.kimiScript(home: "/home/u"), bear = "/home/u/.bearcode/config.toml"
+        let probe = try Self.answered {
+            var kimi = Self.config("kimi", "/home/u/.kimi-code/config.toml", "a = 1\n")
+            kimi["text"] = NSNull()
+            $0["tools"] = [home: ["kimi", "bearcode"]]
+            $0["installed"] = [home: ["bearcode"]]
+            $0["configs"] = [home: [kimi, Self.config("bearcode", bear, TomlHooksTransform.install("a = 1\n", scriptPath: script, family: .remote))]]
+            $0["bridges"] = [home: [["path": script, "sha256": "ab"]]]
+        }
+        let undo = try SetupPlanner.undoPlan(probe: probe, watchAs: .loginUser)
+        #expect(undo.changes.map(\.path) == [bear, script] && undo.changes.allSatisfy(\.isSent))
+    }
+
     /// A number that is read and can't be written back ended the app at each
     /// plan for the host, for as long as one account there had it in its
     /// settings. It costs that account a hand edit.
@@ -468,6 +629,28 @@ struct ProbeReplyTests {
         #expect(honest.allSatisfy { home in SetupPlannerTests.change(plan, at: "\(home)/.claude/settings.json")?.isSent == true })
         let theirs = plan.changes.filter { $0.path.hasPrefix("/home/a/.claude-") }
         #expect(theirs.filter(\.isSent).count == read && theirs.filter { $0.action == .byHand }.count == 14 - read)
+    }
+
+    /// Homes with as much to read as each other are gone through as listed.
+    /// Put in order by what they are called, long names took longer than all
+    /// of their texts.
+    @Test func ofHomesWithAsMuchToReadTheFirstListedIsRead() throws {
+        for paths in [["/home/b", "/home/a", "/home/c"], ["/home/c", "/home/b", "/home/a"]] {
+            var probe = SetupPlannerTests.probe(homes: [:])
+            probe.homes = paths.map { RemoteHome(path: $0, user: "u") }
+            func read(_ texts: [String]) throws -> [Bool] {
+                for (home, text) in zip(paths, texts) {
+                    probe.configs[home] = [SetupPlannerTests.config("claude", "\(home)/.claude/settings.json", text)]
+                }
+                // A line counts for eight bytes, so this is room for five.
+                let usable = try probe.usable(within: .init(records: 100, textBytes: 40))
+                return paths.map { usable.configs[$0]?.first?.text != nil }
+            }
+            #expect(try read(["\n\n", "\n\n", "\n\n"]) == [true, true, false])
+            // One with less to read still goes before them.
+            #expect(try read(["\n\n", "\n\n", "\n"]) == [true, true, true])
+            #expect(try read(["\n\n\n", "\n\n\n", "\n\n"]) == [true, false, true])
+        }
     }
 
     /// Configs with nothing odd in them come nowhere near that: one of a few
@@ -752,6 +935,129 @@ struct ProbeReplyTests {
         for (hostile, fair) in zip(await costs(repeated), await costs(honest)) {
             #expect(hostile.time <= fair.time * 5 + .milliseconds(500),
                     "\(hostile.name): \(hostile.time) against \(fair.time)")
+        }
+    }
+
+    // MARK: Names that take long to tell apart
+
+    /// The ways a host's names are compared, looked up or put in order.
+    private static let namings = [
+        "bridge files", "processes", "accounts", "owners", "homes", "one file", "profiles", "twin profiles", "tools", "commands",
+    ]
+
+    /// A reply of a few megabytes at most, a tenth of what is accepted, with
+    /// names of some 290 characters. Slow ones are plain by every rule there
+    /// is, but one is another with a single accent put together otherwise, or
+    /// each letter in them comes apart into three when it is looked up.
+    private static func naming(_ what: String, slow: Bool) throws -> Data {
+        let rest = String(repeating: slow ? "\u{1F82}" : "x", count: 284)
+        let one = "a" + (slow ? "\u{1F82}" : "x") + rest, twin = "a" + (slow ? "\u{3B1}\u{313}\u{300}\u{345}" : "x") + rest
+        let apart = String(repeating: slow ? "\u{FB2C}" : "x", count: 285)
+        let word = slow ? "c" + String(repeating: "\u{344}", count: 14) : "antigravity"
+        let four = ["claude", "kimi", "bearcode", "opencode"]
+        func processes(_ count: Int, user: (Int) -> String, command: String = "codex") -> [[String: Any]] {
+            (0..<count).map {
+                ["pid": $0 + 2, "ppid": 1, "user": user($0), "comm": command, "args": "", "cwd": "", "tty": "", "open": [String]()]
+            }
+        }
+        func settings(_ home: String, _ folder: (Int) -> String) -> [[String: Any]] {
+            (0..<250).map { ["tool": "claude", "path": "\(home)/\(folder($0))/settings.json", "sha256": "ab", "text": "{}\n"] }
+        }
+        return try line {
+            switch what {
+            case "bridge files":
+                let home = "/home/\(one)"
+                $0["homes"] = [["path": home, "user": "u"]]
+                $0["tools"] = [home: four]
+                $0["installed"] = [home: four]
+                $0["bridges"] = [home: (0..<4_000).map { ["path": "/home/\(twin)/x\($0)", "sha256": "ab"] }]
+            case "processes":
+                $0["user"] = one
+                $0["homes"] = [["path": "/home/u", "user": one]]
+                $0["processes"] = processes(4_000) { _ in twin }
+            case "accounts":
+                $0["processes"] = processes(4_000) { "\($0 % 2 == 0 ? one : twin)\($0 * 7_919 % 100_003)" }
+            case "owners":
+                $0["user"] = one
+                $0["homes"] = [["path": "/home/u", "user": one]] + (0..<2_000).map { ["path": "/home/v\($0)", "user": twin] }
+            case "homes":
+                // Each table has something in it, so each home is looked up there.
+                let paths = (0..<2_000).map { "/home/\(apart)\($0)" }
+                $0["homes"] = paths.map { ["path": $0, "user": "u"] }
+                for table in ["tools", "installed", "installed_unknown"] { $0[table] = [paths[0]: ["codex"]] }
+                $0["claude_dirs"] = [paths[0]: [["path": "\(paths[0])/.claude", "settings": "present"]]]
+                $0["bridges"] = [paths[0]: [["path": SetupPlanner.claudeScript(home: paths[0])]]]
+                $0["configs"] = [paths[0]: [config("claude", "\(paths[0])/.claude/settings.json", "{}\n")]]
+                $0["real_homes"] = [paths[0]: paths[0]]
+            case "one file":
+                // One and the same, so that it is asked whose it is.
+                let paths = (0..<1_000).map { "/home/\($0 % 2 == 0 ? one : twin)\($0)" }
+                $0["homes"] = paths.map { ["path": $0, "user": "u"] }
+                $0["configs"] = Dictionary(uniqueKeysWithValues: paths.map {
+                    ($0, [["tool": "claude", "path": "/x", "sha256": "ab", "dev": 1, "ino": 1] as [String: Any]])
+                })
+            case "profiles", "twin profiles":
+                let homes = (0..<16).map { what == "profiles" ? "/home/u\($0)" : "/home/\(one)\($0)" }
+                $0["homes"] = homes.map { ["path": $0, "user": "u"] }
+                $0["tools"] = Dictionary(uniqueKeysWithValues: homes.map { ($0, ["claude"]) })
+                $0["configs"] = Dictionary(uniqueKeysWithValues: homes.enumerated().map { index, home in
+                    (home, what == "profiles" ? settings(home) { ".claude-\($0)\(apart)" } : settings("/home/\(twin)\(index)") { ".claude-\($0)" })
+                })
+            case "tools":
+                $0["tools"] = ["/home/u": Array(repeating: word, count: 8_000) + four]
+                $0["installed"] = ["/home/u": Array(repeating: word, count: 8_000)]
+            default:
+                $0["processes"] = processes(24_000, user: { _ in "u" }, command: word)
+            }
+        }
+    }
+
+    /// Two names are one to Swift when they read the same, and to tell it
+    /// works through all of both, at each comparison and each look into a
+    /// table. A host chooses its names. A few megabytes of them, no longer
+    /// than any may be, kept the main actor busy for forty seconds when
+    /// Settings, Hosts was opened, and the thread that reads a reply for ten.
+    @MainActor
+    @Test(arguments: namings)
+    func aNameCostsWhatItsLengthDoesHoweverItIsSpelled(what: String) async throws {
+        func costs(slow: Bool) async throws -> [(name: String, time: TimeInterval)] {
+            let line = try Self.naming(what, slow: slow)
+            var reply: ProbeRunner.Reply?
+            var costs = [("reading it", processorSeconds { reply = Self.interpret(line) })]
+            guard case .answered(let probe)? = reply else { throw Refused(reply: reply ?? .failed(.timedOut)) }
+            let services = FakeWizardServices()
+            services.outcomes = ["devbox": [(probe, probe, nil)]]
+            for watchAs in [WatchAs.loginUser, .everyUser] {
+                costs.append(("Settings, \(watchAs)", processorSeconds {
+                    _ = RemoteMonitorSupervisor.check((probe, probe, nil), alias: "devbox", watchAs: watchAs)
+                }))
+                costs.append(("a plan, \(watchAs)", try processorSeconds {
+                    let plan = try SetupPlannerTests.plan(probe, watchAs: watchAs)
+                    _ = SetupCommand.command(plan: plan, system: "Linux", version: "1", helperSHA256: "")
+                    _ = SetupCommand.prompt(plan: plan, hostName: "devbox")
+                }))
+                costs.append(("an undo, \(watchAs)", try processorSeconds {
+                    let plan = try SetupPlanner.undoPlan(probe: probe, watchAs: watchAs)
+                    _ = SetupCommand.command(plan: plan, system: "Linux", version: "1", helperSHA256: "")
+                    _ = SetupCommand.prompt(plan: plan, hostName: "devbox")
+                }))
+                let registry = RemoteHostRegistry(defaults: TestPreferences())
+                registry.upsert(RemoteHost(alias: "devbox", watchAs: watchAs))
+                let model = RemoteWizardModel(services: services, registry: registry)
+                await model.startSetUp(alias: "devbox")
+                costs.append(("a draw, \(watchAs)", processorSeconds {
+                    _ = model.changeGroups(for: "devbox")
+                    _ = model.changeGroups(for: "devbox", forCommand: true)
+                    _ = model.notInTmuxLines(for: "devbox")
+                    _ = model.pasteNotices(for: "devbox")
+                }))
+            }
+            return costs
+        }
+        for (slow, fair) in zip(try await costs(slow: true), try await costs(slow: false)) {
+            // Reading it looks each home's name up as Swift does, a few times.
+            let allowance = slow.name == "reading it" ? 0.5 : 0.1
+            #expect(slow.time <= fair.time * 3 + allowance, "\(slow.name): \(slow.time) s against \(fair.time) s")
         }
     }
 }

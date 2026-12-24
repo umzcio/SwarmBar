@@ -193,13 +193,16 @@ actor ProbeRunner {
     }
 
     /// Whether a name in the reply is one that can't be looked up
-    /// (String.hasLongRunOfMarks). The decoder puts every name in a table
-    /// before anything here sees it, and 1 MB of marks in one would keep it
-    /// busy for minutes. That is the host's own doing: the only names not
-    /// the helper's own are the paths of its homes. So the reply is not used
-    /// at all.
+    /// (String.hasLongRunOfMarks), or more of them are past ASCII than any
+    /// host has homes for (ProbeResult.Limits.nameBytes). The decoder puts
+    /// every name in a table before anything here sees it, and 1 MB of marks
+    /// in one would keep it busy for minutes. That is the host's own doing:
+    /// the only names not the helper's own are the paths of its homes. So
+    /// the reply is not used at all.
     private static func hasUnusableName(_ line: Data) -> Bool {
-        line.withUnsafeBytes { bytes in
+        let decoder = JSONDecoder()
+        var room = ProbeResult.Limits.standard.nameBytes
+        return line.withUnsafeBytes { bytes in
             func quote(from start: Int) -> Int? {
                 guard start < bytes.count, let base = bytes.baseAddress else { return nil }
                 return memchr(base + start, Int32(UInt8(ascii: "\"")), bytes.count - start)
@@ -213,11 +216,14 @@ actor ProbeRunner {
                     end = further
                 }
                 next = quote(from: end + 1)
-                // Any shorter, it has no room for a run that is too long.
-                guard end - open > StrictJSONObject.maxMarks,
-                      bytes[(end + 1)...].first(where: { !JSONText.isWhitespace($0) }) == UInt8(ascii: ":")
+                guard bytes[(end + 1)...].first(where: { !JSONText.isWhitespace($0) }) == UInt8(ascii: ":"),
+                      bytes[open..<end].contains(where: { $0 >= 0x80 || $0 == UInt8(ascii: "\\") })
                 else { continue }
-                let name = try? JSONDecoder().decode(String.self, from: Data(bytes[open...end]))
+                room -= end - open
+                guard room >= 0 else { return true }
+                // Any shorter, it has no room for a run that is too long.
+                guard end - open > StrictJSONObject.maxMarks else { continue }
+                let name = try? decoder.decode(String.self, from: Data(bytes[open...end]))
                 if name?.hasLongRunOfMarks == true { return true }
             }
             return false

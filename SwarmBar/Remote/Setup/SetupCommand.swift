@@ -114,7 +114,7 @@ enum SetupCommand {
     /// to who is setting the host up. Any other account's is that account's
     /// to fill, and to change at any moment.
     private static func isOwn(_ change: PlannedChange, _ plan: SetupPlan) -> Bool {
-        change.home?.user == "root" || change.home?.user == plan.loginUser
+        change.home.map { $0.isOwned(by: "root") || plan.isLogins($0) } ?? false
     }
 
     /// Changes in the order they are made: those in one's own homes, then
@@ -137,12 +137,14 @@ enum SetupCommand {
     /// none left.
     private static func fitting(_ plan: SetupPlan, _ fits: (Set<Int>) -> Bool) -> Set<Int> {
         let sent = plan.changes.indices.filter { plan.changes[$0].isSent }
-        var bytes: [String: Int] = [:]
-        for index in sent { bytes[plan.changes[index].home?.path ?? "", default: 0] += contentBytes(plan.changes[index]) }
+        var bytes: [ExactName: Int] = [:]
+        for index in sent {
+            bytes[ExactName(plan.changes[index].home?.path ?? ""), default: 0] += contentBytes(plan.changes[index])
+        }
         // By place in the plan within a home, where what a change waits for
         // comes before it.
-        let order = sent.map { index -> (Int, Int, String, Int) in
-            let change = plan.changes[index], path = change.home?.path ?? ""
+        let order = sent.map { index -> (Int, Int, ExactName, Int) in
+            let change = plan.changes[index], path = ExactName(change.home?.path ?? "")
             return (isOwn(change, plan) ? 0 : 1, bytes[path] ?? 0, path, index)
         }.sorted(by: <).map(\.3)
         var taken: Set<Int> = []
@@ -278,13 +280,13 @@ enum SetupCommand {
     /// agent may well be root regardless.
     private static func runAs(_ change: PlannedChange, _ plan: SetupPlan) -> RunAs {
         guard plan.watchAs == .everyUser else { return .asIs }
-        guard let user = change.home?.user, isSafeOwner(user) else { return .unknown }
+        guard let home = change.home, isSafeOwner(home.user) else { return .unknown }
         if plan.sudoersUser != nil {
-            return user == plan.loginUser ? .asIs : .elsewhere
+            return plan.isLogins(home) ? .asIs : .elsewhere
         }
         // The agent is root here: the prompt says run as root, or the login
         // itself is root.
-        return user == "root" ? .asIs : .owner(user)
+        return home.isOwned(by: "root") ? .asIs : .owner(home.user)
     }
 
     /// A name sudo -u takes as a user name and nothing else: never empty,
@@ -569,9 +571,9 @@ enum SetupCommand {
     static func isSpeakable(_ change: PlannedChange, _ plan: SetupPlan) -> Bool {
         guard plan.watchAs == .everyUser else { return true }
         guard let home = change.home else { return false }
-        if home.user == "root" || home.user == plan.loginUser { return true }
+        if isOwn(change, plan) { return true }
         guard let relative = SetupPlanner.relative(change.path, under: [home.path]) else { return false }
-        return ownNames.contains(relative)
+        return ownNames.contains { $0.utf8.elementsEqual(relative.utf8) }
     }
 
     /// The line a left-out change gets in place of its own.
@@ -605,7 +607,7 @@ enum SetupCommand {
     /// agent is root, a home whose owner is not root is written as that
     /// owner instead and never gets here.
     private static func handOver(_ change: PlannedChange, _ plan: SetupPlan) -> (user: String, paths: [String])? {
-        guard plan.watchAs == .everyUser, let home = change.home, home.user != plan.loginUser else { return nil }
+        guard plan.watchAs == .everyUser, let home = change.home, !plan.isLogins(home) else { return nil }
         let root = home.path.hasSuffix("/") ? String(home.path.dropLast()) : home.path
         var folders: [String] = []
         var folder = (change.path as NSString).deletingLastPathComponent

@@ -85,6 +85,9 @@ struct SetupPlan: Equatable, Sendable {
     /// edit.
     var sortedConfigs: Set<String> { ordersByHand.union(orderRestores.map(\.path)) }
 
+    /// Whether a home belongs to `loginUser`.
+    func isLogins(_ home: RemoteHome) -> Bool { loginUser.map(home.isOwned) ?? false }
+
     /// Whether an undo has nothing left to take out, for SwarmBar or for the
     /// person. A config listed only because its rules are theirs to put back
     /// holds nothing up: none of SwarmBar is left in it, and the order may be
@@ -104,10 +107,10 @@ struct SetupPlan: Equatable, Sendable {
     func restoringOrder(only asked: Set<String>) -> SetupPlan {
         var plan = self
         plan.orderRestores = orderRestores.filter { !asked.contains($0.path) }
-        var sentAt: [String: Int] = [:]
-        for (index, change) in changes.enumerated() where change.isSent { sentAt[change.path] = index }
+        var sentAt: [ExactName: Int] = [:]
+        for (index, change) in changes.enumerated() where change.isSent { sentAt[ExactName(change.path)] = index }
         for restore in orderRestores where asked.contains(restore.path) {
-            if let index = sentAt[restore.path] {
+            if let index = sentAt[ExactName(restore.path)] {
                 plan.changes[index].action = restore.action
                 plan.changes[index].description = restore.description
             } else {
@@ -204,11 +207,12 @@ enum SetupPlanner {
     static func kimiScript(home: String) -> String { "\(home)/.swarmbar/swarmbar-remote-kimi-hook.sh" }
     static func plugin(home: String) -> String { "\(home)/.config/opencode/plugins/swarmbar-remote.js" }
     static func pluginSpec(home: String) -> String { "file://\(plugin(home: home))" }
-    /// Whether a path is where one of those three is in a home: SwarmBar's
-    /// own files, where no agent keeps a config.
-    static func isBridge(_ path: String) -> Bool {
-        [claudeScript, kimiScript, plugin].contains { path.hasSuffix($0("")) }
+    /// Where those three are in a home: SwarmBar's own files, where no agent
+    /// keeps a config.
+    static func bridgePaths(home: String) -> [String] {
+        [claudeScript(home: home), kimiScript(home: home), plugin(home: home)]
     }
+    static func isBridge(_ path: String) -> Bool { bridgePaths(home: "").contains(where: path.hasSuffix) }
 
     /// The Kimi family, each with the helper's tool name and config dir.
     private static let tomlTools: [(tool: AgentTool, name: String, dir: String)] = [
@@ -286,7 +290,7 @@ enum SetupPlanner {
             // bridge path is the one that home's agents run.
             let own = listed.filter { config in
                 guard let key = Seen.key(config.file) else { return true }
-                return owners[key] == home.path
+                return owners[key] == ExactName(home.path)
             }
             let files = own.map(\.file)
 
@@ -414,17 +418,17 @@ enum SetupPlanner {
         }
 
         // Bridge files first, so no config is written before the file it names.
-        var paths = Set<String>()
-        let uniqueBridges = bridges.filter { paths.insert($0.change.path).inserted }
+        var paths = Set<ExactName>()
+        let uniqueBridges = bridges.filter { paths.insert(ExactName($0.change.path)).inserted }
         var all = uniqueBridges + configs
         markUnwritablePaths(&all)
         // Never wire a config to a bridge file SwarmBar could not check.
         // By path, as changes turn into hand edits, so the list is walked
         // once rather than once for every change.
-        var byHand = Set(all.filter { $0.change.action == .byHand }.map(\.change.path))
+        var byHand = Set(all.filter { $0.change.action == .byHand }.map { ExactName($0.change.path) })
         for index in all.indices where all[index].change.isSent {
-            guard let bridge = all[index].needs.first(where: byHand.contains) else { continue }
-            byHand.insert(all[index].change.path)
+            guard let bridge = all[index].needs.first(where: { byHand.contains(ExactName($0)) }) else { continue }
+            byHand.insert(ExactName(all[index].change.path))
             all[index].change.action = .byHand
             all[index].change.description = "Edit by hand: \(all[index].change.path) would run \(proseQuoted(bridge)), "
                 + "which SwarmBar couldn't check. Sort that file out first, then set this host up again."
@@ -474,22 +478,30 @@ enum SetupPlanner {
             let tools = Set(toolList(probe.tools[home.path]))
             let installed = Set(toolList(probe.installed[home.path]))
             let unknown = Set(toolList(probe.installedUnknown[home.path]))
+            let relevant = tools.union(installed).union(unknown)
             let reported = probe.bridges?[home.path]
             let bridges: [(path: String, users: Set<AgentTool>)] = [
                 (claudeScript(home: home.path), [.claudeCode]),
                 (kimiScript(home: home.path), [.kimiCode, .bearCode]),
                 (plugin(home: home.path), [.openCode]),
             ]
+            // The probe says which bridge files are there. Without that
+            // report, any tool that could have used one counts.
+            func isThere(_ bridge: (path: String, users: Set<AgentTool>)) -> Bool {
+                guard let reported else { return !relevant.isDisjoint(with: bridge.users) }
+                return reported.contains { $0.path == bridge.path && ($0.sha256 != nil || $0.unreadable == true) }
+            }
             let spellings = homeSpellings(home, probe)
             for config in listed {
                 let file = config.file
-                if let key = Seen.key(file), owners[key] != home.path { continue }
+                if let key = Seen.key(file), owners[key] != ExactName(home.path) { continue }
                 // A config outside this home is another home's, or nobody's
                 // that SwarmBar set up from here.
                 guard let relative = relative(file.path, under: spellings),
                       let tool = ProbeResult.tool(named: file.tool),
-                      let bridge = bridges.first(where: { $0.users.contains(tool) })?.path
+                      let named = bridges.first(where: { $0.users.contains(tool) })
                 else { continue }
+                let bridge = named.path
                 var undone: Result<String, any Error>?
                 if let text = file.text, file.sha256 != nil {
                     do {
@@ -499,8 +511,15 @@ enum SetupPlanner {
                     } catch {
                         undone = .failure(error)
                     }
-                } else if !installed.contains(tool) && !unknown.contains(tool) {
-                    // Unreadable, and nothing says SwarmBar was ever set up here.
+                } else if !installed.contains(tool) && !unknown.contains(tool)
+                            && !(tool == .claudeCode && file.sha256 != nil && isThere(named)) {
+                    // Unreadable, and nothing says SwarmBar was ever set up
+                    // here. Not so for a Claude Code config with a hash: the
+                    // helper did read that one, and its text was too long to
+                    // send or was left out here (ProbeResult.usable). The
+                    // helper calls Claude Code set up only where every
+                    // profile has the hooks. Where another has none, this
+                    // one may still run the script the undo would delete.
                     continue
                 }
                 let (description, instruction, refusal): (String, String, String) = switch tool {
@@ -524,17 +543,7 @@ enum SetupPlanner {
                 configs.append(Pending(change: change, names: bridge))
             }
 
-            let relevant = tools.union(installed).union(unknown)
-            for bridge in bridges {
-                // The probe says which bridge files are there. Without that
-                // report, any tool that could have used one counts.
-                let there: Bool
-                if let reported {
-                    there = reported.contains { $0.path == bridge.path && ($0.sha256 != nil || $0.unreadable == true) }
-                } else {
-                    there = !relevant.isDisjoint(with: bridge.users)
-                }
-                guard there else { continue }
+            for bridge in bridges where isThere(bridge) {
                 removals.append(Pending(change: PlannedChange(
                     tool: bridge.users.count == 1 ? bridge.users.first : .kimiCode, path: bridge.path,
                     expectSHA256: "", action: .remove, description: "Remove \(bridge.path)", home: home)))
@@ -550,15 +559,18 @@ enum SetupPlanner {
         // edit, decided only once every hand edit is known: OpenCode will
         // not start with a plugin entry whose file is gone.
         markUnwritablePaths(&configs)
-        let keep = Set(configs.filter { $0.change.action == .byHand }.compactMap(\.names))
-        var paths = Set<String>()
-        var kept = removals.filter { !keep.contains($0.change.path) && paths.insert($0.change.path).inserted }
-        var naming: [String: [String]] = [:]
+        let keep = Set(configs.filter { $0.change.action == .byHand }.compactMap { $0.names.map(ExactName.init) })
+        var paths = Set<ExactName>()
+        var kept = removals.filter {
+            let path = ExactName($0.change.path)
+            return !keep.contains(path) && paths.insert(path).inserted
+        }
+        var naming: [ExactName: [String]] = [:]
         for config in configs {
-            if let names = config.names { naming[names, default: []].append(config.change.path) }
+            if let names = config.names { naming[ExactName(names), default: []].append(config.change.path) }
         }
         for index in kept.indices {
-            kept[index].needs = naming[kept[index].change.path] ?? []
+            kept[index].needs = naming[ExactName(kept[index].change.path)] ?? []
         }
         markUnwritablePaths(&kept)
         let rootLogin = (loginEUID ?? probe.euid) == 0
@@ -665,22 +677,23 @@ enum SetupPlanner {
     /// `path` relative to the first spelling it lies strictly beneath,
     /// compared a whole component at a time so /home/ab is never inside
     /// /home/a, or nil when it lies beneath none. A path that is not
-    /// absolute, or holds a "." or ".." component, is in no home.
+    /// absolute, or holds a "." or ".." component, is in no home. By bytes,
+    /// as the helper compares them (ExactName).
     static func relative(_ path: String, under spellings: [String]) -> String? {
         guard let parts = components(path) else { return nil }
         for spelling in spellings {
             guard let base = components(spelling), parts.count > base.count,
-                  Array(parts.prefix(base.count)) == base
+                  zip(parts, base).allSatisfy({ $0.elementsEqual($1) })
             else { continue }
-            return parts.dropFirst(base.count).joined(separator: "/")
+            return parts.dropFirst(base.count).map { String(Substring($0)) }.joined(separator: "/")
         }
         return nil
     }
 
-    private static func components(_ path: String) -> [Substring]? {
-        guard path.hasPrefix("/") else { return nil }
-        let parts = path.split(separator: "/")
-        guard !parts.contains(where: { $0 == "." || $0 == ".." }) else { return nil }
+    private static func components(_ path: String) -> [Substring.UTF8View]? {
+        guard path.utf8.first == UInt8(ascii: "/") else { return nil }
+        let parts = path.utf8.split(separator: UInt8(ascii: "/"))
+        guard !parts.contains(where: { $0.elementsEqual(".".utf8) || $0.elementsEqual("..".utf8) }) else { return nil }
         return parts
     }
 
@@ -689,9 +702,9 @@ enum SetupPlanner {
     static func isConfigShape(_ relative: String, tool: AgentTool) -> Bool {
         switch tool {
         case .claudeCode:
-            let parts = relative.split(separator: "/", omittingEmptySubsequences: false)
-            return parts.count == 2 && parts[1] == "settings.json"
-                && parts[0].hasPrefix(".claude") && !isBackupName(String(parts[0]))
+            let parts = relative.utf8.split(separator: UInt8(ascii: "/"), omittingEmptySubsequences: false)
+            return parts.count == 2 && parts[1].elementsEqual("settings.json".utf8)
+                && parts[0].starts(with: ".claude".utf8) && !isBackupName(String(Substring(parts[0])))
         case .kimiCode: return relative == ".kimi-code/config.toml"
         case .bearCode: return relative == ".bearcode/config.toml"
         case .openCode:
@@ -735,7 +748,7 @@ enum SetupPlanner {
     private static func watchedHomes(_ probe: ProbeResult, _ watchAs: WatchAs) throws -> [RemoteHome] {
         let homes = switch watchAs {
         case .everyUser: probe.homes
-        case .loginUser: probe.homes.filter { $0.user == probe.user }
+        case .loginUser: probe.homes.filter { $0.isOwned(by: probe.user) }
         }
         guard !homes.isEmpty else { throw PlanError.noHome(user: probe.user) }
         return homes
@@ -761,12 +774,12 @@ enum SetupPlanner {
     /// For each (dev, ino) the watched homes share, the home to plan it
     /// from: the first where the probe could read it, since the probe reads
     /// a config only where the home's owner owns it, else the first at all.
-    private static func fileOwners(_ probe: ProbeResult, _ homes: [RemoteHome]) -> [String: String] {
-        var owners: [String: String] = [:]
+    private static func fileOwners(_ probe: ProbeResult, _ homes: [RemoteHome]) -> [String: ExactName] {
+        var owners: [String: ExactName] = [:]
         for readable in [true, false] {
             for home in homes {
                 for file in probe.configs[home.path] ?? [] where (file.sha256 != nil) == readable {
-                    if let key = Seen.key(file), owners[key] == nil { owners[key] = home.path }
+                    if let key = Seen.key(file), owners[key] == nil { owners[key] = ExactName(home.path) }
                 }
             }
         }
@@ -883,10 +896,10 @@ enum SetupPlanner {
     /// to the person for its plugin list can still have its rules put back.
     /// Only in the homes the plan covers.
     private static func ruleOrders(
-        _ probe: ProbeResult, _ homes: [PlannedHome], _ owners: [String: String], _ changes: [PlannedChange]
+        _ probe: ProbeResult, _ homes: [PlannedHome], _ owners: [String: ExactName], _ changes: [PlannedChange]
     ) -> (restores: [PlannedChange], byHand: [PlannedChange]) {
-        var planned: [String: PlannedChange] = [:]
-        for change in changes where change.isSent { planned[change.path] = change }
+        var planned: [ExactName: PlannedChange] = [:]
+        for change in changes where change.isSent { planned[ExactName(change.path)] = change }
         var restores: [PlannedChange] = []
         var byHand: [PlannedChange] = []
         var seen = Seen()
@@ -894,14 +907,14 @@ enum SetupPlanner {
             let spellings = homeSpellings(home, probe)
             for config in configs where config.file.tool == "opencode" {
                 let file = config.file
-                if let key = Seen.key(file), owners[key] != home.path { continue }
+                if let key = Seen.key(file), owners[key] != ExactName(home.path) { continue }
                 guard file.backupText != nil || file.backupUnreadable == true,
                       let relative = relative(file.path, under: spellings),
                       changes.count + restores.count + byHand.count < maxChanges, seen.first(file.path, file)
                 else { continue }
                 var now = config.openCode
                 var description = "Put the permission rules in \(file.path) back in the order they had before SwarmBar"
-                if let change = planned[file.path], case .write(let newText, _) = change.action {
+                if let change = planned[ExactName(file.path)], case .write(let newText, _) = change.action {
                     now = OpenCodeConfig(newText)
                     description = "\(change.description), and put its permission rules back in the order "
                         + "they had before SwarmBar"
@@ -959,14 +972,14 @@ enum SetupPlanner {
         var changes = pending.map(\.change)
         // The sent changes at each path, in order, so each change looks up
         // what it waits for rather than scanning the whole list.
-        var sentAt: [String: [Int]] = [:]
+        var sentAt: [ExactName: [Int]] = [:]
         for (index, change) in changes.enumerated() where change.isSent {
-            sentAt[change.path, default: []].append(index)
+            sentAt[ExactName(change.path), default: []].append(index)
         }
         for (index, item) in pending.enumerated() {
             // Only earlier changes: the applier goes in order, and a plan
             // is built with what a change waits for ahead of it.
-            let waits = Set(item.needs.flatMap { sentAt[$0] ?? [] }.filter { $0 < index })
+            let waits = Set(item.needs.flatMap { sentAt[ExactName($0)] ?? [] }.filter { $0 < index })
             changes[index].dependsOn = waits.sorted()
         }
         return changes
@@ -981,7 +994,7 @@ enum SetupPlanner {
     /// Files already planned, by realpath and by (dev, ino), so a file is
     /// planned once however many names reach it.
     private struct Seen {
-        var paths = Set<String>()
+        var paths = Set<ExactName>()
         var files = Set<String>()
 
         static func key(_ file: ProbeResult.ConfigFile) -> String? {
@@ -990,6 +1003,7 @@ enum SetupPlanner {
         }
 
         mutating func first(_ path: String, _ file: ProbeResult.ConfigFile?) -> Bool {
+            let path = ExactName(path)
             guard !paths.contains(path) else { return false }
             if let file, let key = Self.key(file) {
                 guard files.insert(key).inserted else { return false }
