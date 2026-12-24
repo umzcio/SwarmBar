@@ -1097,6 +1097,34 @@ struct RemoteAnswerTests {
         }
     }
 
+    /// The helper a login user watched as such runs is in that user's own
+    /// home. A root login's deletes the one in /usr/local/lib instead, and
+    /// says of its own only that the folder has something in it.
+    @Test func removingAHostSaysWhenTheHelperThatAnsweredIsStillThere() async throws {
+        func remove(_ removed: String, _ kept: String) async -> RemoteMonitorSupervisor.Cleanup? {
+            let rig = Rig(replies: ["uninstall": #"{"ok":true,"shared":false,"removed":[\#(removed)],"kept":[\#(kept)]}"#])
+            rig.registry.remove(id: rig.host.id)
+            rig.registry.upsert(RemoteHost(alias: "devbox", watchAs: .loginUser))
+            rig.supervisor.reconcile()
+            rig.supervisor.adopt(Self.login(rootHelper: false), alias: "devbox")
+            rig.store.noteRemoteReachability(host: "devbox", .reachable)
+            return await rig.supervisor.remove(hostID: rig.registry.hosts[0].id)
+        }
+        func inUse(_ folder: String) -> String { #"{"path":"\#(folder)","reason":"other files are still in it"}"# }
+        #expect(await remove("", inUse("/root/.swarmbar") + "," + inUse("/home/v/.swarmbar"))
+            == .cleaned(kept: ["/root/.swarmbar", "/home/v/.swarmbar", "/root/.swarmbar/swarmbar-helper"]))
+        // Said to be gone, by itself or with its folder, or said to be kept.
+        #expect(await remove(#""/home/u/.swarmbar/swarmbar-helper""#, inUse("/home/u/.swarmbar"))
+            == .cleaned(kept: ["/home/u/.swarmbar"]))
+        #expect(await remove(#""/home/u/.swarmbar/swarmbar-helper","/home/u/.swarmbar""#, "") == .cleaned(kept: []))
+        #expect(await remove("", inUse("/home/u/.swarmbar/swarmbar-helper"))
+            == .cleaned(kept: ["/home/u/.swarmbar/swarmbar-helper"]))
+        // Root's helper, watching every user, answers from where it deletes.
+        let every = Rig(replies: ["uninstall": #"{"ok":true,"shared":false,"removed":["/usr/local/lib/swarmbar-helper"],"kept":[\#(inUse("/home/v/.swarmbar"))]}"#])
+        every.store.noteRemoteReachability(host: "devbox", .reachable)
+        #expect(await every.supervisor.remove(hostID: every.host.id) == .cleaned(kept: ["/home/v/.swarmbar"]))
+    }
+
     /// Whether root's helper is there was known only from the last check,
     /// and that is gone with one that fails, with a change of pick, and with
     /// the app. The note then said all of SwarmBar was off a host that root's

@@ -322,7 +322,7 @@ final class RemoteMonitorSupervisor {
         let rootFiles = host.watchAs == .loginUser ? rootFiles(host) : .absent
         do {
             let reply = try await requester(connection).request("uninstall", [:], timeout: .seconds(30))
-            return Self.cleanup(from: reply, rootFiles: rootFiles)
+            return Self.cleanup(from: reply, watchAs: host.watchAs, rootFiles: rootFiles)
         } catch {
             return .failed("it didn't answer")
         }
@@ -331,6 +331,8 @@ final class RemoteMonitorSupervisor {
     /// The most of an uninstall reply that is read. It names a few paths a
     /// home at most, and it is read on the main actor.
     static let maxCleanupBytes = 1024 * 1024
+    /// Where the login user's own helper is, in that user's home.
+    nonisolated static let ownHelper = "/.swarmbar/swarmbar-helper"
 
     /// Pure: the helper's uninstall reply. Only an explicit success counts.
     /// The words and paths in it are the host's, and the note shows them.
@@ -339,7 +341,9 @@ final class RemoteMonitorSupervisor {
     /// login user, from when it was watched as every user. The login user's
     /// helper can't delete that one and says nothing about it, so unless the
     /// reply names it, that is still all there is to know.
-    static func cleanup(from data: Data, rootFiles: RootFiles = .absent) -> Cleanup {
+    static func cleanup(
+        from data: Data, watchAs: WatchAs = .everyUser, rootFiles: RootFiles = .absent
+    ) -> Cleanup {
         guard data.count <= maxCleanupBytes,
               let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         else { return .failed("its reply couldn't be read") }
@@ -348,9 +352,18 @@ final class RemoteMonitorSupervisor {
         }
         if object["shared"] as? Bool == true { return .shared }
         var kept = (object["kept"] as? [[String: Any]] ?? []).compactMap { $0["path"] as? String }
-        let isNamed = (kept + (object["removed"] as? [String] ?? [])).contains(HelperLaunch.rootHelperPath)
-        if rootFiles == .there && !isNamed { kept.append(HelperLaunch.rootHelperPath) }
-        return .cleaned(kept: kept.map { DisplayText.line($0) }, rootUnknown: rootFiles == .unknown && !isNamed)
+        let named = kept + (object["removed"] as? [String] ?? [])
+        // The helper that answered runs from the login user's own home, the
+        // first it goes through. A root login's deletes the one in
+        // /usr/local/lib and not that one, and says only that its folder is
+        // still in use.
+        if watchAs == .loginUser, !named.contains(where: { $0.hasSuffix(ownHelper) }),
+           let folder = kept.first(where: { $0.hasSuffix("/.swarmbar") }) {
+            kept.append(folder + "/swarmbar-helper")
+        }
+        let isRootNamed = named.contains(HelperLaunch.rootHelperPath)
+        if rootFiles == .there && !isRootNamed { kept.append(HelperLaunch.rootHelperPath) }
+        return .cleaned(kept: kept.map { DisplayText.line($0) }, rootUnknown: rootFiles == .unknown && !isRootNamed)
     }
 
     /// The wizard's last look at a host it just finished with, taken the

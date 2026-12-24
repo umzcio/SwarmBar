@@ -128,7 +128,7 @@ enum HostRowText {
             return "Removed \(name). SwarmBar cleared what it could from it."
                 + (kept.isEmpty ? "" : " Left in place: \(DisplayText.line(kept.joined(separator: ", "))).")
                 + (rootUnknown ? " It can't tell whether root's helper is still there." : "")
-                + byHand(own: kept.contains { $0.hasSuffix("/.swarmbar/swarmbar-helper") },
+                + byHand(own: kept.contains { $0.hasSuffix(RemoteMonitorSupervisor.ownHelper) },
                          root: rootUnknown || kept.contains(where: rootPaths.contains))
         case .shared:
             // A connection, not necessarily another Mac: one this Mac left
@@ -152,7 +152,7 @@ enum HostRowText {
         guard own || root else { return "" }
         let what = !root ? "SwarmBar's helper"
             : own ? "SwarmBar's helpers and sudo rule" : "SwarmBar's root helper and sudo rule"
-        let commands = (own ? ["rm -f ~/.swarmbar/swarmbar-helper"] : [])
+        let commands = (own ? ["rm -f ~\(RemoteMonitorSupervisor.ownHelper)"] : [])
             + (root ? ["sudo rm -f \(rootPaths.joined(separator: " "))"] : [])
         return " If no other SwarmBar watches it, delete \(what) by running this on the host: "
             + commands.joined(separator: "; ")
