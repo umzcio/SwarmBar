@@ -1165,16 +1165,26 @@ final class SessionStore {
             let outcome = await answerer(session, route, allow)
             answersInFlight.remove(session.id)
             noteAnswerUnderWay(session.id, allow: nil)
-            guard let denied = overruled.removeValue(forKey: session.id) else {
+            if let denied = overruled.removeValue(forKey: session.id) {
+                if Self.isTooLate(denied.session, after: outcome, to: session) {
+                    noteAnswer(.unconfirmed(RemoteAnswerMessage.deniedTooLate), to: session, allow: allow)
+                } else if isStillAsking(denied.session) {
+                    answerByKeys(denied.session, route: denied.route, allow: false)
+                }
+            } else {
                 noteAnswer(outcome, to: session, allow: allow)
-                return
             }
-            switch outcome {
-            case .notSent, .refused:
-                if isStillAsking(denied.session) { answerByKeys(denied.session, route: denied.route, allow: false) }
-            case .sent, .confirmed, .unconfirmed, .lost:
-                noteAnswer(.unconfirmed(RemoteAnswerMessage.deniedTooLate), to: session, allow: allow)
-            }
+        }
+    }
+
+    /// Whether the request on `denied`, a row as Deny was clicked on it, may
+    /// have been approved: the Approve that was on its way then, for
+    /// `session`, went out, and the row still showed that one's request.
+    static func isTooLate(_ denied: AgentSession, after outcome: AnswerOutcome, to session: AgentSession) -> Bool {
+        switch outcome {
+        case .notSent, .refused: false
+        case .sent, .confirmed, .unconfirmed, .lost:
+            denied.status == session.status && denied.attentionEventID == session.attentionEventID
         }
     }
 

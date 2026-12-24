@@ -48,8 +48,9 @@ extension View {
     /// the row has stood still for a moment (SessionStore.approveSettle).
     ///
     /// It is faint until then, and while an answer is on its way: a click
-    /// that did nothing on a button that looked ready read as a dead button. And it says when it moves
-    /// sideways, which neither the store nor the height of a row can tell.
+    /// that did nothing on a button that looked ready read as a dead button.
+    /// And it says when it moves sideways, which neither the store nor the
+    /// height of a row can tell.
     func countsOnceStill(_ session: AgentSession) -> some View {
         modifier(CountsOnceStill(session: session))
     }

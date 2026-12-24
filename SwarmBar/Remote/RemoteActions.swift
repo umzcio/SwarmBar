@@ -357,15 +357,13 @@ extension RemoteMonitorSupervisor: RemoteActing {
         store.noteAnswerUnderWay(session.id, allow: nil)
         answering.remove(session.id)
         if let denied = overruled.removeValue(forKey: session.id) {
-            switch outcome {
-            case .notSent, .refused:
+            guard SessionStore.isTooLate(denied, after: outcome, to: session) else {
                 return await performAnswer(denied, allow: false)
-            case .sent, .confirmed, .unconfirmed, .lost:
-                store.noteAnswer(.unconfirmed(RemoteAnswerMessage.deniedTooLate), to: session, allow: allow)
-                return outcome == .sent || outcome == .confirmed
             }
+            store.noteAnswer(.unconfirmed(RemoteAnswerMessage.deniedTooLate), to: session, allow: allow)
+        } else {
+            store.noteAnswer(outcome, to: session, allow: allow)
         }
-        store.noteAnswer(outcome, to: session, allow: allow)
         return outcome == .sent || outcome == .confirmed
     }
 

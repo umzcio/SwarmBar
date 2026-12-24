@@ -403,6 +403,29 @@ struct RemoteCallAnswerTests {
         #expect(rig.store.answersUnderWay.isEmpty)
     }
 
+    /// Unless the row had moved on to the next request by then. That one is
+    /// denied, whatever became of the first.
+    @Test func aDenyOfTheNextRequestIsGivenAfterTheApprove() async throws {
+        var asking = AskingHost(.codex)
+        asking.inServer = true
+        let rig = Rig(replies: ["codex_answer": Self.answered])
+        rig.onFreshState()
+        let row = try rig.read(asking)
+        var next = asking
+        next.ask("rm -rf build")
+        next.callID = "call_2"
+        var isRead = false
+        await rig.helper.during("codex_answer") { [next] in
+            guard !isRead else { return }
+            isRead = true
+            do { rig.store.deny(try rig.read(next)) } catch { Issue.record(error) }
+        }
+        #expect(await rig.supervisor.performAnswer(row, allow: true))
+        let answers = await rig.helper.calls.filter { $0.command == "codex_answer" }.map(\.arguments)
+        #expect(answers.map { $0["command"] } == [.string("make test"), .string("rm -rf build")])
+        #expect(answers.map { $0["allow"] } == [.bool(true), .bool(false)])
+    }
+
     private func waiting(_ asking: AskingHost, on rig: Rig) async -> WaitingCall? {
         guard let mirror = rig.connection?.mirror else { return nil }
         let id = asking.id(on: rig.host.id), host = rig.host.id, tool = asking.tool, homes = asking.homes.map(\.path)
