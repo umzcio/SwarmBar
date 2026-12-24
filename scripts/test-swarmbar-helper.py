@@ -177,6 +177,12 @@ class Touched(object):
                 if path == directory or path.startswith(directory + "/")]
 
 
+def forget_snapshots():
+    """Everything one snapshot leaves for the next, as a new helper has it."""
+    for memory in (helper.SHIPPED, helper.BARREN, helper.PLACE_IN_TURN):
+        memory.clear()
+
+
 class TailOfTests(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="swarmbar-helper-test-")
@@ -255,6 +261,51 @@ class TailOfTests(unittest.TestCase):
             self.assertNotEqual(result, "")
         finally:
             helper.MAX_TAIL_BYTES = original
+
+    def test_widening_the_window_reads_only_what_is_in_front(self):
+        # Each doubling read the whole window again, so a file with no
+        # complete record in its last 4 MB cost 8 MB on every snapshot.
+        for text, read in ((record('{"first":1}') * 90000 + big_record("wide", 300000), 512 * 1024),
+                           ("x" * (helper.MAX_TAIL_BYTES + 5), helper.MAX_TAIL_BYTES),
+                           (record('{"a":1}'), 8)):
+            path, size = self.write("wide.jsonl", text)
+            reads = CountedReads()
+            with mock.patch("builtins.open", reads):
+                found = helper.tail_window(path, size)
+            self.assertEqual(reads.total(), read)
+            if isinstance(found, tuple):
+                offset, data, first = found
+                self.assertEqual(data, text.encode("utf-8")[offset:])
+                self.assertEqual(text[offset + first - 1] if offset + first else "\n", "\n")
+
+    def test_a_file_cut_short_while_it_is_read_is_unreadable(self):
+        # The part in front no longer reaches the bytes already held, and
+        # joined they would be bytes the file never had in a row.
+        path, size = self.write("cut.jsonl", record('{"a":1}') + "x" * (helper.TAIL_BYTES * 3))
+        real, seeks = open, []
+
+        def cutting(*args, **kwargs):
+            handle = real(*args, **kwargs)
+
+            class Cutting(object):
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *info):
+                    handle.close()
+
+                def seek(self, offset):
+                    seeks.append(offset)
+                    if len(seeks) == 2:
+                        os.truncate(path, 100)
+                    return handle.seek(offset)
+
+                def read(self, count):
+                    return handle.read(count)
+            return Cutting()
+        with mock.patch("builtins.open", cutting):
+            self.assertIsNone(helper.tail_window(path, size))
+        self.assertEqual(len(seeks), 2)
 
     def test_unreadable_file_returns_none(self):
         self.assertIsNone(helper.tail_of(os.path.join(self.dir, "nope.jsonl"), 10))
@@ -803,8 +854,8 @@ class SnapshotBudgetTests(unittest.TestCase):
         ps = mock.patch.object(helper, "agent_processes", return_value=[])
         ps.start()
         self.addCleanup(ps.stop)
-        helper.SHIPPED.clear()
-        self.addCleanup(helper.SHIPPED.clear)
+        forget_snapshots()
+        self.addCleanup(forget_snapshots)
 
     def put(self, path, data):
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -857,6 +908,134 @@ class SnapshotBudgetTests(unittest.TestCase):
             snap = helper.snapshot()
         self.assertEqual(len(snap["files"]), 3)
         self.assertEqual(len([e for e in snap["omitted"] if "budget" in e["reason"]]), 2)
+
+    def recordless(self, home, count, size=helper.MAX_TAIL_BYTES + 4096):
+        """Transcripts with no line break in them, sparse, so they take no
+        disk however large they are."""
+        made = []
+        for index in range(count):
+            path = self.put(os.path.join(home, ".claude", "projects", "p", "s%03d.jsonl" % index),
+                            b'{"type":"user"')
+            os.truncate(path, size)
+            made.append(path)
+        return made
+
+    def counted(self):
+        reads = CountedReads()
+        with mock.patch("builtins.open", reads):
+            snap = helper.snapshot()
+        return snap, reads, dict((item["path"], item["reason"]) for item in snap["omitted"])
+
+    def test_what_is_read_for_nothing_counts_against_its_home(self):
+        # Only bytes shipped were counted, so files that end in an omission
+        # cost nothing, however many there were: 8 MB read for each of
+        # sixteen thousand, on every poll.
+        planted = self.recordless(self.a, 40)
+        other = self.put(os.path.join(self.b, ".grok", "active_sessions.json"), b"{}")
+        snap, reads, reasons = self.counted()
+        self.assertLessEqual(reads.total(self.a), helper.HOME_BYTES_BUDGET)
+        self.assertIn("complete record", reasons[planted[0]])
+        self.assertIn("ships later", reasons[planted[-1]])
+        self.assertEqual(set(planted), set(reasons))
+        self.assertEqual([item["path"] for item in snap["files"]], [other])
+
+    def test_what_is_read_past_what_ships_counts_too(self):
+        # A long partial record ahead of a short whole one: all of the
+        # window is read, and a few bytes of it ship.
+        rollouts = []
+        for index in range(12):
+            path = self.put(os.path.join(self.a, ".codex", "sessions", "2026", "12", "23",
+                                         "rollout-%02d.jsonl" % index), b'{"type":"session_meta"}\n')
+            os.truncate(path, 6 * 1024 * 1024)
+            with open(path, "ab") as handle:
+                handle.write(b'\n{"x":1}\n')
+            rollouts.append(path)
+        snap, reads, reasons = self.counted()
+        self.assertLessEqual(reads.total(self.a), helper.HOME_BYTES_BUDGET)
+        self.assertLess(self.shipped_bytes(snap, self.a), 1000)
+        shipped = [item["path"] for item in snap["files"]]
+        self.assertTrue(shipped)
+        self.assertEqual(sorted(shipped + list(reasons)), rollouts)
+        # They still all ship, a few each time.
+        for _ in range(4):
+            snap, _, reasons = self.counted()
+        self.assertEqual([item["path"] for item in snap["files"]], rollouts)
+
+    def test_growth_read_and_then_not_used_counts_too(self):
+        path = self.put(os.path.join(self.a, ".grok", "sessions", "w", "s", "events.jsonl"),
+                        b'{"x":1}\n' * 100000)
+        helper.snapshot()
+        # One record wider than the reader's window, so the growth cannot
+        # simply be appended and the whole tail is read again.
+        with open(path, "ab") as handle:
+            handle.write(b"y" * 1100000 + b"\n")
+        size, info = 1100001, os.stat(path)
+        spec = [spec for spec in helper.SPECS if spec.pattern.endswith("events.jsonl")][0]
+        meter = [0]
+        reset, _, _ = helper.file_chunks(spec, path, info.st_size, info.st_mtime,
+                                         helper.SHIPPED[path], None, meter)
+        self.assertTrue(reset)
+        self.assertGreater(meter[0], 2 * size)
+
+    def test_a_file_with_no_complete_record_is_not_read_again_until_it_changes(self):
+        planted = self.recordless(self.a, 3)
+        unfinished = self.put(os.path.join(self.a, ".grok", "sessions", "w", "s", "events.jsonl"),
+                              b'{"still being written')
+        first, reads, reasons = self.counted()
+        self.assertEqual(sorted(reasons), sorted(planted + [unfinished]))
+        self.assertGreater(reads.total(self.a), 3 * helper.MAX_TAIL_BYTES)
+        for _ in range(2):
+            again, reads, known = self.counted()
+            self.assertEqual(reads.total(self.a), 0)
+            # Omitted for the same reason each time, never silently.
+            self.assertEqual(known, reasons)
+        # A new time or a new size is a new file to read.
+        os.utime(planted[0], (time.time() - 5, time.time() - 5))
+        with open(unfinished, "ab") as handle:
+            handle.write(b'"}\n')
+        snap, reads, reasons = self.counted()
+        self.assertEqual(reads.total(planted[0]), helper.MAX_TAIL_BYTES)
+        self.assertEqual(reads.total(planted[1]), 0)
+        self.assertEqual(sorted(reasons), planted)
+        self.assertIn(unfinished, [item["path"] for item in snap["files"]])
+
+    def test_what_held_no_record_is_remembered_only_while_it_is_listed(self):
+        planted = self.recordless(self.a, 3)
+        with mock.patch.object(helper.platform, "node", side_effect=RuntimeError("synthetic")):
+            self.assertRaises(RuntimeError, helper.snapshot)
+        # A snapshot that never reached the Mac taught it nothing.
+        self.assertEqual(helper.BARREN, {})
+        helper.snapshot()
+        self.assertEqual(sorted(helper.BARREN), planted)
+        os.remove(planted[0])
+        old = time.time() - helper.DISCOVERY_WINDOW_SECONDS - 60
+        os.utime(planted[1], (old, old))
+        helper.snapshot()
+        self.assertEqual(sorted(helper.BARREN), planted[2:])
+
+    def test_an_error_while_reading_is_never_remembered(self):
+        path = self.put(os.path.join(self.a, ".grok", "sessions", "w", "s", "events.jsonl"),
+                        b'{"x":1}\n')
+        with mock.patch.object(helper, "tail_window", return_value=None):
+            self.assertIn(path, self.counted()[2])
+        self.assertEqual(helper.BARREN, {})
+        self.assertIn(path, [item["path"] for item in helper.snapshot()["files"]])
+
+    def test_files_that_end_in_an_omission_count_as_files(self):
+        planted = self.recordless(self.a, 6, size=100)
+        with mock.patch.object(helper, "MAX_FILES_PER_HOME", 4):
+            for _ in range(2):
+                reasons = self.counted()[2]
+                self.assertEqual(len([path for path in planted if "file budget" in reasons[path]]), 2)
+                self.assertEqual(len(helper.BARREN), 4)
+
+    def test_a_whole_file_too_large_says_so_and_costs_nothing(self):
+        path = os.path.join(self.a, ".local", "share", "opencode", "opencode.db")
+        self.put(path, b"x")
+        os.truncate(path, 1 << 40)
+        _, reads, reasons = self.counted()
+        self.assertEqual(reasons, {path: "too large"})
+        self.assertEqual(reads.total(self.a), 0)
 
     def locks(self, home, count):
         presence = os.path.join(home, ".gemini", "antigravity-cli", "presence")
@@ -1345,12 +1524,11 @@ class SnapshotTimeTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.base, True)
         self.now = [1000.0]
         for patch in (mock.patch.object(helper.time, "monotonic", lambda: self.now[0]),
-                      mock.patch.object(helper, "agent_processes", return_value=[]),
-                      mock.patch.dict(helper.PLACE_IN_TURN, clear=True)):
+                      mock.patch.object(helper, "agent_processes", return_value=[])):
             patch.start()
             self.addCleanup(patch.stop)
-        helper.SHIPPED.clear()
-        self.addCleanup(helper.SHIPPED.clear)
+        forget_snapshots()
+        self.addCleanup(forget_snapshots)
 
     def homes(self, *names):
         """These homes, each holding a session of three tools, watched
@@ -1420,8 +1598,7 @@ class SnapshotTimeTests(unittest.TestCase):
         for name, owner in ((None, None), ("lstat", os), ("scandir", os), ("isdir", os.path),
                             ("stat", os), ("matching", helper), ("claude_root", helper),
                             ("mirrorable", helper)):
-            helper.SHIPPED.clear()
-            helper.PLACE_IN_TURN.clear()
+            forget_snapshots()
             with self.slowed(name, [slow], 0.25, owner) if name else contextlib.nullcontext():
                 snap, took = self.snapshot()
             whole = whole or self.listed(snap, other)
@@ -1486,8 +1663,7 @@ class SnapshotTimeTests(unittest.TestCase):
                 self.put(os.path.join(home, ".grok", "sessions", "w", "s%02d" % index, "events.jsonl"))
         # The time goes the same way whichever step of a look is the slow one.
         for name, seconds in (("file_chunks", 1), ("claude_root", 0.6)):
-            helper.SHIPPED.clear()
-            helper.PLACE_IN_TURN.clear()
+            forget_snapshots()
             listed = self.turns(homes, slow, 24, name, seconds)
             self.assertNotIn(0, listed[last])
             # The one home that takes next to nothing misses a turn at most
@@ -1502,8 +1678,7 @@ class SnapshotTimeTests(unittest.TestCase):
         # None takes much of its share, and there are more than fit.
         homes = self.homes(*["h%02d" % index for index in range(30)])
         for name, seconds, fit in (("file_chunks", 0.3, 10), ("claude_root", 0.25, 10)):
-            helper.SHIPPED.clear()
-            helper.PLACE_IN_TURN.clear()
+            forget_snapshots()
             listed = self.turns(homes, homes, 9, name, seconds)
             for home in homes:
                 self.assertGreaterEqual(len(listed[home]), 2, (name, listed))
@@ -1606,8 +1781,8 @@ class CrossUserReadTests(unittest.TestCase):
         ps = mock.patch.object(helper, "agent_processes", return_value=[])
         ps.start()
         self.addCleanup(ps.stop)
-        helper.SHIPPED.clear()
-        self.addCleanup(helper.SHIPPED.clear)
+        forget_snapshots()
+        self.addCleanup(forget_snapshots)
         self.owner = os.geteuid()
 
     def foreign(self, owner=None):

@@ -608,7 +608,17 @@ def whole_lines(data):
     return data
 
 
-def tail_window(path, size, start=TAIL_BYTES, opener=None):
+def metered(handle, count, meter):
+    """handle.read(count), its bytes added to `meter`, a list holding one
+    count, when there is one. What is read costs the home it is read from
+    whether or not any of it ships."""
+    data = handle.read(count)
+    if meter is not None:
+        meter[0] += len(data)
+    return data
+
+
+def tail_window(path, size, start=TAIL_BYTES, opener=None, meter=None):
     """Locates the trailing complete records of a JSONL file.
 
     Starts at `start` bytes and doubles until the window holds at least one
@@ -627,24 +637,28 @@ def tail_window(path, size, start=TAIL_BYTES, opener=None):
     OVERSIZED / INCOMPLETE sentinels when no complete record could be
     obtained. The read stops at `size` so the bytes always agree with the
     stat the caller reports, even while the file is being appended to.
-    `opener` is how the file is opened, as for open() (see shipped_opener).
+    `opener` is how the file is opened, as for open() (see shipped_opener),
+    and `meter` counts what is read (metered): each byte once, since a
+    wider window reads only what lies in front of the one before.
     """
     try:
         with open(path, "rb", opener=opener) as handle:
-            window = start
+            window, held, data = start, size, b""
             while True:
                 offset = size - window if size > window else 0
                 handle.seek(offset)
-                data = handle.read(size - offset)
+                front = metered(handle, held - offset, meter)
+                if data and len(front) < held - offset:
+                    # Cut short meanwhile: the two would not meet.
+                    return None
+                data, held = front + data, offset
+                newline = data.find(b"\n")
                 if offset == 0:
-                    if not whole_lines(data):
-                        return INCOMPLETE
-                    return 0, data, 0
+                    return (0, data, 0) if newline != -1 else INCOMPLETE
                 # The window's first newline ends the partial first record.
                 # Anything after it is whole; nothing after it means one
                 # oversized record fills the window and it has to grow.
-                newline = data.find(b"\n")
-                if newline != -1 and whole_lines(data[newline + 1:]):
+                if newline != -1 and data.find(b"\n", newline + 1) != -1:
                     return offset, data, newline + 1
                 if window >= MAX_TAIL_BYTES:
                     return OVERSIZED
@@ -667,7 +681,7 @@ def tail_of(path, size):
     return whole_lines(data[first:]).decode("utf-8", "replace")
 
 
-def tail_chunk(path, size, start=TAIL_BYTES, opener=None):
+def tail_chunk(path, size, start=TAIL_BYTES, opener=None, meter=None):
     """The tail as one chunk at its true offset: ((offset, bytes), covered).
 
     Unlike tail_of, the chunk runs through `size`, partial last line
@@ -683,7 +697,7 @@ def tail_chunk(path, size, start=TAIL_BYTES, opener=None):
     and the chunk, so a tail reader whose window starts anywhere from
     `covered` on sees the same lines in the mirror as in the file.
     """
-    found = tail_window(path, size, start, opener)
+    found = tail_window(path, size, start, opener, meter)
     if not isinstance(found, tuple):
         return found
     offset, data, first = found
@@ -692,7 +706,7 @@ def tail_chunk(path, size, start=TAIL_BYTES, opener=None):
     return (offset + first, data[first:]), offset
 
 
-def head_chunk(path, size, opener=None):
+def head_chunk(path, size, opener=None, meter=None):
     """The first line, newline included, as (0, bytes).
 
     Grows from HEAD_BYTES the way CodexMonitor.headText does. With no
@@ -705,7 +719,7 @@ def head_chunk(path, size, opener=None):
             window = HEAD_BYTES
             limit = min(size, MAX_HEAD_BYTES)
             while len(data) < limit:
-                piece = handle.read(min(window, limit - len(data)))
+                piece = metered(handle, min(window, limit - len(data)), meter)
                 if not piece:
                     break
                 data += piece
@@ -735,7 +749,7 @@ def has_timestamp(line):
     return isinstance(record, dict) and isinstance(record.get("timestamp"), str)
 
 
-def stamped_head_chunk(path, size, limit=None, opener=None):
+def stamped_head_chunk(path, size, limit=None, opener=None, meter=None):
     """Claude's head: (0, bytes) from the start through the first complete
     line carrying a top-level timestamp, newline included.
 
@@ -758,7 +772,7 @@ def stamped_head_chunk(path, size, limit=None, opener=None):
     try:
         with open(path, "rb", opener=opener) as handle:
             while len(data) < limit and looked < HEAD_LINES_MAX:
-                piece = handle.read(min(window, limit - len(data)))
+                piece = metered(handle, min(window, limit - len(data)), meter)
                 if not piece:
                     break
                 data += piece
@@ -777,10 +791,10 @@ def stamped_head_chunk(path, size, limit=None, opener=None):
     return 0, data if first == -1 else data[:first + 1]
 
 
-def whole_chunk(path, size, opener=None):
+def whole_chunk(path, size, opener=None, meter=None):
     try:
         with open(path, "rb", opener=opener) as handle:
-            return 0, handle.read(size)
+            return 0, metered(handle, size, meter)
     except OSError:
         return None
 
@@ -888,6 +902,14 @@ SPECS = (
 Shipped = collections.namedtuple("Shipped", "size mtime covered last_newline")
 SHIPPED = {}
 
+# Files read to no purpose, per path: Barren(size, mtime, reason). One with
+# no complete record costs up to MAX_TAIL_BYTES to find that out and ships
+# nothing, so SHIPPED never holds it, and it was read again on every poll.
+# While its size and mtime stand the answer does too. Kept as SHIPPED is,
+# and for no more files than a home may list.
+Barren = collections.namedtuple("Barren", "size mtime reason")
+BARREN = {}
+
 # Each home's place in the order the next snapshot takes them, the lowest
 # first (in_turn, next_place). Like SHIPPED, only snapshot() replaces it.
 PLACE_IN_TURN = {}
@@ -939,11 +961,11 @@ def growth_is_mirrored(prev, size, data, start):
     return reader_offset(size, last_break, start) >= prev.covered
 
 
-def growth_chunk(path, start, size, opener=None):
+def growth_chunk(path, start, size, opener=None, meter=None):
     try:
         with open(path, "rb", opener=opener) as handle:
             handle.seek(start)
-            return start, handle.read(size - start)
+            return start, metered(handle, size - start, meter)
     except OSError:
         return None
 
@@ -969,10 +991,12 @@ def last_newline_in(chunks, fallback):
     return found
 
 
-def file_chunks(spec, path, size, mtime, prev, opener=None):
-    """(reset, [(offset, bytes)], Shipped or None) for one file, or a
-    reason string to omit it. `prev` is SHIPPED's entry, or None. Every
-    read opens the file through `opener` (see shipped_opener)."""
+def file_chunks(spec, path, size, mtime, prev, opener=None, meter=None):
+    """(reset, [(offset, bytes)], Shipped or None) for one file, or what to
+    omit it for: a reason string, or OVERSIZED or INCOMPLETE when it was
+    read for a complete record and holds none. `prev` is SHIPPED's entry,
+    or None. Every read opens the file through `opener` (see
+    shipped_opener) and adds to `meter` (see metered)."""
     if spec.mode == "listing":
         return False, [], None
     if spec.mode == "whole" and size > WHOLE_MAX_BYTES:
@@ -982,26 +1006,28 @@ def file_chunks(spec, path, size, mtime, prev, opener=None):
     if decision == "none":
         return False, [], prev
     if spec.mode == "whole":
-        found = whole_chunk(path, size, opener)
+        found = whole_chunk(path, size, opener, meter)
         return omission_reason(found) or (
             True, [found], Shipped(size, mtime, None, None))
     if decision == "growth":
-        found = growth_chunk(path, prev.size, size, opener)
+        found = growth_chunk(path, prev.size, size, opener, meter)
         reason = omission_reason(found)
         if reason:
             return reason
         if growth_is_mirrored(prev, size, found[1], spec.tail_start):
             return False, [found], Shipped(
                 size, mtime, prev.covered, last_newline_in([found], prev.last_newline))
-    tail = tail_chunk(path, size, spec.tail_start, opener)
+    tail = tail_chunk(path, size, spec.tail_start, opener, meter)
+    if tail in (OVERSIZED, INCOMPLETE):
+        return tail
     reason = omission_reason(tail)
     if reason:
         return reason
     chunk, covered = tail
     chunks = [chunk]
     if spec.mode == "head_tail":
-        head = (stamped_head_chunk(path, size, opener=opener) if spec.stamped_head
-                else head_chunk(path, size, opener))
+        head = (stamped_head_chunk if spec.stamped_head else head_chunk)(
+            path, size, opener=opener, meter=meter)
         reason = omission_reason(head)
         if reason:
             return reason
@@ -1462,14 +1488,17 @@ def stat_entry(path, info):
     return {"path": path, "mtime": info.st_mtime, "created": created_time(info)}
 
 
-# What one snapshot takes from any one home, and in all. Each home's owner
+# What one snapshot reads from any one home, and in all. Each home's owner
 # decides how much state it holds, and a file over a budget is read whole
 # into memory and then base64 inside one reply line, so without these a few
 # sparse files could grow the root helper by gigabytes and push the reply
-# past the Mac's line cap, failing every user's view of the host. A file
-# left over is omitted, so the Mac keeps what it has, and ships on a later
-# snapshot: anything already shipped costs nothing to list again. One home
-# fits a whole file at WHOLE_MAX_BYTES, and the total fits two such homes.
+# past the Mac's line cap, failing every user's view of the host. It is what
+# is read that counts, whether or not any of it ships: files that end in an
+# omission once cost nothing here and hundreds of megabytes of reading. A
+# file left over is omitted, so the Mac keeps what it has, and ships on a
+# later snapshot: anything already shipped costs nothing to list again. One
+# home fits a whole file at WHOLE_MAX_BYTES, and the total fits two such
+# homes.
 HOME_BYTES_BUDGET = 20 * 1024 * 1024
 SNAPSHOT_BYTES_BUDGET = 48 * 1024 * 1024
 MAX_FILES_PER_HOME = 4096
@@ -1607,23 +1636,26 @@ def path_text(path, reason=None):
 
 
 def read_cost(spec, info, prev):
-    """The most a file's chunks can hold this snapshot: nothing when it is
-    unchanged since it last shipped, its size when shipped whole, and at
-    most a head and the widest tail otherwise."""
+    """The most a file can take to read this snapshot: nothing when it is
+    unchanged since it last shipped or too large to ship, its size when
+    shipped whole, and the widest tail, with a head where one ships,
+    otherwise. Growth read and then found not to be enough comes on top."""
     if spec.mode == "listing":
         return 0
     if ship_decision(prev.size if prev else None, prev.mtime if prev else None,
                      info.st_size, info.st_mtime) == "none":
         return 0
     if spec.mode == "whole":
-        return info.st_size
-    return min(info.st_size, MAX_TAIL_BYTES + MAX_HEAD_BYTES)
+        return info.st_size if info.st_size <= WHOLE_MAX_BYTES else 0
+    head = min(info.st_size, MAX_HEAD_BYTES) if spec.mode == "head_tail" else 0
+    return min(info.st_size, MAX_TAIL_BYTES) + head
 
 
-def manifest(now, warnings, shipped_before, places=None):
+def manifest(now, warnings, shipped_before, barren=None, places=None):
     """files, dirs, omitted, and the SHIPPED map to commit if the snapshot
-    that asked for them completes. It never touches SHIPPED itself. `places`,
-    when given, is filled with the PLACE_IN_TURN to commit beside it."""
+    that asked for them completes. It never touches SHIPPED itself. `barren`
+    and `places`, when given, are filled with the BARREN and PLACE_IN_TURN
+    to commit beside it."""
     deadline = time.monotonic() + FILE_BUDGET_SECONDS
     # What could not be looked at stays with each home's walk, so it counts
     # against its own home.
@@ -1705,10 +1737,20 @@ def manifest(now, warnings, shipped_before, places=None):
                     continue
                 dirs[path] = stat_entry(path, info)
             else:
-                cost = read_cost(spec, info, shipped_before.get(path))
                 if listed[home] >= MAX_FILES_PER_HOME:
                     omit(home, path, "over its home's file budget")
                     continue
+                # Counted however it ends, or files that all end in an
+                # omission would never reach the limit.
+                listed[home] += 1
+                known = BARREN.get(path)
+                if known is not None \
+                        and (known.size, known.mtime) == (info.st_size, info.st_mtime):
+                    omit(home, path, known.reason)
+                    if barren is not None:
+                        barren[path] = known
+                    continue
+                cost = read_cost(spec, info, shipped_before.get(path))
                 own = spent[home] + cost > HOME_BYTES_BUDGET
                 if cost and (own or spent_total + cost > SNAPSHOT_BYTES_BUDGET):
                     walk.cut_off = walk.cut_off or not own
@@ -1717,11 +1759,18 @@ def manifest(now, warnings, shipped_before, places=None):
                 # One file's failure is that file's omission, never the
                 # snapshot's: a user who can plant a file must not be able
                 # to blind the host for everyone.
+                meter = [0]
                 try:
                     result = file_chunks(spec, path, info.st_size, info.st_mtime,
-                                         shipped_before.get(path), walk.opener)
+                                         shipped_before.get(path), walk.opener, meter)
                 except Exception as error:
                     result = "cannot read: %s" % type(error).__name__
+                spent[home] += meter[0]
+                spent_total += meter[0]
+                if result in (OVERSIZED, INCOMPLETE):
+                    result = omission_reason(result)
+                    if barren is not None:
+                        barren[path] = Barren(info.st_size, info.st_mtime, result)
                 # Omitting the file says nothing about the session, which is
                 # recoverable on the next poll. Shipping it empty would wipe
                 # the Mac's copy and delete its row, which is not.
@@ -1732,10 +1781,6 @@ def manifest(now, warnings, shipped_before, places=None):
                 if not take(home, 1 + len(chunks),
                             path_text(path) + CHUNK_TEXT_OVERHEAD * len(chunks)):
                     continue
-                taken = sum(len(data) for _, data in chunks)
-                spent[home] += taken
-                spent_total += taken
-                listed[home] += 1
                 item = stat_entry(path, info)
                 item.update({
                     "size": info.st_size,
@@ -2902,8 +2947,8 @@ def snapshot():
     warnings = []
     home_omitted = []
     homes = home_entries(warnings, home_omitted)
-    places = {}
-    files, dirs, omitted, shipped = manifest(now, warnings, SHIPPED, places)
+    barren, places = {}, {}
+    files, dirs, omitted, shipped = manifest(now, warnings, SHIPPED, barren, places)
     # An unlistable home can also surface from the manifest's own walk, so
     # each path is reported once.
     named = set(item["path"] for item in home_omitted)
@@ -2948,10 +2993,9 @@ def snapshot():
     # Last, after everything that can raise. A snapshot that fails never
     # reaches the Mac, so it must not count its chunks as shipped either, or
     # the next one would send growth on top of bytes the mirror never got.
-    SHIPPED.clear()
-    SHIPPED.update(shipped)
-    PLACE_IN_TURN.clear()
-    PLACE_IN_TURN.update(places)
+    for memory, after in ((SHIPPED, shipped), (BARREN, barren), (PLACE_IN_TURN, places)):
+        memory.clear()
+        memory.update(after)
     return payload
 
 
