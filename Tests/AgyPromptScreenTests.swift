@@ -178,6 +178,16 @@ struct AgyPromptScreenTests {
 
     private let touch = Request.command("touch /work/app/one")
 
+    /// A gate of each kind, and the request it draws.
+    private let oneOfEach: [(Request, String)] = [
+        (.command("touch /work/app/one"), AgyScreen.command("touch /work/app/one")),
+        (.fileRead(path: "/work/x"), AgyScreen.file(["Read: /work/x"])),
+        (.url("https://example.com/page"), AgyScreen.page("https://example.com/page")),
+        (.create(path: "/work/x", content: "a\nb"), AgyScreen.creation("/work/x", AgyScreen.numbered(["a", "b"]))),
+        (.question(text: "Go on?", options: ["Approve", "Deny"]),
+         AgyScreen.question(["Go on?"], ["Approve", "Deny", "Write-in..."])),
+    ]
+
     private func answer(_ allow: Bool, _ request: Request, _ screen: String) -> PromptAnswer? {
         try? AgyPromptScreen.answer(allow: allow, request: request, screen: screen).get()
     }
@@ -240,8 +250,8 @@ struct AgyPromptScreenTests {
         expectRefused(touch, screen)
     }
 
-    /// The question as it was captured, whose screen begins at its own row,
-    /// and with the header and rule agy draws above it.
+    /// The question as it was captured, under the header and rule agy always
+    /// draws above it and the capture left out.
     @Test func theCapturedQuestionIsAnswered() throws {
         let rows = [
             "Question 1/1: Do you approve writing the notes? ", " ",
@@ -249,14 +259,14 @@ struct AgyPromptScreenTests {
             "  ↑/↓ Navigate · enter Select · esc Skip ", AgyScreen.status(292), "",
         ]
         let notes = Request.question(text: "Do you approve writing the notes?", options: ["Approve", "Deny"])
-        expectKeys(notes, rows.joined(separator: "\n"), approve: ["\n"], deny: ["DOWN", "\n"])
         let whole = (AgyScreen.transcript + ["Question ", AgyScreen.rule(292), " "] + rows).joined(separator: "\n")
         expectKeys(notes, whole, approve: ["\n"], deny: ["DOWN", "\n"])
         let found = try #require(answer(true, notes, whole))
         #expect(found.rows.first == "Question")
         #expect(found.rows.count == 11)
-        // Anything else directly above it is not agy's frame.
-        for above in [["some text"], [""], [AgyScreen.rule(292), ""], ["Command", AgyScreen.rule(292), ""],
+        // Anything else directly above it is not agy's frame, and with
+        // nothing there it may be the end of a question of many rows.
+        for above in [[], ["some text"], [""], [AgyScreen.rule(292), ""], ["Command", AgyScreen.rule(292), ""],
                       ["Question", ""], ["Question", AgyScreen.rule(292), "some text"]] {
             let screen = (above + rows).joined(separator: "\n")
             expectRefused(notes, screen, "\(above)")
@@ -868,18 +878,24 @@ struct AgyPromptScreenTests {
                    approve: ["\n"], deny: walk("DOWN", 4))
     }
 
+    /// agy drops the first rows of a frame taller than the terminal. What is
+    /// left of one no longer shows that it is agy's.
+    @Test func aFrameWithItsTopOffTheScreenIsRefused() {
+        for (request, screen) in oneOfEach {
+            let frame = PromptScreen.rows(screen).dropFirst(AgyScreen.transcript.count)
+            #expect(keys(true, request, (["x"] + frame).joined(separator: "\n")) == ["\n"], "\(request)")
+            for gone in 1..<frame.count {
+                let rest = frame.dropFirst(gone).joined(separator: "\n")
+                expectRefused(request, rest, "\(gone) rows gone, \(request)")
+                #expect(!AgyPromptScreen.showsGate(rest), "\(gone) rows gone, \(request)")
+            }
+        }
+    }
+
     /// Any row between the header and the hint gone, twice there, or
     /// changed is not the gate that was read.
     @Test func everyRowOfTheFrameCounts() throws {
-        let screens: [(Request, String)] = [
-            (touch, AgyScreen.command("touch /work/app/one")),
-            (.fileRead(path: "/work/x"), AgyScreen.file(["Read: /work/x"])),
-            (.url("https://example.com/page"), AgyScreen.page("https://example.com/page")),
-            (.create(path: "/work/x", content: "a\nb"), AgyScreen.creation("/work/x", AgyScreen.numbered(["a", "b"]))),
-            (.question(text: "Go on?", options: ["Approve", "Deny"]),
-             AgyScreen.question(["Go on?"], ["Approve", "Deny", "Write-in..."])),
-        ]
-        for (request, screen) in screens {
+        for (request, screen) in oneOfEach {
             let rows = PromptScreen.rows(screen)
             let start = AgyScreen.transcript.count
             #expect(answer(true, request, screen)?.rows == Array(rows[start...]))

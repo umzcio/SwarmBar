@@ -41,6 +41,9 @@ import Foundation
 /// - what a carriage return goes back over, control sequences and the text
 ///   in them, characters that take no room, spaces at the end of a line and
 ///   a line break at the end of a file.
+/// - the first rows of a frame taller than the terminal. The last ones of a
+///   long question or path can spell a whole frame, rule and all, and leave
+///   only that on the screen.
 /// - the arguments no gate names, such as the directory a command runs in.
 /// - whose prompt it is: a subagent's question, opened in its panel, is
 ///   drawn exactly as the conversation's own.
@@ -83,7 +86,8 @@ enum AgyPromptScreen {
     }
 
     /// Whether the screen ends in agy's own gate or question at all, whatever it asks.
-    /// Not while somebody writes an amendment into it, which Enter would send.
+    /// Not while somebody writes an amendment into it, which Enter would send, and
+    /// not one taller than the terminal, so a false does not say nothing is asked.
     nonisolated static func showsGate(_ screen: String) -> Bool { (try? gate(on: screen)) != nil }
 
     // MARK: - What answers a request
@@ -98,9 +102,9 @@ enum AgyPromptScreen {
         /// Refuses this one call, and saves no rule.
         let deny: String
         /// What the frame's own row opens with, and no other row on the
-        /// screen may. The request is text the agent chose, and one that
-        /// spells a smaller frame inside the real one still has the real
-        /// row above it.
+        /// screen may. The request is text the agent chose, and can spell a
+        /// smaller frame inside the real one. The real row above it gives
+        /// that away, unless it has left the top of the screen.
         let opening: String
 
         static let command = Form(
@@ -289,18 +293,19 @@ enum AgyPromptScreen {
         guard top >= 0 else { throw Refusal("nothing stands above the options") }
 
         // Over that the rule, as wide as the terminal, and the header. The
-        // widest row tells how wide that is: agy's status line fills it, and
-        // no row of a request can be wider than the rule.
+        // widest row tells how wide that is, since agy's status line fills
+        // it. A request can spell a rule of its own but no wider one, and
+        // under one as wide the gate's opening row is there twice.
         var columns = rows[top...].reduce(0) { max($0, $1.count) }
         let start: Int, title: String?, body: Range<Int>
         if isQuestion(rows[top]) {
-            // The one question captured begins its screen at this row, so a
-            // screen that does is read from here.
+            // Without them this may be a late row of a question longer than
+            // the terminal, spelling another one.
             if top > 2 { columns = max(columns, rows[top - 2].count) }
-            guard top == 0 || top > 2 && rows[top - 1].isEmpty && isRule(rows[top - 2], spanning: columns)
-                    && same(rows[top - 3], "Question")
+            guard top > 2, rows[top - 1].isEmpty, isRule(rows[top - 2], spanning: columns),
+                  same(rows[top - 3], "Question")
             else { throw Refusal("the question is not under its header and rule") }
-            (start, title, body) = (max(0, top - 3), nil, top..<(first - 1))
+            (start, title, body) = (top - 3, nil, top..<(first - 1))
         } else {
             // A title, unless the search for one ran off the screen.
             guard top > 1, rows[top - 1].isEmpty else {
