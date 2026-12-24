@@ -214,8 +214,10 @@ enum RemoteDiscovery {
             }
             // Only the home's own user's processes. A root process sharing
             // a working directory with a session under /home/u must not
-            // mark that session alive or lend it a pid.
-            let records = snapshot.processes.filter { $0.user == home.user }
+            // mark that session alive or lend it a pid. By bytes, as the
+            // host tells accounts apart: a String equals another whose
+            // accents are composed differently.
+            let records = snapshot.processes.filter { $0.user.utf8.elementsEqual(home.user.utf8) }
             let facts = RemoteProcessFacts(
                 processes: records, failed: snapshot.processesFailed, mirror: mirror)
             warnings += facts.unreadablePids.map {

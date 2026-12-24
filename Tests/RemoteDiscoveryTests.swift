@@ -410,6 +410,27 @@ struct RemoteDiscoveryMirrorTests {
         #expect(seen.pid == 300)
     }
 
+    /// Two accounts whose names differ only in how an accent is composed
+    /// are equal as Strings, and each could then name the other's process
+    /// in a session record of its own.
+    @Test func aProcessOfALikeNamedUserIsNotThisHomes() throws {
+        defer { try? FileManager.default.removeItem(at: mirror.root) }
+        try writeKimiSession()
+        func pid(owner: String, running: String) -> pid_t? {
+            let kimi = Rig.record(300, "kimi-code", cwd: "/home/u/proj")
+            let process = RemoteProcessRecord(
+                pid: kimi.pid, ppid: 1, user: running, comm: kimi.comm, args: kimi.args, cwd: kimi.cwd,
+                tty: "pts/1", pane: nil, open: [], openFailed: false, screen: nil)
+            return discover(snapshot(homes: [RemoteHome(path: "/home/u", user: owner)], processes: [process]))
+                .sessions[.kimiCode]?.first?.pid
+        }
+        let composed = "ren\u{E9}e", decomposed = "rene\u{301}e"
+        #expect(pid(owner: composed, running: composed) == 300)
+        #expect(pid(owner: decomposed, running: decomposed) == 300)
+        #expect(pid(owner: composed, running: decomposed) == nil)
+        #expect(pid(owner: decomposed, running: composed) == nil)
+    }
+
     /// find_01BavP8BeTkYG8rvykxoMueh: a Grok session that died at its
     /// prompt leaves its pid in active_sessions.json. Another agent that
     /// later holds the number, or a newer grok, must not lend the row a pid.
