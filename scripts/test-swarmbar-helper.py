@@ -2150,11 +2150,16 @@ class SnapshotTimeTests(unittest.TestCase):
             listed = self.listed(snap, home)
             self.assertEqual(len([path for path in listed if "events" in path]), 60, name)
             self.assertEqual(len([path for path in listed if path.endswith("/p/s.jsonl")]), 8, name)
-        # All there is, not all it asks for.
-        with self.slowed("claude_root", [home], 4):
-            snap, took = self.snapshot()
-        self.assertLessEqual(took, helper.FILE_BUDGET_SECONDS + 4)
-        self.assertIn("time", self.reason(snap, home))
+        # All there is, for both together, and past that it is the home that
+        # is named: there is no other to take turns with.
+        for seconds, each in ((4, 0), (0.25, 0.5)):
+            forget_snapshots()
+            with self.slowed("claude_root", [home], seconds), self.slowed("file_chunks", [home], each):
+                snap, took = self.snapshot()
+            self.assertLessEqual(took, helper.FILE_BUDGET_SECONDS + max(seconds, each))
+            self.assertIn("time", self.reason(snap, home))
+            self.assertEqual(len(snap["warnings"]), 1)
+            self.assertIn(home + " ", snap["warnings"][0])
 
     def test_a_home_cut_short_is_named_in_a_warning(self):
         # The Mac keeps what it has wherever the helper could not look, and

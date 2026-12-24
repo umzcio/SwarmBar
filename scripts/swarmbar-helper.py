@@ -435,7 +435,7 @@ def home_claude_roots(home, walk, warnings):
     except OSError:
         return []
     if not whole:
-        walk.stop("more than %d entries at its top level, not looked at" % MAX_ROOT_LISTING)
+        walk.stop("more than %d entries at its top level, the rest not listed" % MAX_ROOT_LISTING)
         return []
     # The home's owner chooses how many names warn here, and the Mac counts
     # every warning, so only a share is named and the rest are counted.
@@ -1979,13 +1979,18 @@ def manifest(now, warnings, shipped_before, barren=None, turns=None, held=None, 
     # The Mac keeps what it has of whatever is omitted and says nothing of
     # it, so these are the one word a person can find about rows that are
     # old or missing. A home with more than a limit of its own allows is
-    # named. Which homes a total leaves out changes every time, and the Mac
+    # named, and so is a host's only home, which has every total to itself.
+    # Which of several a total leaves out changes every time, and the Mac
     # logs all of the warnings again whenever one does, so those are not.
+    takes_turns = False
     for home, walk in walks.items():
-        if walk.short:
+        short = walk.short or (walk.stopped if len(walks) == 1 else None)
+        if short:
             warnings.append("home %s only partly looked at, so its rows may be out of date: %s"
-                            % (home, walk.short))
-    if any(walk.stopped and not walk.short for walk in walks.values()):
+                            % (home, short))
+        elif walk.stopped:
+            takes_turns = True
+    if takes_turns:
         warnings.append("not every home fits in one snapshot, so they take turns and their rows "
                         "may be out of date")
     if turns is not None:
