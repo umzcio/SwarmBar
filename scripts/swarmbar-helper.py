@@ -378,11 +378,37 @@ def home_dirs():
     directories it cannot read. Either way a directory is a home only when
     owned_home says so, and that holds for discovery, the probe, the hook
     homes and setup writes alike.
+
+    Each home is listed once, however many names lead to it. A rename that
+    leaves the old name a link to the new gave one account two homes, so
+    most of its sessions were listed twice. And names that differ only in
+    case are one directory on the Mac, which takes two homes there for two
+    accounts and reads neither (RemoteMirror.sharedHomes).
     """
     override = os.environ.get("SWARMBAR_HELPER_HOMES")
     if override:
         return [h for h in override.split(":") if h and os.path.isdir(h)]
-    return [h for h in home_candidates() if owned_home(h)]
+    named = collections.OrderedDict()
+    for path in home_candidates():
+        if owned_home(path):
+            named.setdefault(os.path.realpath(path), []).append(path)
+    return [names[0] if len(names) == 1 else home_name(real, names)
+            for real, names in named.items()]
+
+
+def home_name(real, names):
+    """Which of `names`, all leading to the directory `real`, a home goes
+    by. What its owner's passwd entry says comes first: that is $HOME to
+    their agents, whose own records spell the paths in it so, and the Mac
+    reads a Kimi session only from beneath the home's name. Then the
+    directory's own name, then the first."""
+    given = None
+    try:
+        import pwd
+        given = os.path.normpath(pwd.getpwuid(os.stat(real).st_uid).pw_dir)
+    except (ImportError, KeyError, OSError):
+        pass
+    return next((name for name in (given, real) if name in names), names[0])
 
 
 def inside(path, directory):
@@ -946,6 +972,11 @@ SPECS = (
         Spec("opencode", ".local/share/opencode/opencode.db-wal", "whole", False),
         Spec("grok", ".grok/active_sessions.json", "whole", False),
         Spec("grok", ".grok/sessions/*/*/summary.json", "whole", True),
+        # In this order. The first says that a prompt is open, the second
+        # which call it is about, and the press is held to the first as it
+        # was read (grok_events_quiet). A prompt answered between the two
+        # reads leaves its mark past that. Read the other way round, the
+        # next prompt would stand beside the last call.
         Spec("grok", ".grok/sessions/*/*/events.jsonl", "tail", True),
         Spec("grok", ".grok/sessions/*/*/updates.jsonl", "tail", True),
         Spec("grok", ".grok/sessions/*/*/subagents/*", "dir", False),

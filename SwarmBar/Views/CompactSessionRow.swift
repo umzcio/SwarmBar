@@ -71,6 +71,9 @@ struct CompactSessionRow: View {
                 Text(badge)
                     .swarmFont(.meta)
                     .foregroundStyle(.tertiary)
+                    // Middle, so the account and the host both show.
+                    .lineLimit(1)
+                    .truncationMode(.middle)
                     .padding(.horizontal, 4)
                     .padding(.vertical, 1)
                     .background(.quaternary, in: RoundedRectangle(cornerRadius: 3))

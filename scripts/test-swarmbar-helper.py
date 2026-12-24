@@ -408,6 +408,20 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(offset + len(data), item["size"])
         self.assertLessEqual(len(data), helper.TAIL_BYTES)
 
+    def test_a_grok_sessions_events_are_read_before_its_calls(self):
+        # Two sessions, since each file's pattern takes in every session.
+        paths = [[self.put(".grok/sessions/s1/%s/%s.jsonl" % (session, name), self.many_records(3))
+                  for name in ("events", "updates")] for session in ("abc", "abd")]
+        read, chunks = [], helper.file_chunks
+
+        def noted(spec, path, *rest, **named):
+            read.append(path)
+            return chunks(spec, path, *rest, **named)
+        with mock.patch.object(helper, "file_chunks", side_effect=noted):
+            helper.snapshot()
+        for events, updates in paths:
+            self.assertLess(read.index(events), read.index(updates))
+
     def test_second_snapshot_ships_nothing_for_unchanged_file(self):
         path = self.put(self.EVENTS, self.many_records(10))
         helper.snapshot()
@@ -3274,6 +3288,39 @@ class ProtocolTests(unittest.TestCase):
         with mock.patch.dict(os.environ, env, clear=True), \
                 mock.patch.object(os, "geteuid", return_value=1000):
             self.assertEqual(helper.home_dirs(), [os.path.expanduser("~")])
+
+    def test_a_home_with_several_names_is_listed_by_one(self):
+        root = os.path.realpath(tempfile.mkdtemp(prefix="swarmbar-names-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        links = [os.path.join(root, name) for name in ("a", "b")]
+        real, other = os.path.join(root, "m"), os.path.join(root, "z")
+        for home in (real, other):
+            os.mkdir(home)
+        for link in links:
+            os.symlink(real, link)
+        env = dict(os.environ)
+        env.pop("SWARMBAR_HELPER_HOMES", None)
+
+        def homes(candidates, entry):
+            with mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(helper, "owned_home", return_value=True), \
+                    mock.patch.object(helper, "home_candidates", return_value=candidates), \
+                    mock.patch("pwd.getpwuid", side_effect=entry):
+                return helper.home_dirs()
+
+        def named(directory):
+            return lambda uid: mock.Mock(pw_dir=directory)
+        every = links + [real, other]
+        # By what its owner's own entry calls it, wherever that sorts and
+        # whether or not that is a link: it is how their agents spell it.
+        self.assertEqual(homes(every, named(real)), [real, other])
+        self.assertEqual(homes(every, named(links[1])), [links[1], other])
+        self.assertEqual(homes(every, named(links[1] + "/")), [links[1], other])
+        # An entry spelled some other way, or gone since: the directory's
+        # own name, else the first of the links.
+        for entry in (named("/elsewhere/m"), KeyError("no such uid")):
+            self.assertEqual(homes(every, entry), [real, other])
+            self.assertEqual(homes(links + [other], entry), [links[0], other])
 
 
 PS_SAMPLE = (
@@ -8643,6 +8690,32 @@ class ProbeTests(unittest.TestCase):
         self.assertIn(bad, [o["path"] for o in result["omitted"]])
         self.assertTrue(any(bad in w for w in result["warnings"]), result["warnings"])
         self.assertTrue(any(bad in w for w in self.probe()["warnings"]))
+
+    def test_a_renamed_home_and_the_link_left_behind_are_one_home(self):
+        # Taken for two, both of the one account, most of its sessions were
+        # listed twice and two hubs served the one hook socket. Where the
+        # names differ only in case they are one directory on the Mac, which
+        # took them for two accounts sharing it and read neither.
+        self.populate()
+        link = os.path.join(self.root, "home", "old")
+        os.symlink(self.home, link)
+        owner = mock.Mock(pw_name="u", pw_uid=os.getuid(), pw_gid=os.getgid(), pw_dir=self.home)
+        with mock.patch.dict(os.environ, {}), \
+                mock.patch.object(helper, "home_candidates", return_value=[link, self.home]), \
+                mock.patch("pwd.getpwall", return_value=[owner]), \
+                mock.patch("pwd.getpwuid", return_value=owner), \
+                mock.patch.object(helper, "run_command", FakeRunner(ps="")):
+            os.environ.pop("SWARMBAR_HELPER_HOMES")
+            result = helper.snapshot()
+            hubs = helper.hook_homes()
+            probed = helper.probe()
+        self.assertEqual([home["path"] for home in result["homes"]], [self.home])
+        self.assertEqual(sorted(record["path"] for record in result["files"]), [
+            os.path.join(self.home, ".claude/projects/-home-u-work/s1.jsonl"),
+            os.path.join(self.home, ".codex/sessions/2026/01/01/rollout-a.jsonl")])
+        self.assertEqual(result["omitted"], [])
+        self.assertEqual(hubs, [self.home])
+        self.assertEqual([home["path"] for home in probed["homes"]], [self.home])
 
     def test_probe_hashes_itself_only_when_run_from_a_file(self):
         script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "swarmbar-helper.py")

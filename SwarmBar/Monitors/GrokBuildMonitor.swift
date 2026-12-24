@@ -413,30 +413,38 @@ enum GrokAnswerCheck {
     /// opening, closing or changing phase, so the check runs on the host in
     /// the same step as the press, not only here a round trip earlier.
     ///
-    /// The size is read before the prompt. A snapshot landing in between
-    /// can only make the prompt newer than the size, and the helper then
-    /// checks more of the file, never less.
+    /// The helper looks at that one file, so the size must never take in a
+    /// request that the prompt beside it does not name. Both are read with
+    /// no snapshot landing in between, and only from files the newest one
+    /// read: which call a prompt is about is told from another file than
+    /// the prompt itself (RemoteStateVouch.readsGrokPrompt). Nil otherwise,
+    /// though the row was vouched for: a poll can have written its snapshot
+    /// here and not yet reached the row.
     nonisolated static func remoteBinding(
         sessionID: UUID, hostID: UUID, homes: [String], mirror: RemoteMirror
     ) -> (prompt: ApprovalPrompt?, events: RemoteEventsAnchor)? {
-        var found: [(home: String, dir: URL)] = []
-        for home in homes {
-            guard let local = mirror.local(home),
-                  let dir = GrokBuildMonitor.sessionDir(
-                    id: sessionID, root: GrokBuildMonitor.defaultRoot(home: local),
-                    rowID: { RemoteIdentity.sessionID(hostID: hostID, home: home, localID: $0) })
-            else { continue }
-            found.append((home, dir))
+        mirror.betweenSnapshots { read in
+            var found: [(home: String, dir: URL)] = []
+            for home in homes {
+                guard let local = mirror.home(home),
+                      let dir = GrokBuildMonitor.sessionDir(
+                        id: sessionID, root: GrokBuildMonitor.defaultRoot(home: local),
+                        rowID: { RemoteIdentity.sessionID(hostID: hostID, home: home, localID: $0) })
+                else { continue }
+                found.append((home, dir))
+            }
+            guard found.count == 1, let (home, dir) = found.first else { return nil }
+            // Built from the names, not from the mirror path, which the file
+            // system may have spelled differently (/var against /private/var).
+            let cwdName = dir.deletingLastPathComponent().lastPathComponent
+            let directory = (home.hasSuffix("/") ? String(home.dropLast()) : home)
+                + "/.grok/sessions/\(cwdName)/\(dir.lastPathComponent)"
+            let events = dir.appendingPathComponent("events.jsonl")
+            guard RemoteStateVouch.readsGrokPrompt(read, home: home, directory: directory),
+                  let size = (try? FileManager.default.attributesOfItem(atPath: events.path))?[.size] as? Int
+            else { return nil }
+            return (GrokBuildMonitor.pendingPrompt(dir: dir),
+                    RemoteEventsAnchor(path: directory + "/events.jsonl", size: size))
         }
-        guard found.count == 1, let (home, dir) = found.first else { return nil }
-        let events = dir.appendingPathComponent("events.jsonl")
-        guard let size = (try? FileManager.default.attributesOfItem(atPath: events.path))?[.size] as? Int
-        else { return nil }
-        // Built from the names, not from the mirror path, which the file
-        // system may have spelled differently (/var against /private/var).
-        let cwdName = dir.deletingLastPathComponent().lastPathComponent
-        let path = (home.hasSuffix("/") ? String(home.dropLast()) : home)
-            + "/.grok/sessions/\(cwdName)/\(dir.lastPathComponent)/events.jsonl"
-        return (GrokBuildMonitor.pendingPrompt(dir: dir), RemoteEventsAnchor(path: path, size: size))
     }
 }

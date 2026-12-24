@@ -397,6 +397,14 @@ extension RemoteMonitorSupervisor: RemoteActing {
         tool == .codex || tool == .antigravity
     }
 
+    /// Tools whose request is told from files the mirror may hold only an
+    /// old copy of, so a row takes keys only while the newest poll read them
+    /// (RemoteStateVouch). Grok's needs no state read after the click as
+    /// well: the helper holds the press to what its events said then.
+    nonisolated static func needsVouch(_ tool: AgentTool) -> Bool {
+        needsStateAfterClick(tool) || tool == .grokBuild
+    }
+
     /// Asks the host's monitor for a poll now and waits until one that sent
     /// its request after this call has synced the tool's rows. False when
     /// none does in time (a failing, paused or disabled host), and then
@@ -474,9 +482,9 @@ extension RemoteMonitorSupervisor: RemoteActing {
                 in: processes, homes: snapshot.homes)
         } else {
             guard let pid = session.pid, !sharesPid(session) else { return nil }
-            process = processes.first { $0.pid == Int(pid) && $0.user == owner }
+            process = processes.first { $0.pid == Int(pid) && $0.isRun(by: owner) }
         }
-        guard let process, process.user == owner, let pane = process.pane,
+        guard let process, process.isRun(by: owner), let pane = process.pane,
               ProbeResult.tool(forProcess: process.comm) == session.tool,
               !Self.pidFromOwnRecord(session.tool) || process.startedAt != nil
         else { return nil }
@@ -503,8 +511,9 @@ extension RemoteMonitorSupervisor: RemoteActing {
     }
 
     /// `paneTarget`, for an approval: also nil when approvals are off for
-    /// this tool on this host, its keystroke switch is off, or, for Codex
-    /// and Antigravity, the newest poll did not read the row's state files.
+    /// this tool on this host, its keystroke switch is off, or, for Codex,
+    /// Grok and Antigravity, the newest poll did not read the row's state
+    /// files.
     private func keystrokeTarget(for session: AgentSession) -> PaneTarget? {
         guard let target = paneTarget(for: session, forAnswer: true) else { return nil }
         let connection = target.connection
@@ -512,12 +521,12 @@ extension RemoteMonitorSupervisor: RemoteActing {
         // approvals off in Settings applies at once without a restart.
         let off = registry.host(id: connection.host.id)?.approvalsOff ?? connection.host.approvalsOff
         guard !off.contains(session.tool) else { return nil }
-        // A Codex or Antigravity row drawn from a mirror copy the newest
-        // poll did not read (its file omitted, too large, or left for a
-        // later snapshot) may show a request the session has since moved
-        // past, and its keys name no request. It points to the terminal
-        // until a snapshot ships that file again.
-        if Self.needsStateAfterClick(session.tool),
+        // A Codex, Grok or Antigravity row drawn from a mirror copy the
+        // newest poll did not read (its file omitted, too large, left out
+        // here, or left for a later snapshot) may show a request the session
+        // has since moved past, and its keys name no request. It points to
+        // the terminal until a snapshot ships that file again.
+        if Self.needsVouch(session.tool),
            !connection.vouchedSessions.contains(session.id) {
             return nil
         }
