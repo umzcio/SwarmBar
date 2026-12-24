@@ -142,6 +142,11 @@ final class RemoteWizardModel {
     static let nothingToInstall = "Nothing to install. Answers are keystrokes in tmux."
     /// ps failed, so which sessions are in tmux is unknown, not none.
     static let tmuxUnknown = "SwarmBar couldn't list the processes on this host, so it can't tell which sessions are in tmux."
+    /// An undo that isn't for every home the host is watched for.
+    static let homesLeftOutOfUndo =
+        "This plan leaves out homes that SwarmBar couldn't read. Its changes may still be in them."
+    static let otherHomesNotUndone =
+        "SwarmBar can't look at the other users' homes right now. Its changes may still be in them."
     nonisolated static let sudoersPath = "/etc/sudoers.d/swarmbar"
     /// Answered with keystrokes or walked by label, so nothing is installed
     /// for them.
@@ -532,9 +537,36 @@ final class RemoteWizardModel {
     }
 
     /// What the sheet says where a path has no change to list. Never that
-    /// the host needs none while the command has one the agent can't make.
+    /// the host needs none while the command has one the agent can't make,
+    /// or while there are homes the plan is not for.
     func nothingListed(for alias: String) -> String {
-        commandOnlyChanges(for: alias).isEmpty ? "Nothing to change on this host." : "Nothing for the agent to change."
+        if !commandOnlyChanges(for: alias).isEmpty { return "Nothing for the agent to change." }
+        return coversEveryHome(alias)
+            ? "Nothing to change on this host." : "Nothing to change in the homes SwarmBar could read."
+    }
+
+    /// Whether the host's plan is for every home it is watched for. For
+    /// every user that takes root's view, or a login that is root itself:
+    /// planned from any other login's own, the rest were not looked at.
+    private func coversEveryHome(_ alias: String) -> Bool {
+        guard let plan = plans[alias], let input = inputs[alias], !plan.homesLeftOut else { return false }
+        return plan.watchAs == .loginUser || input.root != nil || input.user?.euid == 0
+    }
+
+    /// What setting this host up is for, as the pick says it. Some of it is
+    /// nothing the changes in step 3 could tell or clear, such as a home
+    /// that couldn't be read, and without it a host that never got done said
+    /// only that there was nothing to change. None of it holds up an undo.
+    func reasons(for alias: String) -> [String] {
+        guard mode == .setUp, case .needsSetup(let reasons)? = rows.first(where: { $0.id == alias })?.assessment?.status
+        else { return [] }
+        return reasons
+    }
+
+    /// Why an undo with nothing left to remove still isn't done.
+    func undoWarning(for alias: String) -> String? {
+        guard mode == .undo, let plan = plans[alias], !coversEveryHome(alias) else { return nil }
+        return plan.homesLeftOut ? Self.homesLeftOutOfUndo : Self.otherHomesNotUndone
     }
 
     /// The probe a host is judged on as it is watched, and the account
@@ -931,7 +963,8 @@ final class RemoteWizardModel {
             }
             setPlan(plan, for: alias)
         } catch SetupPlanner.PlanError.noHome(let who) {
-            setRow(alias) { $0.problem = Self.noHomeMessage(user: who) }
+            let problem = probe.homesLeftOut ? HostAssessment.homesLeftOutReason : Self.noHomeMessage(user: who)
+            setRow(alias) { $0.problem = problem }
             return
         } catch {
             setRow(alias) { $0.problem = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription }
@@ -982,14 +1015,16 @@ final class RemoteWizardModel {
     }
 
     /// Setting up is done when the assessment says Ready. Undoing is done
-    /// when a fresh look leaves nothing for the helper to remove.
+    /// when a fresh look at every watched home leaves nothing to take out:
+    /// not one that missed a home, nor one that leaves a config for the
+    /// person to edit, which still runs what an undo is to remove.
     private func isFinished(_ alias: String) -> Bool {
         switch mode {
         case .setUp:
             return rows.first { $0.id == alias }?.assessment?.status == .ready
         case .undo:
-            guard let plan = plans[alias] else { return false }
-            return !plan.changes.contains(where: \.isSent)
+            guard let plan = plans[alias], coversEveryHome(alias) else { return false }
+            return plan.changes.allSatisfy { $0.action == .skipped }
         }
     }
 

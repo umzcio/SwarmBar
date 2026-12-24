@@ -27,6 +27,11 @@ struct WizardSetupStep: View {
                 Text("Takes SwarmBar's hooks back out of this host. The host stays watched.")
                     .wizardMuted()
             }
+            let reasons = model.reasons(for: alias)
+            if !reasons.isEmpty {
+                Text(verbatim: reasons.joined(separator: "\n"))
+                    .wizardMuted()
+            }
             if row.isChecking {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
@@ -42,7 +47,7 @@ struct WizardSetupStep: View {
             if model.mode == .setUp {
                 watchSection(alias, row)
             }
-            if let warning = model.everyUserWarning(for: alias) {
+            if let warning = model.everyUserWarning(for: alias) ?? model.undoWarning(for: alias) {
                 WizardNotice(text: warning)
             }
             if let problem = row.problem {

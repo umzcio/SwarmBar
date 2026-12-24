@@ -505,6 +505,128 @@ struct RemoteWizardModelTests {
         #expect(registry.hosts.map(\.alias) == ["beta"])
     }
 
+    // MARK: Homes that were not looked at
+
+    private static let hook = SetupPlanner.claudeScript(home: "/home/v")
+    private static let vSettings = "/home/v/.claude/settings.json"
+
+    /// Root's reply for a host with a clean home u and a home v SwarmBar has
+    /// set up, read as it is off the wire. `odd` gives v one path past the
+    /// longest there can be, so nothing said of v can be used.
+    private static func everyUser(odd: Bool = false, setUp: Bool = true) throws -> ProbeResult {
+        let hooked = try ClaudeHookTransform.install("{}\n", scriptPath: hook, family: .remote)
+        let text = setUp ? hooked : "{}\n"
+        return try ProbeReplyTests.answered {
+            $0["user"] = "root"
+            $0["euid"] = 0
+            $0["sudo_ok"] = true
+            $0["homes"] = [["path": "/home/u", "user": "u"], ["path": "/home/v", "user": "v"]]
+            $0["tools"] = ["/home/u": [String](), "/home/v": ["claude"]]
+            $0["installed"] = ["/home/v": setUp ? ["claude"] : []]
+            $0["configs"] = ["/home/v": [
+                ["tool": "claude", "path": vSettings, "sha256": SetupPlannerTests.sha(text), "text": text],
+            ] + (odd ? [["tool": "claude", "path": "/home/v/" + String(repeating: "d/", count: 600) + "settings.json",
+                         "sha256": SetupPlannerTests.sha("{}\n"), "text": "{}\n"]] : [])]
+            $0["bridges"] = ["/home/v": setUp ? [
+                ["path": hook, "sha256": SetupPlannerTests.sha(SetupPlannerTests.bridges.claudeHook)],
+            ] : [[String: String]]()]
+        }
+    }
+
+    private func undo(_ outcomes: HostAssessmentInput...) async -> RemoteWizardModel {
+        services.outcomes = ["devbox": outcomes]
+        let (model, registry) = model()
+        registry.upsert(RemoteHost(alias: "devbox", watchAs: .everyUser))
+        await model.startUndo(alias: "devbox")
+        return model
+    }
+
+    /// Undo said "SwarmBar's changes were removed" of a host with a home it
+    /// had not looked at, where the hooks and their script were still in
+    /// place, and until then that there was nothing to change on the host.
+    @Test func undoIsNotDoneWhileAHomeWasLeftOut() async throws {
+        let login = Self.probe("devbox", sudo: true)
+        let model = await undo((login, try Self.everyUser(odd: true), nil), (login, try Self.everyUser(odd: true), nil),
+                               (login, try Self.everyUser(), nil), (login, try Self.everyUser(setUp: false), nil))
+        func expectUnfinished() {
+            #expect(model.step == .setup(hostIndex: 0))
+            #expect(!model.isUndone("devbox"))
+        }
+        #expect(model.plan(for: "devbox")?.changes == [])
+        #expect(model.nothingListed(for: "devbox") == "Nothing to change in the homes SwarmBar could read.")
+        #expect(model.undoWarning(for: "devbox") == RemoteWizardModel.homesLeftOutOfUndo)
+        await model.confirmPastedOrRan()
+        expectUnfinished()
+        // Looked at in full, that home still has all of it, and the undo is
+        // done once a look finds it gone.
+        await model.confirmPastedOrRan()
+        expectUnfinished()
+        #expect(model.undoWarning(for: "devbox") == nil)
+        #expect(model.sentChanges(for: "devbox").map(\.path) == [Self.vSettings, Self.hook])
+        await model.makeChanges()
+        #expect(model.step == .done)
+        #expect(model.isUndone("devbox"))
+    }
+
+    /// Nor while every other home went unseen because root's view did not
+    /// come back, whatever the reason, or while a config is left for the
+    /// person to edit and still runs the hook.
+    @Test func undoIsNotDoneOverWhatMayStillBeThere() async throws {
+        let sudo = Self.probe("devbox", sudo: true), narrow = Self.probe("devbox")
+        for outcome in [(sudo, nil, HostProblem.timedOut), (sudo, nil, nil), (narrow, nil, nil)] as [HostAssessmentInput] {
+            let model = await undo(outcome)
+            #expect(model.plan(for: "devbox")?.changes == [])
+            #expect(model.undoWarning(for: "devbox") == RemoteWizardModel.otherHomesNotUndone)
+            await model.confirmPastedOrRan()
+            #expect(model.step == .setup(hostIndex: 0))
+            #expect(!model.isUndone("devbox"))
+        }
+        // A root login sees every home itself.
+        let root = await undo((Self.probe("devbox", user: "root", homes: ["/root": "root"]), nil, nil))
+        #expect(root.undoWarning(for: "devbox") == nil)
+        await root.confirmPastedOrRan()
+        #expect(root.step == .done)
+
+        var byHand = try Self.everyUser()
+        byHand.configs["/home/v"] = [.init(tool: "claude", path: Self.vSettings, sha256: nil, text: nil)]
+        let model = await undo((sudo, byHand, nil))
+        #expect(model.handEdits(for: "devbox").count == 1)
+        await model.confirmPastedOrRan()
+        #expect(model.step == .setup(hostIndex: 0))
+        #expect(!model.isUndone("devbox"))
+    }
+
+    /// Set up is held up by the same home, and step 3 said only that there
+    /// was nothing to change, again after every run.
+    @Test func setUpSaysWhyAHostIsNotDone() async throws {
+        let left = try Self.everyUser(odd: true)
+        services.outcomes = ["devbox": [(Self.probe("devbox", sudo: true), left, nil)]]
+        let (model, registry) = model()
+        registry.upsert(RemoteHost(alias: "devbox", watchAs: .everyUser))
+        await model.startSetUp(alias: "devbox")
+        for _ in 0..<2 {
+            #expect(model.plan(for: "devbox")?.changes == [])
+            #expect(model.reasons(for: "devbox") == [HostAssessment.homesLeftOutReason])
+            #expect(model.nothingListed(for: "devbox") == "Nothing to change in the homes SwarmBar could read.")
+            await model.makeChanges()
+            #expect(model.step == .setup(hostIndex: 0))
+        }
+        // With no view of every home there is no saying what they need.
+        services.outcomes = ["devbox": [(Self.probe("devbox", sudo: true), nil, nil)]]
+        await model.startSetUp(alias: "devbox")
+        #expect(model.reasons(for: "devbox") == [HostAssessment.rootViewMissingReason])
+        #expect(model.nothingListed(for: "devbox") == "Nothing to change in the homes SwarmBar could read.")
+        // What an undo is for is no reason to hold it up.
+        await model.startUndo(alias: "devbox")
+        #expect(model.reasons(for: "devbox") == [])
+        // The login user's own home left out is not one that isn't there.
+        let own = try ProbeReplyTests.answered { $0["real_homes"] = ["/home/u": "/" + String(repeating: "d", count: 2_000)] }
+        services.outcomes = ["beta": [(own, nil, nil)]]
+        registry.upsert(RemoteHost(alias: "beta", watchAs: .loginUser))
+        await model.startSetUp(alias: "beta")
+        #expect(try row(model, "beta").problem == HostAssessment.homesLeftOutReason)
+    }
+
     @Test func narrowRuleHostIsReplannedAfterTheCommandRuns() async throws {
         services.aliases = ["devbox"]
         let withRule = Self.probe(

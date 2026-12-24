@@ -65,6 +65,10 @@ struct SetupPlan: Equatable, Sendable {
     var isPartial: Bool = false
     /// The account that pastes the setup command or the prompt.
     var loginUser: String? = nil
+    /// Nothing is planned for some home that is watched, because what the
+    /// probe said of it can't be used (ProbeResult.homesLeftOut). A plan
+    /// with nothing left to do is then not a host with nothing to do.
+    var homesLeftOut: Bool = false
 }
 
 /// The three remote bridge files, as this build bundles them.
@@ -359,7 +363,8 @@ enum SetupPlanner {
             system: probe.system,
             useSudo: watchAs == .everyUser && !rootLogin,
             isPartial: narrow && !rootLogin,
-            loginUser: login)
+            loginUser: login,
+            homesLeftOut: watchAs == .everyUser && probe.homesLeftOut)
     }
 
     /// The `.remote` uninstall for every config that names a remote bridge,
@@ -472,7 +477,8 @@ enum SetupPlanner {
             helperDestination: helperDestination(homes: homes, watchAs: watchAs), system: probe.system,
             useSudo: watchAs == .everyUser && !rootLogin,
             isPartial: watchAs == .everyUser && !probe.sudoOK && !rootLogin && !isOthersView(probe, loginEUID),
-            loginUser: loginUser ?? (loginEUID == nil ? probe.user : nil))
+            loginUser: loginUser ?? (loginEUID == nil ? probe.user : nil),
+            homesLeftOut: watchAs == .everyUser && probe.homesLeftOut)
     }
 
     /// Whether `probe` is another account's view than the login user's:
