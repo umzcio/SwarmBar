@@ -983,6 +983,39 @@ struct RemoteMirrorTests {
         }
     }
 
+    /// Nothing is written for a home that is called as another is but for a
+    /// mark in front, and neither is anything held against the other. Its
+    /// owner had only to name a file as one there is named to take that one
+    /// out: the names some tools use are the same in every home, or are a
+    /// process id that anybody can list.
+    @Test("a home that cannot be held here takes no file out of the one it is called after", arguments: [
+        "/home/\u{FEFF}v", "/home/\u{FEFF}\u{FEFF}v", "/\u{FEFF}home/v",
+    ])
+    func aHomeThatIsNotHeldCollidesWithNothing(odd: String) throws {
+        let mirror = makeMirror()
+        defer { try? mirror.reset() }
+        let names = ["/.grok/active_sessions.json", "/.claude/sessions/70.json", "/.claude/projects/p/s.jsonl"]
+        for poll in 0..<2 {
+            let next = snapshot(
+                homes: [odd, "/home/v"],
+                files: names.flatMap { name in
+                    [odd, "/home/v"].map { file($0 + name, size: 3, reset: poll == 0, chunks: poll == 0 ? [(0, "[]\n")] : []) }
+                },
+                // And as a directory, and left out, for two more ways to be named.
+                dirs: names.map { RemoteDirRecord(path: odd + $0 + "/d", mtime: 1_792_000_000, created: nil) },
+                omitted: names.map { RemoteOmission(path: odd + $0, reason: "synthetic") })
+            #expect(mirror.collidingFiles(in: next).isEmpty)
+            let warnings = try mirror.apply(next)
+            #expect(!warnings.contains { $0.contains(RemoteMirror.collisionReason) }, "\(warnings)")
+            for name in names { #expect(try bytes(try #require(mirror.local("/home/v" + name))) == Data("[]\n".utf8)) }
+            #expect(RemoteStateVouch.index(next, mirror: mirror).listed == Set(names.map { "/home/v" + $0 }))
+            #expect(onDisk(mirror).entries == 10)
+        }
+        // Two that are held and are one here still cost both.
+        let twins = snapshot(files: ["s", "S"].map { file("/home/u/.claude/projects/p/\($0).jsonl", size: 3, chunks: [(0, "[]\n")]) })
+        #expect(mirror.collidingFiles(in: twins).count == 2)
+    }
+
     /// The mirror takes none in, and must not depend on it: what stands in
     /// it already, from whatever source, is counted once and swept like
     /// anything else.

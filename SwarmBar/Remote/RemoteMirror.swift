@@ -230,8 +230,15 @@ struct RemoteMirror: Sendable {
     /// not fold, which costs only a home's own pairs of names that differ
     /// in case alone. Apply treats these files as omissions, and so does
     /// RemoteStateVouch.
+    ///
+    /// Nothing is written for a path this Mac cannot hold, so that one is in
+    /// nobody's way. A home called as another is but for a U+FEFF in front
+    /// folds onto it, and is one such: counted here, its owner could take any
+    /// file out of the other home by having one of the same name.
     func collidingFiles(in snapshot: RemoteSnapshot) -> Set<String> {
-        func key(_ path: String) -> [UInt8]? { local(path).map { Self.foldedKey($0.path) } }
+        func key(_ path: String) -> [UInt8]? {
+            local(path).flatMap { holds($0) ? Self.foldedKey($0.path) : nil }
+        }
         let files = snapshot.files.compactMap { record in key(record.path).map { (record.path, $0) } }
         let others = (snapshot.dirs.map(\.path) + snapshot.omitted.map(\.path) + snapshot.homes.map(\.path))
             .compactMap(key)
