@@ -1165,6 +1165,16 @@ struct RemoteWizardModelTests {
                                                      otherUsers: [], otherSummary: "")
         #expect(WizardCopy.othersRunAs(unknown) == nil)
         #expect(WizardCopy.hiddenLine(unknown) == nil)
+        // A shared machine: the first few by name, the rest counted.
+        let shared = RemoteWizardModel.WatchContext(
+            loginUser: "u", sudoOK: false, otherSessions: 9, otherUsers: ["a", "b", "c", "d", "e", "f", "g"],
+            otherSummary: "9 Codex")
+        #expect(WizardCopy.othersRunAs(shared) == "The 9 Codex sessions here run as a, b, c, d, e and 2 others.")
+        #expect(WizardCopy.partialLine(shared) == "Just u · 9 sessions run as a, b, c, d, e and 2 others and aren't shown")
+        var six = shared
+        six.otherUsers.removeLast()
+        #expect(WizardCopy.hiddenLine(six) == "9 sessions run as a, b, c, d, e and 1 other and aren't shown")
+        #expect(WizardCopy.partialLine(unknown) == nil)
         #expect(WizardCopy.hosts(1) == "1 host")
         #expect(WizardCopy.hosts(4) == "4 hosts")
         #expect(WizardCopy.sessions(1) == "1 session")

@@ -282,17 +282,22 @@ final class RemoteMonitorSupervisor {
         }
     }
 
+    /// The most of an uninstall reply that is read. It names a few paths a
+    /// home at most, and it is read on the main actor.
+    static let maxCleanupBytes = 1024 * 1024
+
     /// Pure: the helper's uninstall reply. Only an explicit success counts.
+    /// The words and paths in it are the host's, and the note shows them.
     static func cleanup(from data: Data) -> Cleanup {
-        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-            return .failed("its reply couldn't be read")
-        }
+        guard data.count <= maxCleanupBytes,
+              let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else { return .failed("its reply couldn't be read") }
         guard object["ok"] as? Bool == true else {
-            return .failed(object["error"] as? String ?? "it refused")
+            return .failed(DisplayText.line(object["error"] as? String ?? "it refused"))
         }
         if object["shared"] as? Bool == true { return .shared }
         let kept = (object["kept"] as? [[String: Any]] ?? []).compactMap { $0["path"] as? String }
-        return .cleaned(kept: kept)
+        return .cleaned(kept: kept.map { DisplayText.line($0) })
     }
 
     /// The wizard's last look at a host it just finished with, taken the

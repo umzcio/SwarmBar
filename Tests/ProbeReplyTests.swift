@@ -94,6 +94,247 @@ struct ProbeReplyTests {
         #expect(HostAssessment.homesLeftOutReason == "SwarmBar couldn't read every home on this host. Check again.")
     }
 
+    // MARK: What a host may put on screen
+
+    private static let huge = String(repeating: "x", count: 4 << 20)
+    /// One Character, megabytes long.
+    private static let stacked = "a" + String(repeating: "\u{301}", count: 1 << 20)
+
+    /// Each is one line of the usual length at most, with nothing hidden in
+    /// it. Says only how one that isn't starts: a failure that printed
+    /// megabytes would take minutes to report.
+    private static func expectShowable(
+        _ lines: [String], _ what: String = "", sourceLocation: SourceLocation = #_sourceLocation
+    ) {
+        let odd = lines.filter { text in
+            text.isEmpty || text.unicodeScalars.count > DisplayText.maxScalars || DisplayText.line(text) != text
+        }.map { String(String.UnicodeScalarView($0.unicodeScalars.prefix(60))) }
+        #expect(odd == [], "\(what)", sourceLocation: sourceLocation)
+    }
+
+    /// Every line the pick, the choice in step 3, the done step and the
+    /// Hosts tab make of one host's probe.
+    @MainActor
+    private static func linesShown(for outcome: HostAssessmentInput) async -> [String] {
+        let services = FakeWizardServices()
+        services.aliases = ["devbox"]
+        services.outcomes = ["devbox": [outcome]]
+        let registry = RemoteHostRegistry(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+        let model = RemoteWizardModel(services: services, registry: registry)
+        await model.lookForHosts()
+        model.watchAs["devbox"] = .loginUser
+        var lines: [String] = []
+        for row in model.rows {
+            if let problem = row.problem { lines.append(problem) }
+            switch row.assessment?.status {
+            case .cantConnect(let problem)?: lines.append(problem.message)
+            case .needsSetup(let reasons)?: lines += reasons + [row.assessment?.summary ?? ""]
+            case .ready?: lines.append(row.assessment?.summary ?? "")
+            case nil: break
+            }
+            if let context = model.watchContext(for: row.id) {
+                lines += [WizardCopy.othersRunAs(context), WizardCopy.loginLine(context),
+                          WizardCopy.hiddenLine(context), WizardCopy.partialLine(context)].compactMap { $0 }
+            }
+        }
+        for watchAs in [WatchAs.loginUser, .everyUser] {
+            let check = RemoteMonitorSupervisor.check(outcome, alias: "devbox", watchAs: watchAs)
+            for sessions in [0, 3] {
+                lines.append(HostRowText.status(
+                    host: RemoteHost(alias: "devbox", watchAs: watchAs), reachability: nil, sessions: sessions,
+                    assessment: check.assessment, loginUser: check.loginUser, hiddenUsers: check.hiddenUsers))
+            }
+        }
+        return lines
+    }
+
+    private static func failure(_ reply: [String: Any]) throws -> HostProblem {
+        let line = try JSONSerialization.data(withJSONObject: reply)
+        guard case .failed(let problem) = interpret(line) else { throw Refused(reply: interpret(line)) }
+        return problem
+    }
+
+    /// The host's own words for a failure went to the row whole: megabytes
+    /// of them, laid out on the main thread each time Settings, Hosts opened.
+    @MainActor
+    @Test func aFailureOfMegabytesIsOneShortLineWhereverItIsShown() async throws {
+        let tricky = "one\ntwo\r\nthree\u{202E}four\u{1B}[2K"
+        for words in [Self.huge, Self.stacked, tricky, tricky + Self.huge] {
+            for reply in [["ok": false, "error": words], ["ok": false, "python": "3.6.\(words)", "error": words]] {
+                let problem = try Self.failure(reply)
+                let lines = await Self.linesShown(for: (nil, nil, problem))
+                let count = lines.count
+                #expect(count == 5)
+                Self.expectShowable(lines)
+            }
+        }
+        // What an honest helper says still reads as it did.
+        #expect(try Self.failure(["ok": false, "error": "probe failed: boom"]) == .other("probe failed: boom"))
+        #expect(try Self.failure(["ok": false, "python": "3.6.9", "error": "x"]) == .pythonTooOld("3.6.9"))
+        #expect(try Self.failure(["ok": false, "error": " \n"]) == .other("The probe failed on the host"))
+        #expect(try Self.failure(["ok": false]) == .other("The probe failed on the host"))
+    }
+
+    /// The same words around a reply that is otherwise good.
+    @MainActor
+    @Test func aGoodReplyWithAnOldPythonOfMegabytesIsOneShortLine() async throws {
+        let line = try Self.line { $0["python"] = "3.6." + Self.huge }
+        guard case .failed(let problem) = Self.interpret(line) else {
+            Issue.record("an old python was taken")
+            return
+        }
+        Self.expectShowable(await Self.linesShown(for: (nil, nil, problem)))
+        // An unreadable version is let through, but not at that length.
+        Self.expectShowable([try Self.answered { $0["python"] = "next\n" + Self.huge }.python])
+    }
+
+    /// The account and the host are matched as well as shown, so a name is
+    /// taken as it came or the reply is not used at all, never cut.
+    @MainActor
+    @Test(arguments: ["user", "hostname", "system"])
+    func aNameThatIsNoNameRefusesTheReply(field: String) async throws {
+        for name in [Self.huge, Self.stacked, "ro\not", "ro\u{202E}ot", "root\u{0}", String(repeating: "a", count: 301)] {
+            let line = try Self.line { $0[field] = name }
+            guard case .failed(let problem) = Self.interpret(line) else {
+                Issue.record("a \(field) of \(name.utf8.count) bytes was taken")
+                continue
+            }
+            Self.expectShowable(await Self.linesShown(for: (nil, nil, problem)))
+        }
+        // Names a directory service gives are names.
+        for name in ["jos\u{E9}", "EXAMPLE\\dev user", "first.last@corp.example.invalid"] {
+            #expect(throws: Never.self) { try Self.answered { $0[field] = name } }
+        }
+    }
+
+    /// Who runs an agent is shown beside the choice it decides. Any number
+    /// of names of any length still make one short line, and one odd name
+    /// costs nobody the check.
+    @MainActor
+    @Test func processOwnersAreShownInOneShortLineHoweverManyOrLong() async throws {
+        func process(_ pid: Int, _ user: String) -> [String: Any] {
+            ["pid": pid, "ppid": 1, "user": user, "comm": "codex", "args": "codex resume", "cwd": "/home/x",
+             "tty": "pts/1", "open": ["/home/x/a"], "screen": "secret"]
+        }
+        let odd = try Self.answered {
+            $0["processes"] = [process(1, "u"), process(2, Self.huge), process(3, "a\nb"), process(4, Self.stacked)]
+        }
+        Self.expectShowable(odd.processes.map(\.user))
+        #expect(odd.processes[0].user == "u")
+        Self.expectShowable(await Self.linesShown(for: (odd, nil, nil)))
+        // Nothing here reads a process's arguments, folder or files.
+        let bare = odd.processes.allSatisfy { $0.args.isEmpty && $0.cwd.isEmpty && $0.open.isEmpty && $0.screen == nil }
+        #expect(bare)
+
+        let one = try Self.answered { $0["processes"] = [process(2, Self.huge)] }
+        Self.expectShowable(await Self.linesShown(for: (one, nil, nil)))
+        let many = try Self.answered { $0["processes"] = (1...20_000).map { process($0, "account-number-\($0)") } }
+        Self.expectShowable(await Self.linesShown(for: (many, nil, nil)))
+    }
+
+    @Test func warningsAreShortLinesToo() throws {
+        let probe = try Self.answered { $0["warnings"] = [Self.huge, "a\nb\u{202E}", "home /home/v not looked at: OSError"] }
+        Self.expectShowable(probe.warnings)
+        #expect(probe.warnings.last == "home /home/v not looked at: OSError")
+    }
+
+    /// A path or a hash goes into a plan, its shell lines and a write, so
+    /// one past any real length is refused, not cut. A home's owner names
+    /// the folders in it, so that costs their home and no other, and the
+    /// host says a home could not be read rather than reading Ready.
+    @Test func aPathOrHashThatIsNoneCostsOnlyItsOwnHome() throws {
+        let long = "/home/v/" + String(repeating: "d/", count: 2_000) + "settings.json"
+        let hash = String(repeating: "e", count: 64)
+        func config(_ path: String, _ sha: String) -> [String: Any] { ["tool": "claude", "path": path, "sha256": sha, "text": "{}\n"] }
+        let usual = "/home/v/.claude/settings.json"
+        let spoiled: [(String, (inout [String: Any]) -> Void)] = [
+            ("config path", { $0["configs"] = ["/home/v": [config(long, hash)]] }),
+            ("config hash", { $0["configs"] = ["/home/v": [config(usual, hash + "e")]] }),
+            ("config hash in shell", { $0["configs"] = ["/home/v": [config(usual, "'; id; '")]] }),
+            ("bridge path", { $0["bridges"] = ["/home/v": [["path": long, "sha256": hash]]] }),
+            ("bridge hash", { $0["bridges"] = ["/home/v": [["path": usual, "sha256": Self.huge]]] }),
+            ("profile path", { $0["claude_dirs"] = ["/home/v": [["path": long, "settings": "missing"]]] }),
+            ("realpath", { $0["real_homes"] = ["/home/v": long] }),
+            ("owner", { $0["homes"] = [["path": "/home/u", "user": "u"], ["path": "/home/v", "user": "v\nroot"]] }),
+            ("home path", { $0["homes"] = [["path": "/home/u", "user": "u"], ["path": "/home/\u{202E}v", "user": "v"]] }),
+            ("home path length", { $0["homes"] = [["path": "/home/u", "user": "u"], ["path": long, "user": "v"]] }),
+            ("home path not absolute", { $0["homes"] = [["path": "/home/u", "user": "u"], ["path": "home/v", "user": "v"]] }),
+        ]
+        for (what, spoil) in spoiled {
+            let probe = try Self.answered {
+                $0["homes"] = [["path": "/home/u", "user": "u"], ["path": "/home/v", "user": "v"]]
+                $0["tools"] = ["/home/u": ["claude"], "/home/v": ["claude"]]
+                spoil(&$0)
+            }
+            #expect(probe.homes == [RemoteHome(path: "/home/u", user: "u")], "\(what)")
+            #expect(probe.homesLeftOut, "\(what)")
+            let judged = HostAssessment.assess(user: probe, root: probe, failure: nil, watchAs: .everyUser, helperSHA256: nil)
+            guard case .needsSetup(let reasons) = judged.status else {
+                Issue.record("\(what) read as \(judged.status)")
+                continue
+            }
+            #expect(reasons.contains(HostAssessment.homesLeftOutReason), "\(what)")
+            // The home beside it is still planned, and nothing names the other.
+            let plan = try SetupPlannerTests.plan(probe)
+            #expect(!plan.changes.isEmpty, "\(what)")
+            #expect(plan.changes.allSatisfy { $0.path.hasPrefix("/home/u/") }, "\(what)")
+        }
+        // Any path up to the limit is used, far longer than a real one.
+        let edge = "/home/u/" + String(repeating: "d", count: ProbeResult.maxPathBytes - 8)
+        #expect(try !Self.answered { $0["configs"] = ["/home/u": [config(edge, hash)]] }.homesLeftOut)
+        #expect(try Self.answered { $0["configs"] = ["/home/u": [config(edge + "d", hash)]] }.homesLeftOut)
+        // An installed helper reported so is one that was not reported, and
+        // a hash that is none says nothing, never that it is current.
+        let helpers = try Self.answered {
+            $0["self_sha256"] = Self.huge
+            $0["helper"] = [["path": long, "sha256": hash], ["path": HelperLaunch.rootHelperPath, "sha256": "'; id; '"],
+                            ["path": "/home/u/.swarmbar/swarmbar-helper", "sha256": hash]]
+        }
+        #expect(helpers.selfSHA256 == nil)
+        #expect(helpers.helper == [.init(path: "/home/u/.swarmbar/swarmbar-helper", sha256: hash)])
+    }
+
+    /// What the helper says of a change, and of removing a host, is drawn
+    /// as well.
+    @MainActor
+    @Test func whatTheHelperSaysIsOneShortLineToo() throws {
+        let long = String(repeating: "x", count: 10_000)
+        for words in [Self.huge, Self.stacked, long, "one\ntwo\u{202E}"] {
+            let refusal = try JSONSerialization.data(withJSONObject: ["ok": false, "error": words])
+            guard case .failed(let step) = SetupApplier.outcome(of: refusal),
+                  case .failed(let removal) = RemoteMonitorSupervisor.cleanup(from: refusal)
+            else {
+                Issue.record("a refusal was not reported")
+                continue
+            }
+            Self.expectShowable([step, removal])
+        }
+        for words in [long, "a" + String(repeating: "\u{301}", count: 4_000), "one\ntwo\u{202E}"] {
+            let kept = try JSONSerialization.data(withJSONObject: [
+                "ok": true, "shared": false, "kept": Array(repeating: ["path": words, "reason": words], count: 40),
+            ])
+            let cleanup = RemoteMonitorSupervisor.cleanup(from: kept)
+            guard case .cleaned(let paths) = cleanup, paths.count == 40 else {
+                Issue.record("a cleanup was not reported")
+                continue
+            }
+            Self.expectShowable(paths)
+            let note = HostRowText.removalNote(name: "devbox", cleanup).unicodeScalars.count
+            #expect(note < 3 * DisplayText.maxScalars)
+        }
+        #expect(SetupApplier.outcome(of: Data(#"{"ok":false,"error":"not allowed"}"#.utf8)) == .failed("not allowed"))
+        // A reply no honest helper sends is not parsed on the main actor.
+        let flood = Data(#"{"ok":true,"shared":false,"kept":["#.utf8) + Data(repeating: 0x20, count: 2 << 20) + Data("]}".utf8)
+        #expect(RemoteMonitorSupervisor.cleanup(from: flood) == .failed("its reply couldn't be read"))
+    }
+
+    @Test func sshsOwnWordsAreNeutralToo() {
+        let said = SSHFailure.classify(stderr: "Warning: x\n\u{1B}[31mConnection\u{202E} closed\u{7}\n", exitStatus: 255)
+        #expect(said == .other("\u{241B}[31mConnection<U+202E> closed\u{2407}"))
+        let fused = SSHFailure.classify(stderr: "a" + String(repeating: "\u{301}", count: 20_000) + "\n", exitStatus: 255)
+        Self.expectShowable([fused.message])
+    }
+
     // MARK: What a reply at the record limit costs
 
     /// Two lists this long put a reply just inside the record limit.

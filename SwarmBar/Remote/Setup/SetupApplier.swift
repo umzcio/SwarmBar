@@ -45,7 +45,7 @@ final class SetupApplier {
             break
         case .failed(let message), .needsSetup(let message):
             for (index, change) in plan.changes.enumerated() {
-                progress(index, Self.unsent(change) ?? .failed(message))
+                progress(index, Self.unsent(change) ?? Self.failed(message))
             }
             return
         }
@@ -92,7 +92,7 @@ final class SetupApplier {
         do {
             return Self.outcome(of: try await connection.request(command, arguments))
         } catch {
-            return .failed("\(error)")
+            return Self.failed("\(error)")
         }
     }
 
@@ -107,6 +107,12 @@ final class SetupApplier {
         }
         if reply.ok { return .done }
         if reply.error == "changed" { return .changed }
-        return .failed(reply.error ?? "the helper refused")
+        return failed(reply.error ?? "the helper refused")
+    }
+
+    /// The helper's own words, or ssh's, which the progress list draws
+    /// under the change: one bounded, neutral line of them.
+    private nonisolated static func failed(_ words: String) -> StepOutcome {
+        .failed(DisplayText.line(words))
     }
 }

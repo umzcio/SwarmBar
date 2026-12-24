@@ -173,6 +173,80 @@ struct ProbeResult: Decodable, Sendable, Equatable {
         return nil
     }
 
+    /// Why a reply that decoded is still not used. In fixed words: what was
+    /// wrong with it is the host's own text, and is not repeated.
+    struct Unusable: Error, Equatable {
+        var reason: String
+    }
+
+    /// The longest path a config, a profile or a bridge file is taken at:
+    /// macOS's own limit, and far past where a real one sits on Linux.
+    static let maxPathBytes = 1024
+
+    /// The reply with every string in it fit to show and to use, or why it
+    /// is not used at all. Done here and only here, where the reply is read:
+    /// the host decides each of these strings, and one that reached a row as
+    /// it came was megabytes for SwiftUI to lay out on the main thread each
+    /// time Settings, Hosts was opened.
+    ///
+    /// What is only shown becomes one bounded, neutral line (DisplayText).
+    /// What is also matched, written to or put in a command (names, paths,
+    /// hashes) is never altered, since a cut path is another file: it is
+    /// taken as it came or refused. A home's owner names the folders in it,
+    /// so what is reported of one home can cost only that home.
+    func usable(within limits: Limits = .standard) throws(Unusable) -> ProbeResult {
+        if let excess = excess(limits) {
+            throw Unusable(reason: "The host's reply was too large to use: \(excess)")
+        }
+        guard [system, hostname, user].allSatisfy(Self.isPlain) else {
+            throw Unusable(reason: "The host's reply gave an account or host name that is too long or has hidden characters")
+        }
+        var result = self
+        result.python = DisplayText.line(python)
+        result.warnings = warnings.map { DisplayText.line($0) }
+        result.processes = processes.map(\.forSetup)
+        // One that can't be used counts as not reported, which never reads
+        // as a helper that is current or in place.
+        result.helper = helper.filter { Self.isPath($0.path) && Self.isHash($0.sha256) }
+        if !Self.isHash(selfSHA256) { result.selfSHA256 = nil }
+        // Once each first, so no home's entries are gone through twice.
+        result.keepEachHomeOnce()
+        let listed = result.homes.count
+        result.homes = result.homes.filter(isUsable)
+        if result.homes.count < listed { result.homesLeftOut = true }
+        return result
+    }
+
+    /// Whether everything reported of a home can be used as it came.
+    private func isUsable(_ home: RemoteHome) -> Bool {
+        let configs = configs[home.path] ?? [], bridges = bridges?[home.path] ?? []
+        return home.path.hasPrefix("/")
+            && [home.path, realHomes?[home.path] ?? home.path, home.user].allSatisfy(Self.isPlain)
+            && configs.allSatisfy { Self.isPath($0.path) && Self.isHash($0.sha256) }
+            && bridges.allSatisfy { Self.isPath($0.path) && Self.isHash($0.sha256) }
+            && (claudeDirs?[home.path] ?? []).allSatisfy { Self.isPath($0.path) }
+    }
+
+    /// A name that is already one short line with nothing hidden in it, so
+    /// what is shown is exactly what is matched.
+    private static func isPlain(_ name: String) -> Bool {
+        name.utf8.count <= 4 * DisplayText.maxScalars && DisplayText.line(name) == name
+    }
+
+    /// Only its length: a path with odd characters in it is planned as a
+    /// hand edit, which shows it escaped (SetupPlanner.proseQuoted).
+    private static func isPath(_ path: String) -> Bool {
+        path.utf8.count <= maxPathBytes
+    }
+
+    /// A sha256 in hex, or none reported. A plan puts it in shell lines.
+    private static func isHash(_ hash: String?) -> Bool {
+        guard let hash else { return true }
+        return hash.utf8.count <= 64 && hash.utf8.allSatisfy { byte in
+            (UInt8(ascii: "0")...UInt8(ascii: "9")).contains(byte) || (UInt8(ascii: "a")...UInt8(ascii: "f")).contains(byte)
+        }
+    }
+
     /// Leaves each home in `homes` once, by its path and by the realpath
     /// reported for it. Every table here is joined to that list by path, so
     /// a path listed 25,000 times beside 25,000 entries of its own, a reply
@@ -186,7 +260,7 @@ struct ProbeResult: Decodable, Sendable, Equatable {
     /// Two names that Swift calls equal and a host can tell apart (an accent
     /// composed in one and not in the other) are two homes whose entries
     /// were decoded into one. Whose they are is lost, so neither is used.
-    mutating func keepEachHomeOnce() {
+    private mutating func keepEachHomeOnce() {
         func sameBytes(_ one: String, _ other: String) -> Bool { one.utf8.elementsEqual(other.utf8) }
         var places: [String: Int] = [:]
         var kept: [(home: RemoteHome?, real: String)] = []
@@ -215,5 +289,21 @@ struct ProbeResult: Decodable, Sendable, Equatable {
         var error: String?
         /// Sent even on failure, so an old python reads as too old.
         var python: String?
+    }
+}
+
+private extension RemoteProcessRecord {
+    /// What setup asks of a process: whose it is, which agent, and whether
+    /// it is in a tmux pane. The rest (its arguments, folder and open files)
+    /// is its owner's own text, at any length, and nothing here reads it.
+    ///
+    /// Its owner's name is shown, and compared only with the login user's.
+    /// That one is plain, so a name that isn't can't have been equal to it,
+    /// and making it a line to show changes no answer. Refusing the reply
+    /// over it would let one odd process cost everybody the check.
+    var forSetup: RemoteProcessRecord {
+        RemoteProcessRecord(
+            pid: pid, ppid: ppid, user: DisplayText.line(user), comm: comm, args: "", cwd: "", tty: "", pane: pane,
+            open: [], openFailed: openFailed, screen: nil)
     }
 }

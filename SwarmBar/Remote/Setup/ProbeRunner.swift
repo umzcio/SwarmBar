@@ -132,24 +132,27 @@ actor ProbeRunner {
         if let line = jsonLine(in: run.stdout) {
             let decoder = JSONDecoder()
             if let envelope = try? decoder.decode(ProbeResult.Envelope.self, from: line), !envelope.ok {
-                if let python = envelope.python, !supportsHelper(python: python) {
+                // The host's own words, which a row shows as they are.
+                if let python = DisplayText.line(envelope.python), !supportsHelper(python: python) {
                     return .failed(.pythonTooOld(python))
                 }
-                return .failed(.other(envelope.error ?? "The probe failed on the host"))
+                let said = DisplayText.line(envelope.error ?? "")
+                return .failed(.other(said.allSatisfy(\.isWhitespace) ? "The probe failed on the host" : said))
             }
             if var result = try? decoder.decode(ProbeResult.self, from: line) {
                 result.alias = alias
                 // The probe itself may run on an older python and still
                 // answer, but the helper that would be installed needs 3.9.
-                guard supportsHelper(python: result.python) else {
-                    return .failed(.pythonTooOld(result.python))
+                let python = DisplayText.line(result.python)
+                guard supportsHelper(python: python) else {
+                    return .failed(.pythonTooOld(python))
                 }
                 // Before any assessment or plan is made of it.
-                if let excess = result.excess() {
-                    return .failed(.other("The host's reply was too large to use: \(excess)"))
+                do {
+                    return .answered(try result.usable())
+                } catch {
+                    return .failed(.other(error.reason))
                 }
-                result.keepEachHomeOnce()
-                return .answered(result)
             }
         }
         if run.status == 0 && stderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

@@ -52,7 +52,8 @@ enum HostRowText {
         } else {
             parts = [count, scope, reachability == .reachable ? "connected" : "connecting"]
         }
-        let line = parts.joined(separator: " · ")
+        // Two account names can be in it, each short enough to show alone.
+        let line = DisplayText.line(parts.joined(separator: " · "))
         return line.prefix(1).uppercased() + line.dropFirst()
     }
 
@@ -119,7 +120,7 @@ enum HostRowText {
         case .cleaned(let kept):
             // Not "the helper is gone": it may be one of the things kept.
             "Removed \(name). SwarmBar cleared what it could from it. "
-                + "Left in place: \(kept.joined(separator: ", "))."
+                + "Left in place: \(DisplayText.line(kept.joined(separator: ", ")))."
         case .shared:
             // A connection, not necessarily another Mac: one this Mac left
             // half-open counts too, and nothing on the host can tell them apart.

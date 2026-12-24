@@ -73,7 +73,7 @@ struct WizardOutcomeList: View {
                     .swarmFont(.body)
                     .foregroundStyle(outcome == nil && !running ? .secondary : .primary)
                     .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityLabel("\(description), \(Self.state(outcome, running: running))")
+                    .accessibilityLabel(Text(verbatim: "\(description), \(Self.state(outcome, running: running))"))
                 if let text = Self.outcomeText(outcome) {
                     Text(verbatim: text)
                         .wizardMuted()

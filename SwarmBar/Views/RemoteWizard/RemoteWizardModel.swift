@@ -150,7 +150,7 @@ final class RemoteWizardModel {
     }
 
     static func noHomeMessage(user: String) -> String {
-        "Couldn't find a home folder for \(user) on this host."
+        DisplayText.line("Couldn't find a home folder for \(user) on this host.")
     }
 
     private(set) var step: Step = .intro
