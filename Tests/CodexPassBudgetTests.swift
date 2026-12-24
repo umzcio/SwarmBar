@@ -12,6 +12,8 @@ struct CodexPassBudgetTests {
     /// A clock that never moves, so nothing here depends on how fast a pass
     /// runs.
     private static let still: @Sendable () -> TimeInterval = { 0 }
+    /// One that moves when a test says so.
+    private final class Clock: @unchecked Sendable { var now: TimeInterval = 0 }
 
     /// A home whose sessions are written by `write`, given their directory.
     private func inHome<T>(_ write: (URL) throws -> Void, _ body: (URL) throws -> T) throws -> T {
@@ -50,11 +52,17 @@ struct CodexPassBudgetTests {
         try date(file, age)
     }
 
-    private func pass(_ home: URL, _ budget: Budget, open: [String]? = []) -> [UUID: AgentSession] {
+    /// One pass over `home`. `meanwhile` happens while the look for open
+    /// files does.
+    private func pass(
+        _ home: URL, _ budget: Budget, open: [String]? = [], meanwhile: @escaping @Sendable () -> Void = {}
+    ) -> [UUID: AgentSession] {
         let rows = CodexMonitor.discover(
             now: Self.now,
             context: DiscoveryContext(
-                home: home, processes: CodexHolders(open?.map(CodexOpenRolloutTests.name)),
+                home: home,
+                processes: CodexHoldersAsked(
+                    answer: CodexHolders(open?.map(CodexOpenRolloutTests.name)), meanwhile: meanwhile),
                 locate: { URL(fileURLWithPath: $0) }, screen: { _ in nil }),
             budget: budget)
         return Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -264,9 +272,9 @@ struct CodexPassBudgetTests {
             try rollout(dir, Self.session, askingBehindTheTail(Self.session, reviewer: "user"))
             try rollout(dir, Self.other, [CodexLines.meta(id: Self.other, session: Self.other), CodexLines.ended], age: 60)
         }) { home in
-            final class Clock: @unchecked Sendable { var now: TimeInterval = 0 }
             let clock = Clock()
             let late = Budget(seconds: 5, uptime: { clock.now })
+            #expect(late.hasTime)
             clock.now = 5.1
             #expect(!late.take(1))
             let rows = pass(home, late)
@@ -275,6 +283,19 @@ struct CodexPassBudgetTests {
             #expect(late.spent == 0)
             let inTime = Budget(seconds: 5, uptime: { 4.9 })
             #expect(pass(home, inTime)[Self.sessionID]?.status == .waitingApproval(command: "ls"))
+        }
+    }
+
+    /// The time is for reading, and starts with it. It started with the pass,
+    /// so on a Mac where the look for open files takes longer than that
+    /// (lsof waits fifteen seconds on a share that cannot be reached) no pass
+    /// ever read a rollout: a session waiting for an answer said "Still
+    /// reading" for good, and nobody was told.
+    @Test func aLookThatTakesLongLeavesThePassItsTime() throws {
+        try inHome({ dir in try rollout(dir, Self.session, CodexOpenRolloutTests.parent) }) { home in
+            let clock = Clock()
+            let rows = pass(home, Budget(seconds: 5, uptime: { clock.now }), open: [Self.session]) { clock.now += 60 }
+            #expect(rows[Self.sessionID]?.status == .waitingApproval(command: "ls"))
         }
     }
 

@@ -62,12 +62,20 @@ enum CodexCellLedger {
     /// real ones do, and whoever owns a home chooses its records. A host's
     /// homes are read one after another, so one home's pass is what every
     /// other home waits for.
+    ///
+    /// The clock starts at the first read and not when the pass does. Before
+    /// that a pass on this Mac asks lsof which rollouts are open and walks
+    /// the directory. Counted in, a look that took longer than the time there
+    /// is (lsof waits on a share that cannot be reached) left every pass
+    /// none to read with, and no session here ever said what it was doing.
     final class Budget: @unchecked Sendable {
         private let lock = NSLock()
         private let bytes: Int
         private var remaining: Int
+        private let seconds: TimeInterval
         private let uptime: @Sendable () -> TimeInterval
-        private let deadline: TimeInterval
+        /// When the time is up, once the clock has started.
+        private var deadline: TimeInterval?
 
         /// `uptime` is the time this Mac has been awake, so a pass that a
         /// sleep interrupts does not wake up out of time.
@@ -77,8 +85,8 @@ enum CodexCellLedger {
         ) {
             self.bytes = bytes
             remaining = bytes
+            self.seconds = seconds
             self.uptime = uptime
-            deadline = uptime() + seconds
         }
 
         /// What has been taken so far.
@@ -88,7 +96,16 @@ enum CodexCellLedger {
             return bytes - remaining
         }
 
-        nonisolated var hasTime: Bool { uptime() < deadline }
+        /// Whether another read may start. Asked before each, so the first
+        /// to ask starts the clock.
+        nonisolated var hasTime: Bool {
+            let now = uptime()
+            lock.lock()
+            defer { lock.unlock() }
+            let end = deadline ?? now + seconds
+            deadline = end
+            return now < end
+        }
 
         /// Takes `wanted` bytes if they are all left and there is time to
         /// read them, else nothing.
