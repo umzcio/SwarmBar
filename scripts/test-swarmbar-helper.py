@@ -13,6 +13,7 @@ python 3.9 compatible, like the helper itself.
 
 import atexit
 import base64
+import errno
 import hashlib
 import importlib.util
 import io
@@ -112,6 +113,66 @@ class CountedReads(object):
 
     def total(self, under=""):
         return sum(count for path, count in self.read.items() if str(path).startswith(under))
+
+
+class Touched(object):
+    """Every path the os calls a snapshot makes really reach, links the
+    kernel follows on the way included, so a test can say that nothing
+    behind a link was touched. `calls` counts each kind."""
+
+    KINDS = ("stat", "lstat", "readlink", "open", "scandir", "listdir")
+
+    def __init__(self):
+        self.paths, self.calls = [], dict((kind, 0) for kind in self.KINDS)
+        self.fds = {}
+        self.real = dict((kind, getattr(os, kind)) for kind in self.KINDS)
+        self.busy = False
+
+    def __enter__(self):
+        self.patches = [mock.patch.object(helper.os, kind, self.watching(kind))
+                        for kind in self.KINDS]
+        for patch in self.patches:
+            patch.start()
+        return self
+
+    def __exit__(self, *info):
+        for patch in self.patches:
+            patch.stop()
+
+    def follows(self, kind, args, kwargs):
+        if kind == "stat":
+            return kwargs.get("follow_symlinks", True)
+        return kind in ("scandir", "listdir") or (kind == "open" and not args[1] & os.O_NOFOLLOW)
+
+    def watching(self, kind):
+        def call(*args, **kwargs):
+            if self.busy:
+                return self.real[kind](*args, **kwargs)
+            self.busy = True
+            try:
+                self.calls[kind] += 1
+                path = args[0] if args else "."
+                if isinstance(path, int):
+                    full = self.fds.get(path)
+                else:
+                    base = self.fds.get(kwargs.get("dir_fd"))
+                    full = os.path.join(base, path) if base else os.path.abspath(path)
+                    parent, name = os.path.split(full)
+                    full = os.path.realpath(full) if self.follows(kind, args, kwargs) \
+                        else os.path.join(os.path.realpath(parent), name)
+                if full is not None:
+                    self.paths.append(full)
+                result = self.real[kind](*args, **kwargs)
+                if kind == "open":
+                    self.fds[result] = full
+                return result
+            finally:
+                self.busy = False
+        return call
+
+    def under(self, directory):
+        return [path for path in self.paths
+                if path == directory or path.startswith(directory + "/")]
 
 
 class TailOfTests(unittest.TestCase):
@@ -1175,6 +1236,102 @@ class SnapshotBudgetTests(unittest.TestCase):
         self.assertIn(other, [item["path"] for item in snap["files"]])
 
 
+class RealPathTests(unittest.TestCase):
+    """real_path resolves a path anyone may have built, in a home root
+    looks into, so what it costs is bounded whatever the links say, and
+    the same on every python."""
+
+    def setUp(self):
+        self.base = os.path.realpath(tempfile.mkdtemp(prefix="swarmbar-real-"))
+        self.addCleanup(shutil.rmtree, self.base, True)
+
+    def chain(self, length, text="%s"):
+        """The first of `length` links, each to the next, the last to a
+        directory."""
+        links = tempfile.mkdtemp(prefix="chain-", dir=self.base)
+        os.mkdir(os.path.join(links, "l%d" % length))
+        for n in range(length):
+            os.symlink(text % ("l%d" % (n + 1)), os.path.join(links, "l%d" % n))
+        return os.path.join(links, "l0"), os.path.join(links, "l%d" % length)
+
+    def test_a_chain_past_the_kernels_limit_fails_at_the_limit(self):
+        head, end = self.chain(helper.LINK_HOPS_MAX)
+        self.assertEqual(helper.real_path(os.path.join(head, "x")), os.path.join(end, "x"))
+        for length in (helper.LINK_HOPS_MAX + 1, 1500):
+            head, _ = self.chain(length)
+            with Touched() as touched, self.assertRaises(OSError) as raised:
+                helper.real_path(os.path.join(head, "x"))
+            self.assertEqual(raised.exception.errno, errno.ELOOP)
+            self.assertLessEqual(touched.calls["readlink"], helper.LINK_HOPS_MAX + 1)
+            self.assertLessEqual(touched.calls["lstat"], 2 * helper.LINK_HOPS_MAX)
+
+    def test_a_link_that_leads_to_itself_fails(self):
+        loop = os.path.join(self.base, "loop")
+        os.symlink("loop", loop)
+        with self.assertRaises(OSError) as raised:
+            helper.real_path(loop)
+        self.assertEqual(raised.exception.errno, errno.ELOOP)
+
+    def test_the_names_links_add_are_bounded_too(self):
+        # Forty links, each naming hundreds of components, were forty times
+        # hundreds of looks for each name that led into them.
+        os.mkdir(os.path.join(self.base, "d"))
+        for filler in ("d/../", "./", "/"):
+            text = "./" + filler * (900 // len(filler)) + "%s"
+            head, _ = self.chain(helper.LINK_HOPS_MAX, text)
+            os.mkdir(os.path.join(os.path.dirname(head), "d"))
+            with Touched() as touched, self.assertRaises(OSError) as raised:
+                helper.real_path(head)
+            self.assertEqual(raised.exception.errno, errno.ELOOP)
+            self.assertLessEqual(sum(touched.calls.values()),
+                                 helper.MAX_RESOLVED_NAMES + 2 * helper.LINK_HOPS_MAX, filler)
+
+    def test_it_answers_as_os_path_realpath_does(self):
+        # Over trees of directories, files, links of every spelling (in,
+        # out, climbing, to nothing) and names that are not there.
+        rng = random.Random(20261223)
+        compared = 0
+        for tree in range(12):
+            root = os.path.join(self.base, "t%d" % tree)
+            os.mkdir(root)
+            directories, made = [root], []
+            for index in range(40):
+                parent = rng.choice(directories)
+                path = os.path.join(parent, "n%d" % index)
+                kind = rng.random()
+                if kind < 0.35:
+                    os.mkdir(path)
+                    directories.append(path)
+                elif kind < 0.5:
+                    open(path, "w").close()
+                else:
+                    # Only to what was made before, so nothing loops.
+                    aim = rng.choice(made + directories)
+                    text = rng.choice((
+                        aim, os.path.relpath(aim, os.path.realpath(parent)),
+                        os.path.join(aim, "..", os.path.basename(aim)), aim + "/",
+                        os.path.join(aim, "missing"), "//" + aim.lstrip("/")))
+                    os.symlink(text, path)
+                made.append(path)
+            for path in made + directories:
+                for asked in (path, os.path.join(path, "gone", "x"), os.path.join(path, "..", "y")):
+                    # A chain of links through links may pass the limit,
+                    # which os.path.realpath does not have.
+                    try:
+                        found = helper.real_path(asked)
+                    except OSError as error:
+                        self.assertEqual(error.errno, errno.ELOOP)
+                        continue
+                    self.assertEqual(found, os.path.realpath(asked), asked)
+                    compared += 1
+        self.assertGreater(compared, 1000)
+
+    def test_a_relative_path_and_a_null_byte(self):
+        self.assertEqual(helper.real_path("x"), os.path.join(os.path.realpath(os.getcwd()), "x"))
+        with self.assertRaises(OSError):
+            helper.real_path(self.base + "/a\x00b/c")
+
+
 class CrossUserReadTests(unittest.TestCase):
     """Root reading another user's home: that user chooses every name in
     it, so a link must not steer root's reads, or hide another user's
@@ -1285,6 +1442,132 @@ class CrossUserReadTests(unittest.TestCase):
         with self.foreign(), mock.patch.object(helper, "has_bridge_marker", marker):
             self.assertEqual(helper.hook_homes(), [self.b])
 
+    def agy(self, home, name):
+        return os.path.join(home, ".gemini", "antigravity-cli", name)
+
+    def test_names_that_lead_into_a_long_chain_cost_the_limit_each(self):
+        # Each of these cost the whole chain again on every snapshot: a
+        # thousand links before Python 3.13 gave up, all of them after.
+        presence = self.agy(self.a, "presence")
+        self.chain(os.path.join(self.a, "head"))
+        os.makedirs(presence)
+        for index in range(50):
+            os.symlink(os.path.join(self.a, "head"), os.path.join(presence, "c%02d.lock" % index))
+        theirs = self.put(os.path.join(self.b, ".grok", "active_sessions.json"), b"{}")
+        with self.foreign(), Touched() as touched:
+            snap = helper.snapshot()
+        self.assertLessEqual(touched.calls["readlink"], 50 * (helper.LINK_HOPS_MAX + 1))
+        self.assertLessEqual(sum(touched.calls.values()), 50 * 3 * helper.LINK_HOPS_MAX)
+        reasons = dict((item["path"], item["reason"]) for item in snap["omitted"])
+        for index in range(50):
+            self.assertIn("symbolic links", reasons[os.path.join(presence, "c%02d.lock" % index)])
+        self.assertIn(theirs, self.paths(snap))
+
+    def test_a_directory_is_resolved_once_however_many_names_it_holds(self):
+        presence = self.agy(self.a, "presence")
+        self.chain(presence, length=30)
+        locks = [self.put(os.path.join(presence, "c%03d.lock" % index), b"") for index in range(200)]
+        with self.foreign(), Touched() as touched:
+            snap = helper.snapshot()
+        self.assertEqual([path for path in self.paths(snap) if path in locks], locks)
+        self.assertLessEqual(touched.calls["readlink"], 35)
+
+    def test_every_spelling_of_a_link_within_a_home_resolves(self):
+        # The home itself is reached through a link, as /home may be one.
+        data = os.path.join(self.base, "data")
+        os.mkdir(data)
+        os.symlink("data", os.path.join(self.base, "homes"))
+        home, real = os.path.join(self.base, "homes", "u"), os.path.join(data, "u")
+        self.put(os.path.join(real, "dotfiles", "grok", "active_sessions.json"), b"{}")
+        os.symlink("dotfiles", os.path.join(real, "alias"))
+        self.put(os.path.join(real, ".claude", "projects", "p", "s.jsonl"))
+        os.symlink(".claude", os.path.join(real, ".claude-work"))
+        link = os.path.join(real, ".grok")
+        with self.foreign(), mock.patch.dict(os.environ, {"SWARMBAR_HELPER_HOMES": home}):
+            for text in ("dotfiles/grok", "./dotfiles//grok/", "alias/grok",
+                         home + "/dotfiles/grok", real + "/dotfiles/grok",
+                         home + "//./alias/grok", "../u/dotfiles/grok",
+                         "../../data/u/alias/grok", "dotfiles/../alias/grok"):
+                os.symlink(text, link)
+                helper.SHIPPED.clear()
+                snap = helper.snapshot()
+                self.assertIn(os.path.join(home, ".grok", "active_sessions.json"),
+                              self.paths(snap), text)
+                # One profile linked to another is that profile, once.
+                self.assertEqual([path for path in self.paths(snap) if path.endswith("s.jsonl")],
+                                 [os.path.join(home, ".claude", "projects", "p", "s.jsonl")])
+                self.assertEqual(snap["omitted"], [], text)
+                os.remove(link)
+
+    def test_nothing_a_link_out_of_a_home_names_is_touched(self):
+        # Even a stat mounts what an automounter keeps at that path, or
+        # waits on a mount that has stalled, and every user waits with it.
+        self.put(os.path.join(self.outside, "projects", "p", "s.jsonl"))
+        self.put(os.path.join(self.outside, "sessions", "w", "s", "summary.json"), b"{}")
+        self.put(os.path.join(self.outside, "active_sessions.json"), b"{}")
+        self.put(os.path.join(self.a, "in", "f"))
+        links = {
+            ".grok": self.outside,
+            ".codex/sessions": "../../outside/sessions",
+            ".claude-x": self.outside,
+            ".claude-y/projects": os.path.join(self.outside, "projects"),
+            ".kimi-code/session_index.jsonl": os.path.join(self.outside, "active_sessions.json"),
+            ".bearcode": self.a + "/../outside",
+            ".gemini/antigravity-cli/presence": "/net/nowhere/presence",
+            ".gemini/antigravity-cli/conversations": self.a + "/hop",
+            "hop": self.b + "/x",
+        }
+        for relative, text in links.items():
+            path = os.path.join(self.a, relative)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            os.symlink(text, path)
+        theirs = self.put(os.path.join(self.b, ".grok", "active_sessions.json"), b"{}")
+        with self.foreign(), Touched() as touched:
+            snap = helper.snapshot()
+        self.assertEqual(touched.under(self.outside), [])
+        self.assertEqual(touched.under("/net"), [])
+        self.assertEqual(touched.under(os.path.join(self.b, "x")), [])
+        self.assertEqual(self.paths(snap), [theirs])
+        reasons = dict((item["path"], item["reason"]) for item in snap["omitted"])
+        for path in (".grok/active_sessions.json", ".codex/sessions", ".bearcode/session_index.jsonl",
+                     ".gemini/antigravity-cli/presence", ".gemini/antigravity-cli/conversations"):
+            self.assertEqual(reasons[os.path.join(self.a, path)], "leads outside its home", path)
+        self.assertEqual(len([w for w in snap["warnings"] if "outside its user's own" in w]), 2)
+
+    def test_a_walk_holds_few_directories_open_and_a_snapshot_none(self):
+        # Descriptors are the whole process's: a deep tree must not take
+        # the ones every home's hooks need, nor a failed snapshot leak any.
+        deep = os.path.join(self.a, ".codex", "sessions", *["d"] * 30)
+        self.put(os.path.join(deep, "rollout-deep.jsonl"))
+        self.put(os.path.join(self.a, ".claude", "projects", "p", "s.jsonl"))
+        held, real = [], helper.HomeWalk.directory
+
+        def counting(walk, at):
+            fd = real(walk, at)
+            held.append(len(walk.held))
+            return fd
+
+        def descriptors():
+            return len(os.listdir("/dev/fd"))
+        before = descriptors()
+        with self.foreign(), mock.patch.object(helper.HomeWalk, "directory", counting):
+            snap = helper.snapshot()
+            self.assertIn(os.path.join(deep, "rollout-deep.jsonl"), self.paths(snap))
+            self.assertEqual(max(held), helper.MAX_HELD_DIRECTORIES)
+            self.assertEqual(descriptors(), before)
+            with mock.patch.object(helper, "mirrorable", side_effect=RuntimeError("synthetic")):
+                self.assertRaises(RuntimeError, helper.snapshot)
+            self.assertEqual(descriptors(), before)
+
+    def test_a_claude_root_that_cannot_be_resolved_is_not_read_as_gone(self):
+        self.chain(os.path.join(self.a, ".claude-x", "projects"))
+        os.symlink("nowhere", os.path.join(self.a, ".claude-y"))
+        with self.foreign():
+            snap = helper.snapshot()
+        reasons = dict((item["path"], item["reason"]) for item in snap["omitted"])
+        self.assertEqual(list(reasons), [os.path.join(self.a, ".claude-x", "projects")])
+        self.assertIn("cannot", reasons[os.path.join(self.a, ".claude-x", "projects")])
+
     def test_own_home_still_follows_its_links(self):
         # This process's own home is read as before: nothing it could be
         # shown through a link is more than it can read itself.
@@ -1308,15 +1591,27 @@ class CrossUserReadTests(unittest.TestCase):
         self.assertNotIn(path, self.paths(snap))
 
     def test_walk_never_follows_a_link_that_appears_after_resolving(self):
-        # The path is resolved, then a directory on it becomes a link out.
+        # The directory is worked out, then becomes a link out. The kernel
+        # would follow it for any call given the whole path, a stat too,
+        # and the user can swap the two as fast as they like.
         real = self.put(os.path.join(self.a, "d", "f"), b"mine")
         self.put(os.path.join(self.outside, "f"), b"secret")
         with self.foreign():
-            opener = helper.shipped_opener(self.a)
+            walk = helper.HomeWalk(self.a, {})
+            self.addCleanup(walk.close)
+            self.assertEqual(walk.stat(real).st_size, 4)
+            self.assertEqual(helper.whole_chunk(real, 6, walk.opener), (0, b"mine"))
             shutil.rmtree(os.path.join(self.a, "d"))
             os.symlink(self.outside, os.path.join(self.a, "d"))
-            with mock.patch.object(helper.os.path, "realpath", lambda p: p):
-                self.assertIsNone(helper.whole_chunk(real, 6, opener))
+            for kept in (True, False):
+                if not kept:
+                    walk.close()
+                with Touched() as touched:
+                    self.assertRaises(OSError, walk.stat, real)
+                    self.assertFalse(walk.holds(real))
+                    self.assertEqual(walk.list(os.path.join(self.a, "d")), [])
+                    self.assertIsNone(helper.whole_chunk(real, 6, walk.opener))
+                self.assertEqual(touched.under(self.outside), [])
 
     def test_fifo_swapped_in_after_the_stat_does_not_hang(self):
         fifo = os.path.join(self.a, "events.jsonl")

@@ -61,6 +61,7 @@ if sys.argv[1:2] == ["probe"]:
 
 import base64
 import collections
+import contextlib
 import errno
 import fcntl
 import fnmatch
@@ -359,7 +360,7 @@ def top_level(home):
     return sorted(names), True
 
 
-def claude_roots(warnings, partial=None):
+def claude_roots(warnings, partial=None, walks=None):
     """<home>/.claude*/projects, excluding backup directories and second
     names for a root already found.
 
@@ -372,6 +373,7 @@ def claude_roots(warnings, partial=None):
     In another user's home (cross_user) a root counts only when it resolves
     inside that home to a directory that user owns, so a link cannot pass
     off someone else's transcripts, or a root-only directory, as theirs.
+    One that is there but cannot be resolved is recorded as not looked at.
     Dedupe never drops a root that lives in its own home: such roots are
     taken first, and one that resolves outside its home (only this
     process's own home may have one) is a second name only when nothing
@@ -379,9 +381,12 @@ def claude_roots(warnings, partial=None):
 
     A home whose top level holds more than MAX_ROOT_LISTING names is not
     looked at for roots; it is appended to `partial` when a list is passed.
+    `walks` holds each home's HomeWalk, and stands in for home_dirs.
     """
+    if walks is None:
+        walks = collections.OrderedDict((home, HomeWalk(home, {})) for home in home_dirs())
     found = []
-    for home in home_dirs():
+    for home, walk in walks.items():
         try:
             entries, whole = top_level(home)
         except OSError:
@@ -395,8 +400,6 @@ def claude_roots(warnings, partial=None):
             if partial is not None:
                 partial.append(home)
             continue
-        real_home = os.path.realpath(home)
-        foreign = cross_user(home)
         # The home's owner chooses how many names warn here, and the Mac
         # counts every warning, so only a share is named and the rest are
         # counted.
@@ -406,29 +409,26 @@ def claude_roots(warnings, partial=None):
             noted[0] += 1
             if noted[0] <= MAX_ROOT_WARNINGS_PER_HOME:
                 warnings.append(message)
-        for entry in entries:
-            if not entry.startswith(".claude"):
-                continue
-            if is_backup_name(entry):
-                note("skipped backup-looking root: %s" % os.path.join(home, entry))
-                continue
-            projects = os.path.join(home, entry, "projects")
-            if not os.path.isdir(projects):
-                continue
-            try:
-                resolved = real_path(projects)
-            except OSError:
-                continue
-            at_home = inside(resolved, real_home)
-            if foreign is not None:
-                try:
-                    owner = os.stat(resolved).st_uid
-                except OSError:
+        try:
+            for entry in entries:
+                if not entry.startswith(".claude"):
                     continue
-                if not at_home or owner != foreign:
+                if is_backup_name(entry):
+                    note("skipped backup-looking root: %s" % os.path.join(home, entry))
+                    continue
+                projects = os.path.join(home, entry, "projects")
+                try:
+                    root = claude_root(projects, walk)
+                except NotShipped:
                     note("skipped root that leads outside its user's own files: %s" % projects)
                     continue
-            found.append((projects, resolved, at_home))
+                except OSError as error:
+                    walk.missed(projects, "resolve", error)
+                    continue
+                if root is not None:
+                    found.append((projects,) + root)
+        finally:
+            walk.close()
         if noted[0] > MAX_ROOT_WARNINGS_PER_HOME:
             warnings.append("skipped %d more backup-looking or outside roots in %s"
                             % (noted[0] - MAX_ROOT_WARNINGS_PER_HOME, home))
@@ -448,23 +448,100 @@ def claude_roots(warnings, partial=None):
     return [projects for projects, _, _ in found if projects in kept]
 
 
+def claude_root(projects, walk):
+    """(real path, whether it lies in its home) of a projects directory, or
+    None when there is none. In another user's home it must lie there and be
+    theirs, or this raises NotShipped."""
+    if walk.foreign is None:
+        if not os.path.isdir(projects):
+            return None
+        resolved = real_path(projects)
+        return resolved, inside(resolved, walk.real_home)
+    at, info = walk.find(projects)
+    if not stat_module.S_ISDIR(info.st_mode):
+        return None
+    if info.st_uid != walk.foreign:
+        raise NotShipped(errno.EPERM, "not its home's owner's own")
+    return os.path.join(walk.real_home, *at), True
+
+
+# The most names one path may take to resolve: its own, and those the text of
+# each link on it adds. An honest path takes a few dozen, links and all,
+# while one link's text alone may name two thousand.
+MAX_RESOLVED_NAMES = 256
+
+
 def real_path(path):
-    """os.path.realpath, failing only with OSError. Before Python 3.13 it
-    follows each link in a Python frame of its own, with no limit of the
-    kernel's, so a chain of a thousand links, which any user may build in
-    their own home, raised RecursionError past every handler expecting
-    OSError, and one home failed the snapshot for every user."""
-    try:
-        return os.path.realpath(path)
-    except RecursionError:
-        raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), path)
+    """What os.path.realpath answers, in a bounded number of steps: at most
+    LINK_HOPS_MAX links, as the kernel allows, and MAX_RESOLVED_NAMES
+    names, then ELOOP. Fails only with OSError.
+
+    os.path.realpath bounds neither, and any user may build a chain of
+    links in their own home. Before Python 3.13 it follows each link in a
+    frame of its own, so a chain of a thousand raised RecursionError past
+    every handler expecting OSError; from 3.13 on it follows any number to
+    the end. Either way every name leading into the chain cost all of it.
+
+    As there, a name that is missing or cannot be examined is taken as it
+    stands, so a path to nothing resolves to where it would be. The path
+    is followed wherever it leads; what may be touched in another user's
+    home is HomeWalk.find's to say.
+    """
+    if not path.startswith("/"):
+        path = os.path.join(os.getcwd(), path)
+    current, links, names = "/", 0, path.count("/")
+    pending = path.split("/")[::-1]
+    while pending:
+        if links > LINK_HOPS_MAX or names > MAX_RESOLVED_NAMES:
+            raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), path)
+        name = pending.pop()
+        if name in ("", "."):
+            continue
+        if name == "..":
+            current = os.path.dirname(current)
+            continue
+        current = os.path.join(current, name)
+        try:
+            if not stat_module.S_ISLNK(os.lstat(current).st_mode):
+                continue
+            target = os.readlink(current)
+        except OSError:
+            continue
+        except ValueError:
+            # A null byte, which no file's name holds.
+            raise OSError(errno.EINVAL, os.strerror(errno.EINVAL), path)
+        links += 1
+        names += target.count("/") + 1
+        current = "/" if target.startswith("/") else os.path.dirname(current)
+        pending.extend(target.split("/")[::-1])
+    return current
 
 
 class NotShipped(OSError):
     """A file the snapshot must not read, with the reason."""
 
 
+class LeadsOutside(NotShipped):
+    """A path in another user's home that a link takes out of it."""
+
+    def __init__(self):
+        NotShipped.__init__(self, errno.EPERM, "leads outside its home")
+
+
 DIRECTORY_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW
+
+
+def owned_child_fd(directory, name, uid):
+    """A descriptor for `name` in the directory open as `directory`, no
+    link followed, which must be `uid`'s own directory."""
+    fd = os.open(name, DIRECTORY_FLAGS, dir_fd=directory)
+    try:
+        if os.fstat(fd).st_uid != uid:
+            raise NotShipped(errno.EPERM, "not its home's owner's own")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 def owned_dir_fd(real_home, uid, parts):
@@ -478,11 +555,9 @@ def owned_dir_fd(real_home, uid, parts):
         if os.fstat(fd).st_uid != uid:
             raise NotShipped(errno.EPERM, "not its home's owner's own")
         for part in parts:
-            child = os.open(part, DIRECTORY_FLAGS, dir_fd=fd)
+            child = owned_child_fd(fd, part, uid)
             os.close(fd)
             fd = child
-            if os.fstat(fd).st_uid != uid:
-                raise NotShipped(errno.EPERM, "not its home's owner's own")
     except BaseException:
         os.close(fd)
         raise
@@ -490,55 +565,15 @@ def owned_dir_fd(real_home, uid, parts):
 
 
 def shipped_opener(home):
-    """The `opener` every snapshot read of a file in `home` goes through.
-
-    Never blocking: a FIFO swapped in after the stat opens at once and is
-    refused, rather than stalling the one request loop every hook reply
-    waits on. Only a regular file is read.
-
-    In another user's home (cross_user), the file is reached from the home
-    down one component at a time, never following a link, through
-    directories that user owns, and must be their own regular file, all
-    checked on the descriptors actually opened. A link in the home that
-    leads anywhere else, to /etc/shadow or to another user's transcripts,
-    is not read. One leading elsewhere in the same home is: the walk is of
-    the path it resolves to.
-    """
-    foreign = cross_user(home)
-    real_home = os.path.realpath(home)
-
-    def check(fd, kind):
-        info = os.fstat(fd)
-        if kind == "file" and not stat_module.S_ISREG(info.st_mode):
-            raise NotShipped(errno.EINVAL, "not a regular file")
-        if foreign is not None and info.st_uid != foreign:
-            raise NotShipped(errno.EPERM, "not its home's owner's own")
+    """The `opener` for one read of a file in `home`, by the rules the
+    snapshot's own reads follow (HomeWalk.opener)."""
+    walk = HomeWalk(home, {})
 
     def opener(name, flags):
-        flags |= os.O_NONBLOCK
-        if foreign is None:
-            fd = os.open(name, flags)
-            try:
-                check(fd, "file")
-            except BaseException:
-                os.close(fd)
-                raise
-            return fd
-        resolved = real_path(name)
-        if not inside(resolved, real_home):
-            raise NotShipped(errno.EPERM, "leads outside its home")
-        parts = resolved[len(real_home.rstrip("/")) + 1:].split("/")
-        fd = owned_dir_fd(real_home, foreign, parts[:-1])
         try:
-            leaf = os.open(parts[-1], flags | os.O_NOFOLLOW, dir_fd=fd)
+            return walk.opener(name, flags)
         finally:
-            os.close(fd)
-        try:
-            check(leaf, "file")
-        except BaseException:
-            os.close(leaf)
-            raise
-        return leaf
+            walk.close()
     return opener
 
 
@@ -962,122 +997,261 @@ def has_magic(part):
 # directories are reported as not looked at, and no other home waits.
 MAX_WALK_ENTRIES = 100000
 
+# How many of a home's directories a walk keeps open at once, enough for
+# every agent's own layout.
+MAX_HELD_DIRECTORIES = 8
+
 
 class HomeWalk(object):
-    """How one snapshot looks into one home's directories, and where what
-    it could not look at is recorded (`unreadable`, path -> reason).
+    """How one snapshot looks into one home, and where what it could not
+    look at is recorded (`unreadable`, path -> reason).
 
-    In another user's home (cross_user) that user chooses every name, so a
-    directory is listed, and a file tested for, only at the path it
-    resolves to inside that home, reached one component at a time with no
-    link followed, through directories that user owns (owned_dir_fd), the
-    rule every file read there already follows. A link leading anywhere
-    else is reported as leading outside, the same whatever lies behind it,
-    and nothing behind it is listed or tested. A link elsewhere in the same
-    home is followed, as reads follow it.
+    In another user's home (cross_user) that user chooses every name and
+    where every link leads, so a path there is followed by `find`, never by
+    the kernel: one component at a time from the home's own descriptor,
+    through directories that user owns. A link is read instead of followed.
+    One whose text leads elsewhere in the same home goes on from there, as
+    a dotfiles checkout needs; one whose text leaves the home ends there,
+    before anything it names is touched. A stat alone would mount what an
+    automounter keeps at that path, or wait on a mount that has stalled,
+    and every other home would wait too. So a path that leads outside reads
+    the same whatever lies behind it.
+
+    Where a directory leads is worked out once a snapshot, not once for
+    every name in it, and the directory last looked in stays open for the
+    next name, so whoever makes a walk must `close` it.
     """
 
     def __init__(self, home, unreadable):
+        self.home = home.rstrip("/") or "/"
         self.unreadable = unreadable
         self.foreign = cross_user(home)
         self.real_home = os.path.realpath(home)
         self.left = MAX_WALK_ENTRIES
+        # The home as spelled and as it really is, by components: a link
+        # may name it either way (/home/u when /home is itself a link).
+        self.spelled = [part for part in self.home.split("/") if part]
+        self.real = [part for part in self.real_home.split("/") if part]
+        # directory -> where it leads, as (components below the home, links
+        # and names that took), or the OSError looking for it raised.
+        self.places = {self.home: ((), 0, 0)}
+        # The directories `directory` keeps open, each beneath the last.
+        self.held = []
 
-    def resolved_parts(self, path):
-        """The components of where `path` resolves below the home, or None
-        when it resolves outside. Raises OSError when it cannot resolve."""
-        resolved = real_path(path)
-        if resolved == self.real_home:
-            return []
-        if not inside(resolved, self.real_home):
-            return None
-        return resolved[len(self.real_home.rstrip("/")) + 1:].split("/")
+    def close(self):
+        while self.held:
+            os.close(self.held.pop()[1])
 
-    def list(self, directory):
-        """Names in a directory. A directory that is not there is empty;
-        one that is there but cannot be read is recorded, never read as
-        empty. Only as many entries as the walk has left are read, so one
-        directory of any size costs at most the home's budget, and one
+    def directory(self, at):
+        """A descriptor on one of this user's own directories, by its
+        components below the home, each on the way opened from the one
+        above it with no link followed. It and the few above it stay open
+        until another is wanted, so going through a tree opens each of its
+        directories about once. Only a few, however deep the tree goes:
+        descriptors are the whole process's, every home's hooks included."""
+        while self.held and at[:len(self.held[-1][0])] != self.held[-1][0]:
+            os.close(self.held.pop()[1])
+        if not self.held:
+            self.held.append(((), owned_dir_fd(self.real_home, self.foreign, ())))
+        above, fd = self.held[-1]
+        for name in at[len(above):]:
+            above, fd = above + (name,), owned_child_fd(fd, name, self.foreign)
+            self.held.append((above, fd))
+            if len(self.held) > MAX_HELD_DIRECTORIES:
+                os.close(self.held.pop(0)[1])
+        return fd
+
+    def follow(self, place, name):
+        """(components below the home, links, names, lstat result) of where
+        `name` leads in a directory already placed, the links and names
+        counted from the home down. Past LINK_HOPS_MAX links or
+        MAX_RESOLVED_NAMES names it is ELOOP."""
+        at, links, names = place
+        names += 1
+        # How far above the home a ".." has climbed. The way back down is
+        # the home's own real path, so it needs no look at anything.
+        above = 0
+        pending, info = [name], None
+        while pending:
+            part = pending.pop()
+            if part in ("", "."):
+                continue
+            if part == "..":
+                if at:
+                    at, info = at[:-1], None
+                else:
+                    above = min(above + 1, len(self.real))
+                continue
+            if above:
+                if part != self.real[-above]:
+                    raise LeadsOutside()
+                above -= 1
+                continue
+            info = os.stat(part, dir_fd=self.directory(at), follow_symlinks=False)
+            if not stat_module.S_ISLNK(info.st_mode):
+                if pending and not stat_module.S_ISDIR(info.st_mode):
+                    raise OSError(errno.ENOTDIR, os.strerror(errno.ENOTDIR))
+                at += (part,)
+                continue
+            target, info = os.readlink(part, dir_fd=self.directory(at)), None
+            links += 1
+            names += target.count("/") + 1
+            if links > LINK_HOPS_MAX or names > MAX_RESOLVED_NAMES:
+                raise OSError(errno.ELOOP, os.strerror(errno.ELOOP))
+            steps = target.split("/")
+            if target.startswith("/"):
+                at, above = (), len(self.real)
+                steps = [step for step in steps if step not in ("", ".")]
+                if steps[:len(self.spelled)] == self.spelled:
+                    steps, above = steps[len(self.spelled):], 0
+            pending.extend(reversed(steps))
+        if above:
+            raise LeadsOutside()
+        if info is None:
+            info = os.fstat(self.directory(at))
+        return at, links, names, info
+
+    def place(self, directory):
+        """Where a directory leads, as `places` holds it, each directory
+        on the way worked out the first time it is asked for. One that
+        could not be found fails the same way every time after."""
+        if directory != self.home and not inside(directory, self.home):
+            raise LeadsOutside()
+        beneath = []
+        while directory not in self.places:
+            directory, name = os.path.split(directory)
+            beneath.append(name)
+        found = self.places[directory]
+        while beneath and not isinstance(found, OSError):
+            name = beneath.pop()
+            directory = os.path.join(directory, name)
+            try:
+                found = self.follow(found, name)[:3]
+            except OSError as error:
+                found = error
+            self.places[directory] = found
+        if isinstance(found, OSError):
+            raise found.with_traceback(None)
+        return found
+
+    def find(self, path):
+        """(components below the home, lstat result) of where a path in
+        another user's home leads. Raises OSError when it leads out of the
+        home (LeadsOutside), takes too long to follow (ELOOP), passes a
+        directory that is not theirs (NotShipped), or is not there."""
+        if path in self.places:
+            at = self.place(path)[0]
+            return at, os.fstat(self.directory(at))
+        directory, name = os.path.split(path)
+        at, _, _, info = self.follow(self.place(directory), name)
+        return at, info
+
+    def stat(self, path):
+        """os.stat, which in another user's home follows only what `find`
+        does."""
+        return os.stat(path) if self.foreign is None else self.find(path)[1]
+
+    def holds(self, path):
+        """Whether `path` exists, as `stat` may look."""
+        if self.foreign is None:
+            return os.path.exists(path)
+        try:
+            self.find(path)
+            return True
+        except OSError:
+            return False
+
+    def opener(self, name, flags):
+        """The `opener` every read of a file here goes through.
+
+        Never blocking: a FIFO swapped in after the stat opens at once and
+        is refused, rather than stalling the one request loop every hook
+        reply waits on. Only a regular file is read, and in another user's
+        home only their own, both checked on the descriptor actually
+        opened, in the directory `find` leads to. A link in the home that
+        leads anywhere else, to /etc/shadow or to another user's
+        transcripts, is not read.
+        """
+        flags |= os.O_NONBLOCK
+        if self.foreign is None:
+            fd = os.open(name, flags)
+        else:
+            at, _ = self.find(name)
+            if not at:
+                raise NotShipped(errno.EINVAL, "not a regular file")
+            fd = os.open(at[-1], flags | os.O_NOFOLLOW, dir_fd=self.directory(at[:-1]))
+        try:
+            info = os.fstat(fd)
+            if not stat_module.S_ISREG(info.st_mode):
+                raise NotShipped(errno.EINVAL, "not a regular file")
+            if self.foreign is not None and info.st_uid != self.foreign:
+                raise NotShipped(errno.EPERM, "not its home's owner's own")
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+    def missed(self, path, doing, error):
+        """Records a path that is there but could not be looked at. One
+        that is simply not there says nothing."""
+        if isinstance(error, LeadsOutside):
+            self.unreadable[path] = error.strerror
+        elif error.errno not in (errno.ENOENT, errno.ENOTDIR):
+            self.unreadable[path] = "cannot %s: %s" % (doing, error.strerror)
+
+    def list(self, directory, directories=False):
+        """Names in a directory, or with `directories` only those of real
+        directories in it, links left out. A directory that is not there is
+        empty; one that is there but cannot be read is recorded, never read
+        as empty. Only as many entries as the walk has left are read, so
+        one directory of any size costs at most the home's budget, and one
         holding more is recorded as only partly looked at."""
         if self.left <= 0:
             self.unreadable[directory] = "over its home's walk budget, not looked at"
             return []
         try:
-            if self.foreign is None:
-                names, whole = self.read_names(directory)
-            else:
-                parts = self.resolved_parts(directory)
-                if parts is None:
-                    self.unreadable[directory] = "leads outside its home"
-                    return []
-                fd = owned_dir_fd(self.real_home, self.foreign, parts)
-                try:
-                    names, whole = self.read_names(fd)
-                finally:
-                    os.close(fd)
+            names, read, whole = self.read_names(
+                directory if self.foreign is None else self.directory(self.place(directory)[0]),
+                directories)
         except OSError as error:
-            if error.errno not in (errno.ENOENT, errno.ENOTDIR):
-                self.unreadable[directory] = "cannot list: %s" % error.strerror
+            self.missed(directory, "list", error)
             return []
-        self.left -= len(names) + 1
+        self.left -= read + 1
         if not whole:
             self.unreadable[directory] = "over its home's walk budget, only partly looked at"
         return sorted(names)
 
-    def read_names(self, directory):
-        """(names, whole): at most `left` names from a directory, a path or
-        a descriptor, and whether that was all of them."""
-        names = []
+    def read_names(self, directory, directories):
+        """(names, read, whole): names from a directory, a path or a
+        descriptor, how many entries that read, at most `left`, and whether
+        that was all of them. Whether an entry is a directory comes with
+        it, where the file system says so."""
+        names, read = [], 0
         with os.scandir(directory) as entries:
             for entry in entries:
-                if len(names) >= self.left:
-                    return names, False
-                names.append(entry.name)
-        return names, True
-
-    def holds(self, path):
-        """Whether `path` exists, tested in another user's home only as
-        list() would reach it."""
-        if self.foreign is None:
-            return os.path.exists(path)
-        try:
-            parts = self.resolved_parts(path)
-        except OSError:
-            return False
-        if not parts:
-            return False
-        try:
-            fd = owned_dir_fd(self.real_home, self.foreign, parts[:-1])
-        except OSError:
-            return False
-        try:
-            os.stat(parts[-1], dir_fd=fd, follow_symlinks=False)
-            return True
-        except OSError:
-            return False
-        finally:
-            os.close(fd)
+                if read >= self.left:
+                    return names, read, False
+                read += 1
+                if not directories or is_real_directory(entry):
+                    names.append(entry.name)
+        return names, read, True
 
 
-def list_dir(directory, walk):
-    """Names in a directory, as `walk` (a HomeWalk) may list them."""
-    return walk.list(directory)
-
-
-def matching(directory, part, walk):
-    """Entries of `directory` matching one pattern component. Like glob, a
+def matching(directory, part, walk, directories=False):
+    """Entries of `directory` matching one pattern component, as `walk` (a
+    HomeWalk) may list them, only real directories when asked. Like glob, a
     wildcard never matches a hidden name unless the component asks for one."""
     hidden = part.startswith(".")
     return [os.path.join(directory, name)
-            for name in list_dir(directory, walk)
+            for name in walk.list(directory, directories)
             if (hidden or not name.startswith("."))
             and fnmatch.fnmatchcase(name, part)]
 
 
-def is_real_directory(path):
-    """A directory and not a link to one, read without following it."""
+def is_real_directory(entry):
+    """Whether a directory entry is a directory and not a link to one."""
     try:
-        return stat_module.S_ISDIR(os.lstat(path).st_mode)
+        return entry.is_dir(follow_symlinks=False)
     except OSError:
         return False
 
@@ -1103,7 +1277,7 @@ def subdirectories(directory, walk):
     while pending:
         current, depth = pending.pop()
         found.append(current)
-        children = [path for path in matching(current, "*", walk) if is_real_directory(path)]
+        children = matching(current, "*", walk, directories=True)
         if children and depth >= MAX_WALK_DEPTH:
             walk.unreadable[current] = "deeper than %d levels, not walked" % MAX_WALK_DEPTH
             continue
@@ -1160,14 +1334,26 @@ def expand(spec, homes, claude_dirs, walks):
             yield home, path
 
 
-def stat_or_note(path, unreadable):
-    """os.stat, or None. A path that is simply gone stays silent; one that
-    exists but cannot be examined is recorded in `unreadable`."""
+def candidates(claude_dirs, walks):
+    """(spec, home, path) for every candidate of every spec. Closed, as it
+    is at the end, it closes every walk with it."""
     try:
-        return os.stat(path)
+        for spec in SPECS:
+            for home, path in expand(spec, walks, claude_dirs, walks):
+                yield spec, home, path
+    finally:
+        for walk in walks.values():
+            walk.close()
+
+
+def stat_or_note(path, walk):
+    """walk.stat, or None. A path that is simply gone stays silent; one that
+    exists but cannot be examined, or leads out of another user's home, is
+    recorded as not looked at."""
+    try:
+        return walk.stat(path)
     except OSError as error:
-        if error.errno not in (errno.ENOENT, errno.ENOTDIR):
-            unreadable[path] = "cannot stat: %s" % error.strerror
+        walk.missed(path, "examine", error)
         return None
 
 
@@ -1330,34 +1516,26 @@ def read_cost(spec, info, prev):
 def manifest(now, warnings, shipped_before):
     """files, dirs, omitted, and the SHIPPED map to commit if the snapshot
     that asked for them completes. It never touches SHIPPED itself."""
-    homes = home_dirs()
+    # What could not be looked at stays with each home's walk, so it counts
+    # against its own home.
+    walks = collections.OrderedDict((home, HomeWalk(home, {})) for home in home_dirs())
     partial = []
-    claude_dirs = [(os.path.dirname(os.path.dirname(projects)),
-                    os.path.dirname(projects))
-                   for projects in claude_roots(warnings, partial)]
+    spelled = dict((walk.home, home) for home, walk in walks.items())
+    claude_dirs = [(spelled[os.path.dirname(os.path.dirname(projects))], os.path.dirname(projects))
+                   for projects in claude_roots(warnings, partial, walks)]
     files, dirs, omitted = [], {}, []
-    # Paths not looked at, per home, so each counts against its own home.
-    unreadable = {}
     seen = set()
     shipped = {}
     spent, listed, spent_total = collections.Counter(), collections.Counter(), 0
     records, records_total, summarised = collections.Counter(), 0, []
     texts, text_total = collections.Counter(), 0
-    openers, foreign, walks = {}, {}, {}
-    for home in homes:
-        openers[home] = shipped_opener(home)
-        walks[home] = HomeWalk(home, unreadable.setdefault(home, {}))
-        if cross_user(home) is not None:
-            foreign[home] = os.path.realpath(home)
-    for home, _ in claude_dirs:
-        walks.setdefault(home, HomeWalk(home, unreadable.setdefault(home, {})))
     # A home only partly looked at for Claude roots lists nothing this
     # snapshot and is summarised as one omission of itself, which keeps
     # its whole mirror as it was.
     for home in partial:
         if home not in summarised:
             summarised.append(home)
-            walks.setdefault(home, HomeWalk(home, unreadable.setdefault(home, {}))).left = 0
+            walks[home].left = 0
 
     def take(home, count, text):
         """Whether `home` may list `count` more records, taking `text`
@@ -1384,29 +1562,16 @@ def manifest(now, warnings, shipped_before):
         if take(home, 1, path_text(path, reason)):
             omitted.append({"path": path, "reason": reason})
 
-    for spec in SPECS:
-        for home, path in expand(spec, homes, claude_dirs, walks):
-            if path in seen or home in summarised:
+    with contextlib.closing(candidates(claude_dirs, walks)) as looks:
+        for spec, home, path in looks:
+            walk = walks[home]
+            if path in seen or path in walk.unreadable or home in summarised:
                 continue
             # Another user's link out of their home is never followed, not
             # even to stat or to learn whether its target exists: what it
             # leads to is not theirs to show, so it reads the same whatever
-            # is there.
-            #
-            # This check and the gate below run on names the home's owner
-            # chose, so whatever they raise is that one path's, recorded as
-            # not looked at, never the snapshot's.
-            try:
-                leads_out = home in foreign and not inside(real_path(path), foreign[home])
-            except OSError as error:
-                seen.add(path)
-                unreadable[home][path] = "cannot resolve: %s" % error.strerror
-                continue
-            if leads_out:
-                seen.add(path)
-                omit(home, path, "leads outside its home")
-                continue
-            info = stat_or_note(path, unreadable[home])
+            # is there (HomeWalk.find).
+            info = stat_or_note(path, walk)
             if info is None:
                 continue
             is_dir = stat_module.S_ISDIR(info.st_mode)
@@ -1416,10 +1581,13 @@ def manifest(now, warnings, shipped_before):
                 continue
             if spec.windowed and now - info.st_mtime >= DISCOVERY_WINDOW_SECONDS:
                 continue
+            # The gate runs on names the home's owner chose, so whatever it
+            # raises is that one path's, recorded as not looked at, never
+            # the snapshot's.
             try:
-                gated = spec.gate is not None and not spec.gate(path, walks[home])
+                gated = spec.gate is not None and not spec.gate(path, walk)
             except Exception as error:
-                unreadable[home][path] = "cannot examine: %s" % type(error).__name__
+                walk.unreadable[path] = "cannot examine: %s" % type(error).__name__
                 continue
             if gated:
                 continue
@@ -1448,8 +1616,7 @@ def manifest(now, warnings, shipped_before):
                 # to blind the host for everyone.
                 try:
                     result = file_chunks(spec, path, info.st_size, info.st_mtime,
-                                         shipped_before.get(path),
-                                         openers.get(home) or shipped_opener(home))
+                                         shipped_before.get(path), walk.opener)
                 except Exception as error:
                     result = "cannot read: %s" % type(error).__name__
                 # Omitting the file says nothing about the session, which is
@@ -1479,17 +1646,18 @@ def manifest(now, warnings, shipped_before):
             for parent in ancestors(home, path):
                 if parent in dirs:
                     continue
-                parent_info = stat_or_note(parent, unreadable[home])
+                parent_info = stat_or_note(parent, walk)
                 if parent_info is not None:
                     if not take(home, 1, path_text(parent)):
                         break
                     dirs[parent] = stat_entry(parent, parent_info)
     notes = []
-    for home, table in unreadable.items():
-        for path in sorted(table):
-            if not take(home, 1, path_text(path, table[path])):
+    for home, walk in walks.items():
+        for path in sorted(walk.unreadable):
+            reason = walk.unreadable[path]
+            if not take(home, 1, path_text(path, reason)):
                 break
-            notes.append({"path": path, "reason": table[path]})
+            notes.append({"path": path, "reason": reason})
     omitted.extend(sorted(notes, key=lambda note: note["path"]))
     # One record for all the rest of each home over its share, outside the
     # share: there is one per home, and the homes are root's to make.
