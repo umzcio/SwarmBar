@@ -31,12 +31,23 @@ import Foundation
 /// August 2026. The rest is how agy 1.6.1 draws them by its own code, so
 /// nothing here is lenient: a gate drawn any other way is refused.
 ///
-/// What no screen shows is the caller's to settle, by reading the
-/// conversation's database again as it answers: the arguments a gate leaves
-/// out (the directory a command runs in), spaces at the end of a line or a
-/// line break at the end of a file, and whose prompt it is, since a
-/// subagent's question, opened in its panel, is drawn exactly as the
-/// conversation's own.
+/// The screen alone never proves a request whole. agy leaves out what it
+/// cannot draw and marks none of it, so two requests can look the same:
+///
+/// - the rest of a row, from the first character with no room left for it.
+///   Unless the terminal offers better, agy adds up the parts of an emoji,
+///   and one of enough parts has room nowhere, so a request can end at any
+///   column.
+/// - what a carriage return goes back over, control sequences and the text
+///   in them, characters that take no room, spaces at the end of a line and
+///   a line break at the end of a file.
+/// - the arguments no gate names, such as the directory a command runs in.
+/// - whose prompt it is: a subagent's question, opened in its panel, is
+///   drawn exactly as the conversation's own.
+///
+/// So the caller reads the conversation's database after the screen as well
+/// as before it, and presses only if the same one step still waits, for the
+/// same request.
 enum AgyPromptScreen {
     /// What the conversation's waiting step asks about, from its database.
     enum Request: Equatable, Sendable {
@@ -144,7 +155,7 @@ enum AgyPromptScreen {
                     && starts(reason[0], "Reason: ") && reason.allSatisfy { !$0.isEmpty })
         }
         guard let shown else { throw Refusal("the gate on screen does not draw this request whole") }
-        guard shown.allSatisfy({ widest($0) < gate.columns }) else {
+        guard shown.allSatisfy({ clearsEdge($0, of: gate) }) else {
             throw Refusal("the request reaches the terminal's edge, where the rest of a longer one is lost")
         }
 
@@ -165,7 +176,7 @@ enum AgyPromptScreen {
         reading word: String, of options: [String], asked text: String, on gate: Gate
     ) throws(Refusal) -> Int {
         guard gate.title == nil, gate.body.count == 1, let row = gate.body.first,
-              same(row, "Question 1/1: " + (try whole(text))), widest(row) < gate.columns
+              same(row, "Question 1/1: " + (try whole(text))), clearsEdge(row, of: gate)
         else { throw Refusal("the question on screen is not this one alone, drawn whole") }
         // The key that chooses is Enter, and it chooses an option: with the
         // cursor on the write-in row the hint says so instead.
@@ -279,7 +290,7 @@ enum AgyPromptScreen {
 
         // Over that the rule, as wide as the terminal, and the header. The
         // widest row tells how wide that is: agy's status line fills it, and
-        // whatever a request has agy draw in between is wrapped short of it.
+        // no row of a request can be wider than the rule.
         var columns = rows[top...].reduce(0) { max($0, $1.count) }
         let start: Int, title: String?, body: Range<Int>
         if isQuestion(rows[top]) {
@@ -358,6 +369,15 @@ enum AgyPromptScreen {
     }
 
     // MARK: - Rows
+
+    /// Whether `row` ends far enough from the terminal's edge not to be the
+    /// start of a longer one. agy does not wrap a path, wraps an address by
+    /// its characters and not by their width, and marks no row it cuts. A
+    /// character of two columns that no longer fits leaves the last column
+    /// blank, so ending one short of the edge says nothing yet.
+    private nonisolated static func clearsEdge(_ row: String, of gate: Gate) -> Bool {
+        widest(row) < gate.columns - 1
+    }
 
     /// Whether a row carries on the label above it: at the left edge, and
     /// neither marked nor numbered.

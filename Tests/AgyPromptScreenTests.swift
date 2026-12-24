@@ -68,6 +68,16 @@ private enum AgyScreen {
         return rows + (row.isEmpty ? [] : [row])
     }
 
+    /// What is left of a row too long for the terminal: agy's renderer stops
+    /// at the first character that does not fit whole, and marks nothing.
+    static func cut(_ row: String, at columns: Int) -> String {
+        var used = 0
+        return String(row.prefix { character in
+            used += character == "\u{6F22}" ? 2 : 1
+            return used <= columns
+        })
+    }
+
     static func commandLabels(_ prefix: String = "touch") -> [String] {
         [
             "Yes, run command",
@@ -339,8 +349,8 @@ struct AgyPromptScreenTests {
         expectRefused(touch, AgyScreen.gate("Command", line + reasons[0], "Run this command?", options))
     }
 
-    /// The longest command agy keeps on one row, and one drawn right up to
-    /// the terminal's edge, where the rest of a longer one would be lost.
+    /// The longest command agy keeps on one row, and requests drawn right up
+    /// to the terminal's edge, where the rest of a longer one would be lost.
     @Test func aRowThatReachesTheEdgeIsRefused() {
         let longest = String(repeating: "x", count: 71)
         expectKeys(.command(longest), AgyScreen.command(longest, columns: 80),
@@ -350,10 +360,40 @@ struct AgyPromptScreenTests {
         }
         let wide = "echo " + String(repeating: "\u{6F22}", count: 30)
         expectKeys(.command(wide), AgyScreen.command(wide, columns: 80), approve: ["\n"], deny: walk("DOWN", 4))
-        for (count, taken) in [(65, true), (66, false)] {
-            let text = String(repeating: "x", count: count), labels = ["Approve", "Deny"]
-            let screen = AgyScreen.question([text], labels + ["Write-in..."], columns: 80)
-            #expect((keys(true, .question(text: text, options: labels), screen) != nil) == taken, "\(count)")
+        // One column short of the edge is where a wide character that does
+        // not fit leaves a row.
+        for (width, taken) in [(77, true), (78, true), (79, false), (80, false)] {
+            let text = String(repeating: "x", count: width - 14), labels = ["Approve", "Deny"]
+            let asked = AgyScreen.question([text], labels + ["Write-in..."], columns: 80)
+            #expect((keys(true, .question(text: text, options: labels), asked) != nil) == taken, "\(width)")
+            let path = "/work/" + String(repeating: "x", count: width - 10)
+            let created = AgyScreen.creation(path, AgyScreen.numbered(["a"]), columns: 80)
+            #expect((keys(true, .create(path: path, content: "a"), created) != nil) == taken, "\(width)")
+            let line = String(repeating: "x", count: width - 8)
+            let content = AgyScreen.creation("/work/x", AgyScreen.numbered([line]), columns: 80)
+            #expect((keys(true, .create(path: "/work/x", content: line), content) != nil) == taken, "\(width)")
+        }
+    }
+
+    /// agy draws a path as it is, and an address in pieces of so many
+    /// characters whatever their width, so either can run past the edge. What
+    /// is left of the longer one must not pass for the shorter.
+    @Test(arguments: [80, 100, 120, 200]) func aRequestCutAtTheEdgeIsNotTheShorterOne(columns: Int) {
+        for hidden in ["\u{6F22}/../../../../home/a/.ssh/authorized_keys", "\u{6F22}", "x/../../run.sh"] {
+            for short in 0...2 {
+                let path = "/work/app/" + String(repeating: "n", count: columns - 14 - short), content = "hello"
+                let longer = AgyScreen.cut("\(path)  +1\(hidden)  +1", at: columns)
+                let screen = AgyScreen.creation(path, AgyScreen.numbered([content]), columns: columns)
+                    .replacingOccurrences(of: "\(path)  +1", with: longer)
+                #expect(PromptScreen.rows(screen).contains(longer))
+                expectRefused(.create(path: path, content: content), screen, "\(short) short, \(hidden)")
+            }
+            let wide = String(repeating: "\u{6F22}", count: 20)
+            let page = "https://example.com/" + String(repeating: "n", count: columns - 61) + wide
+            let options = AgyScreen.options(["Yes, allow access", "No, deny access"], columns: columns)
+            let cut = AgyScreen.gate("Read URL", [AgyScreen.cut(page + hidden, at: columns)], "Allow access to this URL?",
+                                     options, columns: columns)
+            expectRefused(.url(page), cut, "\(hidden)")
         }
     }
 
