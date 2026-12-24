@@ -90,6 +90,49 @@ enum StrictJSONObject {
         return nil
     }
 
+    /// The deepest a call's arguments may nest and still be read. Nothing a
+    /// tool takes comes near it. Describing an argument for the row writes
+    /// it back as JSON, which recurses, and on the small stack of the
+    /// threads discovery runs on, a call nested some 150 objects deep
+    /// overflowed it and took the whole app down.
+    nonisolated static let maxDepth = 64
+
+    /// A tool call's arguments out of something JSONSerialization parsed,
+    /// for an approval row to show, or nil when they cannot be shown whole:
+    /// they are not an object, they nest past `maxDepth`, or two names of
+    /// one object in them are the same key to a Swift dictionary.
+    ///
+    /// Swift compares Strings by canonical equivalence, so "K" and the
+    /// Kelvin sign, or a composed and a decomposed "é", are one key.
+    /// JSONSerialization keeps both, the tool receives both, and a cast to
+    /// `[String: Any]` keeps one of the two values and drops the other
+    /// without a word. The row then showed a decoy, and Approve released
+    /// the value it never showed. So the parsed object is checked before
+    /// it is cast, through NSDictionary, which compares names literally and
+    /// still holds both. At every depth, since a nested object is printed as
+    /// JSON, where the two names look the same.
+    ///
+    /// Names that differ only in letter case are two arguments here. The
+    /// agents read this way (Claude Code, OpenCode and the Kimi family in
+    /// JavaScript, Grok with serde) match names exactly, and the row lists
+    /// both.
+    nonisolated static func arguments(_ parsed: Any?) -> [String: Any]? {
+        guard let arguments = parsed as? NSDictionary else { return nil }
+        // A loop, for the same small stacks: the parser takes 512 levels.
+        var unread: [(value: Any, depth: Int)] = [(arguments, 1)]
+        while let (value, depth) = unread.popLast() {
+            let object = value as? NSDictionary, list = value as? NSArray
+            guard object != nil || list != nil else { continue }
+            guard depth <= maxDepth else { return nil }
+            if let object {
+                let names = Set(object.allKeys.compactMap { $0 as? String })
+                guard names.count == object.count else { return nil }
+            }
+            unread += (object?.allValues ?? list?.map { $0 } ?? []).map { ($0, depth + 1) }
+        }
+        return arguments as? [String: Any]
+    }
+
     /// A JavaScript object literal starting at `start`, read only where it
     /// means exactly what the same text means as JSON once each bare
     /// identifier key is quoted. Codex writes its code-mode calls this way

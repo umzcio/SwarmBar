@@ -733,10 +733,20 @@ final class HookServer: ApprovalResponding {
     /// Everything a held PermissionRequest allows, for the row to show
     /// before Approve: the whole command for Bash, the questions for the
     /// question tool, and for anything else the tool's name and every
-    /// argument it was called with, full paths and URLs included.
+    /// argument it was called with, full paths and URLs included. A call
+    /// whose arguments cannot all be shown (`StrictJSONObject.arguments`) is
+    /// unreadable, so it is not held and the row offers the terminal; one
+    /// with no arguments is its name.
     nonisolated static func approvalPrompt(_ body: [String: Any]) -> ApprovalPrompt {
         let toolName = (body["tool_name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "tool"
-        let input = body["tool_input"] as? [String: Any] ?? [:]
+        var input: [String: Any] = [:]
+        if let given = body["tool_input"], !(given is NSNull) {
+            guard let arguments = StrictJSONObject.arguments(given) else {
+                return .unreadable(
+                    "SwarmBar cannot read what this \(toolName) call would do. Review it in the terminal.")
+            }
+            input = arguments
+        }
         if toolName == "Bash", let command = input["command"] as? String {
             // The description, timeout and background flag change nothing
             // about what runs. Anything else might, and is shown after the
@@ -772,12 +782,13 @@ final class HookServer: ApprovalResponding {
     /// expansions, and a generic tool asks with "*". Metadata is the tool's
     /// own summary, and bash sends none. A row built from either showed a
     /// part as the whole, and Approve released the rest. A request without
-    /// the call (an older plugin, or one that could not find it) is
-    /// unreadable, so it is not held and the row offers the terminal.
+    /// the call (an older plugin, or one that could not find it), or whose
+    /// arguments cannot all be shown, is unreadable, so it is not held and
+    /// the row offers the terminal.
     nonisolated static func openCodePrompt(_ body: [String: Any]) -> ApprovalPrompt {
         guard let call = body["call"] as? [String: Any],
               let tool = (call["tool"] as? String).flatMap({ $0.isEmpty ? nil : $0 }),
-              var input = call["input"] as? [String: Any]
+              var input = StrictJSONObject.arguments(call["input"])
         else {
             return .unreadable(
                 "SwarmBar cannot read the exact call OpenCode is asking about. Review it in the terminal.")

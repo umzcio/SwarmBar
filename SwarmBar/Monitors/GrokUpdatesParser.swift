@@ -75,7 +75,7 @@ enum GrokUpdatesParser {
     nonisolated static func pendingToolPrompt(
         tail: String, tool: String, callID: String?, fromStart: Bool
     ) -> ApprovalPrompt {
-        var calls: [(id: String?, title: String, rawInput: [String: Any]?)] = []
+        var calls: [(id: String?, title: String, rawInput: NSDictionary?)] = []
         var finished = Set<String>()
         // How many calls came before the last turn boundary, once one is seen.
         var turnStart: Int?
@@ -88,8 +88,10 @@ enum GrokUpdatesParser {
             let id = update["toolCallId"] as? String
             switch update["sessionUpdate"] as? String {
             case "tool_call":
+                // Left as parsed: a Swift dictionary can lose one of two
+                // names (StrictJSONObject.arguments).
                 calls.append((id, update["title"] as? String ?? "tool",
-                              update["rawInput"] as? [String: Any]))
+                              update["rawInput"] as? NSDictionary))
             case "tool_call_update":
                 if let id, let status = update["status"] as? String,
                    ["completed", "failed", "cancelled"].contains(status) {
@@ -101,11 +103,11 @@ enum GrokUpdatesParser {
                 continue
             }
         }
-        let candidates: [(id: String?, title: String, rawInput: [String: Any]?)]
+        let candidates: [(id: String?, title: String, rawInput: NSDictionary?)]
         if let callID {
             candidates = calls.filter { $0.id == callID }.suffix(1)
         } else {
-            let examined: ArraySlice<(id: String?, title: String, rawInput: [String: Any]?)>
+            let examined: ArraySlice<(id: String?, title: String, rawInput: NSDictionary?)>
             if fromStart {
                 examined = calls[...]
             } else if let turnStart {
@@ -122,9 +124,13 @@ enum GrokUpdatesParser {
             return .unreadable(
                 "SwarmBar cannot tell which \(tool) call Grok is asking about. Review it in the terminal.")
         }
-        guard var input = call.rawInput else {
+        guard let rawInput = call.rawInput else {
             return .unreadable(
                 "Grok has not recorded what this \(tool) call would do. Review it in the terminal.")
+        }
+        guard var input = StrictJSONObject.arguments(rawInput) else {
+            return .unreadable(
+                "SwarmBar cannot read what this \(tool) call would do. Review it in the terminal.")
         }
         // The bare command line is Grok's shell tool's alone, named by the
         // call: a string `command` on any other tool once became the whole
