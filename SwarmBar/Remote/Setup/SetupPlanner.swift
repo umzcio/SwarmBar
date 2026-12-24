@@ -222,6 +222,20 @@ enum SetupPlanner {
         var names: String? = nil
     }
 
+    /// A config the probe listed. A plan asks several things of an OpenCode
+    /// one and of its backup, and what they hold is the host's to choose, so
+    /// each is read when it is first asked and only then.
+    private final class ListedConfig {
+        let file: ProbeResult.ConfigFile
+        private(set) lazy var openCode = file.text.map(OpenCodeConfig.init)
+        private(set) lazy var openCodeBackup = file.backupText.map(OpenCodeConfig.init)
+
+        init(_ file: ProbeResult.ConfigFile) { self.file = file }
+    }
+
+    /// A home a plan is made for, with the configs listed in it.
+    private typealias PlannedHome = (home: RemoteHome, configs: [ListedConfig])
+
     /// `loginEUID` and `loginUser` are the euid and name from the login
     /// user's own probe, the account that will paste the setup command, and
     /// `loginSudoOK` whether that account has passwordless sudo. Pass all
@@ -249,9 +263,10 @@ enum SetupPlanner {
         var bridges: [Pending] = []
         var configs: [Pending] = []
         var seen = Seen()
-        var planned = 0
+        var planned: [PlannedHome] = []
 
         for home in homes {
+            let listed = (probe.configs[home.path] ?? []).map(ListedConfig.init)
             let firstBridge = bridges.count, firstConfig = configs.count
             defer {
                 for index in firstBridge..<bridges.count { bridges[index].change.home = home }
@@ -263,10 +278,11 @@ enum SetupPlanner {
             // A file several homes share is planned once, from the home
             // whose owner owns it: that is where it was readable, and its
             // bridge path is the one that home's agents run.
-            let files = (probe.configs[home.path] ?? []).filter { file in
-                guard let key = Seen.key(file) else { return true }
+            let own = listed.filter { config in
+                guard let key = Seen.key(config.file) else { return true }
                 return owners[key] == home.path
             }
+            let files = own.map(\.file)
 
             if tools.contains(.claudeCode) {
                 let script = claudeScript(home: home.path)
@@ -354,8 +370,9 @@ enum SetupPlanner {
                 let pluginPath = plugin(home: home.path)
                 let spec = pluginSpec(home: home.path)
                 // The .jsonc wins when both exist, as it does for the local toggle.
-                let opencode = files.filter { $0.tool == "opencode" }
-                let file = opencode.first { $0.path.hasSuffix(".jsonc") } ?? opencode.first
+                let opencode = own.filter { $0.file.tool == "opencode" }
+                let config = opencode.first { $0.file.path.hasSuffix(".jsonc") } ?? opencode.first
+                let file = config?.file
                 let usual = "\(home.path)/.config/opencode/opencode.json"
                 let leadsOut = file.map {
                     outside($0, spellings, usual: $0.path.hasSuffix(".jsonc") ? usual + "c" : usual,
@@ -369,7 +386,10 @@ enum SetupPlanner {
                         description: "Add the SwarmBar plugin to \(path)",
                         instruction: "Add \"\(spec)\" to its \"plugin\" list.",
                         refusal: openCodeRefusal
-                    ) { try OpenCodeConfigTransform.install($0, pluginSpec: spec, family: .remote) }
+                    ) { text in
+                        try OpenCodeConfigTransform.install(
+                            config?.openCode ?? OpenCodeConfig(text), pluginSpec: spec, family: .remote)
+                    }
                     if let change { configs.append(Pending(change: change, needs: [pluginPath])) }
                     if let change = bridgeChange(.openCode, pluginPath, bundled.openCodePlugin, pluginMode,
                                                  "OpenCode plugin", reported) {
@@ -384,7 +404,7 @@ enum SetupPlanner {
                 configs.removeSubrange(firstConfig...)
                 break
             }
-            planned += 1
+            planned.append((home, listed))
         }
 
         // Bridge files first, so no config is written before the file it names.
@@ -408,8 +428,7 @@ enum SetupPlanner {
         // Root's view names root, never the login user.
         let login = loginUser ?? (loginEUID == nil ? probe.user : nil)
         let changes = linked(all)
-        // Of the homes this plan covers: the loop above plans them in order.
-        let orders = ruleOrders(probe, Array(homes.prefix(planned)), owners, changes)
+        let orders = ruleOrders(probe, planned, owners, changes)
         return SetupPlan(
             changes: changes + orders.byHand,
             installHelper: narrow || oldHelper,
@@ -422,7 +441,8 @@ enum SetupPlanner {
             useSudo: watchAs == .everyUser && !rootLogin,
             isPartial: narrow && !rootLogin,
             loginUser: login,
-            homesLeftOut: watched.isEmpty || planned < watched.count || (watchAs == .everyUser && probe.homesLeftOut),
+            homesLeftOut: watched.isEmpty || planned.count < watched.count
+                || (watchAs == .everyUser && probe.homesLeftOut),
             orderRestores: orders.restores,
             ordersByHand: Set(orders.byHand.map(\.path)))
     }
@@ -440,9 +460,10 @@ enum SetupPlanner {
         var configs: [Pending] = []
         var removals: [Pending] = []
         var seen = Seen()
-        var planned = 0
+        var planned: [PlannedHome] = []
 
         for home in homes {
+            let listed = (probe.configs[home.path] ?? []).map(ListedConfig.init)
             let firstConfig = configs.count, firstRemoval = removals.count
             let tools = Set(toolList(probe.tools[home.path]))
             let installed = Set(toolList(probe.installed[home.path]))
@@ -454,7 +475,8 @@ enum SetupPlanner {
                 (plugin(home: home.path), [.openCode]),
             ]
             let spellings = homeSpellings(home, probe)
-            for file in probe.configs[home.path] ?? [] {
+            for config in listed {
+                let file = config.file
                 if let key = Seen.key(file), owners[key] != home.path { continue }
                 // A config outside this home is another home's, or nobody's
                 // that SwarmBar set up from here.
@@ -462,13 +484,15 @@ enum SetupPlanner {
                       let tool = ProbeResult.tool(named: file.tool),
                       let bridge = bridges.first(where: { $0.users.contains(tool) })?.path
                 else { continue }
+                var undone: Result<String, any Error>?
                 if let text = file.text, file.sha256 != nil {
-                    let names: Bool = switch tool {
-                    case .claudeCode: ClaudeHookTransform.isInstalled(text, family: .remote)
-                    case .openCode: OpenCodeConfigTransform.isInstalled(text, family: .remote)
-                    default: TomlHooksTransform.isInstalled(text, family: .remote)
+                    do {
+                        // Nil for a config that names none of the bridges.
+                        guard let left = try undo(config, text, tool) else { continue }
+                        undone = .success(left)
+                    } catch {
+                        undone = .failure(error)
                     }
-                    guard names else { continue }
                 } else if !installed.contains(tool) && !unknown.contains(tool) {
                     // Unreadable, and nothing says SwarmBar was ever set up here.
                     continue
@@ -488,14 +512,7 @@ enum SetupPlanner {
                     tool: tool, file: file, path: file.path, relative: relative, seed: nil, seen: &seen,
                     description: description,
                     instruction: instruction + " Then delete \(bridge).", refusal: refusal
-                ) { text in
-                    let undone = switch tool {
-                    case .claudeCode: try ClaudeHookTransform.uninstall(text, family: .remote)
-                    case .openCode: try OpenCodeConfigTransform.uninstall(text, family: .remote)
-                    default: TomlHooksTransform.uninstall(text, family: .remote)
-                    }
-                    return restoringBackup(undone, of: text, backup: file.backupText, tool: tool)
-                }
+                ) { text in try undone?.get() ?? text }
                 guard var change else { continue }
                 change.home = home
                 configs.append(Pending(change: change, names: bridge))
@@ -521,7 +538,7 @@ enum SetupPlanner {
                 removals.removeSubrange(firstRemoval...)
                 break
             }
-            planned += 1
+            planned.append((home, listed))
         }
         // A bridge file stays while a config that names it needs a hand
         // edit, decided only once every hand edit is known: OpenCode will
@@ -540,15 +557,14 @@ enum SetupPlanner {
         markUnwritablePaths(&kept)
         let rootLogin = (loginEUID ?? probe.euid) == 0
         let changes = linked(configs + kept)
-        // Of the homes this plan covers: the loop above plans them in order.
-        let orders = ruleOrders(probe, Array(homes.prefix(planned)), owners, changes)
+        let orders = ruleOrders(probe, planned, owners, changes)
         return SetupPlan(
             changes: changes + orders.byHand, installHelper: false, sudoersUser: nil, watchAs: watchAs,
             helperDestination: helperDestination(homes: watched, watchAs: watchAs), system: probe.system,
             useSudo: watchAs == .everyUser && !rootLogin,
             isPartial: watchAs == .everyUser && !probe.sudoOK && !rootLogin && !isOthersView(probe, loginEUID),
             loginUser: loginUser ?? (loginEUID == nil ? probe.user : nil),
-            homesLeftOut: planned < watched.count || (watchAs == .everyUser && probe.homesLeftOut),
+            homesLeftOut: planned.count < watched.count || (watchAs == .everyUser && probe.homesLeftOut),
             orderRestores: orders.restores,
             ordersByHand: Set(orders.byHand.map(\.path)))
     }
@@ -855,30 +871,32 @@ enum SetupPlanner {
     /// or a hand edit where they changed since or the helper does not write.
     /// One the plan already writes carries that text on, and one it leaves
     /// to the person for its plugin list can still have its rules put back.
+    /// Only in the homes the plan covers.
     private static func ruleOrders(
-        _ probe: ProbeResult, _ homes: [RemoteHome], _ owners: [String: String], _ changes: [PlannedChange]
+        _ probe: ProbeResult, _ homes: [PlannedHome], _ owners: [String: String], _ changes: [PlannedChange]
     ) -> (restores: [PlannedChange], byHand: [PlannedChange]) {
         var planned: [String: PlannedChange] = [:]
         for change in changes where change.isSent { planned[change.path] = change }
         var restores: [PlannedChange] = []
         var byHand: [PlannedChange] = []
         var seen = Seen()
-        for home in homes {
+        for (home, configs) in homes {
             let spellings = homeSpellings(home, probe)
-            for file in probe.configs[home.path] ?? [] where file.tool == "opencode" {
+            for config in configs where config.file.tool == "opencode" {
+                let file = config.file
                 if let key = Seen.key(file), owners[key] != home.path { continue }
                 guard file.backupText != nil || file.backupUnreadable == true,
                       let relative = relative(file.path, under: spellings),
                       changes.count + restores.count + byHand.count < maxChanges, seen.first(file.path, file)
                 else { continue }
-                var text = file.text
+                var now = config.openCode
                 var description = "Put the permission rules in \(file.path) back in the order they had before SwarmBar"
                 if let change = planned[file.path], case .write(let newText, _) = change.action {
-                    text = newText
+                    now = OpenCodeConfig(newText)
                     description = "\(change.description), and put its permission rules back in the order "
                         + "they had before SwarmBar"
                 }
-                var order = OpenCodeRuleOrder.of(text, backup: file.backupText)
+                var order = OpenCodeRuleOrder.of(now, backup: config.openCodeBackup)
                 if case .sorted(let restored?) = order {
                     if let sha = file.sha256, isConfigShape(relative, tool: .openCode), isShellSafe(file.path) {
                         restores.append(PlannedChange(
@@ -898,36 +916,18 @@ enum SetupPlanner {
         return (restores, byHand)
     }
 
-    /// The backup's own bytes when they mean exactly what Undo made of
-    /// `text`, which is the usual case: nothing else in the file changed
-    /// since setup. The user then gets their file back as they wrote it,
-    /// rather than a copy re-serialized with sorted keys. If anything else
-    /// changed, the backup would undo that too, so Undo's own result stands.
-    ///
-    /// The order an OpenCode config is written in is part of what it means,
-    /// so no comparison that ignores order may decide that. Undo's result
-    /// is the owner's own bytes already, unless an older version sorted the
-    /// file, and then only an exact copy of what it wrote is unchanged.
-    static func restoringBackup(_ undone: String, of text: String, backup: String?, tool: AgentTool) -> String {
-        guard let backup else { return undone }
+    /// What an undo leaves of a config, or gives back of it, or nil for one
+    /// that names no remote bridge.
+    private static func undo(_ config: ListedConfig, _ text: String, _ tool: AgentTool) throws -> String? {
         switch tool {
-        case .openCode:
-            guard OpenCodeConfigTransform.isOlderInstall(text, of: backup, family: .remote) else { return undone }
         case .claudeCode:
-            guard let mine = jsonObject(undone), let theirs = jsonObject(backup), mine.isEqual(theirs)
-            else { return undone }
+            try ClaudeHookTransform.undo(text, backup: config.file.backupText, family: .remote)
+        case .openCode:
+            try OpenCodeConfigTransform.undo(
+                config.openCode ?? OpenCodeConfig(text), backup: config.openCodeBackup, family: .remote)
         default:
-            // TOML has no parser here. Its round trip is exact but for the
-            // file's end, so that is all that may differ.
-            let end = CharacterSet.whitespacesAndNewlines
-            guard undone.trimmingCharacters(in: end) == backup.trimmingCharacters(in: end) else { return undone }
+            TomlHooksTransform.undo(text, backup: config.file.backupText, family: .remote)
         }
-        return backup
-    }
-
-    private static func jsonObject(_ text: String) -> NSObject? {
-        guard let data = text.data(using: .utf8) else { return nil }
-        return (try? JSONSerialization.jsonObject(with: data)) as? NSObject
     }
 
     /// A path that is not isShellSafe becomes a hand edit: a control
