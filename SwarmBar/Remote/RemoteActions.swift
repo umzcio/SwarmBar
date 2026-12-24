@@ -360,21 +360,25 @@ extension RemoteMonitorSupervisor: RemoteActing {
         return try await press(command, for: session, in: target)
     }
 
-    /// An answer to Codex, Grok or Antigravity. Its request is read again
-    /// from the tool's own files, held to what the row showed, and answered
-    /// by Codex's server where that has the session, and otherwise in the
-    /// prompt that draws it.
+    /// An answer to Codex, Grok or Antigravity. Its request is read from the
+    /// tool's own files, held to what the row showed, and answered by Codex's
+    /// server where that has the session, and otherwise in the prompt that
+    /// draws it.
     ///
     /// The row can be a poll behind. In between, its request can be answered
-    /// at the terminal and another take its place, and one snapshot can pair
-    /// the files from before with a pane that shows the next one's prompt.
-    /// So the files are read from a snapshot taken after the click, but for
-    /// Grok's: there the helper holds the press to what they said here.
+    /// at the terminal and another take its place. Codex's server is told
+    /// which one is meant and compares every part of it, so for that the copy
+    /// of the files already here will do. A screen does not say all there is
+    /// about the request it draws: not the folder, nor what a tool leaves out
+    /// of its prompt without a mark, nor which of the sessions open in one
+    /// process is in front. The gate of another Grok session took the Approve
+    /// of a row that way, and ran the same command in its own folder. So what
+    /// is on the screen is the row's request only while the files say so from
+    /// after the screen as well as from before it, and that takes a poll.
     private func answerCall(
         _ session: AgentSession, shown: ApprovalPrompt, allow: Bool
     ) async throws(NothingSent) -> AnswerOutcome {
         guard let connection = answerTarget(for: session)?.connection else { throw .rowMovedOn }
-        if session.tool == .codex { try await readAgain(session, on: connection) }
         let (call, events) = try await waitingCall(of: session, showing: shown, on: connection)
         if case .codex(let request)? = call.asked {
             switch try await askCodexServer(request, for: session, allow: allow, on: connection) {
@@ -397,29 +401,19 @@ extension RemoteMonitorSupervisor: RemoteActing {
         case .success(let read): answer = read
         case .failure(let why): throw refusal(session, RemoteAnswerMessage.notShown, why.reason)
         }
-        // agy marks nothing that it leaves out of a prompt, so two requests
-        // can look the same on a screen. Which one this was, its database
-        // says, when it has the same step waiting before the screen was read
-        // and after. Before is the copy already here, whenever that was read.
-        // After takes a poll, which is after the click as well, and so is the
-        // only one that agy needs.
-        if session.tool == .antigravity {
-            try await readAgain(session, on: connection)
-            guard try await waitingCall(of: session, showing: shown, on: connection).call == call else {
-                throw refusal(session, RemoteAnswerMessage.moved, "its database moved on while the screen was read")
-            }
-        }
-        return try await press(.prompt(answer, events: events), for: session, in: target)
-    }
-
-    /// Waits for a poll that asks for its snapshot after this call. One that
-    /// leaves the request's own files out redraws the old row from the
-    /// mirror's old copy, and nothing is then read from that copy either
-    /// (RemoteStateVouch).
-    private func readAgain(_ session: AgentSession, on connection: RemoteHostConnection) async throws(NothingSent) {
+        // A poll that asks for its snapshot after this. One that leaves the
+        // request's own files out redraws the old row from the mirror's old
+        // copy, and nothing is then read from that copy either
+        // (RemoteStateVouch).
         guard await freshState(connection, session.tool) else {
-            throw refusal(session, RemoteAnswerMessage.unread, "no poll since the click")
+            throw refusal(session, RemoteAnswerMessage.unread, "no poll since its screen was read")
         }
+        guard try await waitingCall(of: session, showing: shown, on: connection).call == call else {
+            throw refusal(session, RemoteAnswerMessage.moved, "its files moved on while the screen was read")
+        }
+        // Grok's events as they were before the screen. The same command
+        // asked for again since then reads the same everywhere else.
+        return try await press(.prompt(answer, events: events), for: session, in: target)
     }
 
     /// Whether the row is there and still asks what the click was on. When

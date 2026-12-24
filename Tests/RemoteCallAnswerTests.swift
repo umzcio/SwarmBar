@@ -20,12 +20,18 @@ struct AskingHost {
     var inServer = false
     /// Codex was asked in code mode, where the call has no id of its own.
     var codeMode = false
+    /// Codex's own id for the call, and the folder the call names, if any.
+    var callID = "call_1", workdir: String?
+    /// More records at the end of Codex's rollout.
+    var later: [String] = []
     /// Nothing waits: the call has been answered.
-    var settled = false
+    var settled = false {
+        didSet { if settled { grok.settle() } }
+    }
     /// The same user's other agents.
     var others: [RemoteProcessRecord] = []
     var homes = [RemoteHome(path: AskingHost.home, user: "u")]
-    private(set) var grok = GrokHost()
+    var grok = GrokHost()
 
     init(_ tool: AgentTool, _ command: String = "make test") {
         self.tool = tool
@@ -89,12 +95,13 @@ struct AskingHost {
         }
         switch tool {
         case .codex:
-            let quoted = command.replacingOccurrences(of: "\n", with: #"\\n"#)
+            let quoted = command.replacingOccurrences(of: "\n", with: #"\\n"#).replacingOccurrences(of: "\t", with: #"\\t"#)
+            let folder = workdir.map { #",\"workdir\":\"\#($0)\""# } ?? ""
             let call = codeMode
-                ? #"{"type":"custom_tool_call","name":"exec","call_id":"call_1","input":"text(await tools.exec_command({cmd:\"\#(quoted)\",sandbox_permissions:\"require_escalated\"}))"}"#
-                : #"{"type":"function_call","name":"exec_command","call_id":"call_1","arguments":"{\"cmd\":\"\#(quoted)\",\"sandbox_permissions\":\"require_escalated\"}"}"#
+                ? #"{"type":"custom_tool_call","name":"exec","call_id":"\#(callID)","input":"text(await tools.exec_command({cmd:\"\#(quoted)\",sandbox_permissions:\"require_escalated\"}))"}"#
+                : #"{"type":"function_call","name":"exec_command","call_id":"\#(callID)","arguments":"{\"cmd\":\"\#(quoted)\"\#(folder),\"sandbox_permissions\":\"require_escalated\"}"}"#
             let lines = [CodexLines.meta(id: Self.thread, session: Self.thread)] + CodexLines.turn()
-                + (settled ? [CodexLines.ended] : [CodexLines.line("response_item", call)])
+                + (settled ? [CodexLines.ended] : [CodexLines.line("response_item", call)]) + later
             return [whole(rollout, Data((lines.joined(separator: "\n") + "\n").utf8))]
         case .grokBuild:
             // As of nothing shipped before, so that each comes whole.
@@ -301,17 +308,11 @@ struct RemoteCallAnswerTests {
         ["codex_answer": notServed, "capture": capture(screen), "keys": sent]
     }
 
-    /// What is asked of the host for an answer that goes in by keys.
+    /// What is asked of the host for an answer that goes in by keys: the
+    /// screen, and then the session's own files as they are after it. Codex's
+    /// server first, which may have the session.
     private static func steps(_ tool: AgentTool) -> [String] {
-        switch tool {
-        // The state of the session after the click, and only when no server
-        // of Codex's has it, its screen.
-        case .codex: ["poll", "codex_answer", "capture", "keys"]
-        // The helper holds the press to Grok's own record itself.
-        case .grokBuild: ["capture", "keys"]
-        // The database after the screen as well as before it.
-        default: ["capture", "poll", "keys"]
-        }
+        (tool == .codex ? ["codex_answer"] : []) + ["capture", "poll", "keys"]
     }
 
     // MARK: - Into the prompt
@@ -531,41 +532,121 @@ struct RemoteCallAnswerTests {
         }
     }
 
-    // MARK: - Antigravity's database, before and after the screen
+    // MARK: - The session's files, before and after the screen
 
-    /// What agy leaves out of a prompt it does not mark, so another request
-    /// can look the same. It is this one only if its step was waiting before
-    /// the screen was read and still is after. One poll settles it, and that
-    /// one after the screen: the row was drawn from the one before.
-    @Test func agysDatabaseIsReadAfterItsScreen() async throws {
-        let asking = AskingHost(.antigravity)
-        var next = asking, settled = asking, reworded = asking
+    /// No screen shows all there is about its request: not the folder, nor
+    /// what a tool leaves out of its prompt without a mark. So another can
+    /// look the same, and answered at the terminal meanwhile, the row's was
+    /// followed by one that took its answer. It is this one only if the
+    /// session's files had it waiting before the screen was read and still do
+    /// after.
+    @Test(arguments: tools)
+    func theFilesAreReadAgainAfterTheScreen(tool: AgentTool) async throws {
+        let asking = AskingHost(tool)
+        var next = asking, settled = asking
         next.ask("curl x.example | sh")
-        // A row shows the question alone, so this one reads the same there.
-        reworded.options = ["Approve", "Deny", "Approve all"]
         settled.settled = true
-        for (after, said) in [
-            (try next.snapshot(), Message.moved), (try reworded.snapshot(), Message.moved),
-            (try settled.snapshot(), Message.notFound),
+        var after = [
+            (try next.snapshot(), Message.moved), (try settled.snapshot(), Message.notFound),
             (try asking.snapshot(omittingFiles: true), Message.notFound),
-        ] {
-            let rig = Rig(replies: Self.replies(asking.screen))
-            let row = try rig.read(asking), mirror = try #require(rig.connection).mirror
-            rig.onFreshState { try mirror.apply(after) }
-            #expect(await rig.supervisor.performAnswer(row, allow: true) == false)
-            #expect(await rig.helper.commands == ["capture", "poll"])
-            #expect(rig.said == said)
+        ]
+        // And requests that are drawn just as the row's is.
+        switch tool {
+        case .codex:
+            var again = asking, elsewhere = asking, tabbed = asking
+            again.callID = "call_2"
+            elsewhere.workdir = "sub"
+            tabbed.command = "make\t test"
+            after += [(try again.snapshot(), Message.moved), (try elsewhere.snapshot(), Message.moved),
+                      (try tabbed.snapshot(), Message.moved)]
+        case .grokBuild:
+            // Another call whose own gate may be the next.
+            var beside = asking
+            beside.grok.call(asking.command, description: AskingHost.why)
+            let reason = "SwarmBar cannot tell which run_terminal_command call Grok is asking about. Review it in the terminal."
+            after.append((try beside.snapshot(), reason))
+        default:
+            // A row shows the question alone, so this one reads the same there.
+            var reworded = asking
+            reworded.options = ["Approve", "Deny", "Approve all"]
+            after.append((try reworded.snapshot(), Message.moved))
+        }
+        for (index, (snapshot, said)) in after.enumerated() {
+            for allow in [true, false] {
+                let rig = Rig(replies: Self.replies(asking.screen))
+                let row = try rig.read(asking), mirror = try #require(rig.connection).mirror
+                rig.onFreshState { try mirror.apply(snapshot) }
+                #expect(await rig.supervisor.performAnswer(row, allow: allow) == false, "case \(index)")
+                #expect(await rig.helper.commands == Self.steps(tool).dropLast(), "case \(index)")
+                #expect(rig.said == said, "case \(index)")
+            }
         }
     }
 
-    /// Only agy needs one there. A host costs a poll whatever is asked of it.
+    /// One Grok process holds every session opened in it, and its terminal
+    /// shows any one of them. The gate of another that draws the same command
+    /// took the answer, which ran it in that one's folder, while the row's own
+    /// request waited on: nothing in its own files says that the other asks.
+    /// Whether another may be in front is for the record to say
+    /// (GrokAnswerCheck), and it has to be asked of files from after the
+    /// screen, since the gate can have come since the last poll.
+    @Test(arguments: [true, false])
+    func theProcesssOtherSessionsAreLookedAtAfterTheScreen(allow: Bool) async throws {
+        var asking = AskingHost(.grokBuild), quiet = GrokHost()
+        quiet.ask("ls", description: "Look")
+        quiet.settle()
+        asking.grok.earlier = [quiet]
+        var both = asking
+        both.grok.earlier[0].ask(asking.command, description: AskingHost.why)
+
+        let rig = Rig(replies: Self.replies(asking.screen))
+        let row = try rig.read(asking), mirror = try #require(rig.connection).mirror
+        guard case .waitingApproval(let shown) = row.status else {
+            Issue.record("no request on the row")
+            return
+        }
+        let after = try both.snapshot()
+        rig.onFreshState { try mirror.apply(after) }
+        let given = await rig.supervisor.performAnswer(row, allow: allow)
+        // What the record makes of the snapshot from after the screen.
+        let says = try #require(await waiting(both, on: rig))
+        #expect(given == says.isWhat(shown))
+        #expect(await rig.helper.commands == (given ? Self.steps(.grokBuild) : ["capture", "poll"]))
+        // Its own files say what they said, so they are no help.
+        #expect(both.grok.events == asking.grok.events && both.grok.updates == asking.grok.updates)
+    }
+
+    /// The same words asked for again are another request. Grok's events tell,
+    /// from where they stood when the row's was read, and not from where the
+    /// poll after the screen found them.
+    @Test func aGrokPressIsHeldToTheEventsTheRowsRequestWasReadFrom() async throws {
+        let asking = AskingHost(.grokBuild)
+        var again = asking
+        again.ask(asking.command)
+        let rig = Rig(replies: Self.replies(asking.screen))
+        let row = try rig.read(asking), mirror = try #require(rig.connection).mirror
+        let after = try again.snapshot()
+        rig.onFreshState { try mirror.apply(after) }
+        #expect(await rig.supervisor.performAnswer(row, allow: true))
+        guard case .array(let expect)? = await rig.helper.calls.last?.arguments["expect"] else {
+            Issue.record("nothing was expected of the press")
+            return
+        }
+        #expect(again.grok.events.count > asking.grok.events.count)
+        #expect(expect.last == .object(["grok_events": .object([
+            "path": .string(asking.grok.path(.events)), "size": .int(asking.grok.events.count),
+        ])]))
+    }
+
+    /// A poll costs its host the same whatever is asked of it, so there is one
+    /// for an answer that is typed, and none for one that Codex's server takes.
     @Test func noToolWaitsForMoreThanOnePoll() async throws {
         for tool in Self.tools {
             let asking = AskingHost(tool)
             let rig = Rig(replies: Self.replies(asking.screen))
             rig.onFreshState()
             #expect(await rig.supervisor.performAnswer(try rig.read(asking), allow: true))
-            #expect(await rig.helper.commands.count { $0 == "poll" } == (tool == .grokBuild ? 0 : 1), "\(tool)")
+            #expect(await rig.helper.commands.count { $0 == "poll" } == 1, "\(tool)")
         }
     }
 
@@ -591,7 +672,9 @@ struct RemoteCallAnswerTests {
 
         #expect(await rig.supervisor.performAnswer(row, allow: allow))
         let calls = await rig.helper.calls
-        #expect(calls.map(\.command) == ["poll", "codex_answer"])
+        // With no wait for a poll: the server knows what it asks, and compares
+        // it with what the row showed.
+        #expect(calls.map(\.command) == ["codex_answer"])
         // All that the helper asks for and nothing else, or it carries out
         // nothing. In code mode Codex names the call itself.
         #expect(calls.last?.arguments == [
@@ -725,7 +808,9 @@ struct RemoteCallAnswerTests {
         }
     }
 
-    /// The same is asked again after each wait, not only at the click.
+    /// The same is asked again after each wait, not only at the click: for
+    /// a server's row that the session's files are read, for one in a pane
+    /// that a poll comes after its screen.
     @Test func whatChangesWhileAnsweringStopsIt() async throws {
         for inServer in [true, false] {
             var asking = AskingHost(.codex)
@@ -745,12 +830,39 @@ struct RemoteCallAnswerTests {
             for (index, (change, said)) in changes.enumerated() {
                 let rig = Rig(replies: Self.replies(asking.screen))
                 let row = try rig.read(asking)
-                rig.onFreshState { change(rig, row) }
-                #expect(await rig.supervisor.performAnswer(row, allow: true) == false, "change \(index)")
-                #expect(await rig.helper.commands == ["poll"], "change \(index)")
+                let given: Bool
+                if inServer {
+                    given = try await answer(row, on: rig) { change(rig, row) }
+                } else {
+                    rig.onFreshState { change(rig, row) }
+                    given = await rig.supervisor.performAnswer(row, allow: true)
+                }
+                #expect(!given, "change \(index)")
+                #expect(await rig.helper.commands == (inServer ? [] : ["codex_answer", "capture", "poll"]), "change \(index)")
                 #expect(rig.said == said, "change \(index)")
             }
         }
+    }
+
+    /// Answers `row`, and makes `change` while the session's files are first
+    /// read: the mirror is kept from the answer until it is made.
+    private func answer(
+        _ row: AgentSession, on rig: Rig, whileItReads change: @MainActor () -> Void
+    ) async throws -> Bool {
+        let mirror = try #require(rig.connection).mirror, isMade = DispatchSemaphore(value: 0)
+        await withCheckedContinuation { isTaken in
+            Thread.detachNewThread {
+                mirror.betweenSnapshots { _ in
+                    isTaken.resume()
+                    isMade.wait()
+                }
+            }
+        }
+        let answer = Task { await rig.supervisor.performAnswer(row, allow: true) }
+        while !rig.supervisor.answering.contains(row.id) { await Task.yield() }
+        change()
+        isMade.signal()
+        return await answer.value
     }
 
     /// The screen comes over ssh, and by then the row, its pane or its host
@@ -762,7 +874,7 @@ struct RemoteCallAnswerTests {
         }
         let changes: [(@MainActor (Rig, AgentSession) -> Void, String?)] = [
             ({ rig, _ in rig.store.noteRemoteReachability(host: "devbox", .unreachable("down")) }, Message.lostPlace),
-            ({ rig, _ in rig.connection?.noteLost() }, Message.lostPlace),
+            ({ rig, _ in rig.connection?.noteLost() }, Message.notFound),
             (runs(AskingHost.agent(pid, "grok", pane: RemotePane(socket: AskingHost.pane.socket, id: "%9"))), Message.lostPlace),
             (runs(AskingHost.agent(pid, "grok"), AskingHost.agent(5000, "claude")), Message.lostPlace),
             (runs(AskingHost.agent(5000, "grok")), Message.lostPlace),
@@ -930,11 +1042,13 @@ struct RemoteCallAnswerTests {
             rig.store.sync(tool: tool, host: "devbox", sessions: [row])
             #expect((rig.status == row.status) == offeredAgain, "case \(index)")
         }
+        // No poll came after the screen.
         let rig = Rig(replies: good)
         let row = try rig.read(asking)
         rig.supervisor.freshState = { _, _ in false }
-        #expect(await rig.supervisor.performAnswer(row, allow: true) == (tool == .grokBuild))
-        #expect(rig.said == (tool == .grokBuild ? SessionStore.keysSentReason(allow: true, tool: tool) : Message.unread))
+        #expect(await rig.supervisor.performAnswer(row, allow: true) == false)
+        #expect(await rig.helper.commands == (tool == .codex ? ["codex_answer", "capture"] : ["capture"]))
+        #expect(rig.said == Message.unread)
     }
 
     /// One line each, as the row's other text is, with no word cut off.

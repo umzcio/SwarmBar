@@ -1043,8 +1043,7 @@ struct RemoteAnswerTests {
             #expect(await rig.supervisor.performAnswer(row, allow: allow) == false)
         }
         #expect(await rig.helper.commands.isEmpty)
-        // It asks for no poll of its own: the helper holds the press to
-        // Grok's events as they were read.
+        // Nor does it cost the host a poll.
         #expect(rig.connection?.takePollWanted() == false)
     }
 
@@ -1346,12 +1345,12 @@ struct RemoteAnswerTests {
     }
 
     /// No snapshot after the click, or the row gone from it: nothing is
-    /// pressed, for Antigravity and Codex alike.
+    /// pressed, for Antigravity, Codex and Grok alike.
     @Test func noStateAfterTheClickPressesNothing() async throws {
-        for tool in [AgentTool.antigravity, .codex] {
+        for tool in [AgentTool.antigravity, .codex, .grokBuild] {
             let asking = AskingHost(tool)
             let rig = Rig(replies: [
-                "codex_answer": #"{"ok":true,"outcome":"answered","reason":null}"#,
+                "codex_answer": #"{"ok":true,"outcome":"not_served","reason":"no_server"}"#,
                 "capture": RemoteCallAnswerTests.capture(asking.screen), "keys": #"{"sent":true}"#,
             ])
             let shown = try rig.read(asking)
@@ -1363,17 +1362,17 @@ struct RemoteAnswerTests {
             rig.store.upsert(shown)
             rig.supervisor.freshState = { _, _ in false }
             #expect(await rig.supervisor.performAnswer(shown, allow: true) == false, "\(tool)")
-            #expect(Set(await rig.helper.commands).isDisjoint(with: ["keys", "codex_answer"]), "\(tool)")
+            #expect(!(await rig.helper.commands.contains("keys")), "\(tool)")
         }
     }
 
     /// find_01L3jYVKS6aqRMRoN8x741hS: a snapshot that omits a session's
-    /// rollout or conversation database leaves the mirror's old copy in
-    /// place, and discovery redraws the same row from it. Such a row points
-    /// to the terminal, and a poll after the click that omitted the files
-    /// does not count as state read after it.
+    /// state files leaves the mirror's old copy in place, and discovery
+    /// redraws the same row from it. Such a row points to the terminal, and
+    /// a poll after the click that omitted the files does not count as state
+    /// read after it.
     @Test func aRowNoPollReadTakesNoKeys() async throws {
-        for tool in [AgentTool.codex, .antigravity] {
+        for tool in [AgentTool.codex, .antigravity, .grokBuild] {
             let asking = AskingHost(tool)
             let rig = Rig(replies: [
                 "codex_answer": #"{"ok":true,"outcome":"not_served","reason":"no_server"}"#,
@@ -1386,6 +1385,7 @@ struct RemoteAnswerTests {
             #expect(rig.supervisor.answerability(for: shown) == .terminalOnly, "\(tool)")
             #expect(rig.store.remoteAnswerability(for: shown) == .terminalOnly, "\(tool)")
             #expect(await rig.supervisor.performAnswer(shown, allow: true) == false, "\(tool)")
+            #expect(await rig.helper.commands.isEmpty, "\(tool)")
             #expect(rig.store.sessions.first?.status == shown.status, "\(tool)")
 
             // Vouched for by the poll that drew it, then the poll after the
@@ -1399,7 +1399,7 @@ struct RemoteAnswerTests {
                 return true
             }
             #expect(await rig.supervisor.performAnswer(shown, allow: true) == false, "\(tool)")
-            #expect(Set(await rig.helper.commands).isDisjoint(with: ["keys", "codex_answer"]), "\(tool)")
+            #expect(!(await rig.helper.commands.contains("keys")), "\(tool)")
             #expect(rig.supervisor.answerability(for: shown) == .terminalOnly, "\(tool)")
             #expect(rig.said == RemoteAnswerMessage.notFound, "\(tool)")
         }
@@ -1409,7 +1409,10 @@ struct RemoteAnswerTests {
     /// still have the one the row showed.
     @Test func remoteCodexPressesOnlyForTheRequestStillWaiting() async throws {
         let asking = AskingHost(.codex, "ls")
-        let rig = Rig(replies: ["capture": Self.captureReply(asking.screen), "keys": #"{"sent":true}"#])
+        let rig = Rig(replies: [
+            "codex_answer": #"{"ok":true,"outcome":"not_served","reason":"no_server"}"#,
+            "capture": RemoteCallAnswerTests.capture(asking.screen), "keys": #"{"sent":true}"#,
+        ])
         let shown = try rig.read(asking)
         rig.supervisor.freshState = { _, _ in
             var next = shown
@@ -1418,7 +1421,7 @@ struct RemoteAnswerTests {
             return true
         }
         #expect(await rig.supervisor.performAnswer(shown, allow: true) == false)
-        #expect(await rig.helper.calls.isEmpty)
+        #expect(await rig.helper.commands == ["codex_answer", "capture"])
     }
 
     /// The wait counts only a poll that sent its request after it began,
