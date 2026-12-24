@@ -80,6 +80,13 @@ import sys
 if sys.argv[1:2] == ["probe"]:
     sys.dont_write_bytecode = True
 
+# `python3 - probe` and `python3 file apply -` start here without -I. Python
+# then looks for every module in the directory it was started in, or the
+# file's own, before its own library. Over ssh the first is the login user's
+# home, sudo stays in it, and a json.py there would be run as root.
+if __name__ == "__main__" and not (sys.flags.isolated or getattr(sys.flags, "safe_path", False)):
+    del sys.path[0]
+
 import os
 
 # All a root helper keeps of the environment it was started with: who called

@@ -8768,6 +8768,37 @@ class RootPathTests(unittest.TestCase):
             helper.pin_root_path()
             self.assertFalse(tempfile.gettempdir().startswith(mine))
 
+    def test_no_module_is_loaded_from_where_it_is_started(self):
+        # Started by name and without -I, as set-up starts it, python looks
+        # in the directory it was started in, or the file's own, before its
+        # own library. Over ssh that is the login user's home, sudo stays in
+        # it, and a json.py there was run by the root it had become.
+        base = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, base, True)
+        commands, home = os.path.join(base, "bin"), os.path.join(base, "home")
+        os.mkdir(commands)
+        os.mkdir(home)
+        for name in ("ps", "sudo", "tmux"):
+            with open(os.path.join(commands, name), "w") as handle:
+                handle.write("#!/bin/sh\nexit 1\n")
+            os.chmod(os.path.join(commands, name), 0o755)
+        script = shutil.copy(HELPER_PATH, base)
+        for module in ("base64", "hashlib", "json", "platform", "pwd", "socket"):
+            with open(os.path.join(base, module + ".py"), "w") as handle:
+                handle.write("raise SystemExit('planted %s')\n" % module)
+        environment = {"PATH": commands, "SWARMBAR_HELPER_HOMES": home}
+        with open(HELPER_PATH, "rb") as source:
+            probed = subprocess.run([sys.executable, "-B", "-", "probe"], stdin=source, cwd=base,
+                                    env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    timeout=60)
+        self.assertEqual((probed.returncode, probed.stderr), (0, b""))
+        self.assertIn(home, [each["path"] for each in json.loads(probed.stdout.decode())["homes"]])
+        applied = subprocess.run([sys.executable, "-B", script, "apply", apply_blob([{"op": "chmod"}])],
+                                 cwd=home, env=environment, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+        self.assertEqual(applied.stderr, b"")
+        self.assertIn(b"failed: chmod", applied.stdout)
+
     def test_the_callers_environment_is_gone_before_any_library_loads(self):
         # `sudo python3 -` and `sudo python3 file apply -` start without the
         # prologue, and OpenSSL reads OPENSSL_CONF, which can name code to
