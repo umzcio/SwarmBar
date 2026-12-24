@@ -1903,7 +1903,8 @@ class FakeTable(object):
 def on_linux(table):
     """Patches the helper to run as on Linux, /proc being `table`'s."""
     return Together(mock.patch.object(helper.platform, "system", return_value="Linux"),
-                    mock.patch.object(helper, "proc_bytes", table.proc_bytes))
+                    mock.patch.object(helper, "proc_bytes", table.proc_bytes),
+                    mock.patch.object(helper, "proc_link", table.proc_link))
 
 
 def on_darwin():
@@ -2978,6 +2979,7 @@ class TmuxCommandTests(unittest.TestCase):
     def call(self, request, recorder):
         with mock.patch.object(helper, "run_command", recorder), \
                 mock.patch.object(helper, "proc_bytes", recorder.table.proc_bytes), \
+                mock.patch.object(helper, "proc_link", recorder.table.proc_link), \
                 mock.patch.object(helper.time, "sleep"):
             return helper.handle_tmux(request)
 
@@ -3689,6 +3691,333 @@ class TmuxCommandTests(unittest.TestCase):
 
 
 
+class PaneInputTests(unittest.TestCase):
+    """What is pressed goes to whatever the pane's terminal hands it to,
+    and two agents can live in one pane: one suspended with another started
+    after it, or one started by the other. A row's keys then answered the
+    other's prompt, whose command nobody had looked at."""
+
+    ME = os.geteuid()
+    SOCKET = "/tmp/tmux-x/default"
+    # The shell the pane runs, and one agent in front of it.
+    SHELL = "  610 500 %d a pts/2 bash -bash\n" % ME
+
+    def agent(self, pid, name, args=None, ppid=610):
+        return "  %d %d %d a pts/2 %s %s\n" % (pid, ppid, self.ME, name, args or name)
+
+    def press(self, table, facts=None, target=(700, "codex"), started=None):
+        """Whether keys, and a reply, go to `target`: the same for both, and
+        on both systems, or this fails."""
+        table, answers = self.SHELL + table, []
+        for system, patched in on_each_system(FakeTable(table, facts)):
+            for request in ({"cmd": "keys", "keys": ["y"], "expect": []}, {"cmd": "paste", "text": "hi"}):
+                recorder = TmuxRecorder(ps=table, panes={self.SOCKET: "%3 610\n"}, facts=facts)
+                with self.subTest(system=system, cmd=request["cmd"]), patched, \
+                        mock.patch.object(helper, "run_command", recorder), \
+                        mock.patch.object(helper, "valid_pane", return_value={
+                            "socket": self.SOCKET, "id": "%3", "uid": self.ME}), \
+                        mock.patch.object(helper, "tmux_socket", return_value=[(self.SOCKET, self.ME)]), \
+                        mock.patch.object(helper, "process_started_at", (started or {}).get):
+                    answer = helper.handle_tmux(dict(request, pane={}, pid=target[0], comm=target[1]))
+                    typed = [c for c in recorder.calls if set(c) & {"send-keys", "load-buffer", "paste-buffer"}]
+                    if answer != {"sent": True}:
+                        self.assertEqual(answer, {"sent": False, "reason": "changed"})
+                        self.assertEqual(typed, [])
+                    answers.append(answer["sent"])
+        self.assertEqual(len(set(answers)), 1, answers)
+        return answers[0]
+
+    def test_the_only_agent_in_front_takes_its_keys(self):
+        self.assertTrue(self.press(self.agent(700, "codex")))
+        # With the servers it runs, which share its group and terminal.
+        servers = ("  710 700 %d a pts/2 node npm exec some-mcp-server\n"
+                   "  711 710 %d a pts/2 node node /x/.bin/some-mcp-server claude\n" % (self.ME, self.ME))
+        group = {"pgid": "700", "tpgid": "700", "stdin": "socket:[1]"}
+        self.assertTrue(self.press(self.agent(700, "codex") + servers,
+                                   {700: {"tpgid": "700"}, 710: group, 711: group}))
+        # Whatever a process waiting for its input is called on each system.
+        for state in ("S+", "Ss+", "R+", "I+", "D+", "U+", "Sl+"):
+            self.assertTrue(self.press(self.agent(700, "codex"), {700: {"stat": state}}), state)
+
+    def test_an_agent_suspended_behind_another_neither_takes_keys(self):
+        table = self.agent(700, "codex") + self.agent(710, "claude")
+        facts = {700: {"stat": "T"}}
+        for target in ((700, "codex"), (710, "claude")):
+            self.assertFalse(self.press(table, facts, target), target)
+        # Two of the same tool are two agents as well.
+        table = self.agent(700, "codex") + self.agent(710, "codex")
+        for pid in (700, 710):
+            self.assertFalse(self.press(table, facts, (pid, "codex")), pid)
+
+    def test_a_stopped_agent_takes_no_keys(self):
+        # Its group may still be the terminal's, as after a kill -STOP.
+        for state in ("T", "T+", "t+", "Z+", "X", "?", ""):
+            self.assertFalse(self.press(self.agent(700, "codex"), {700: {"stat": state or "''"}}), state)
+
+    def test_an_agent_in_the_background_takes_no_keys(self):
+        # The shell has the terminal, and would run what is typed.
+        self.assertFalse(self.press(self.agent(700, "codex"), {700: {"tpgid": "610", "stat": "S"}}))
+        self.assertFalse(self.press(self.agent(700, "codex"), {700: {"tpgid": "-1", "stat": "S"}}))
+        self.assertFalse(self.press(self.agent(700, "codex"), {700: {"pgid": "0", "tpgid": "0", "stat": "S"}}))
+
+    def test_an_agent_started_by_another_neither_takes_keys(self):
+        # In front together: the foreground test alone passes both.
+        table = self.agent(700, "claude") + self.agent(710, "codex", ppid=700)
+        facts = {700: {"tpgid": "700"}, 710: {"pgid": "700", "tpgid": "700", "stat": "S+"}}
+        for target in ((700, "claude"), (710, "codex")):
+            self.assertFalse(self.press(table, facts, target), target)
+        # Started through something else, or by an agent of the same tool
+        # that had been running a while.
+        table = (self.agent(700, "claude") + "  705 700 %d a pts/2 sh sh -c codex\n" % self.ME
+                 + self.agent(710, "codex", ppid=705))
+        through = dict(facts)
+        through[705] = facts[710]
+        for target in ((700, "claude"), (710, "codex")):
+            self.assertFalse(self.press(table, through, target), target)
+        table = self.agent(700, "claude") + self.agent(710, "claude", ppid=700)
+        for pid in (700, 710):
+            self.assertFalse(self.press(table, facts, (pid, "claude"),
+                                        started={700: 1000.0, 710: 1100.0}), pid)
+
+    def test_a_launcher_and_the_agent_it_starts_are_one(self):
+        # A launcher goes by its tool's name too, and starts the real
+        # program as soon as it runs itself.
+        table = self.agent(700, "codex", "/usr/local/bin/codex") + self.agent(710, "codex", ppid=700)
+        facts = {700: {"tpgid": "700"}, 710: {"pgid": "700", "tpgid": "700", "stat": "S+"}}
+        together = {700: 1000.0, 710: 1000.4}
+        for pid in (700, 710):
+            self.assertTrue(self.press(table, facts, (pid, "codex"), started=together), pid)
+        # Proved, not assumed: when they started must be known, one must be
+        # the other's own child, and both in one group.
+        for started in ({}, {700: 1000.0}, {710: 1000.0}, {700: 1010.0, 710: 1000.0}):
+            self.assertFalse(self.press(table, facts, (710, "codex"), started=started), started)
+        self.assertFalse(self.press(table.replace("710 700", "710 610"), facts, (710, "codex"),
+                                    started=together))
+        self.assertFalse(self.press(table, {710: {"stat": "S+"}, 700: {"tpgid": "710"}},
+                                    (710, "codex"), started=together))
+        # A script: Linux names its process for the script, so that is a
+        # launcher as above, and Darwin for what runs it, so no agent at all.
+        table = self.agent(700, "codex", "node /usr/bin/codex") + self.agent(710, "codex", ppid=700)
+        self.assertTrue(self.press(table, facts, (710, "codex"), started=together))
+
+    # An agent run as another's server: not one a person talks to.
+    SERVERS = (("codex", "codex mcp-server"), ("codex", "/opt/x/bin/codex -c model=x app-server --listen y"),
+               ("codex", "codex exec --json -"), ("codex", "codex -c a=1 -c b=2 proto"),
+               ("claude", "/home/a/.local/bin/claude mcp serve"), ("claude", "claude -p hello"),
+               ("kimi", "kimi acp"), ("opencode", "opencode serve --port 1"), ("grok", "grok agent stdio"),
+               ("agy", "agy --print hello"))
+
+    def test_a_server_child_does_not_take_the_keys_away(self):
+        # Its input is a pipe or a socket, so nothing typed reaches it.
+        for name, args in self.SERVERS:
+            target = "claude" if name != "claude" else "codex"
+            table = self.agent(700, target) + self.agent(710, name, args, ppid=700)
+            for stdin in ("pipe:[12]", "socket:[34]", "/dev/null"):
+                facts = {700: {"tpgid": "700"},
+                         710: {"pgid": "700", "tpgid": "700", "stat": "S+", "stdin": stdin}}
+                self.assertTrue(self.press(table, facts, (700, target)), (args, stdin))
+                # In a group of its own too, as Codex starts its servers.
+                facts[710].update(pgid="710", stat="S")
+                self.assertTrue(self.press(table, facts, (700, target)), (args, stdin))
+            # Both are to be proved. A server that reads the terminal could
+            # take the keys, and one that cannot be asked might.
+            for stdin in ("/dev/pts/2", "/dev/tty", "", "/home/a/input", "anon_inode:[x]"):
+                facts[710]["stdin"] = stdin
+                self.assertFalse(self.press(table, facts, (700, target)), (args, stdin))
+        # And an agent that says nothing of being one, whatever it reads:
+        # with its input piped in, a TUI opens the terminal itself.
+        for name, args in (("codex", "codex"), ("claude", "claude --resume x"), ("codex", "codex resume exec"),
+                           ("claude", "claude mcp list"), ("opencode", "opencode /serve")):
+            target = "claude" if name != "claude" else "codex"
+            table = self.agent(700, target) + self.agent(710, name, args, ppid=700)
+            facts = {700: {"tpgid": "700"}, 710: {"pgid": "700", "tpgid": "700", "stat": "S+",
+                                                  "stdin": "pipe:[12]"}}
+            self.assertFalse(self.press(table, facts, (700, target)), args)
+
+    def test_an_agents_own_workers_do_not_take_its_keys_away(self):
+        # OpenCode runs its language servers with its own program, and those
+        # may run more. The same name, started by it, and no terminal.
+        table = (self.agent(700, "opencode")
+                 + self.agent(710, "opencode", "/x/opencode /y/language-server --stdio", ppid=700)
+                 + self.agent(711, "opencode", "/x/opencode /y/worker.js", ppid=710))
+        worker = {"pgid": "700", "tpgid": "700", "stat": "S+", "stdin": "pipe:[12]"}
+        facts = {700: {"tpgid": "700"}, 710: dict(worker), 711: dict(worker)}
+        self.assertTrue(self.press(table, facts, (700, "opencode")))
+        # One that is not its own, or that reads the terminal, is another.
+        self.assertFalse(self.press(table.replace("711 710", "711 610"), facts, (700, "opencode")))
+        facts[711]["stdin"] = "/dev/pts/2"
+        self.assertFalse(self.press(table, facts, (700, "opencode")))
+
+    def test_a_server_takes_no_keys_itself(self):
+        # It can have a session and so a row, and its pane is the pane of
+        # the agent that started it: the keys would answer that one.
+        for name, args in self.SERVERS:
+            parent = "claude" if name != "claude" else "codex"
+            table = self.agent(700, parent) + self.agent(710, name, args, ppid=700)
+            for stdin in ("pipe:[12]", "/dev/null", "/dev/pts/2"):
+                facts = {700: {"tpgid": "700"},
+                         710: {"pgid": "700", "tpgid": "700", "stat": "S+", "stdin": stdin}}
+                self.assertFalse(self.press(table, facts, (710, name)), (args, stdin))
+        # Alone in front it is still not a person's: what is pasted would
+        # wait for the shell.
+        self.assertFalse(self.press(self.agent(700, "codex", "codex exec do things")))
+        # Whatever it says of itself, it must read this very terminal.
+        for stdin in ("pipe:[12]", "socket:[3]", "/dev/null", "/dev/pts/9", "/dev/ttys004", ""):
+            self.assertFalse(self.press(self.agent(700, "codex"), {700: {"stdin": stdin}}), stdin)
+        self.assertTrue(self.press(self.agent(700, "codex"), {700: {"stdin": "/dev/tty"}}))
+
+    def test_an_agent_that_has_ended_is_no_rival(self):
+        table = self.agent(700, "codex") + self.agent(710, "claude", ppid=700)
+        self.assertTrue(self.press(table, {700: {"tpgid": "700"}, 710: {"stat": "Z", "pgid": "710",
+                                                                        "tpgid": "700"}}))
+
+    def test_a_containers_terminal_of_the_same_number_is_another(self):
+        # Each devpts has its own pts/2, and ps -t shows both. Only one
+        # session can have a terminal, so another session's is not this one.
+        table = self.agent(700, "codex") + self.agent(9000, "claude", ppid=8999)
+        facts = {610: {"sess": "610"}, 700: {"sess": "610", "tpgid": "700"}, 9000: {"sess": "8999"}}
+        self.assertTrue(self.press(table, facts))
+        facts[9000]["sess"] = "610"
+        self.assertFalse(self.press(table, facts))
+
+    def test_whatever_cannot_be_told_presses_nothing(self):
+        pane = {"socket": self.SOCKET, "id": "%3", "uid": self.ME}
+        table = self.SHELL + self.agent(700, "codex") + self.agent(710, "claude", "claude mcp serve", ppid=700)
+        facts = {700: {"tpgid": "700"}, 710: {"pgid": "700", "tpgid": "700", "stdin": "pipe:[1]"}}
+
+        def pressed(system, patched, spoil=lambda argv, answer: answer, link=None):
+            recorder = TmuxRecorder(ps=table, panes={self.SOCKET: "%3 610\n"}, facts=facts)
+            with patched, mock.patch.object(helper, "tmux_socket", return_value=[(self.SOCKET, self.ME)]), \
+                    mock.patch.object(helper, "run_command",
+                                      lambda argv, **options: spoil(argv, recorder(argv, **options))):
+                return helper.target_still_there(700, "codex", dict(pane))
+
+        def fails(argv, answer):
+            raise subprocess.TimeoutExpired(argv, 1)
+        for system, patched in on_each_system(FakeTable(table, facts)):
+            with self.subTest(system=system):
+                self.assertTrue(pressed(system, patched))
+                for spoil in (
+                        # tmux, or either ps, does not answer or fails.
+                        lambda argv, answer: fails(argv, answer) if argv[0] == "tmux" else answer,
+                        lambda argv, answer: fails(argv, answer) if "-t" in argv and argv[0] == "ps" else answer,
+                        lambda argv, answer: completed(argv, 1, "x") if argv[0] == "ps" else answer,
+                        # The pane has no terminal, or names something else.
+                        lambda argv, answer: completed(argv, 0, "%3 610\n") if argv[0] == "tmux" else answer,
+                        lambda argv, answer: completed(argv, 0, "%3 610 /etc/passwd\n")
+                        if argv[0] == "tmux" else answer,
+                        lambda argv, answer: completed(argv, 0, "%3 610 /dev/pts/2\n%3 611 /dev/pts/3\n")
+                        if argv[0] == "tmux" else answer):
+                    self.assertFalse(pressed(system, patched, spoil))
+        with on_darwin():
+            self.assertFalse(pressed("Darwin", Together(), lambda argv, answer: fails(argv, answer)
+                                     if argv[0] == "lsof" else answer))
+        table_of = FakeTable(table, facts)
+        with on_linux(table_of), mock.patch.object(helper, "proc_link", side_effect=OSError(13, "denied")):
+            self.assertFalse(pressed("Linux", Together()))
+        with mock.patch.object(helper, "MAX_ON_TERMINAL", 2):
+            for system, patched in on_each_system(table_of):
+                self.assertFalse(pressed(system, patched), system)
+
+
+# A pane's own processes, for real: a session that has a terminal, a shell's
+# part in it (which group is in front), and agents that are really a shell
+# asleep. Not sleep itself: where coreutils is one program, that goes by the
+# name it is started under.
+A_REAL_PANE = r"""
+import fcntl, json, os, signal, subprocess, sys, termios, time
+terminal = os.open(sys.argv[1], os.O_RDWR)
+fcntl.ioctl(terminal, termios.TIOCSCTTY, 0)
+signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+def run(name, group, stdin):
+    return subprocess.Popen([name, "-c", "sleep 60; :"], executable="/bin/sh", stdin=stdin,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            preexec_fn=lambda: os.setpgid(0, group)).pid
+children = {}
+for line in sys.stdin:
+    order = json.loads(line)
+    if order[0] == "run":
+        _, name, group, piped = order
+        children[name] = run(name, children.get(group, 0), subprocess.PIPE if piped else terminal)
+    elif order[0] == "front":
+        os.tcsetpgrp(terminal, os.getpgid(children[order[1]]) if order[1] else os.getpgrp())
+    elif order[0] == "stop":
+        os.kill(children[order[1]], signal.SIGSTOP)
+        os.waitpid(children[order[1]], os.WUNTRACED)
+    print(json.dumps(dict(children, shell=os.getpid())), flush=True)
+for pid in children.values():
+    try:
+        os.killpg(os.getpgid(pid), signal.SIGKILL)
+    except OSError:
+        pass
+"""
+
+
+class RealPaneTests(unittest.TestCase):
+    """The press-time check against real processes on a real terminal, as
+    this system's own ps, and lsof or /proc, describe them."""
+
+    def setUp(self):
+        import pty
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.terminal = os.ttyname(slave)
+        self.shell = subprocess.Popen(
+            [sys.executable, "-I", "-B", "-W", "ignore", "-c", A_REAL_PANE, self.terminal],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True)
+        os.close(slave)
+        self.addCleanup(self.end)
+        self.pids = {}
+
+    def end(self):
+        self.shell.stdin.close()
+        self.shell.wait(20)
+        self.shell.stdout.close()
+
+    def tell(self, *order):
+        self.shell.stdin.write((json.dumps(order) + "\n").encode())
+        self.shell.stdin.flush()
+        self.pids = json.loads(self.shell.stdout.readline().decode())
+
+    def takes_keys(self, name):
+        pane = {"socket": "/tmp/tmux-x/default", "id": "%3", "uid": os.geteuid()}
+        entry = {"socket": pane["socket"], "id": "%3", "tty": self.terminal}
+        with mock.patch.object(helper, "tmux_panes",
+                               return_value={(self.pids["shell"], os.geteuid()): entry}):
+            return helper.target_still_there(self.pids[name], name, pane)
+
+    def test_only_the_one_agent_in_front_takes_keys(self):
+        self.tell("run", "codex", None, False)
+        self.tell("front", "codex")
+        self.assertTrue(self.takes_keys("codex"))
+        # Not under another name, in the background, or stopped.
+        self.pids["claude"] = self.pids["codex"]
+        self.assertFalse(self.takes_keys("claude"))
+        self.tell("front", None)
+        self.assertFalse(self.takes_keys("codex"))
+        self.tell("front", "codex")
+        self.assertTrue(self.takes_keys("codex"))
+        # Suspended, with another started after it.
+        self.tell("stop", "codex")
+        self.assertFalse(self.takes_keys("codex"))
+        self.tell("run", "claude", None, False)
+        self.tell("front", "claude")
+        for name in ("codex", "claude"):
+            self.assertFalse(self.takes_keys(name), name)
+
+    def test_two_agents_in_one_group_neither_takes_keys(self):
+        self.tell("run", "claude", None, False)
+        self.tell("front", "claude")
+        self.tell("run", "codex", "claude", False)
+        for name in ("codex", "claude"):
+            self.assertFalse(self.takes_keys(name), name)
+
+    def test_an_agent_that_does_not_read_the_terminal_takes_no_keys(self):
+        self.tell("run", "codex", None, True)
+        self.tell("front", "codex")
+        self.assertFalse(self.takes_keys("codex"))
+
+
 class TmuxProgramTests(unittest.TestCase):
     """Which tmux a root helper runs. Its PATH is pinned to directories only
     root can change, which leaves Homebrew's tmux out on a macOS host, so
@@ -4153,8 +4482,8 @@ class TmuxBudgetTests(unittest.TestCase):
         contacted = []
 
         def run(argv, timeout=5, input=None, **options):
-            if argv[0] == "ps":
-                return completed(argv, *reversed(table.ps(argv)))
+            if argv[0] in ("ps", "lsof"):
+                return completed(argv, *reversed(getattr(table, argv[0])(argv)))
             contacted.append(argv[2])
             return completed(argv, 0, with_terminals("%3 610\n", table, argv))
         # The pane's own server is examined where it is; nothing is listed.
@@ -4163,6 +4492,7 @@ class TmuxBudgetTests(unittest.TestCase):
                                   side_effect=lambda path, uids: [s for s in sockets
                                                                   if s[0] == path and s[1] in uids]), \
                 mock.patch.object(helper, "proc_bytes", table.proc_bytes), \
+                mock.patch.object(helper, "proc_link", table.proc_link), \
                 mock.patch.object(helper, "run_command", run):
             self.assertTrue(helper.target_still_there(
                 700, "claude", {"socket": "/tmp/tmux-1000/default", "id": "%3", "uid": 1000}))

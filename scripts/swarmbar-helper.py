@@ -1954,6 +1954,11 @@ def proc_bytes(pid, name, limit):
         os.close(fd)
 
 
+def proc_link(pid, name):
+    """Where the link /proc/<pid>/<name> leads, as text. Linux only."""
+    return os.readlink("/proc/%d/%s" % (pid, name))
+
+
 # What reading a process in /proc says when it has ended, or when this user
 # is not shown it (hidepid): there is no such process to be seen.
 NOT_THERE = (errno.ENOENT, errno.ESRCH, errno.EACCES, errno.EPERM)
@@ -4225,34 +4230,44 @@ TERMINAL_PATH = re.compile(r"^/dev/(pts/|ttys)[0-9]{1,7}$")
 # there may be. Both are the pane's own user's to use up.
 TERMINAL_SECONDS = 5
 MAX_ON_TERMINAL = 1024
+# The states ps gives a process that is running or waiting for something:
+# R and S everywhere, D on Linux, I and U on Darwin. Anything else is
+# stopped, ended or not known.
+RUNNING_STATES = ("R", "S", "D", "I", "U")
 
 
-def on_terminal(terminal, uid):
+def on_terminal(terminal, uid, seconds):
     """{pid: row} for the processes whose controlling terminal this is, each
-    with its pid, ppid, uid, comm and args, or None when they could not be
-    looked at. Nothing else on the host is asked about, so what other users
-    run cannot make a press late. `uid` is the pane's owner, whom reading
-    their arguments is charged to."""
+    with its pid, ppid, uid, pgid, tpgid (the terminal's foreground group),
+    sess, stat, comm and args, or None when they could not be looked at.
+    Nothing else on the host is asked about, so what other users run cannot
+    make a press late. `uid` is the pane's owner, whom reading their
+    arguments is charged to."""
     if not isinstance(terminal, str) or not TERMINAL_PATH.match(terminal):
         return None
-    deadline = time.monotonic() + TERMINAL_SECONDS
+    deadline = time.monotonic() + seconds
     darwin = platform.system() == "Darwin"
+    columns = "pid=,ppid=,uid=,pgid=,tpgid=,sess=,stat=,%s" % ("ucomm=" if darwin else "comm=")
     try:
-        done = run_command(["ps", "-o", "pid=,ppid=,uid=,%s" % ("ucomm=" if darwin else "comm="),
-                            "-t", terminal], timeout=TERMINAL_SECONDS, line_limit=TABLE_LINE_MAX)
+        done = run_command(["ps", "-o", columns, "-t", terminal], timeout=seconds,
+                           line_limit=TABLE_LINE_MAX)
     except (OSError, subprocess.SubprocessError):
         return None
     if done.returncode != 0:
         return None
     rows = {}
     for line in done.stdout.split(b"\n"):
-        parts = line.decode("utf-8", "replace").split(None, 3)
-        if len(parts) < 3 or not all(part.isdigit() for part in parts[:3]):
+        parts = line.decode("utf-8", "replace").split(None, 7)
+        try:
+            pid, ppid, owner, pgid, tpgid = [int(part) for part in parts[:5]]
+        except ValueError:
             continue
-        # As in agent_rows, Darwin's is only the file's name.
-        rows[int(parts[0])] = {"pid": int(parts[0]), "ppid": int(parts[1]), "uid": int(parts[2]),
-                               "comm": "" if darwin or len(parts) < 4
-                               else parts[3].strip().split("/")[-1]}
+        if len(parts) < 7:
+            return None
+        rows[pid] = {"pid": pid, "ppid": ppid, "uid": owner, "pgid": pgid, "tpgid": tpgid,
+                     "sess": parts[5], "stat": parts[6],
+                     # As in agent_rows, Darwin's is only the file's name.
+                     "comm": "" if darwin or len(parts) < 8 else parts[7].strip().split("/")[-1]}
     if len(rows) > MAX_ON_TERMINAL:
         return None
     pids = sorted(rows)
@@ -4265,20 +4280,128 @@ def on_terminal(terminal, uid):
     return rows
 
 
+def standard_input(pid, uid, seconds):
+    """What a process of `uid` has as its standard input: a terminal's path,
+    "" when that is plainly not one (a pipe, a socket, /dev/null), or None
+    when it cannot be told."""
+    if platform.system() != "Darwin":
+        try:
+            path = proc_link(pid, "fd/0")
+        except OSError:
+            return None
+        plain = path.startswith(("pipe:[", "socket:["))
+    else:
+        try:
+            done = run_command(["lsof", "-n", "-P", "-a", "-p", str(pid), "-d", "0", "-Fftn"],
+                               timeout=max(seconds, 0.01), charge=uid)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        fields = dict((line[:1], line[1:]) for line in done.stdout.decode("utf-8", "replace").split("\n"))
+        path = fields.get("n", "")
+        plain = fields.get("t") in ("PIPE", "FIFO", "unix")
+    if plain or path == "/dev/null":
+        return ""
+    return path if path == "/dev/tty" or TERMINAL_PATH.match(path) else None
+
+
+# How each agent is started when it is there for another program, or answers
+# once and ends, rather than to talk to a person: an agent often runs
+# another as its MCP server. From each tool's own help, and only what says so
+# plainly. The first words after the program.
+SERVER_WORDS = {
+    "codex": ("mcp-server", "app-server", "exec-server", "exec", "e", "proto"),
+    "claude": ("mcp serve", "-p", "--print"),
+    "kimi": ("acp", "-p", "--prompt"),
+    "kimi-code": ("acp", "-p", "--prompt"),
+    "bearcode": ("acp", "-p", "--prompt"),
+    "opencode": ("serve", "acp", "run"),
+    "grok": ("agent", "-p", "--single"),
+    "agy": ("acp", "server", "-p", "--print", "--prompt"),
+}
+
+
+def is_server(row):
+    """Whether an agent's arguments say it is there for another program
+    (SERVER_WORDS). One that renamed itself says nothing."""
+    name, words = agent_name(row), row["args"].split()
+    program = next((index for index, word in enumerate(words)
+                    if word.split("/")[-1] == name or word.endswith(BEARCODE_ARGS)), None)
+    if program is None:
+        return False
+    words = words[program + 1:]
+    while name == "codex" and words[:1] in (["-c"], ["--config"]):
+        words = words[2:]
+    return any(words[:len(known.split())] == known.split() for known in SERVER_WORDS.get(name, ()))
+
+
+# A launcher starts its agent as soon as it runs itself. One agent that
+# starts another has been talked to first.
+LAUNCH_SECONDS = 5
+
+
+def launched(parent, child):
+    """Whether `parent` is only what `child`, an agent of the same name,
+    was started by: an npm shim or a wrapper script goes by its tool's name
+    too. Its own child, the same user's, in the same process group, and
+    started right after it."""
+    if child["ppid"] != parent["pid"] or child["uid"] != parent["uid"] \
+            or child["pgid"] != parent["pgid"]:
+        return False
+    began, followed = process_started_at(parent["pid"]), process_started_at(child["pid"])
+    return began is not None and followed is not None and 0 <= followed - began <= LAUNCH_SECONDS
+
+
+def descends(row, pid, rows):
+    """Whether `row` was started by process `pid`, directly or through others
+    in `rows`."""
+    for _ in range(ANCESTRY_LIMIT):
+        if row is None:
+            return False
+        if row["ppid"] == pid:
+            return True
+        row = rows.get(row["ppid"])
+    return False
+
+
+def is_no_rival(other, target, rows, deadline):
+    """Whether another agent on the target's terminal is proved not to be the
+    one that would take what is typed there.
+
+    Either it does not read the terminal: its standard input is no terminal,
+    and it says it is a server, or it is the target's own worker, the same
+    program started by it. Without one of those, an agent whose input is
+    piped in may open the terminal by itself. Or the two are one agent and
+    its launcher. Anything less and the prompt on the screen may be its."""
+    same = agent_name(other) == agent_name(target)
+    if standard_input(other["pid"], target["uid"], deadline - time.monotonic()) == "":
+        return is_server(other) or same and descends(other, target["pid"], rows)
+    return same and (launched(other, target) or launched(target, other))
+
+
 def target_still_there(pid, comm, pane):
-    """Whether `pid` is still the agent `comm`, running in `pane`.
+    """Whether what is typed into `pane` now goes to `pid`, still the agent
+    `comm`, and to no other agent.
 
     Read fresh at press time. A pane the Mac learned from a snapshot can be
     seconds old by the time a key goes to it: the agent may have exited and
     left a shell, its pid may belong to something else, or the pane may have
-    been reused. Any doubt, a failed ps included, reads as changed, so a key
-    only ever lands where the Mac believes it does.
+    been reused. Nor is being in the pane enough. An agent suspended, or put
+    in the background, leaves the pane to the shell or to another agent
+    started after it, and one agent can start another in the same pane; a
+    key for one then answers the other's prompt, which nobody was shown. So
+    the target must be running, in the foreground group of the pane's own
+    terminal, reading that terminal, and alone among agents there but for
+    the ones proved to take no keys (is_no_rival). Any doubt, a failed ps
+    included, reads as changed.
     """
-    uid = pane.get("uid")
+    uid, deadline = pane.get("uid"), time.monotonic() + TERMINAL_SECONDS
     # Only the pane's own server can confirm it, so only it is contacted.
     panes = tmux_panes(uids={uid}, only=pane.get("socket", ""))
     terminals = set(entry["tty"] for entry in panes.values() if entry["id"] == pane.get("id"))
-    rows = on_terminal(terminals.pop(), uid) if len(terminals) == 1 else None
+    if len(terminals) != 1:
+        return False
+    terminal = terminals.pop()
+    rows = on_terminal(terminal, uid, deadline - time.monotonic())
     row = rows.get(pid) if rows else None
     if row is None or agent_name(row) != comm:
         return False
@@ -4286,10 +4409,20 @@ def target_still_there(pid, comm, pane):
     # snapshot applies, or another user's server could take its keys.
     if row["uid"] != uid:
         return False
+    # One session has a terminal at a time, so any other shown for it is on
+    # another terminal of the same number, as a container has its own pts/0.
+    rows = dict((each["pid"], each) for each in rows.values() if each["sess"] == row["sess"])
     found = pane_for(pid, dict((each["pid"], each["ppid"]) for each in rows.values()), panes, uid)
-    if found is None or found.get("id") != pane.get("id"):
+    if found is None or found.get("id") != pane.get("id") \
+            or os.path.realpath(found.get("socket", "")) != os.path.realpath(pane.get("socket", "")):
         return False
-    return os.path.realpath(found.get("socket", "")) == os.path.realpath(pane.get("socket", ""))
+    if row["stat"][:1] not in RUNNING_STATES or row["pgid"] <= 0 or row["pgid"] != row["tpgid"]:
+        return False
+    if is_server(row) \
+            or standard_input(pid, uid, deadline - time.monotonic()) not in (terminal, "/dev/tty"):
+        return False
+    return all(is_no_rival(other, row, rows, deadline) for other in rows.values()
+               if other["pid"] != pid and agent_name(other) and other["stat"][:1] not in ("Z", "X"))
 
 
 def target_refusal(request, pane, malformed):
@@ -4328,7 +4461,8 @@ def handle_tmux(request):
 
     keys and paste may carry `pid` (int) and `comm` (str), always together.
     With them the target is re-read before anything is sent, and a pid that
-    is gone, is another agent, or no longer sits in this pane answers
+    is gone, is another agent, no longer sits in this pane, or is not the
+    one agent the pane's input goes to (target_still_there) answers
     "changed". A malformed pair answers "bad keys" for keys and "bad target"
     for paste.
 
