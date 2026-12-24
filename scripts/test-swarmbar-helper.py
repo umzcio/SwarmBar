@@ -25,6 +25,7 @@ import shutil
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -9009,6 +9010,1632 @@ class ChildStdinTests(unittest.TestCase):
         # came from the sudo caller.
         self.assertEqual(seen[1]["env"], seen[0]["env"])
         self.assertEqual(seen[1]["cwd"], "/")
+
+
+# Codex's own server, which the helper answers a Codex request through. The
+# exchange is a program of its own (CODEX_SOURCE) that runs in a child. Most
+# of these call it here, against a scripted server on a real socket; the rest
+# go through the request and the child, as the Mac does.
+codex = type(helper)("swarmbar_codex")
+exec(compile(helper.CODEX_SOURCE, "<swarmbar-codex>", "exec"), codex.__dict__)
+
+CODEX_THREAD = "01a2b3c4-d5e6-7f80-9a1b-2c3d4e5f6071"
+CODEX_OTHER_THREAD = "01a2b3c4-d5e6-7f80-9a1b-ffffffffffff"
+CODEX_TURN = "01a2b3c4-d5e6-7f80-9a1b-000000000001"
+CODEX_FOLDER = "/work/project"
+# Takes its field out of the object it is put in.
+ABSENT = object()
+
+
+def codex_limits(**changes):
+    return type("Limits", (codex.Limits,), changes)
+
+
+# Long enough that a busy machine changes no outcome: every wait here ends as
+# soon as the server says what is waited for.
+PATIENT = codex_limits(seconds=25, appear=20, settle=0.05, confirm=20, running=20)
+# For a server that never says it.
+BRIEF = codex_limits(seconds=25, appear=0.1, settle=0.05, confirm=0.1, running=0.1)
+# For a server that has stopped talking altogether.
+SHORT = codex_limits(seconds=0.3, appear=0.1, settle=0.05, confirm=0.1, running=0.1, bytes=1 << 30)
+# For a command that goes on after its approval is confirmed.
+RUNNING = codex_limits(seconds=25, appear=20, settle=0.05, confirm=20, running=0.1)
+
+
+def changed(base, changes):
+    return dict((key, value) for key, value in dict(base, **changes).items() if value is not ABSENT)
+
+
+# What the real server says, in the words of 0.179.
+
+def codex_session(status, **more):
+    return {"result": {"readState": None, "thread": changed({
+        "id": CODEX_THREAD, "parentThreadId": None, "ephemeral": False, "source": "vscode",
+        "status": status, "turns": []}, more)}}
+
+
+CODEX_WAITING = codex_session({"type": "active", "activeFlags": ["waitingOnApproval"]})
+CODEX_IDLE = codex_session({"type": "idle"})
+
+
+def codex_asks(number=7, method="item/commandExecution/requestApproval", **changes):
+    return {"method": method, "id": number, "params": changed({
+        "kind": "command", "threadId": CODEX_THREAD, "turnId": CODEX_TURN, "itemId": "call_1",
+        "startedAtMs": 1, "environmentId": "local", "reason": "Do you want to let this run?",
+        "command": "/bin/bash -lc 'echo hi'", "cwd": CODEX_FOLDER,
+        "commandActions": [{"type": "unknown", "command": "echo hi"}],
+        "proposedExecpolicyAmendment": ["echo", "hi"],
+        "availableDecisions": ["accept", {"acceptWithExecpolicyAmendment": {
+            "execpolicy_amendment": ["echo", "hi"]}}, "cancel"]}, changes)}
+
+
+def codex_resolved(number=7):
+    return {"method": "serverRequest/resolved", "params": {"threadId": CODEX_THREAD, "requestId": number}}
+
+
+def codex_ended(status, exit=0, item="call_1", thread=CODEX_THREAD):
+    return {"method": "item/completed", "params": {"threadId": thread, "item": {
+        "type": "commandExecution", "id": item, "status": status, "exitCode": exit}}}
+
+
+def codex_turn_ended(status, thread=CODEX_THREAD):
+    return {"method": "turn/completed", "params": {
+        "threadId": thread, "turn": {"id": CODEX_TURN, "status": status}}}
+
+
+def codex_error(message, **more):
+    return {"error": dict({"code": -32600, "message": message}, **more)}
+
+
+def server_frame(code, payload, last=True, reserved=0, masked=False):
+    """A frame as a server writes it, or as one should not."""
+    size, bit = len(payload), 0x80 if masked else 0
+    head = bytes([(0x80 if last else 0) | reserved | code])
+    if size < 126:
+        head += bytes([bit | size])
+    elif size < 65536:
+        head += bytes([bit | 126]) + size.to_bytes(2, "big")
+    else:
+        head += bytes([bit | 127]) + size.to_bytes(8, "big")
+    return head + (b"\0\0\0\0" if masked else b"") + payload
+
+
+class CodexLayout(object):
+    """A home and the folder its Codex server's socket goes in, laid out as
+    Codex lays them out, under a short folder of the test's own: a socket's
+    path may hold 103 bytes, and its name alone is 64."""
+
+    def __init__(self, base=None, home="home"):
+        while base is None:
+            # Stands in for /tmp.
+            base = os.path.join(os.path.realpath("/tmp"), "s" + os.urandom(3).hex())
+            try:
+                os.mkdir(base, 0o700)
+                # Also for a test that fails before it has tidied up.
+                atexit.register(shutil.rmtree, base, True)
+            except FileExistsError:
+                base = None
+        self.base = base
+        self.home = os.path.join(base, home)
+        self.codex_home = self.home + "/.codex"
+        self.control = self.codex_home + "/app-server-control"
+        self.link = self.control + "/app-server-control.sock"
+        self.folder = "%s/codex-daemon-%d" % (base, os.geteuid())
+        self.socket = self.folder + "/" + hashlib.sha256(self.link.encode("utf-8")).hexdigest()
+        os.makedirs(self.control, 0o700)
+        os.makedirs(self.folder, 0o700, exist_ok=True)
+        os.symlink(self.socket, self.link)
+
+    def listen(self, path=None):
+        """A socket there that listens."""
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(path or self.socket)
+        os.chmod(path or self.socket, 0o600)
+        listener.listen(8)
+        return listener
+
+    def relink(self, target):
+        os.unlink(self.link)
+        os.symlink(target, self.link)
+
+    def remove(self):
+        shutil.rmtree(self.base, ignore_errors=True)
+
+
+class Gone(Exception):
+    """The client is gone, or the script has said all it will."""
+
+
+class CodexVisitor(object):
+    """The server's end of its one connection."""
+
+    def __init__(self, sock, server):
+        self.sock, self.server = sock, server
+        self.buffer, self.upgraded, self.open = b"", False, True
+        # Bytes left to say. Spent, the server falls silent and only
+        # listens, or hangs up.
+        self.budget, self.hangs_up_when_spent = None, False
+
+    def hang_up(self):
+        self.open = False
+        self.sock.close()
+
+    def listen_to_the_end(self):
+        while True:
+            self.read() if self.upgraded else self.take(1)
+
+    def write(self, data):
+        allowed = data if self.budget is None else data[:self.budget]
+        if self.budget is not None:
+            self.budget -= len(allowed)
+        if not self.open:
+            raise Gone()
+        try:
+            self.sock.sendall(allowed)
+        except OSError:
+            self.server.left = True
+            raise Gone()
+        self.server.sent += len(allowed)
+        if len(allowed) < len(data):
+            if self.hangs_up_when_spent:
+                self.hang_up()
+            else:
+                self.listen_to_the_end()
+            raise Gone()
+
+    def send(self, *messages):
+        """Messages, all in one write."""
+        self.write(b"".join(server_frame(1, json.dumps(message).encode("utf-8")) for message in messages))
+
+    def take(self, count):
+        while len(self.buffer) < count:
+            if not self.open:
+                raise Gone()
+            try:
+                data = self.sock.recv(65536)
+            except OSError:
+                data = b""
+            if not data:
+                self.server.left = True
+                raise Gone()
+            self.buffer += data
+        out, self.buffer = self.buffer[:count], self.buffer[count:]
+        return out
+
+    def read(self):
+        """The client's next message. Pongs are counted on the way."""
+        while True:
+            code, size = self.take(2)
+            size &= 127
+            if size > 125:
+                size = int.from_bytes(self.take(2 if size == 126 else 8), "big")
+            mask = self.take(4)
+            body = bytes(byte ^ mask[at % 4] for at, byte in enumerate(self.take(size)))
+            if code == 0x81:
+                self.server.messages.append(body.decode("utf-8"))
+                return json.loads(self.server.messages[-1])
+            if code == 0x8A:
+                self.server.pongs += 1
+            elif code == 0x88:
+                self.server.goodbyes += 1
+            else:
+                self.server.messages.append("frame %d" % code)
+
+    def upgrade(self, proof=None):
+        head = b""
+        while not head.endswith(b"\r\n\r\n"):
+            head += self.take(1)
+        key = re.search(rb"\r\nSec-WebSocket-Key: (\S+)\r\n", head).group(1)
+        proof = proof or base64.b64encode(hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
+        self.write(b"HTTP/1.1 101 Switching Protocols\r\nconnection: Upgrade\r\nupgrade: websocket\r\n"
+                   b"sec-websocket-accept: " + proof + b"\r\n"
+                   b"x-codex-websocket-max-unfragmented-message-bytes: 16777216\r\n\r\n")
+        self.upgraded = True
+
+    def serve(self, home=None, reads=(CODEX_WAITING,), resume=None, asks=None, late=(),
+              before_hello=None, resumed=None, answered=None, proof=None):
+        """The part of the real server that one answer uses. Left alone, it
+        goes as there. `reads` is what each thread/read is told, the last one
+        from then on, and `late` is sent in the same breath as the reply to
+        the read after the session was resumed."""
+        self.upgrade(proof)
+        reads, joined = list(reads), False
+        while True:
+            sent = self.read()
+            method = sent.get("method")
+            if method == "initialize":
+                if before_hello:
+                    before_hello(self)
+                self.send({"id": sent["id"], "result": {
+                    "userAgent": "codex-tui/0.0.0", "codexHome": home or self.server.layout.codex_home,
+                    "platformFamily": "unix", "platformOs": "linux"}})
+            elif method == "thread/read":
+                reply = reads.pop(0) if len(reads) > 1 else reads[0]
+                self.send(dict(reply, id=sent["id"]), *(late if joined else ()))
+            elif method == "thread/resume":
+                joined = True
+                self.send(dict(resume or {"result": {"thread": {"id": CODEX_THREAD}, "model": "m"}},
+                               id=sent["id"]), *([codex_asks()] if asks is None else asks))
+                if resumed:
+                    resumed(self)
+            elif method is None:
+                if answered:
+                    answered(self)
+                else:
+                    self.send(codex_resolved(), codex_ended("completed"))
+
+
+class FakeCodex(object):
+    """A stand-in for Codex's background server, on a real socket, following a
+    script with the one client that connects and keeping what it sent."""
+
+    def __init__(self, script=None, layout=None):
+        self.layout = layout or CodexLayout()
+        self.script = script or (lambda visitor: visitor.serve())
+        # What the client did: every message it sent, as text, and whether it
+        # closed its end.
+        self.connected, self.messages, self.pongs, self.goodbyes = False, [], 0, 0
+        self.left, self.sent, self.error = False, 0, None
+        self.listener = self.layout.listen()
+        self.listener.settimeout(0.02)
+        self.stopping = threading.Event()
+        self.thread = threading.Thread(target=self.run)
+        self.thread.daemon = True
+        self.thread.start()
+
+    def run(self):
+        while not self.connected:
+            # Asked before looking: a client that came and went is still in
+            # the queue.
+            last = self.stopping.is_set()
+            try:
+                sock, _ = self.listener.accept()
+                self.connected = True
+            except socket.timeout:
+                if last:
+                    return
+        sock.settimeout(None)
+        visitor = CodexVisitor(sock, self)
+        try:
+            self.script(visitor)
+            visitor.listen_to_the_end()
+        except Gone:
+            pass
+        except Exception as error:
+            self.error = error
+        visitor.hang_up()
+
+    @property
+    def answers(self):
+        """The messages that are no call or notice of the client's own: its
+        answers to requests, whichever request they name."""
+        return [each for each in self.messages if '"method"' not in each]
+
+    def finish(self):
+        """Ends the server, and leaves what its client did to be looked at."""
+        self.stopping.set()
+        self.thread.join(30)
+        alive = self.thread.is_alive()
+        self.listener.close()
+        self.layout.remove()
+        if alive:
+            raise AssertionError("the client never left")
+        if self.error is not None:
+            raise self.error
+        return self
+
+
+def codex_answered(decision="accept", number=7):
+    return '{"id":%s,"result":{"decision":"%s"}}' % (number, decision)
+
+
+class CodexShellLineTests(unittest.TestCase):
+    """Codex joins a command's argument list into one shell line. What a
+    person was shown is only the last word of it, so the line has to come
+    apart exactly, or not at all."""
+
+    def test_the_command_comes_out_exactly(self):
+        for line, expected in (
+                ("/bin/zsh -lc 'echo hi'", "echo hi"),
+                ("/bin/bash -lc ls", "ls"),
+                ("/bin/sh -c 'echo hi'", "echo hi"),
+                ("/usr/bin/bash -lc \"it's\"", "it's"),
+                ("/bin/zsh -lc 'a'\"'\"'b'", "a'b"),
+                ("/bin/zsh -lc ''", ""),
+                ("/bin/zsh -lc '   '", "   "),
+                ("/bin/zsh -lc \"say \\\"\\$HOME\\\" \\\\ \\`x\\`\"", "say \"$HOME\" \\ `x`"),
+                ("/bin/zsh -lc \"a\\b\"", "a\\b"),
+                ("/bin/zsh -lc 'cat <<EOF\nfirst\n\n\tthird\nEOF'", "cat <<EOF\nfirst\n\n\tthird\nEOF"),
+                ("/bin/zsh -lc 'echo one\r\necho two\r\n'", "echo one\r\necho two\r\n"),
+                ("/bin/zsh -lc 'echo caf\u00e9 \u6f22\u5b57'", "echo caf\u00e9 \u6f22\u5b57"),
+                ("/bin/zsh -lc 'echo a # note'", "echo a # note")):
+            self.assertEqual(codex.script_of(line), expected, line)
+
+    def test_anything_else_is_not_read(self):
+        for line in ("/usr/bin/python3 -c 'echo hi'", "/private/tmp/work/bash -lc 'echo hi'",
+                     "/opt/tools/bin/zsh -lc 'echo hi'", "zsh -lc 'echo hi'", "/bin/zsh -lc 'echo hi' rm",
+                     "/bin/zsh -lc", "/bin/zsh -ic 'echo hi'", "/bin/zsh 'echo hi'", "/bin/zsh -lc 'echo hi",
+                     "/bin/zsh -lc \"echo hi", "/bin/zsh -lc \"echo hi\\", "/bin/zsh -lc echo\\",
+                     "<command included NUL byte>", "echo hi", "", None, 7, ["/bin/zsh", "-lc", "echo hi"]):
+            self.assertIsNone(codex.script_of(line), line)
+
+    def test_every_quoting_comes_apart(self):
+        # Any argument list, quoted any way a shell allows, comes back as it
+        # went in.
+        dice = random.Random(20261223)
+        letters = "abc XYZ019-_/.=:'\"\\$`&|;(){}[]<>*?~#%!^,\t\n\r\u00e9\u0301\u037e\u212a\u6f22\U0001f680"
+        plain = set("abcXYZ019-_/.=:,%\r\u00e9\u0301\u037e\u212a\u6f22\U0001f680")
+
+        def quoted(word):
+            """One word, each stretch of it quoted in a way picked at random."""
+            if not word:
+                return dice.choice(["''", '""'])
+            out = ""
+            while word:
+                count = dice.randint(1, 4)
+                piece, word = word[:count], word[count:]
+                way = dice.randrange(4)
+                if way == 0 and plain.issuperset(piece):
+                    out += piece
+                elif way == 1 and "'" not in piece:
+                    out += "'" + piece + "'"
+                elif way == 2 and "\n" not in piece:
+                    out += "".join("\\" + letter for letter in piece)
+                else:
+                    out += '"' + re.sub(r'([$`"\\])', r"\\\1", piece) + '"'
+            return out
+        for _ in range(3000):
+            argv = ["".join(dice.choice(letters) for _ in range(dice.randint(0, 12)))
+                    for _ in range(dice.randint(1, 5))]
+            line = " ".join(quoted(word) for word in argv)
+            self.assertEqual(codex.words(line), argv, line)
+
+    def test_a_very_long_command_is_split_in_one_pass(self):
+        # The length of a command is the model's to choose. A splitter that
+        # copied its word for every byte would take hours over this one.
+        size = 3 << 20
+        began = time.monotonic()
+        for text in ("a" * size, "\\a" * (size // 2), "''" * (size // 2) + "a"):
+            self.assertIsNotNone(codex.script_of("/bin/zsh -lc " + text))
+            self.assertIsNotNone(codex.script_of('/bin/zsh -lc "' + text.replace("'", " ") + '"'))
+        self.assertLess(time.monotonic() - began, 60)
+
+
+class CodexFramesTests(unittest.TestCase):
+    """The little of WebSocket the server needs."""
+
+    def events(self, data, limit=1 << 20, piece=1 << 30):
+        frames, out = codex.Frames(limit), []
+        for at in range(0, len(data), piece):
+            frames.append(data[at:at + piece])
+            event = frames.next()
+            while event is not None:
+                out.append((event[0], bytes(event[1])))
+                event = frames.next()
+        return out
+
+    def test_messages_survive_any_split(self):
+        # However the bytes arrive, the same messages come out.
+        bodies = [bytes(at % 251 for at in range(size)) for size in (0, 1, 125, 126, 127, 65535, 65536)]
+        data = b"".join(server_frame(1, body) for body in bodies)
+        for piece in (1, 2, 3, 7, 4096, 1 << 30):
+            self.assertEqual(self.events(data, piece=piece), [(1, body) for body in bodies], piece)
+
+    def test_a_message_in_pieces_is_one_message(self):
+        data = (server_frame(9, b"one") + server_frame(1, b"ab", last=False) + server_frame(9, b"two")
+                + server_frame(0, b"cd", last=False) + server_frame(10, b"") + server_frame(0, b"ef")
+                + server_frame(1, b"", last=False) + server_frame(0, b"g") + server_frame(8, b"\x03\xe8"))
+        for piece in (1, 5, 1 << 30):
+            self.assertEqual(self.events(data, piece=piece), [
+                (9, b"one"), (9, b"two"), (1, b"abcdef"), (1, b"g"), (8, b"\x03\xe8")])
+
+    def test_frames_the_server_would_not_send_stop_it(self):
+        for name, data in (
+                ("masked", server_frame(1, b"{}", masked=True)),
+                ("a reserved bit", server_frame(1, b"{}", reserved=0x40)),
+                ("binary", server_frame(2, b"{}")),
+                ("a code nobody uses", server_frame(3, b"")),
+                ("a control code nobody uses", server_frame(11, b"")),
+                ("a continuation of nothing", server_frame(0, b"{")),
+                ("text inside an unfinished text", server_frame(1, b"{", last=False) + server_frame(1, b"}")),
+                ("a ping in pieces", server_frame(9, b"", last=False)),
+                ("a long ping", server_frame(9, bytes(126)))):
+            for piece in (1, 1 << 30):
+                with self.assertRaises(codex.Stop, msg=name) as raised:
+                    self.events(data, piece=piece)
+                self.assertEqual(raised.exception.reason, "unclear")
+
+    def test_a_message_too_large_is_refused_from_its_header(self):
+        # The announced size is judged, not waited for or made room for.
+        for size in (1 << 40, 1 << 63, (1 << 64) - 1, 101):
+            with self.assertRaises(codex.Stop, msg=size):
+                self.events(b"\x81\x7f" + size.to_bytes(8, "big"), limit=100)
+        # The limit is on the message, however many pieces it comes in.
+        with self.assertRaises(codex.Stop):
+            self.events(server_frame(1, b" " * 60, last=False) + server_frame(0, b" " * 60), limit=100)
+
+    def test_what_is_sent_is_masked(self):
+        # A client must mask what it sends, and the three size forms are read
+        # back by the far side.
+        for size in (0, 1, 125, 126, 65535, 65536):
+            body = bytes(at * 7 % 256 for at in range(size))
+            sent = codex.masked(1, body)
+            self.assertEqual(sent[0], 0x81)
+            self.assertTrue(sent[1] & 0x80)
+            head = 2 if size < 126 else 4 if size < 65536 else 10
+            if head > 2:
+                self.assertEqual(int.from_bytes(sent[2:head], "big"), size)
+            self.assertEqual(len(sent), head + 4 + size)
+            mask = sent[head:head + 4]
+            self.assertEqual(bytes(byte ^ mask[at % 4] for at, byte in enumerate(sent[head + 4:])), body)
+
+    def test_only_a_proven_upgrade_counts(self):
+        # The key and proof are the protocol's own published example.
+        key, proof = "dGhlIHNhbXBsZSBub25jZQ==", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        for head, expected in (
+                ("HTTP/1.1 101 Switching Protocols\r\nconnection: Upgrade\r\nsec-websocket-accept: " + proof, True),
+                ("HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept:%s\r\nx-other: 1" % proof, True),
+                ("HTTP/1.1 200 OK\r\nsec-websocket-accept: " + proof, False),
+                ("HTTP/1.1 1010 Odd\r\nsec-websocket-accept: " + proof, False),
+                ("HTTP/1.0 101 Switching Protocols\r\nsec-websocket-accept: " + proof, False),
+                ("HTTP/1.1 101 Switching Protocols\r\nconnection: Upgrade", False),
+                ("HTTP/1.1 101 Switching Protocols\r\nx-note: sec-websocket-accept: " + proof, False),
+                ("HTTP/1.1 101 Switching Protocols\r\nsec-websocket-accept: %sx" % proof, False),
+                ("HTTP/1.1 101 Switching Protocols\r\nsec-websocket-accept: %s\r\nsec-websocket-accept: x"
+                 % proof, False),
+                ("", False)):
+            self.assertIs(codex.accepts(head.encode("ascii"), key), expected, head)
+
+
+class CodexRequestTests(unittest.TestCase):
+    """Which request a click may answer, judged from the server's messages
+    alone, without a connection."""
+
+    def pick(self, *messages, **ask):
+        heard = codex.Heard(dict({"thread": CODEX_THREAD, "call": "call_1", "command": "echo hi",
+                                  "cwd": CODEX_FOLDER, "allow": True}, **ask))
+        for message in messages:
+            heard.note(json.loads(json.dumps(message)))
+        try:
+            return heard.pick("accept").number
+        except codex.Stop as stop:
+            return stop.reason
+
+    def test_only_a_request_that_was_settled_is_gone(self):
+        # By now the server has said that the session waits. So when nothing
+        # fits, something waits all the same, and only the request itself,
+        # come and then settled, says that it is over.
+        other = codex_asks(8, itemId="call_2", command="/bin/zsh -lc 'echo two'")
+        for call in ("call_1", None):
+            for heard in ((), (codex_resolved(),), (other,), (other, codex_resolved(8))):
+                self.assertEqual(self.pick(*heard, call=call), "unmatched", heard)
+            for heard in ((codex_asks(), codex_resolved()), (codex_asks(), other, codex_resolved())):
+                self.assertEqual(self.pick(*heard, call=call), "gone", heard)
+
+    def test_a_different_command_is_not_picked(self):
+        for pair in (("echo hi ", "echo hi"), ("echo hi", "echo  hi"), ("echo hi", "echo HI"), ("", "echo hi"),
+                     ("echo caf\u00e9", "echo cafe\u0301"), ("rm a\u037e touch b", "rm a; touch b"),
+                     ("echo \u212a", "echo K"), ("echo \u1fefid\u1fef", "echo `id`"),
+                     ("echo one\r\necho two", "echo one\necho two"), ("echo a\u200bb", "echo ab")):
+            for shown, asked in (pair, pair[::-1]):
+                message = codex_asks(command="/bin/zsh -lc '%s'" % asked)
+                self.assertEqual(self.pick(message, command=shown), "different", pair)
+                self.assertEqual(self.pick(message, call=None, command=shown), "unmatched", pair)
+                self.assertEqual(self.pick(message, command=asked), 7, pair)
+                self.assertEqual(self.pick(message, call=None, command=asked), 7, pair)
+
+    def test_a_different_folder_is_not_picked(self):
+        # The last ones are no path on either side. Two missing folders do
+        # not agree about where a command runs.
+        for pair in (("/work", "/work/project"), ("/work/project/sub", "/work/project"),
+                     ("/work/./project", "/work/project"), ("/work/other/../project", "/work/project"),
+                     ("/Work/project", "/work/project"), ("/", "/work"), ("/work/caf\u00e9", "/work/cafe\u0301"),
+                     ("work/project", "/work/project"), ("", "/work/project"), ("project", "project"),
+                     ("", ""), ("", "/")):
+            for shown, asked in (pair, pair[::-1]):
+                self.assertEqual(self.pick(codex_asks(cwd=asked), cwd=shown), "different", pair)
+                self.assertEqual(self.pick(codex_asks(cwd=asked), call=None, cwd=shown), "unmatched", pair)
+
+    def test_a_slash_at_the_end_is_no_other_folder(self):
+        # Codex keeps the slash a workdir ends in. It is the same folder with
+        # or without one, wherever a link of that name leads.
+        for shown, asked in (("/work/project", "/work/project/"), ("/work/project//", "/work/project"), ("/", "/")):
+            self.assertEqual(self.pick(codex_asks(cwd=asked), cwd=shown), 7)
+            self.assertEqual(self.pick(codex_asks(cwd=asked), call=None, cwd=shown), 7)
+
+    def test_an_odd_value_in_any_field_ends_it(self):
+        # Every field either says one plain command or ends it, whatever odd
+        # value it holds. The ones that may be odd say nothing of what runs.
+        odd = [None, ABSENT, 0, 1, True, False, [], {}, [None], "", "x", ["command"], {"kind": "command"}]
+        nothing, anything = 2, len(odd)     # the first two say that there is nothing
+        fields = dict.fromkeys(("kind", "threadId", "turnId", "itemId", "command", "cwd", "environmentId",
+                                "availableDecisions"), 0)
+        fields.update(dict.fromkeys(("approvalId", "networkApprovalContext", "additionalPermissions",
+                                     "proposedNetworkPolicyAmendments"), nothing))
+        fields.update(dict.fromkeys(("startedAtMs", "reason", "commandActions",
+                                     "proposedExecpolicyAmendment"), anything))
+        self.assertEqual(set(fields), set(codex.KNOWN))
+        for call in ("call_1", None):
+            for field, allowed in fields.items():
+                for index, value in enumerate(odd):
+                    # A name is a name: these two may be any text at all.
+                    if isinstance(value, str) and (field == "turnId" or field == "itemId" and call is None):
+                        continue
+                    picked = self.pick(codex_asks(**{field: value}), call=call)
+                    self.assertEqual(picked == 7, index < allowed, (call, field, value, picked))
+            self.assertNotEqual(self.pick(codex_asks(brandNew=None), call=call), 7)
+
+    def test_a_number_that_is_none_is_not_picked(self):
+        for number in ("7", True, False, 7.5, 7.0, 1 << 63, -(1 << 63) - 1, 1e30, [7], {}):
+            self.assertEqual(self.pick(codex_asks(number)), "unclear", number)
+        for number in (0, -3, (1 << 63) - 1, -(1 << 63)):
+            self.assertEqual(self.pick(codex_asks(number)), number)
+
+    def test_params_that_are_no_object_are_heard_as_none(self):
+        for params in (None, [], "x", 7):
+            for method in ("item/completed", "turn/completed", "serverRequest/resolved", "x"):
+                self.assertEqual(self.pick({"method": method, "params": params}, codex_asks()), 7)
+        for params in ({"item": None}, {"item": {"id": 7}}, {"item": {"id": "call_1", "status": []}},
+                       {"turn": 7}, {"turn": {"id": CODEX_TURN, "status": {}}}, {"requestId": [7]}):
+            for method in ("item/completed", "turn/completed", "serverRequest/resolved"):
+                self.assertEqual(self.pick(codex_asks(), {"method": method, "params": dict(
+                    params, threadId=CODEX_THREAD)}), 7, (method, params))
+
+
+class CodexExchangeTests(unittest.TestCase):
+    """One answer, against every kind of server, over a real socket. In every
+    case an answer reaches the server exactly when the word for how it ended
+    says that one may have, and the client has closed its end."""
+
+    def ask(self, layout, **changes):
+        return dict({"codex_home": layout.codex_home, "thread": CODEX_THREAD, "call": "call_1",
+                     "command": "echo hi", "cwd": CODEX_FOLDER, "allow": True}, **changes)
+
+    def exchange(self, server, limits=PATIENT, **ask):
+        """The word one exchange with `server` ends in. Whether it said that
+        an answer was going out must agree with it, too."""
+        said = []
+        word = codex.exchange(self.ask(server.layout, **ask), lambda: said.append(1), server.layout.base, limits)
+        self.assertEqual(len(said), word == "answered" or helper.CODEX_REASONS[word] == "unconfirmed", word)
+        return word
+
+    def check(self, name, expected, allow=True, limits=PATIENT, script=None, **play):
+        with self.subTest(name):
+            server = FakeCodex(script or (lambda visitor: visitor.serve(**play)))
+            began = time.monotonic()
+            try:
+                word = self.exchange(server, limits, allow=allow)
+                took = time.monotonic() - began
+            finally:
+                server.finish()
+            self.assertEqual(word, expected)
+            sent = word == "answered" or helper.CODEX_REASONS[word] == "unconfirmed"
+            self.assertEqual(server.answers, [codex_answered("accept" if allow else "cancel")] if sent else [])
+            self.assertTrue(server.left or "breaks off" in name or name == "closes at once")
+            self.assertLess(took, 20)
+
+    def test_a_server_that_does_not_speak_as_it_should(self):
+        def after_hello(*data):
+            def script(visitor):
+                visitor.upgrade()
+                visitor.read()
+                visitor.write(b"".join(data))
+            return script
+
+        def flood(data):
+            def script(visitor):
+                visitor.upgrade()
+                while True:
+                    visitor.write(data)
+            return script
+        self.check("closes at once", "closed", script=lambda visitor: visitor.hang_up())
+        self.check("never answers the handshake", "slow", limits=SHORT, script=lambda visitor: None)
+        self.check("answers with a web page", "unclear", script=lambda visitor: visitor.write(
+            b"HTTP/1.1 200 OK\r\n\r\nhi"))
+        self.check("sends a header without end", "unclear", script=lambda visitor: visitor.write(
+            b"HTTP/1.1 101 " + b"a" * 40000))
+        self.check("does not prove that it means a WebSocket", "unclear", proof=b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+        self.check("says nothing after the handshake", "slow", limits=SHORT,
+                   script=lambda visitor: visitor.upgrade())
+        self.check("announces a message of a terabyte", "unclear",
+                   script=after_hello(b"\x81\x7f" + (1 << 40).to_bytes(8, "big")))
+        self.check("floods", "unclear", script=flood(server_frame(1, json.dumps(
+            {"method": "x", "params": {"pad": "z" * 60000}}).encode("ascii"))))
+        self.check("floods with small notices", "slow", limits=SHORT,
+                   script=flood(server_frame(1, b'{"method":"x"}') * 100))
+        self.check("floods with pongs", "slow", limits=SHORT, script=flood(server_frame(10, b"") * 1000))
+        self.check("sends pings and never reads the pongs", "slow", limits=SHORT,
+                   script=flood(server_frame(9, b"a" * 125)))
+        self.check("sends a masked frame", "unclear", script=after_hello(server_frame(1, b"{}", masked=True)))
+        self.check("sends text that is not JSON", "unclear", script=after_hello(server_frame(1, b"nope")))
+        self.check("sends JSON that is no object", "unclear", script=after_hello(server_frame(1, b"[1]")))
+        self.check("sends text that is not UTF-8", "unclear", script=after_hello(
+            server_frame(1, b'{"method":"\xff"}')))
+        self.check("sends JSON nested without end", "unclear", script=after_hello(
+            server_frame(1, b"[" * (2 << 20))))
+        self.check("says goodbye instead of hello", "closed", script=after_hello(server_frame(8, b"\x03\xe8")))
+        self.check("does not take the greeting", "unclear", script=lambda visitor: (
+            visitor.upgrade(), visitor.send(dict(codex_error("no"), id=visitor.read()["id"]))))
+        self.check("belongs to another home", "misplaced", home="/private/tmp")
+        self.check("names no home", "misplaced", script=lambda visitor: (
+            visitor.upgrade(), visitor.send({"id": visitor.read()["id"], "result": {}})))
+
+    def test_a_number_too_long_to_read_ends_it(self):
+        # Turning one into an int takes quadratic time before python 3.11.
+        # Wherever it stands, the message is not one that was understood.
+        digits = b"1" * 300000
+        for text in (b'{"id":1,"result":' + digits + b"}", b'{"method":"x","params":{"a":[-' + digits + b"]}}"):
+            self.check("sends %s..." % text[:20], "unclear", script=lambda visitor: (
+                visitor.upgrade(), visitor.read(), visitor.write(server_frame(1, text))))
+        # After the answer it is no reason to say that nothing was sent.
+        self.check("sends it once it has been answered", "unconfirmed", answered=lambda visitor: visitor.write(
+            server_frame(1, b'{"method":"x","params":' + digits + b"}")))
+
+    def test_what_the_server_says_about_the_session(self):
+        active = {"type": "active", "activeFlags": ["waitingOnApproval"]}
+        self.check("the session is another process's", "not_loaded", reads=[codex_session({"type": "notLoaded"})])
+        self.check("the server never heard of the session", "not_loaded",
+                   reads=[codex_error("thread not loaded: " + CODEX_THREAD)])
+        self.check("the server cannot say", "unclear",
+                   reads=[codex_error("failed to read thread: disk I/O error", code=-32603)])
+        self.check("another session is not loaded", "unclear",
+                   reads=[codex_error("thread not loaded: " + CODEX_OTHER_THREAD)])
+        self.check("it tells of another session", "unclear", reads=[codex_session(active, id=CODEX_OTHER_THREAD)])
+        self.check("it names no status", "unclear", reads=[codex_session(None)])
+        self.check("a status nobody knows", "unclear", reads=[codex_session(dict(active, type="paused"))])
+        self.check("the turn is over", "not_waiting", reads=[CODEX_IDLE])
+        self.check("the session broke", "not_waiting", reads=[codex_session({"type": "systemError"})])
+        self.check("the turn goes on and asks nothing", "not_waiting",
+                   reads=[codex_session({"type": "active", "activeFlags": []})])
+        self.check("a session waiting on a question, not an approval", "not_waiting",
+                   reads=[codex_session({"type": "active", "activeFlags": ["waitingOnUserInput"]})])
+        # Codex may still wait, so none of these may be called over.
+        self.check("the turn goes on and what it waits on is not said", "unclear",
+                   reads=[codex_session({"type": "active"})])
+        self.check("what it waits on is no list", "unclear",
+                   reads=[codex_session({"type": "active", "activeFlags": "waitingOnApproval"})])
+        self.check("it waits on something nobody knows", "unclear", reads=[codex_session(
+            {"type": "active", "activeFlags": ["waitingOnUserInput", "waitingOnReview"]})])
+        self.check("it waits on something nobody knows after joining", "unclear", reads=[
+            CODEX_WAITING, codex_session({"type": "active", "activeFlags": ["waitingOnReview"]})])
+        self.check("a subagent's session", "subagent",
+                   reads=[codex_session(active, parentThreadId=CODEX_OTHER_THREAD)])
+        self.check("the server is restarting", "restarting", resume=codex_error(
+            "Server is draining; retry after reconnecting", data={"reason": "serverShuttingDown"}))
+        self.check("the session cannot be joined", "unclear", resume=codex_error("already has an active writer"))
+        self.check("the prompt was answered while joining", "not_waiting", reads=[CODEX_WAITING, CODEX_IDLE])
+        self.check("the session was unloaded while joining", "not_waiting",
+                   reads=[CODEX_WAITING, codex_session({"type": "notLoaded"})])
+
+    def test_a_session_that_does_not_wait_is_never_joined(self):
+        # Joining any other can load it, or set its queued work going.
+        for read in (codex_session({"type": "notLoaded"}), CODEX_IDLE, codex_error("no"),
+                     codex_session({"type": "active", "activeFlags": []})):
+            server = FakeCodex(lambda visitor: visitor.serve(reads=[read]))
+            self.exchange(server)
+            self.assertNotIn("thread/resume", "".join(server.finish().messages))
+
+    def test_the_request_is_given_the_time_to_come(self):
+        # It comes by itself, a while after the session is joined. Until it
+        # has, the server is not asked again whether the session waits.
+        early = []
+
+        def later(visitor):
+            early.extend(select.select([visitor.sock], [], [], 0.2)[0])
+            visitor.send(codex_asks())
+        server = FakeCodex(lambda visitor: visitor.serve(asks=[], resumed=later))
+        self.assertEqual(self.exchange(server), "answered")
+        server.finish()
+        self.assertEqual(early, [])
+
+    def test_requests_that_are_not_one_yes_or_no_to_the_command_shown(self):
+        def asked(name, expected, allow=True, limits=PATIENT, **changes):
+            self.check(name, expected, allow, limits, asks=[codex_asks(**changes)])
+        asked("a field nobody has seen before", "unknown", alsoDeletes=["/"])
+        asked("network access", "network", networkApprovalContext={"host": "x", "protocol": "https"},
+              command=ABSENT, cwd=ABSENT)
+        asked("network access beside the command", "network", proposedNetworkPolicyAmendments=[])
+        asked("extra permissions", "permissions", additionalPermissions={"network": {"enabled": True}})
+        asked("another environment", "environment", environmentId="cloud-1")
+        asked("no environment named", "environment", environmentId=None)
+        asked("a retry of the same command", "anything", approvalId="again")
+        asked("a human-only checkpoint", "anything", kind="humanCommand")
+        asked("a kind it does not say", "anything", kind=ABSENT)
+        asked("input to the terminal this command opened", "input", kind="writeStdin", approvalId="call_2",
+              command="write_stdin --session-id 51425 'confirm\n'")
+        asked("an edit under the same id", "anything", method="item/fileChange/requestApproval")
+        asked("a shell this program does not know", "unreadable", command="/usr/bin/python3 -c 'echo hi'")
+        asked("a program called bash in the project", "unreadable", command="/work/project/bash -lc 'echo hi'")
+        asked("an extra word after the command", "unreadable", command="/bin/zsh -lc 'echo hi' rm")
+        asked("a command that is no text", "unreadable", command=["/bin/zsh", "-lc", "echo hi"])
+        asked("another command", "different", command="/bin/zsh -lc 'echo hi; echo ho'")
+        asked("another folder", "different", cwd="/work")
+        asked("a number that is none", "unclear", number="7")
+        asked("accept is not on offer", "not_offered", availableDecisions=["cancel"])
+        asked("cancel is not on offer", "not_offered", allow=False, availableDecisions=["accept", "decline"])
+        asked("nothing is said to be on offer", "not_offered", availableDecisions=ABSENT)
+        asked("accept only in another shape", "not_offered",
+              availableDecisions=[{"accept": True}, "acceptForSession", "cancel"])
+        asked("only another session's request comes", "unmatched", limits=BRIEF, threadId=CODEX_OTHER_THREAD)
+        asked("only another request comes", "unmatched", limits=BRIEF, itemId="call_2")
+        # The real server keeps a human-only checkpoint from a client that did
+        # not ask for those, and says nothing about keeping it.
+        self.check("the request never comes", "unmatched", limits=BRIEF, asks=[])
+        self.check("the same item id twice", "several", asks=[codex_asks(), codex_asks(8)])
+        self.check("the request was settled before we could answer", "gone",
+                   asks=[codex_asks(), codex_resolved()])
+        self.check("one number for two requests", "unclear", asks=[
+            codex_asks(itemId="call_2", command="/bin/zsh -lc 'rm -rf x'"), codex_asks()])
+
+    def test_what_becomes_of_an_answer_that_was_sent(self):
+        def then(*messages, **more):
+            """The server says these once it has the answer, and hangs up
+            with `leaves`."""
+            def answered(visitor):
+                if messages:
+                    visitor.send(*messages)
+                if more.get("leaves"):
+                    visitor.hang_up()
+            return answered
+        done = codex_resolved()
+        self.check("a normal answer", "answered")
+        self.check("the command fails", "answered", answered=then(done, codex_ended("failed", 1)))
+        # Approved, and stopped by the person's ESC at the same moment. The
+        # real server says the same whether the command had started or not.
+        # Another client's reply that Codex cannot read ends this way too.
+        self.check("the command is stopped", "stopped", answered=then(done, codex_ended("failed", None)))
+        self.check("we say no, and the command is stopped", "unconfirmed", allow=False,
+                   answered=then(done, codex_ended("failed", None)))
+        self.check("the command is still running", "answered", limits=RUNNING, answered=then(done))
+        self.check("never confirms the answer", "unconfirmed", limits=BRIEF, answered=then())
+        self.check("confirms another request", "unconfirmed", limits=BRIEF, answered=then(
+            codex_resolved(8), codex_resolved("7"), codex_resolved(7.0), codex_ended("completed")))
+        self.check("breaks off right after our answer", "unconfirmed", answered=then(leaves=True))
+        self.check("confirms, then breaks off", "unconfirmed", answered=then(done, leaves=True))
+        self.check("answers our answer with nonsense", "unconfirmed",
+                   answered=lambda visitor: visitor.write(server_frame(1, b"nope")))
+        self.check("somebody else said no first", "overtaken", answered=then(done, codex_ended("declined", None)))
+        self.check("we say no, somebody else had said yes", "overtaken", allow=False,
+                   answered=then(done, codex_ended("completed")))
+        self.check("the same, and the command is still running", "unconfirmed", allow=False, limits=BRIEF,
+                   answered=then(done))
+        self.check("we say no and it counts", "answered", allow=False,
+                   answered=then(done, codex_ended("declined", None)))
+        self.check("we say no to an older server", "answered", allow=False,
+                   answered=then(done, codex_turn_ended("interrupted")))
+        # All an older server says when somebody else had said no. But an ESC
+        # right after our yes looks the same on every one, and there the
+        # command goes on running.
+        self.check("we say yes, and only the turn is said to be cut short", "unconfirmed",
+                   answered=then(done, codex_turn_ended("interrupted")))
+        self.check("the turn ends without a word about the command", "unconfirmed",
+                   answered=then(done, codex_turn_ended("completed")))
+        self.check("an end nobody knows", "unconfirmed", answered=then(done, codex_ended("parked")))
+        self.check("another session's turn ends", "answered", limits=RUNNING,
+                   answered=then(done, codex_turn_ended("interrupted", CODEX_OTHER_THREAD)))
+        self.check("news of other commands says nothing about ours", "answered", answered=then(
+            done, codex_ended("declined", None, item="call_2"),
+            codex_ended("declined", None, thread=CODEX_OTHER_THREAD), codex_ended("completed")))
+
+    def test_it_asks_only_what_one_answer_needs(self):
+        # The whole of what a server hears, in order, and nothing beside it.
+        # No override, no turn asked for, no capability that would have it
+        # send human-only checkpoints.
+        server = FakeCodex()
+        self.assertEqual(self.exchange(server), "answered")
+        server.finish()
+        self.assertEqual(server.goodbyes, 1)
+        thread = '"threadId":"%s"' % CODEX_THREAD
+        self.assertEqual(server.messages[1:], [
+            '{"method":"initialized"}',
+            '{"id":2,"method":"thread/read","params":{%s}}' % thread,
+            '{"id":3,"method":"thread/resume","params":{"excludeTurns":true,%s}}' % thread,
+            '{"id":4,"method":"thread/read","params":{%s}}' % thread,
+            codex_answered()])
+        self.assertEqual(json.loads(server.messages[0]), {"id": 1, "method": "initialize", "params": {
+            "clientInfo": codex.CLIENT,
+            "capabilities": {"experimentalApi": True, "optOutNotificationMethods": codex.UNNEEDED}}})
+
+    def test_the_server_does_not_take_on_our_name(self):
+        # It adopts the name of whoever connects for every session it runs,
+        # unless it is one of the two it reserves.
+        self.assertEqual(codex.CLIENT["name"], "codex_app_server_daemon")
+        self.assertEqual(codex.CLIENT["title"], "SwarmBar")
+        self.assertIn("version", codex.CLIENT)
+        # What the outcome rests on must not be among what is turned off.
+        self.assertFalse({"serverRequest/resolved", "item/completed", "turn/completed"} & set(codex.UNNEEDED))
+
+    def test_no_other_request_is_ever_replied_to(self):
+        # Any reply counts as an answer on the real server, an error for a
+        # method the client does not know included, and it sends requests to
+        # clients that asked for none. All but the one are left alone.
+        strangers = [
+            codex_asks(1, threadId=CODEX_OTHER_THREAD, itemId="call_9"),
+            codex_asks(2, itemId="call_2", command="/bin/zsh -lc 'rm -rf x'"),
+            codex_asks(3, "item/fileChange/requestApproval", itemId="call_3"),
+            codex_asks(4, "item/permissions/requestApproval", itemId="call_4"),
+            codex_asks(5, "item/tool/requestUserInput", itemId="call_5"),
+            codex_asks(6, "mcpServer/elicitation/request", itemId="call_6"),
+            {"method": "no/such/method", "id": 9},
+            {"method": "no/such/method", "id": "text", "params": {"threadId": CODEX_THREAD}},
+            {"method": "execCommandApproval", "id": 10, "params": None}]
+        server = FakeCodex(lambda visitor: visitor.serve(
+            before_hello=lambda each: each.send(*strangers), late=[{"method": "no/such/method", "id": 11}],
+            answered=lambda each: (each.send({"method": "no/such/method", "id": 12}, codex_resolved()),
+                                   each.send({"method": "no/such/method", "id": 13}, codex_ended("completed")))))
+        self.assertEqual(self.exchange(server), "answered")
+        self.assertEqual(server.finish().answers, [codex_answered()])
+
+    def test_pings_are_paid_back(self):
+        # Pings and a message in three pieces are ordinary traffic.
+        text = json.dumps({"method": "note", "params": {"a": "b" * 300}}).encode("ascii")
+
+        def chatter(visitor):
+            visitor.write(server_frame(9, b"hello"))
+            visitor.write(server_frame(1, text[:10], last=False) + server_frame(9, b"mid")
+                          + server_frame(0, text[10:200], last=False) + server_frame(0, text[200:]))
+        server = FakeCodex(lambda visitor: visitor.serve(before_hello=chatter))
+        self.assertEqual(self.exchange(server), "answered")
+        self.assertEqual(server.finish().pongs, 2)
+
+    def test_the_same_characters_are_answered(self):
+        # An odd command and folder that are the same are answered.
+        for command in ("echo caf\u00e9 cafe\u0301", "cat <<'EOF'\nfirst\r\n\ttabbed\n\nEOF",
+                        "printf '%s' \"it's\" \\\\ `true` # note", "   ", "", "echo \U0001f680 \u202eabc"):
+            line, folder = "/bin/zsh -lc '%s'" % command.replace("'", "'\"'\"'"), '/work/\u6f22 "odd"'
+            server = FakeCodex(lambda visitor: visitor.serve(asks=[codex_asks(command=line, cwd=folder)]))
+            self.assertEqual(self.exchange(server, command=command, cwd=folder), "answered", command)
+            self.assertEqual(len(server.finish().answers), 1)
+
+    TWO = [codex_asks(0), codex_asks(1, itemId="call_2", command="/bin/zsh -lc 'echo two'")]
+
+    def test_the_rows_own_request_is_answered(self):
+        # Two prompts wait and the row's is answered, whichever is in front.
+        def play(visitor):
+            visitor.serve(asks=self.TWO, answered=lambda each: each.send(
+                codex_resolved(1), codex_ended("completed", item="call_2")))
+        server = FakeCodex(play)
+        self.assertEqual(self.exchange(server, call="call_2", command="echo two"), "answered")
+        self.assertEqual(server.finish().answers, [codex_answered(number=1)])
+        # The first one's id with the second one's text is neither.
+        server = FakeCodex(play)
+        self.assertEqual(self.exchange(server, command="echo two"), "different")
+        self.assertEqual(server.finish().answers, [])
+
+    def test_code_mode_is_matched_by_its_command(self):
+        # In code mode the server names the item itself, so the row has no id
+        # for it and the command and folder must single one out.
+        server = FakeCodex(lambda visitor: visitor.serve(
+            asks=[codex_asks(0, itemId="exec-1", command="/bin/zsh -lc 'echo one'"),
+                  codex_asks(1, itemId="exec-2", command="/bin/zsh -lc 'echo two'")],
+            answered=lambda each: each.send(codex_resolved(1), codex_ended("completed", item="exec-2"))))
+        self.assertEqual(self.exchange(server, call=None, command="echo two"), "answered")
+        self.assertEqual(server.finish().answers, [codex_answered(number=1)])
+
+    def test_two_alike_in_code_mode_are_neither_answered(self):
+        # The server hands waiting requests over one at a time, and its reply
+        # to a later question can overtake the second. So a twin that comes
+        # after that reply still counts.
+        twin = codex_asks(8, itemId="exec-2")
+        more = codex_asks(8, itemId="exec-2", additionalPermissions={"network": {"enabled": True}})
+        for asks, late in (([twin], []), ([], [twin]), ([more], []), ([], [self.TWO[1], more])):
+            server = FakeCodex(lambda visitor: visitor.serve(asks=[codex_asks(itemId="exec-1")] + asks, late=late))
+            self.assertEqual(self.exchange(server, call=None), "several")
+            self.assertEqual(server.finish().answers, [])
+        # One of the two settled in the meantime leaves one.
+        server = FakeCodex(lambda visitor: visitor.serve(
+            asks=[twin, codex_asks(itemId="exec-1"), codex_resolved(8)],
+            answered=lambda each: each.send(codex_resolved(), codex_ended("completed", item="exec-1"))))
+        self.assertEqual(self.exchange(server, call=None), "answered")
+        self.assertEqual(server.finish().answers, [codex_answered()])
+
+    def test_in_code_mode_what_does_not_fit_may_be_the_rows_own(self):
+        # Without an id the row's own request can look like another: its login
+        # shell is no system one, its folder is spelled another way, its
+        # command is not told. Codex still waits, so the person is sent to the
+        # terminal and not told that it is over.
+        for changes in ({"command": "/opt/tools/bin/bash -lc 'echo hi'"}, {"cwd": "/work/./project"},
+                        {"command": "<command included NUL byte>"},
+                        {"networkApprovalContext": {"host": "x", "protocol": "https"}, "command": ABSENT,
+                         "cwd": ABSENT}):
+            server = FakeCodex(lambda visitor: visitor.serve(asks=[codex_asks(itemId="exec-1", **changes)]))
+            self.assertEqual(self.exchange(server, BRIEF, call=None), "unmatched", changes)
+            self.assertEqual(server.finish().answers, [])
+
+    def test_code_mode_still_asks_for_nothing_more(self):
+        server = FakeCodex(lambda visitor: visitor.serve(asks=[
+            codex_asks(itemId="exec-1", additionalPermissions={"network": {"enabled": True}})]))
+        self.assertEqual(self.exchange(server, call=None), "permissions")
+        self.assertEqual(server.finish().answers, [])
+
+    def test_a_requests_number_goes_back_exactly(self):
+        # It is one counter for every session of the server, so it goes back
+        # exactly as it came or not at all.
+        for number in (0, -3, 9007199254740993, (1 << 63) - 1):
+            server = FakeCodex(lambda visitor: visitor.serve(
+                asks=[codex_asks(number)],
+                answered=lambda each: each.send(codex_resolved(number), codex_ended("completed"))))
+            self.assertEqual(self.exchange(server), "answered")
+            self.assertEqual(server.finish().answers, [codex_answered(number=number)])
+
+    def test_nothing_is_answered_that_nobody_would_hear_of(self):
+        # Whoever asked for the exchange is gone when it cannot be told that
+        # an answer is about to go out. So none does.
+        server = FakeCodex()
+
+        def gone():
+            raise BrokenPipeError(32, "Broken pipe")
+        with self.assertRaises(BrokenPipeError):
+            codex.exchange(self.ask(server.layout), gone, server.layout.base, PATIENT)
+        server.finish()
+        self.assertEqual(server.answers, [])
+        self.assertTrue(server.left)
+
+    def test_a_server_may_stop_at_any_byte(self):
+        # A server that goes quiet, or away, after any byte it sends. What
+        # was sent decides the outcome, and the time limit holds.
+        import concurrent.futures
+        whole = FakeCodex()
+        self.assertEqual(self.exchange(whole), "answered")
+        total = whole.finish().sent
+        self.assertGreater(total, 500)
+
+        def one(point, hangs_up):
+            def script(visitor):
+                visitor.budget, visitor.hangs_up_when_spent = point, hangs_up
+                visitor.serve()
+            server = FakeCodex(script)
+            began = time.monotonic()
+            word = self.exchange(server, SHORT)
+            took = time.monotonic() - began
+            answers = len(server.finish().answers)
+            sent = word == "answered" or helper.CODEX_REASONS[word] == "unconfirmed"
+            if answers != sent or word in ("no_server", "not_loaded") or took > 5:
+                return "byte %d: %s, %d answers, %.1f s" % (point, word, answers, took)
+        points = list(range(0, total, 23)) + [total - 1]
+        with concurrent.futures.ThreadPoolExecutor(16) as pool:
+            for hangs_up in (False, True):
+                wrong = pool.map(lambda point: one(point, hangs_up), points)
+                self.assertEqual([each for each in wrong if each], [])
+
+    def test_a_trickle_is_cut_off(self):
+        # Bytes that keep coming one by one do not stretch the time either.
+        def trickle(visitor):
+            visitor.upgrade()
+            visitor.read()
+            for byte in server_frame(1, b'{"method":"x","params":"' + b"z" * 60000 + b'"}'):
+                visitor.write(bytes([byte]))
+                time.sleep(0.001)
+        server = FakeCodex(trickle)
+        began = time.monotonic()
+        self.assertEqual(self.exchange(server, SHORT), "slow")
+        self.assertLess(time.monotonic() - began, 5)
+        self.assertTrue(server.finish().left)
+
+    def test_it_takes_seconds_not_minutes(self):
+        limits = codex.Limits
+        self.assertLessEqual(limits.seconds, 6)
+        self.assertLessEqual(limits.appear + limits.settle + limits.confirm * 2, limits.seconds)
+        self.assertLessEqual(limits.bytes, 8 << 20)
+        self.assertLessEqual(limits.message, limits.bytes)
+        # And whoever waits for it waits a little longer than that, not less.
+        self.assertGreater(helper.CODEX_SECONDS, limits.seconds)
+        self.assertLessEqual(helper.CODEX_SECONDS, limits.seconds + 3)
+
+    # Finding the server.
+
+    def found(self, layout, base=None, **ask):
+        """What comes of looking for the server of `layout`, where no one
+        listens."""
+        return codex.exchange(self.ask(layout, **ask), lambda: self.fail("answered"), base or layout.base, SHORT)
+
+    def laid_out(self):
+        layout = CodexLayout()
+        self.addCleanup(layout.remove)
+        return layout
+
+    def test_a_home_without_a_server_is_not_served(self):
+        # Nothing there means no server holds the session: the link of one
+        # whose process is gone, then without its socket, its folder, and on.
+        layout = self.laid_out()
+        layout.listen().close()
+        self.assertEqual(self.found(layout), "no_server")
+        for gone in (layout.socket, layout.folder, layout.link, layout.control, layout.codex_home, layout.home):
+            (os.unlink if gone in (layout.socket, layout.link) else os.rmdir)(gone)
+            self.assertEqual(self.found(layout), "no_server", gone)
+        # While its folder is empty it does not matter how open that is.
+        layout = self.laid_out()
+        os.chmod(layout.folder, 0o755)
+        self.assertEqual(self.found(layout), "no_server")
+
+    # The name of some other home's socket.
+    NAME = "0a" * 32
+
+    def test_a_leftover_link_to_nothing_is_no_server(self):
+        # A server that is killed leaves its link behind. In a home that was
+        # moved since, or copied from another user or host, it is not the link
+        # Codex would make, and Codex starts no server over it. The sessions
+        # run in their terminals from then on, and to refuse here would keep
+        # every answer from them for good.
+        for uid in (os.geteuid(), os.geteuid() + 1):
+            layout = self.laid_out()
+            # As /tmp is a link on macOS, and is none on Linux.
+            alias = layout.base + "/alias"
+            os.symlink(layout.base, alias)
+            for root in (layout.base, alias):
+                layout.relink("%s/codex-daemon-%d/%s" % (root, uid, self.NAME))
+                self.assertEqual(self.found(layout, alias), "no_server", (root, uid))
+            # A host that was restarted since has no folder either.
+            os.rmdir(layout.folder)
+            self.assertEqual(self.found(layout, alias), "no_server", uid)
+
+    def test_a_link_that_does_not_fit_is_refused_unless_it_leads_to_nothing(self):
+        # With anything at its end there may be a server yet, and for a socket
+        # only connecting would tell, to a server that may be another home's.
+        # An end where Codex puts no socket is not even looked at: a path that
+        # somebody else chose can hang.
+        mine, other, name = "codex-daemon-%d" % os.geteuid(), "codex-daemon-%d" % (os.geteuid() + 1), self.NAME
+        for what, end, change in (
+                ("a socket nobody listens on any more", mine + "/" + name,
+                 lambda layout: layout.listen(layout.folder + "/" + name).close()),
+                ("a file", mine + "/" + name, lambda layout: open(layout.folder + "/" + name, "w").close()),
+                ("a folder that is a link", other + "/" + name,
+                 lambda layout: os.symlink(layout.folder, layout.base + "/" + other)),
+                ("a folder that is none of Codex's", "elsewhere/" + name, None),
+                ("a folder of nobody's", "codex-daemon-me/" + name, None),
+                ("a name Codex does not give", mine + "/app-server.sock", None),
+                ("a name too long", mine + "/" + name + "0", None),
+                ("a folder further down", mine + "/" + other + "/" + name, None)):
+            layout = self.laid_out()
+            layout.relink(layout.base + "/" + end)
+            if change:
+                change(layout)
+            self.assertEqual(self.found(layout), "misplaced", what)
+        layout = self.laid_out()
+        for end in ("../../../%s/%s" % (mine, name), "/nowhere/%s/%s" % (mine, name), "/", "x"):
+            layout.relink(end)
+            self.assertEqual(self.found(layout), "misplaced", end)
+        # Another home's server, with nothing at this home's own place.
+        server = FakeCodex(layout=CodexLayout(home="other"))
+        layout = CodexLayout(server.layout.base, "mine")
+        layout.relink(server.layout.socket)
+        self.assertEqual(self.found(layout), "misplaced")
+        self.assertFalse(server.finish().connected)
+
+    def test_a_server_in_the_wrong_place_is_refused(self):
+        # Something unexpected in the server's place says nothing about who
+        # holds the session, and nothing connects to it.
+        def another_homes(layout):
+            layout.relink(CodexLayout(layout.base, "other").socket)
+
+        def a_socket(layout):
+            os.unlink(layout.link)
+            layout.listen(layout.link).close()
+
+        def a_file(layout):
+            os.unlink(layout.link)
+            open(layout.link, "w").close()
+
+        def a_folder_link(layout):
+            os.rename(layout.folder, layout.base + "/moved")
+            os.symlink(layout.base + "/moved", layout.folder)
+
+        def a_file_for_the_folder(layout):
+            os.rename(layout.folder, layout.base + "/moved")
+            open(layout.folder, "w").close()
+            os.chmod(layout.folder, 0o700)
+        for name, change in (
+                ("a link to another home's server", another_homes),
+                ("a socket where the link should be", a_socket), ("a file where the link should be", a_file),
+                ("a relative link", lambda layout: layout.relink("../../.." + layout.socket[len(layout.base):])),
+                ("a folder others can enter", lambda layout: os.chmod(layout.folder, 0o755)),
+                ("a folder that is a link", a_folder_link), ("a folder that is a file", a_file_for_the_folder)):
+            server = FakeCodex()
+            change(server.layout)
+            self.assertEqual(self.exchange(server), "misplaced", name)
+            self.assertFalse(server.finish().connected, name)
+        layout = self.laid_out()
+        open(layout.socket, "w").close()
+        self.assertEqual(self.found(layout), "misplaced")
+
+    def test_what_somebody_else_put_there_is_refused(self):
+        # Anyone can make a folder of that name in /tmp before Codex does.
+        real = os.lstat
+
+        def owned_by_another(place):
+            def lstat(path):
+                info = real(path)
+                return os.stat_result(info[:4] + (info.st_uid + 1,) + info[5:]) if path == place else info
+            return lstat
+        for place in ("folder", "socket"):
+            server = FakeCodex()
+            with mock.patch.object(codex.os, "lstat", owned_by_another(getattr(server.layout, place))):
+                self.assertEqual(self.exchange(server), "misplaced", place)
+            self.assertFalse(server.finish().connected, place)
+
+    @unittest.skipIf(os.geteuid() == 0, "root can look anywhere")
+    def test_a_place_that_cannot_be_read_is_not_nothing(self):
+        # It may well hold the server.
+        server = FakeCodex()
+        for closed in (server.layout.control, server.layout.codex_home, server.layout.folder):
+            os.chmod(closed, 0)
+            word = self.exchange(server)
+            os.chmod(closed, 0o700)
+            # A folder closed to its owner as well is not as Codex makes it.
+            self.assertEqual(word, "misplaced" if closed == server.layout.folder else "unchecked", closed)
+        self.assertFalse(server.finish().connected)
+        # Nor is what a link leads to in a folder that cannot be looked into,
+        # or a home behind more links than can be followed.
+        layout = self.laid_out()
+        closed = "%s/codex-daemon-%d" % (layout.base, os.geteuid() + 1)
+        os.mkdir(closed, 0)
+        self.addCleanup(os.chmod, closed, 0o700)
+        layout.relink(closed + "/" + self.NAME)
+        self.assertEqual(self.found(layout), "misplaced")
+        for at in range(1200):
+            os.symlink("%s/link%d" % (layout.base, at + 1), "%s/link%d" % (layout.base, at))
+        os.symlink(layout.base + "/link1200", layout.base + "/link1200")
+        self.assertEqual(self.found(layout, codex_home=layout.base + "/link0"), "unchecked")
+
+    def test_a_server_with_no_room_for_another_client_is_not_gone(self):
+        # So Linux says that its queue is full. macOS says of that what it
+        # says of a socket nobody listens on.
+        for code, reason in ((helper.errno.EAGAIN, "unchecked"), (helper.errno.EACCES, "unchecked"),
+                             (helper.errno.ECONNREFUSED, "no_server"), (helper.errno.ENOENT, "no_server")):
+            server = FakeCodex()
+            with mock.patch.object(codex.socket.socket, "connect", side_effect=OSError(code, os.strerror(code))):
+                self.assertEqual(self.exchange(server), reason, os.strerror(code))
+            self.assertFalse(server.finish().connected)
+
+    def test_a_stranger_on_the_socket_is_told_nothing(self):
+        # The process at the other end must be the home's owner's own.
+        for stranger in (os.geteuid() + 1, 0 if os.geteuid() else 1, None):
+            server = FakeCodex(lambda visitor: visitor.read())
+            with mock.patch.object(codex, "peer_owner", lambda sock: stranger):
+                self.assertEqual(self.exchange(server), "misplaced")
+            server.finish()
+            self.assertTrue(server.connected)
+            self.assertEqual(server.messages, [])
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as alone:
+            self.assertIn(codex.peer_owner(alone), (None, (1 << 32) - 1))
+
+    def test_a_codex_home_of_somebody_elses_is_not_this_homes(self):
+        # Root's own ~/.codex may be a link into a user's home. Everything
+        # there would be in order, and root would be talking to their server.
+        server = FakeCodex()
+        with mock.patch.object(codex.os, "geteuid", return_value=os.geteuid() + 1):
+            self.assertEqual(self.exchange(server), "misplaced")
+        self.assertFalse(server.finish().connected)
+
+    def test_a_home_reached_through_a_link_is_the_same_home(self):
+        # Codex names the socket after the home's real path, and says that
+        # path or the one it was started with.
+        for says_real in (True, False):
+            layout = CodexLayout()
+            alias = layout.base + "/alias"
+            os.symlink(layout.codex_home, alias)
+            server = FakeCodex(lambda visitor: visitor.serve(home=layout.codex_home if says_real else alias), layout)
+            self.assertEqual(self.exchange(server, codex_home=alias), "answered")
+            self.assertEqual(len(server.finish().answers), 1)
+
+    def test_a_path_the_server_names_is_never_looked_up(self):
+        # Looking up a path somebody else chose can hang on a mount for good,
+        # and one that leads here is still not what this home is called.
+        server = FakeCodex(lambda visitor: visitor.serve(home=server.layout.base + "/other-name"))
+        os.symlink(server.layout.codex_home, server.layout.base + "/other-name")
+        looked, stat_of, link_of = [], os.stat, os.lstat
+        with mock.patch.object(codex.os, "stat", lambda path, **more: looked.append(path) or stat_of(path, **more)), \
+                mock.patch.object(codex.os, "lstat", lambda path, **more: looked.append(path) or link_of(path, **more)):
+            self.assertEqual(self.exchange(server), "misplaced")
+        server.finish()
+        self.assertTrue(looked)
+        self.assertFalse([path for path in looked if "other-name" in str(path)])
+
+    def test_who_is_at_the_other_end_as_each_system_tells_it(self):
+        class Asked(object):
+            """A socket that answers one getsockopt call."""
+
+            def __init__(self, reply):
+                self.reply, self.calls = reply, []
+
+            def getsockopt(self, *call):
+                self.calls.append(call)
+                if self.reply is None:
+                    raise OSError(22, "Invalid argument")
+                return self.reply
+        # Linux: struct ucred, a pid and then unsigned ids.
+        with mock.patch.object(codex.socket, "SO_PEERCRED", 17, create=True):
+            for uid in (0, 1000, (1 << 32) - 2):
+                sock = Asked(struct.pack("iII", 4242, uid, 100))
+                self.assertEqual(codex.peer_owner(sock), uid)
+                self.assertEqual(sock.calls, [(socket.SOL_SOCKET, 17, 12)])
+            for reply in (None, b"", b"\0" * 8):
+                self.assertIsNone(codex.peer_owner(Asked(reply)))
+        # Darwin: struct xucred, its version and then the uid.
+        with mock.patch.object(codex.socket, "SO_PEERCRED", None, create=True):
+            sock = Asked(struct.pack("II", 0, 501) + bytes(68))
+            self.assertEqual(codex.peer_owner(sock), 501)
+            self.assertEqual(sock.calls, [(0, 1, 76)])
+            self.assertIsNone(codex.peer_owner(Asked(None)))
+        left, right = socket.socketpair()
+        self.addCleanup(left.close)
+        self.addCleanup(right.close)
+        self.assertEqual(codex.peer_owner(left), os.geteuid())
+
+
+class CodexAnswerTests(unittest.TestCase):
+    """codex_answer: the request the Mac sends, and the child that carries it
+    out. The child is always the home's owner, and what it says is theirs to
+    choose."""
+
+    def setUp(self):
+        self.layout = CodexLayout()
+        self.addCleanup(self.layout.remove)
+        self.me = os.geteuid()
+        for patch in (mock.patch.dict(os.environ, {"SWARMBAR_HELPER_HOMES": self.layout.home}),
+                      mock.patch.object(helper, "CODEX_SOCKETS", self.layout.base),
+                      mock.patch.dict(helper._UNREAPED, clear=True)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def request(self, **changes):
+        return changed({"id": 1, "cmd": "codex_answer", "home": self.layout.home, "thread": CODEX_THREAD,
+                        "call": "call_1", "command": "echo hi", "cwd": CODEX_FOLDER, "allow": True}, changes)
+
+    def serve(self, script=None):
+        server = FakeCodex(script, self.layout)
+        self.addCleanup(server.finish)
+        return server
+
+    def answer(self, **changes):
+        return helper.codex_answer(self.request(**changes))
+
+    def said(self, outcome, reason=None):
+        return {"ok": True, "outcome": outcome, "reason": reason}
+
+    def test_an_answer_goes_through_the_request_loop(self):
+        for allow, status, decision in ((True, "completed", "accept"), (False, "declined", "cancel")):
+            # A name past ASCII has to survive a child that is told no locale.
+            layout = CodexLayout(self.layout.base, "hom\u00e9-" + decision)
+            server = FakeCodex(lambda visitor: visitor.serve(answered=lambda each: each.send(
+                codex_resolved(), codex_ended(status))), layout)
+            out = EventSink()
+            with mock.patch.dict(os.environ, {"SWARMBAR_HELPER_HOMES": layout.home}):
+                helper.main(io.StringIO(json.dumps(self.request(home=layout.home, allow=allow)) + "\n"), out)
+            self.assertEqual(out.events, [dict(self.said("answered"), id=1)])
+            server.thread.join(10)
+            self.assertEqual(server.answers, [codex_answered(decision)])
+            self.assertTrue(server.left)
+            server.listener.close()
+
+    def test_every_way_it_can_end_reaches_the_mac(self):
+        self.assertEqual(self.answer(), self.said("not_served", "no_server"))
+        for name, reason, script in (
+                ("home-a", "not_loaded", lambda visitor: visitor.serve(reads=[codex_session({"type": "notLoaded"})])),
+                ("home-b", "different", lambda visitor: visitor.serve(asks=[codex_asks(cwd="/")])),
+                ("home-c", "overtaken", lambda visitor: visitor.serve(answered=lambda each: each.send(
+                    codex_resolved(), codex_ended("declined"))))):
+            layout = CodexLayout(self.layout.base, name)
+            server = FakeCodex(script, layout)
+            with mock.patch.dict(os.environ, {"SWARMBAR_HELPER_HOMES": layout.home}):
+                self.assertEqual(self.answer(home=layout.home), self.said(helper.CODEX_REASONS[reason], reason))
+            server.thread.join(10)
+            server.listener.close()
+
+    def test_the_reasons_are_a_closed_list(self):
+        # The Mac has a sentence for each, and the exchange can end in no
+        # word that is not here, nor is there one it never ends in.
+        self.assertEqual(set(helper.CODEX_REASONS.values()), {"not_served", "refused", "unconfirmed"})
+        source = helper.CODEX_SOURCE
+        said = set(re.findall(r'Stop\("(\w+)"', source)) | set(re.findall(r'(?:return|else) "(\w+)"', source))
+        self.assertEqual(said - {"answered", "cancel"}, set(helper.CODEX_REASONS))
+        for outcome, reasons in (("not_served", {"no_server", "not_loaded"}),
+                                 ("unconfirmed", {"unconfirmed", "overtaken", "stopped"})):
+            self.assertEqual(set(r for r, o in helper.CODEX_REASONS.items() if o == outcome), reasons)
+
+    def test_a_malformed_request_starts_nothing(self):
+        long = helper.CODEX_COMMAND_MAX
+        with mock.patch.object(helper, "spawn_step", side_effect=AssertionError("started")):
+            for changes in (
+                    {"home": None}, {"home": 7}, {"home": ABSENT}, {"home": ["/home/a"]},
+                    {"thread": None}, {"thread": ""}, {"thread": "nope"}, {"thread": "../../etc"},
+                    {"thread": CODEX_THREAD.replace("-", "")}, {"thread": CODEX_THREAD + "\n"},
+                    {"thread": CODEX_THREAD[:-1] + "\u0661"}, {"thread": ABSENT},
+                    {"call": ""}, {"call": 7}, {"call": False}, {"call": ABSENT}, {"call": "x" * (long + 1)},
+                    {"command": None}, {"command": ["echo", "hi"]}, {"command": ABSENT},
+                    {"command": "x" * (long + 1)}, {"command": "\u00e9" * (long // 2 + 1)}, {"command": "\ud800"},
+                    {"cwd": None}, {"cwd": ""}, {"cwd": "work/project"}, {"cwd": "~"}, {"cwd": ABSENT},
+                    {"cwd": "/" + "x" * long}, {"cwd": "/\udcff"},
+                    {"allow": None}, {"allow": 1}, {"allow": 0}, {"allow": "true"}, {"allow": ABSENT},
+                    # What a newer Mac asks to have checked as well, this one
+                    # cannot check.
+                    {"turn": "t"}, {"codex_home": "/x"}, {"base": "/x"}):
+                self.assertEqual(self.answer(**changes), {"ok": False, "error": "malformed request"}, changes)
+
+    def test_only_a_home_of_this_helpers_is_served(self):
+        refused = {"ok": False, "error": "not allowed"}
+        other = CodexLayout(self.layout.base, "other")
+        os.symlink(self.layout.home, self.layout.base + "/link")
+        with mock.patch.object(helper, "spawn_step", side_effect=AssertionError("started")):
+            for home in (other.home, "/", "", "home", "relative/home", self.layout.home + "/../other",
+                         self.layout.home + "/.codex", self.layout.home + "\x00", self.layout.base + "/link",
+                         "/nowhere"):
+                self.assertEqual(self.answer(home=home), refused, home)
+            # Its owner is somebody else, or cannot be told, by root either.
+            for me, uid in ((self.me, self.me + 1), (self.me, None), (0, None)):
+                with mock.patch.object(helper, "home_owner", return_value=("b", uid, 0)), \
+                        mock.patch.object(helper.os, "geteuid", return_value=me):
+                    self.assertEqual(self.answer(), refused, (me, uid))
+        # By its own spelling or by its real path, as the snapshot has it.
+        with mock.patch.dict(os.environ, {"SWARMBAR_HELPER_HOMES": self.layout.base + "/link"}):
+            for home in (self.layout.base + "/link", self.layout.home):
+                self.assertEqual(self.answer(home=home), self.said("not_served", "no_server"), home)
+
+    def test_a_session_is_named_the_way_codex_does(self):
+        # Foundation writes an id in upper case, Codex in lower.
+        server = self.serve()
+        self.assertEqual(self.answer(thread=CODEX_THREAD.upper()), self.said("answered"))
+        self.assertIn(CODEX_THREAD, server.messages[2])
+
+    def test_the_request_is_in_no_ones_process_list(self):
+        # Anyone on the host can read a process's arguments, and its own
+        # user's other programs its environment.
+        started, start = [], helper.start_child
+
+        def watched(argv, seconds, key, **options):
+            started.append((argv, options))
+            return start(argv, seconds, key, **options)
+        command = "echo a-command-nobody-else-may-read"
+        server = self.serve(lambda visitor: visitor.serve(asks=[codex_asks(
+            command="/bin/bash -lc '%s'" % command)]))
+        with mock.patch.object(helper, "start_child", watched):
+            self.assertEqual(self.answer(command=command), self.said("answered"))
+        self.assertEqual(server.answers, [codex_answered()])
+        ((argv, options),) = started
+        shown = json.dumps([argv, options["env"], options["cwd"]])
+        for secret in ("nobody-else", CODEX_THREAD, CODEX_FOLDER, "call_1", self.layout.home):
+            self.assertNotIn(secret, shown)
+        self.assertEqual(options["stdin"], subprocess.DEVNULL)
+
+    def test_root_starts_it_as_the_homes_owner(self):
+        # And does nothing in the home itself: it only names it.
+        started = []
+
+        class Recorded(subprocess.Popen):
+            def __init__(self, argv, **options):
+                started.append(options)
+                raise OSError(11, "Resource temporarily unavailable")
+        entry = mock.Mock(pw_name="alice", pw_gid=1500)
+        opened = mock.Mock(side_effect=AssertionError("root opened something"))
+        with mock.patch.object(subprocess, "Popen", Recorded), \
+                mock.patch.object(helper.os, "geteuid", return_value=0), \
+                mock.patch("pwd.getpwuid", return_value=entry), \
+                mock.patch.object(helper, "supplementary_groups", return_value=[1500]), \
+                mock.patch.object(helper.os, "open", opened), mock.patch.object(helper.os, "readlink", opened), \
+                mock.patch.object(helper.os, "listdir", opened), mock.patch.object(helper.os, "scandir", opened):
+            answer = self.answer()
+        self.assertEqual(answer, {"ok": False, "error": "cannot start an exchange as the owner: "
+                                                        "Resource temporarily unavailable"})
+        (options,) = started
+        self.assertEqual([options[name] for name in ("user", "group", "extra_groups")], [self.me, 1500, [1500]])
+        self.assertTrue(options["start_new_session"])
+
+    def test_one_that_cannot_be_started_sent_nothing(self):
+        for error in (OSError(11, "Resource temporarily unavailable"), helper.ChildrenStuck("step did not start"),
+                      ValueError("bad")):
+            before = open_descriptors()
+            with mock.patch.object(helper, "spawn_step", side_effect=error):
+                answer = self.answer()
+            self.assertFalse(answer["ok"])
+            self.assertNotIn("outcome", answer)
+            self.assertEqual(open_descriptors(), before)
+        # Nor is another started for an owner whose last ones never ended.
+        helper._UNREAPED[self.me, helper.STEP_NAME] = [mock.Mock(poll=lambda: None)] * helper.MAX_UNREAPED
+        with mock.patch.object(helper, "spawn_step", side_effect=AssertionError("started")):
+            self.assertFalse(self.answer()["ok"])
+
+    def stand_in(self, act):
+        """codex_answer's reply when `act` takes the place of its child."""
+        step = StandInStep(act)
+        with mock.patch.object(helper, "spawn_step", step):
+            answer = self.answer()
+        step.thread.join(5)
+        self.assertFalse(step.thread.is_alive())
+        return answer
+
+    def read_job(self, sock):
+        data = b""
+        while not data.endswith(b"}"):
+            data += sock.recv(65536)
+        return json.loads(data)
+
+    def test_a_child_says_nothing_but_the_words_of_the_list(self):
+        for reason, outcome in helper.CODEX_REASONS.items():
+            word = (b"!" if outcome == "unconfirmed" else b"") + reason.encode("ascii") + b"\n"
+            self.assertEqual(self.stand_in(lambda sock: (self.read_job(sock), sock.sendall(word))),
+                             self.said(outcome, reason))
+        self.assertEqual(self.stand_in(lambda sock: (self.read_job(sock), sock.sendall(b"!answered\n"))),
+                         self.said("answered"))
+        # Its owner may take it over, and one that says what no exchange can
+        # end in may have sent the answer all the same. Nothing of what it
+        # said goes any further.
+        for said in (b"!", b"answered\n", b"!gone\n", b"!!answered\n", b"!answered", b"gone", b"gone\ngone\n",
+                     b"GONE\n", b" gone\n", b"unconfirmed\n", b"overtaken\n", b"no such word\n", b"\n", b"\0", b"\xff",
+                     b'{"outcome": "answered"}\n', b"!answered\n\n", b"x" * 65, b"y" * (1 << 20)):
+            self.assertEqual(self.stand_in(lambda sock: (self.read_job(sock), sock.sendall(said))),
+                             self.said("unconfirmed", "unconfirmed"), said[:40])
+
+    def test_a_child_that_ends_without_a_word_sent_nothing(self):
+        # It says so before the answer goes out.
+        for act in (self.read_job, lambda sock: None):
+            self.assertEqual(self.stand_in(act), self.said("refused", "unchecked"))
+
+    def held_up(self, act, seconds=0.3, at_the_end=b"", **changes):
+        """The reply about a child that does `act` and then nothing more, until
+        it is killed, but for what it says just before that. It must not have
+        taken much longer than `seconds`."""
+        killed = threading.Event()
+        self.addCleanup(killed.set)
+
+        class Stalled(StandInStep):
+            def kill(self):
+                self.sock.sendall(at_the_end)
+                killed.set()
+                StandInStep.kill(self)
+
+            def wait(self, timeout=None):
+                if not killed.wait(timeout):
+                    raise subprocess.TimeoutExpired("step", timeout)
+                return StandInStep.wait(self)
+        step = Stalled(lambda sock: (act(sock), killed.wait(30)))
+        began = time.monotonic()
+        with mock.patch.object(helper, "CODEX_SECONDS", seconds), mock.patch.object(helper, "spawn_step", step):
+            answer = self.answer(**changes)
+        self.assertLess(time.monotonic() - began, seconds + 3)
+        self.assertTrue(killed.is_set())
+        return answer
+
+    def test_a_child_that_falls_silent_is_killed(self):
+        for said, reason in ((b"", "slow"), (b"!", "unconfirmed"), (b"!answ", "unconfirmed"),
+                             (b"gone", "unconfirmed")):
+            answer = self.held_up(lambda sock: (self.read_job(sock), sock.sendall(said)))
+            self.assertEqual(answer, self.said(helper.CODEX_REASONS[reason], reason), said)
+        # Its last word stands, whatever it goes on to do, and so does what
+        # it says as its time is up.
+        self.assertEqual(self.held_up(lambda sock: (self.read_job(sock), sock.sendall(b"gone\n"))),
+                         self.said("refused", "gone"))
+        self.assertEqual(self.held_up(self.read_job, at_the_end=b"!"), self.said("unconfirmed", "unconfirmed"))
+
+    def test_a_child_never_stretches_the_time(self):
+        # By a byte now and then, or by not reading what it is sent.
+        def trickle(sock):
+            self.read_job(sock)
+            while True:
+                sock.sendall(b"x")
+                time.sleep(0.25)
+        self.assertEqual(self.held_up(trickle), self.said("unconfirmed", "unconfirmed"))
+        self.assertEqual(self.held_up(lambda sock: None, command="x" * helper.CODEX_COMMAND_MAX),
+                         self.said("refused", "slow"))
+
+    def test_a_child_that_talks_without_end_is_not_heard_out(self):
+        def flood(sock):
+            self.read_job(sock)
+            while True:
+                sock.sendall(b"x" * 65536)
+        began = time.monotonic()
+        self.assertEqual(self.stand_in(flood), self.said("unconfirmed", "unconfirmed"))
+        # No word is that long, so it is not a matter of time.
+        self.assertLess(time.monotonic() - began, helper.CODEX_SECONDS - 1)
+
+    def test_a_child_that_cannot_be_reaped_is_left_behind_and_counted(self):
+        # Its user may hold it up: every request after costs them alone.
+        steps = StuckStep("")
+        self.addCleanup(steps.close)
+        with mock.patch.object(helper, "spawn_step", lambda owner, kind, directory, child: (
+                steps.children.append(child.dup()), steps)[1]), \
+                mock.patch.object(helper, "CODEX_SECONDS", 0.1), mock.patch.object(helper, "REAP_SECONDS", 0.05):
+            for _ in range(helper.MAX_UNREAPED):
+                self.assertEqual(self.answer(), self.said("refused", "slow"))
+            for _ in range(3):
+                self.assertFalse(self.answer()["ok"])
+        self.assertEqual(len(steps.children), helper.MAX_UNREAPED)
+
+    def test_a_real_child_killed_on_its_way(self):
+        # Whether its answer had gone out decides what is said of it.
+        def killing(visitor):
+            os.kill(helper.peer_pid(visitor.sock), signal.SIGKILL)
+            visitor.listen_to_the_end()
+        for name, when, reason in (("home-a", "before_hello", "unchecked"), ("home-b", "answered", "unconfirmed")):
+            layout = CodexLayout(self.layout.base, name)
+            server = FakeCodex(lambda visitor: visitor.serve(**{when: killing}), layout)
+            with mock.patch.dict(os.environ, {"SWARMBAR_HELPER_HOMES": layout.home}):
+                self.assertEqual(self.answer(home=layout.home), self.said(helper.CODEX_REASONS[reason], reason))
+            server.thread.join(10)
+            self.assertEqual(len(server.answers), reason == "unconfirmed")
+            server.listener.close()
+
+    def test_a_real_child_that_its_server_keeps_waiting(self):
+        # A server that says nothing more. The child may still be on its way
+        # there when its time is up, and either way nothing was sent.
+        server = self.serve(lambda visitor: visitor.upgrade())
+        began = time.monotonic()
+        with mock.patch.object(helper, "CODEX_SECONDS", 0.5):
+            self.assertEqual(self.answer(), self.said("refused", "slow"))
+        self.assertLess(time.monotonic() - began, 5)
+        self.assertEqual(server.answers, [])
+        self.assertEqual(helper._UNREAPED, {})
+
+    def test_an_owner_who_moves_things_about_gains_nothing(self):
+        # Another of their homes, with a server that would say yes to
+        # anything, and the link and the folder changed for it while the child
+        # is at work.
+        decoy = CodexLayout(self.layout.base, "decoy")
+        impostor = FakeCodex(layout=decoy)
+        folder, socket_name = self.layout.folder, os.path.basename(decoy.socket)
+
+        def swap(visitor):
+            # The child is connected. Now all that it looked at leads
+            # elsewhere.
+            self.layout.relink(decoy.socket)
+            os.rename(folder, folder + "-old")
+            os.mkdir(folder, 0o700)
+            os.rename(folder + "-old/" + socket_name, decoy.socket)
+            visitor.serve()
+        server = self.serve(swap)
+        self.assertEqual(self.answer(), self.said("answered"))
+        self.assertEqual(server.answers, [codex_answered()])
+        # Looked at afresh, the link leads to another home's server.
+        self.assertEqual(self.answer(), self.said("refused", "misplaced"))
+        self.assertFalse(impostor.connected)
+        # That server, put in this one's place, says whose it is.
+        os.rename(decoy.socket, self.layout.socket)
+        self.layout.relink(self.layout.socket)
+        self.assertEqual(self.answer(), self.said("refused", "misplaced"))
+        impostor.stopping.set()
+        impostor.thread.join(10)
+        impostor.listener.close()
+        self.assertTrue(impostor.connected)
+        self.assertEqual(impostor.answers, [])
+
+    def test_what_the_server_says_goes_no_further(self):
+        # Not in the reply, nor in what the next snapshot warns of.
+        words = "words-of-the-server"
+        server = self.serve(lambda visitor: visitor.serve(reads=[codex_error(words, data={"reason": words})]))
+        out = EventSink()
+        with mock.patch.object(helper, "agent_processes", return_value=[]):
+            helper.main(io.StringIO(json.dumps(self.request()) + '\n{"id": 2, "cmd": "snapshot"}\n'), out)
+        self.assertEqual([event["id"] for event in out.events], [1, 2])
+        self.assertEqual(out.events[0], dict(self.said("refused", "unclear"), id=1))
+        self.assertNotIn(words, json.dumps(out.events))
+        self.assertTrue(server.connected)
+
+    def test_no_error_past_the_start_reads_as_nothing_sent(self):
+        # serve_requests would tell the Mac of one as "internal error", which
+        # is how it learns that nothing was asked of any server.
+        pair = socket.socketpair
+
+        class Failing(object):
+            """The parent's end of the pair, which fails once it has heard
+            something, as nobody foresaw."""
+
+            def __init__(self, sock):
+                self.sock, self.heard = sock, b""
+
+            def __getattr__(self, name):
+                return getattr(self.sock, name)
+
+            def recv(self, size):
+                if self.heard:
+                    raise MemoryError()
+                self.heard = self.sock.recv(size)
+                return self.heard
+        for said, expected in ((b"!", ("unconfirmed", "unconfirmed")), (b"!answered\n", ("answered", None))):
+            step = StandInStep(lambda sock: (self.read_job(sock), sock.sendall(said)))
+            with mock.patch.object(helper, "spawn_step", step), \
+                    mock.patch.object(helper.socket, "socketpair", lambda *more: (
+                        lambda parent, child: (Failing(parent), child))(*pair(*more))):
+                self.assertEqual(self.answer(), self.said(*expected))
+            step.thread.join(5)
 
 
 class ApplyTests(unittest.TestCase):
