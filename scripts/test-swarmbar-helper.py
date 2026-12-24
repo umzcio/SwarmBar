@@ -762,10 +762,10 @@ class ManifestTests(unittest.TestCase):
         helper.snapshot()
         appended = record('{"added":true}')
         self.put(self.EVENTS, appended, mode="ab")
-        with mock.patch.object(helper, "agent_processes",
-                               side_effect=RuntimeError("synthetic")):
-            with self.assertRaises(RuntimeError):
-                helper.snapshot()
+        for part, name in ((helper, "agent_processes"), (helper.platform, "node")):
+            with mock.patch.object(part, name, side_effect=RuntimeError("synthetic")):
+                with self.assertRaises(RuntimeError):
+                    helper.snapshot()
         # The growth the failed snapshot built is shipped again, not lost.
         item = self.entry(helper.snapshot(), path)
         self.assertEqual(decode_chunks(item), [(old_size, appended.encode("utf-8"))])
@@ -1629,6 +1629,122 @@ class RealPathTests(unittest.TestCase):
             helper.real_path(self.base + "/a\x00b/c")
 
 
+class HeldRolloutTests(unittest.TestCase):
+    """Codex writes nothing more to a rollout while its prompt waits, so a
+    thread that has been asking since yesterday is one whose file is a day
+    old. What says it may still be asking is the process holding it open."""
+
+    def setUp(self):
+        self.base = os.path.realpath(tempfile.mkdtemp(prefix="swarmbar-held-"))
+        self.addCleanup(shutil.rmtree, self.base, True)
+        os.mkdir(os.path.join(self.base, "data"))
+        os.symlink("data", os.path.join(self.base, "homes"))
+        self.home = os.path.join(self.base, "homes", "u")
+        self.real = os.path.join(self.base, "data", "u")
+        env = mock.patch.dict(os.environ, {"SWARMBAR_HELPER_HOMES": self.home})
+        env.start()
+        self.addCleanup(env.stop)
+        forget_snapshots()
+        self.addCleanup(forget_snapshots)
+        os.mkdir(self.real)
+        self.user = helper.home_owner(self.home)[0]
+
+    def rollout(self, day, age, sessions=".codex/sessions"):
+        """(the path the snapshot lists, the one the kernel names)"""
+        relative = "2026/12/%02d/rollout-%02d.jsonl" % (day, day)
+        real = os.path.join(self.real, sessions, relative)
+        os.makedirs(os.path.dirname(real), exist_ok=True)
+        with open(real, "w") as handle:
+            handle.write('{"type":"session_meta"}\n{"type":"response_item"}\n')
+        os.utime(real, (time.time() - age, time.time() - age))
+        return os.path.join(self.home, ".codex", "sessions", relative), real
+
+    OLD = helper.DISCOVERY_WINDOW_SECONDS + 3600
+
+    def snapshot(self, *processes, **patches):
+        """A snapshot of a host running these (user, comm, open files)."""
+        table = [{"pid": 100 + index, "ppid": 1, "user": user, "tty": "", "comm": comm,
+                  "args": comm, "cwd": "/", "pane": None, "open": list(paths)}
+                 for index, (user, comm, paths) in enumerate(processes)]
+        with mock.patch.object(helper, "agent_processes", return_value=patches.get("table", table)):
+            return helper.snapshot()
+
+    def files(self, snap):
+        return [item["path"] for item in snap["files"]]
+
+    def test_an_old_rollout_its_owners_codex_holds_open_is_listed(self):
+        fresh, fresh_real = self.rollout(23, 60)
+        asking, asking_real = self.rollout(21, self.OLD)
+        closed, _ = self.rollout(20, self.OLD)
+        for foreign in (None, os.geteuid()):
+            forget_snapshots()
+            with mock.patch.object(helper, "cross_user", return_value=foreign):
+                snap = self.snapshot((self.user, "codex", [fresh_real, asking_real]))
+                self.assertEqual(sorted(self.files(snap)), [asking, fresh])
+                item = [item for item in snap["files"] if item["path"] == asking][0]
+                self.assertTrue(decode_chunks(item)[0][1].startswith(b'{"type":"session_meta"}'))
+                self.assertEqual(item["mtime"], os.stat(asking).st_mtime)
+                self.assertEqual(snap["omitted"], [])
+                # Listed for as long as it is open, at no further cost.
+                again = self.snapshot((self.user, "codex", [asking_real]))
+                item = [item for item in again["files"] if item["path"] == asking][0]
+                self.assertEqual(item["chunks"], [])
+                self.assertEqual(self.files(self.snapshot((self.user, "codex", []))), [fresh])
+        self.assertNotIn(closed, self.files(snap))
+
+    def test_only_the_homes_own_codex_counts(self):
+        # Any account may hold a readable file open, or name a process codex.
+        _, real = self.rollout(21, self.OLD)
+        for holder in (("someone-else", "codex", [real]), (self.user, "agy", [real]),
+                       (self.user, "codex", [real + ".jsonl", "/x/" + os.path.basename(real)])):
+            self.assertEqual(self.files(self.snapshot(holder)), [], holder)
+
+    def test_a_codex_directory_linked_within_the_home_is_matched_where_it_is(self):
+        old, real = self.rollout(21, self.OLD, sessions="dotfiles/codex/sessions")
+        os.symlink("dotfiles/codex", os.path.join(self.real, ".codex"))
+        for foreign in (None, os.geteuid()):
+            forget_snapshots()
+            with mock.patch.object(helper, "cross_user", return_value=foreign):
+                self.assertEqual(self.files(self.snapshot((self.user, "codex", [real]))), [old])
+
+    def test_a_held_rollout_keeps_to_the_budgets_and_is_never_dropped_unsaid(self):
+        old, real = self.rollout(21, self.OLD)
+        for name, limit in (("HOME_BYTES_BUDGET", 1), ("MAX_FILES_PER_HOME", 0)):
+            forget_snapshots()
+            with mock.patch.object(helper, name, limit):
+                snap = self.snapshot((self.user, "codex", [real]))
+            self.assertEqual(self.files(snap), [])
+            self.assertEqual([item["path"] for item in snap["omitted"]], [old])
+
+    def test_without_a_process_table_rollouts_are_listed_by_age(self):
+        fresh, _ = self.rollout(23, 60)
+        self.rollout(21, self.OLD)
+        with mock.patch.object(helper, "agent_processes", return_value=None):
+            snap = helper.snapshot()
+        self.assertEqual(self.files(snap), [fresh])
+        # The Mac offers no keys while this is so.
+        self.assertTrue(snap["processes_failed"])
+
+    def test_the_processes_are_read_before_the_files(self):
+        # Read the other way round, a rollout could go unlisted by a
+        # listing made before the table that says it is open.
+        made = []
+
+        def table(warnings, over=None, owners=None):
+            made.append(self.rollout(21, self.OLD))
+            return [{"pid": 100, "ppid": 1, "user": self.user, "tty": "", "comm": "codex",
+                     "args": "codex", "cwd": "/", "pane": None, "open": [made[0][1]]}]
+        with mock.patch.object(helper, "agent_processes", side_effect=table):
+            self.assertEqual(self.files(helper.snapshot()), [made[0][0]])
+
+    def test_a_user_whose_records_are_left_out_still_has_open_rollouts_listed(self):
+        old, real = self.rollout(21, self.OLD)
+        with mock.patch.object(helper, "MAX_PROCESS_BYTES_PER_USER", 10):
+            snap = self.snapshot((self.user, "codex", [real]))
+        self.assertEqual((snap["processes"], snap["processes_over"]), ([], [self.user]))
+        self.assertEqual(self.files(snap), [old])
+
+
 class SnapshotTimeTests(unittest.TestCase):
     """Whatever one home's owner makes slow to look at, the snapshot ends
     well inside the Mac's 30 seconds, and only that home is cut short."""
@@ -1816,6 +1932,24 @@ class SnapshotTimeTests(unittest.TestCase):
                 snap, _ = self.snapshot()
                 missed += path not in [item["path"] for item in snap["files"]]
         self.assertLessEqual(missed, 1)
+
+    def test_a_slow_process_table_leaves_the_files_less_time(self):
+        # Each half has limits of its own, and it is the two together that
+        # the Mac waits for.
+        home, = self.homes("a")
+        for index in range(60):
+            self.put(os.path.join(home, ".grok", "sessions", "w", "s%02d" % index, "events.jsonl"))
+
+        def table(warnings, over=None, owners=None):
+            self.now[0] += 18
+            return []
+        with self.slowed("file_chunks", [home], 0.5), \
+                mock.patch.object(helper, "agent_processes", side_effect=table):
+            snap, took = self.snapshot()
+        self.assertLessEqual(took, helper.SNAPSHOT_SECONDS + 1)
+        self.assertLess(took, self.MAC_SECONDS - 5)
+        self.assertIn("time", self.reason(snap, home))
+        self.assertTrue(snap["files"])
 
     def test_a_home_alone_may_use_the_whole_time(self):
         # A share protects the other homes. With none waiting, a home that

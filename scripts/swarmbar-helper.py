@@ -171,7 +171,8 @@ def write_line(obj):
         _OUT.write(text)
         _OUT.flush()
 
-# Only files touched inside this window are worth shipping. Matches
+# Only files touched inside this window are worth shipping, but for a Codex
+# rollout that is still open (held_rollouts). Matches
 # ClaudeCodeMonitor.discoveryWindow on the Mac.
 DISCOVERY_WINDOW_SECONDS = 8 * 60 * 60
 
@@ -1236,6 +1237,12 @@ class HomeWalk(object):
         does."""
         return os.stat(path) if self.foreign is None else self.find(path)[1]
 
+    def leads_to(self, path):
+        """The real path of a path in the home, as `stat` may look."""
+        if self.foreign is None:
+            return real_path(path)
+        return os.path.join(self.real_home, *self.find(path)[0])
+
     def holds(self, path):
         """Whether `path` exists, as `stat` may look."""
         if self.foreign is None:
@@ -1537,6 +1544,10 @@ SNAPSHOT_RECORDS_BUDGET = 131072
 # as one over its records is, and in_turn sees that a total does not fall on
 # the same homes every time.
 FILE_BUDGET_SECONDS = 10
+# From the start of the snapshot to the end of its files. The processes are
+# looked at first, within limits of their own, and what they leave of this
+# bounds the files too: the Mac waits for the two together.
+SNAPSHOT_SECONDS = 22
 FILE_SECONDS_PER_HOME = 2.5
 ROOT_BUDGET_SECONDS = 2.5
 ROOT_SECONDS_PER_HOME = 0.5
@@ -1645,6 +1656,38 @@ def path_text(path, reason=None):
     return cost
 
 
+def held_rollouts(processes):
+    """{user: {file name: real paths}} of the Codex rollouts each user's
+    own codex processes hold open.
+
+    A rollout stops being written exactly while its prompt waits, so its
+    age says nothing about whether one does. A subagent that had asked the
+    evening before was left out by age, without a word, and the Mac took
+    its session's one fresh request for the only one: the key that meant
+    yes to it approved the subagent's. One that is still open is listed
+    however old it is. Only the user's own process says so, since anyone
+    may hold a file open that they can read."""
+    held = {}
+    for entry in processes or ():
+        if entry.get("comm") == "codex":
+            names = held.setdefault(entry.get("user"), {})
+            for path in entry.get("open") or ():
+                names.setdefault(os.path.basename(path), set()).add(path)
+    return held
+
+
+def is_held(path, walk, held):
+    """Whether a file is one of those `held` open, a home's share of
+    held_rollouts. Told by name first, since resolving every old rollout a
+    home has kept would cost a look at each."""
+    paths = held.get(os.path.basename(path))
+    try:
+        return bool(paths) and walk.leads_to(path) in paths
+    except OSError:
+        # Perhaps it is: listed, whatever fails about it is said.
+        return True
+
+
 def read_cost(spec, info, prev):
     """The most a file can take to read this snapshot: nothing when it is
     unchanged since it last shipped or too large to ship, its size when
@@ -1684,12 +1727,16 @@ def fill_estimate(chunks):
     return fill
 
 
-def manifest(now, warnings, shipped_before, barren=None, places=None):
+def manifest(now, warnings, shipped_before, barren=None, places=None, held=None, until=None):
     """files, dirs, omitted, and the SHIPPED map to commit if the snapshot
     that asked for them completes. It never touches SHIPPED itself. `barren`
     and `places`, when given, are filled with the BARREN and PLACE_IN_TURN
-    to commit beside it."""
+    to commit beside it. `held` is each home's part of held_rollouts, and
+    `until` the time by which the looking must be over, whatever is left of
+    its own budget."""
     deadline = time.monotonic() + FILE_BUDGET_SECONDS
+    if until is not None:
+        deadline = min(deadline, until)
     # What could not be looked at stays with each home's walk, so it counts
     # against its own home.
     walks = collections.OrderedDict((home, HomeWalk(home)) for home in home_dirs())
@@ -1766,7 +1813,8 @@ def manifest(now, warnings, shipped_before, barren=None, places=None):
                 continue
             if not is_dir and not stat_module.S_ISREG(info.st_mode):
                 continue
-            if spec.windowed and now - info.st_mtime >= DISCOVERY_WINDOW_SECONDS:
+            if spec.windowed and now - info.st_mtime >= DISCOVERY_WINDOW_SECONDS \
+                    and not is_held(path, walk, (held or {}).get(home, {})):
                 continue
             # The gate runs on names the home's owner chose, so whatever it
             # raises is that one path's, recorded as not looked at, never
@@ -2998,22 +3046,29 @@ def fit_process_text(processes, warnings, over):
 
 
 def snapshot():
-    now = time.time()
+    now, began = time.time(), time.monotonic()
     warnings = []
     home_omitted = []
     homes = home_entries(warnings, home_omitted)
-    barren, places = {}, {}
-    files, dirs, omitted, shipped = manifest(now, warnings, SHIPPED, barren, places)
-    # An unlistable home can also surface from the manifest's own walk, so
-    # each path is reported once.
-    named = set(item["path"] for item in home_omitted)
-    omitted = home_omitted + [item for item in omitted if item["path"] not in named]
     over = []
     # The uids owning the homes listed, whose processes are fitted first.
     owners = set(uid for uid in (home_owner(home["path"])[1] for home in homes)
                  if uid is not None)
+    # Before the files, since which rollouts are listed follows from which
+    # are open. With no table they are listed by age alone, and the Mac,
+    # told so, takes no keys.
     processes = agent_processes(warnings, over=over, owners=owners)
+    held = held_rollouts(processes)
     processes = fit_process_text(processes, warnings, over)
+    barren, places = {}, {}
+    files, dirs, omitted, shipped = manifest(
+        now, warnings, SHIPPED, barren, places,
+        dict((home["path"], held.get(home["user"], {})) for home in homes),
+        began + SNAPSHOT_SECONDS)
+    # An unlistable home can also surface from the manifest's own walk, so
+    # each path is reported once.
+    named = set(item["path"] for item in home_omitted)
+    omitted = home_omitted + [item for item in omitted if item["path"] not in named]
     # Every warning is a record the Mac counts. The sources are each
     # bounded, and this bounds their sum, and each one's bytes.
     if len(warnings) > MAX_WARNINGS:
