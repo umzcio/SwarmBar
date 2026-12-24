@@ -97,7 +97,7 @@ enum RemoteAnswerMessage {
     static let noServer = "Codex's background server does not hold this session any more, so nothing was sent. Answer it in the terminal."
     static let noScreen = "SwarmBar could not read the screen, so nothing was sent. Answer it in the terminal."
     static let scrolledBack = "Somebody has scrolled back in this session's tmux pane, and tmux takes the keys there, so nothing was sent. Leave copy mode, or answer it in the terminal."
-    static let notShown = "The screen does not show exactly this request, so nothing was sent. Answer it in the terminal."
+    static let notShown = "The terminal does not show this whole request, so nothing was sent. Answer it there."
     static let changed = "Something changed in the terminal before the answer went in, so nothing was sent. Answer it there."
     static let lostPlace = "SwarmBar lost track of this session while answering, so nothing was sent. Answer it in the terminal."
     static let lostReply = "The host did not say what came of this answer, so it may have gone in. Check the session in the terminal."
