@@ -6497,6 +6497,20 @@ def take_backup(parent_fd, leaf, current, mode):
     return name
 
 
+def drop_backup(parent_fd, leaf):
+    """Takes away the backup that earlier versions left beside one of
+    SwarmBar's own files when they replaced it. It is only their old script,
+    and with the file itself gone nothing would come back for it. Never what
+    is not a file of this user's, and never a reason for the file to stay."""
+    name = leaf + BACKUP_SUFFIX
+    try:
+        info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        if stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid():
+            os.unlink(name, dir_fd=parent_fd)
+    except OSError:
+        pass
+
+
 def file_write(job):
     """The write half of write_file, run as the home's owner.
 
@@ -6506,7 +6520,8 @@ def file_write(job):
     (walk_to_parent), and refuses a file that is not this user's own, which
     is what a hardlink to someone else's file looks like. A second link to
     the user's own file is fine: that is how profiles share one config.
-    Then the precondition hash, the backup, and the write in place.
+    Then the precondition hash, the backup where the job wants one, and the
+    write in place.
     """
     try:
         return write_checked(job)
@@ -6542,11 +6557,13 @@ def write_checked(job):
             current = handle.read()
             if expect == "absent" or hashlib.sha256(current).hexdigest() != expect:
                 return refusal("changed")
-            try:
-                backup = take_backup(parent_fd, leaf, current, stat.S_IMODE(info.st_mode))
-            except OSError as error:
-                return refusal("cannot back up: %s" % (error.strerror or error))
-            backup = os.path.join(os.path.dirname(target), backup)
+            backup = None
+            if job["backup"]:
+                try:
+                    backup = take_backup(parent_fd, leaf, current, stat.S_IMODE(info.st_mode))
+                except OSError as error:
+                    return refusal("cannot back up: %s" % (error.strerror or error))
+                backup = os.path.join(os.path.dirname(target), backup)
             try:
                 write_bytes(handle, data)
             except Exception as error:
@@ -6557,7 +6574,7 @@ def write_checked(job):
                     write_bytes(handle, current)
                     restored = "restored"
                 except Exception:
-                    restored = "not restored, the backup is at %s" % backup
+                    restored = "not restored" + (", the backup is at %s" % backup if backup else "")
                 return refusal("write failed: %s; %s"
                                % (getattr(error, "strerror", None) or error, restored))
         return {"ok": True, "written": True, "backup": backup}
@@ -6612,10 +6629,13 @@ def file_remove(job):
     try:
         try:
             info = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode):
+                return refusal("not allowed")
         except FileNotFoundError:
-            return {"ok": True, "removed": False}
-        if not stat.S_ISREG(info.st_mode):
-            return refusal("not allowed")
+            pass
+        # First, so a run cut short here leaves the file, which the next one
+        # finds, and not the backup, which none would.
+        drop_backup(parent_fd, leaf)
         try:
             os.unlink(leaf, dir_fd=parent_fd)
         except FileNotFoundError:
@@ -7539,7 +7559,8 @@ def run_as_user(owner, kind, directory, *held):
 # so root never opens a path inside a user's home.
 #
 # remove_file takes only SwarmBar's own bridge files: the plugin and the
-# two scripts. An agent's config is edited back, never deleted.
+# two scripts. An agent's config is edited back, never deleted. Those three
+# get no backup either: it would be of SwarmBar's own old script.
 REMOVABLE = (ALLOWED[5], ALLOWED[6], ALLOWED[7])
 SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 # Far past any config or bridge script.
@@ -7702,7 +7723,8 @@ def write_file(request):
     """{path, content_b64, expect_sha256, mode}: replaces an allowed file
     whose sha256 is expect_sha256, or creates one with `mode` when it is
     "absent". Answers {"ok": true, "written": true, "backup": path or null}
-    or {"ok": false, "error": "not allowed" | "changed" | why}."""
+    or {"ok": false, "error": "not allowed" | "changed" | why}. A config that
+    is replaced has a backup, and one of SwarmBar's own files none."""
     path = request.get("path")
     content = request.get("content_b64")
     expect = request.get("expect_sha256")
@@ -7723,12 +7745,14 @@ def write_file(request):
     home, resolved = target
     job = {"path": path, "target": resolved, "home": resolved_home(home),
            "content_b64": content, "expect_sha256": expect, "mode": mode}
+    job["backup"] = not resolved.endswith(REMOVABLE)
     return run_file_step(home_owner(home), "write", job)
 
 
 def remove_file(request):
-    """{path}: removes one of SwarmBar's bridge files. Answers {"ok": true,
-    "removed": true | false} or {"ok": false, "error"}."""
+    """{path}: removes one of SwarmBar's bridge files, and the backup an
+    earlier version may have left beside it. Answers {"ok": true, "removed":
+    true | false} for the file itself, or {"ok": false, "error"}."""
     path = request.get("path")
     target = allowed_target(path, REMOVABLE)
     if target is None:

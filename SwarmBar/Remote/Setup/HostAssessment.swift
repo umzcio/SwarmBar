@@ -45,8 +45,8 @@ struct HostAssessment: Equatable, Sendable {
     static let processesUnknown = "Couldn't list running agents"
 
     /// The tools whose approvals need something installed on the host.
-    /// Codex and Grok are answered with keystrokes and Antigravity is walked
-    /// by label, so nothing is installed for them.
+    /// Codex, Grok and Antigravity are answered in their own prompt, or by
+    /// Codex's own server, so nothing is installed for them.
     static let toolsWithBridges: [AgentTool] = [.claudeCode, .kimiCode, .bearCode, .openCode]
 
     static func missingBridgeReason(_ tool: AgentTool) -> String {
@@ -86,7 +86,7 @@ struct HostAssessment: Equatable, Sendable {
             suggested = nil
         } else if user.sudoOK {
             suggested = .everyUser
-        } else if user.processes.allSatisfy({ $0.user == user.user }) {
+        } else if user.processes.allSatisfy({ $0.isRun(by: user.user) }) {
             suggested = .loginUser
         } else {
             suggested = nil
@@ -128,7 +128,7 @@ struct HostAssessment: Equatable, Sendable {
             // Exactly the homes the plan covers, so each reason is one that
             // setting the host up can clear. A root login sees every home
             // and, watched as itself, sets up only its own.
-            let homes = chosen == .loginUser ? effective.homes.filter { $0.user == user.user } : effective.homes
+            let homes = chosen == .loginUser ? effective.homes.filter { $0.isOwned(by: user.user) } : effective.homes
             for tool in toolsWithBridges {
                 reasons += bridgeReasons(tool, in: homes, of: effective, bundled: bridges)
             }
@@ -147,7 +147,7 @@ struct HostAssessment: Equatable, Sendable {
         }
 
         let hidden: Int? = !processesKnown ? nil
-            : chosen == .loginUser ? user.processes.filter { $0.user != user.user }.count : 0
+            : chosen == .loginUser ? user.processes.count { !$0.isRun(by: user.user) } : 0
         return HostAssessment(
             status: reasons.isEmpty ? .ready : .needsSetup(reasons),
             suggestedWatchAs: suggested,

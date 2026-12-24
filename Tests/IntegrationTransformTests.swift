@@ -381,6 +381,275 @@ struct OpenCodeConfigTransformTests {
     }
 }
 
+/// Text a host could send for a config that is small, and valid, and once
+/// took far longer to go through than its size would say.
+enum HostileText {
+    /// Keys of 39 bytes that all have one hash in Foundation. It adds up
+    /// each character times a power of 257, so taking one from a character
+    /// and adding 257 to the next changes nothing.
+    static func keysOfOneHash(_ count: Int) -> [String] {
+        (0..<count).map { number in
+            String(String.UnicodeScalarView((0..<13).flatMap { bit -> [Unicode.Scalar] in
+                number >> bit & 1 == 0 ? ["b", "0"] : ["a", "\u{131}"]
+            }))
+        }
+    }
+
+    /// As many keys, as long, that have nothing in common.
+    static func plainKeys(_ count: Int) -> [String] {
+        (0..<count).map { "\u{e9}key-\($0 &* 7_919 % 100_003)-of-some-length-or-other".prefix(38).description }
+    }
+
+    /// Combining marks in an order that has to be put right.
+    static func marks(_ count: Int) -> String {
+        let marks: [Unicode.Scalar] = ["\u{301}", "\u{316}", "\u{327}", "\u{345}", "\u{334}", "\u{31B}", "\u{35C}"]
+        return String(String.UnicodeScalarView((0..<count).map { marks[$0 * 3 % marks.count] }))
+    }
+
+    static func object(_ keys: [String]) -> String {
+        "{" + keys.map { "\"\($0)\":\"ask\"" }.joined(separator: ",") + "}"
+    }
+}
+
+/// A file read for where its values are and the order of its keys. What
+/// counts as JSON, and what it says, is still for JSONSerialization to say.
+struct JSONTextTests {
+    /// What JSONSerialization makes of a whole text, its objects as objects,
+    /// where it could write that back.
+    private func reference(_ text: String) -> NSDictionary? {
+        let trimmed = Data(text.trimmingCharacters(in: .whitespacesAndNewlines).utf8)
+        return (try? JSONSerialization.jsonObject(with: trimmed) as? NSDictionary).flatMap {
+            JSONSerialization.isValidJSONObject($0) ? $0 : nil
+        }
+    }
+
+    private func expectAgreement(_ text: String, sourceLocation: SourceLocation = #_sourceLocation) -> Bool {
+        let expected = reference(text), read = JSONText(text)
+        #expect((read == nil) == (expected == nil), "\(text.debugDescription)", sourceLocation: sourceLocation)
+        #expect(read?.object as NSDictionary? == expected, "\(text.debugDescription)", sourceLocation: sourceLocation)
+        return expected != nil
+    }
+
+    /// It is only ever shown lists, and yet it is asked the same: every text
+    /// it reads as an object is read, with the same in it, and no other is.
+    @Test func whatIsReadIsWhatJSONSerializationReads() {
+        for text in ["[{}]", "[{\"a\": 1}]", "{}{}", "{} x", "x {}", "\"{\"", "\"a\" {}", "{\"a\": 1,}", "{\"a\": [1, ], }", "{,}", "[,]",
+                     "{\"a\": 1 \"b\": 2}", "{\"a\" 1}", "{\"a\", 1}", "{\"a\": \"b\": 1}", "{1: 2}", "{\"a\": 1:2}", "{\"a\"}", "{\"a\":}",
+                     "{\"a\": {}}}", "{\"a\": [}]", "{\"a\": [1}", "{\"a\": {\"b\": 1]}", "{", "}", "", "\u{A0}{}\u{2028}", "\u{FEFF}{}",
+                     "\u{FEFF} {}", " \u{FEFF}{}", "{\"\\ud800\": 1}", "{\"\\ud83d\\ude00\": \"\\u00e9\"}", "{\"a\": \"\\x\"}", "{\"a\\\": 1}",
+                     "{\"a\": tru}", "{\"a\": tru{e}", "{\"a\": 01}", "{\"a\": -}", "{\"a\": 1e400}", "{\"a\": 1.0, \"b\": 12345678901234567890}",
+                     "{\"a\": \"tab\there\"}", "{\"a\": 1, \"b\": 0, \"a\": 2}", "{\"a\": {\"b\": 1, \"b\": {}}}", "// x\n{}", "{\"a\": /**/ 1}"] {
+            _ = expectAgreement(text)
+        }
+        var random = SeededRandom(state: 77)
+        let pieces = ["{", "}", "[", "]", ":", ",", "\"", "\\", "/", " ", "\n", "t", "1", "-", ".", "é", "\"k0a\"", "null", "{}"]
+        var seen = (read: 0, refused: 0)
+        for _ in 0..<3_000 {
+            var text = Array(MadeUpJSON.config(using: &random).unicodeScalars)
+            for _ in 0..<Int.random(in: 0...2, using: &random) {
+                let at = Int.random(in: 0...text.count, using: &random)
+                let end = min(at + Int.random(in: 0...1, using: &random), text.count)
+                text.replaceSubrange(at..<end, with: Bool.random(using: &random)
+                    ? [] : Array(pieces.randomElement(using: &random)!.unicodeScalars))
+            }
+            if expectAgreement(String(String.UnicodeScalarView(text))) { seen.read += 1 } else { seen.refused += 1 }
+        }
+        #expect(min(seen.read, seen.refused) > 800, "\(seen)")
+        // It leaves out a U+FEFF that a string opens with. A key keeps it.
+        let marked = "{\"\u{FEFF}a\": 1, \"a\": 2}"
+        #expect(reference(marked) == ["a": 1])
+        #expect(JSONText(marked)?.object as NSDictionary? == ["\u{FEFF}a": 1, "a": 2])
+    }
+
+    /// It takes other encodings too, by the zeros in them. Such a text is no
+    /// config, and nothing here would know where its values are.
+    @Test func aTextInAnotherEncodingIsNotRead() {
+        let wide = "{\"a\": 1}".unicodeScalars.map { "\($0)\0" }.joined()
+        #expect(reference(wide) == ["a": 1])
+        #expect(JSONText(wide) == nil)
+        #expect(throws: IntegrationTransformError.self) { try ClaudeHookTransform.install(wide, scriptPath: "/x/swarmbar-hook.sh") }
+    }
+
+    /// The most the helper sends of a config, and so the most a host's can be.
+    @Test func aTextIsReadUpToTheHelpersOwnLimit() throws {
+        let helper = String(decoding: try #require(HelperInstaller.bundledHelper), as: UTF8.self)
+        #expect(helper.contains("\nCONFIG_TEXT_MAX = 256 * 1024\n"))
+        #expect(JSONText.maxBytes == 256 * 1024)
+        let most = "{\"a\": \"" + String(repeating: "x", count: JSONText.maxBytes - 9) + "\"}"
+        #expect(JSONText(most)?.members.count == 1)
+        #expect(JSONText(most + " ") == nil)
+    }
+
+    /// It reads a number far enough below zero as minus infinity. To write
+    /// that back it raises an exception, which ended the app: one in the
+    /// settings of any account on a host, each time a plan was made for it.
+    @Test func aNumberThatCantBeWrittenBackIsRefused() throws {
+        let hook = "/x/.swarmbar/swarmbar-remote-hook.sh", plugin = "file:///x/swarmbar-remote.js"
+        let hooked = try ClaudeHookTransform.install("{}\n", scriptPath: hook, family: .remote)
+        let sorted = try ReorderedOpenCodeConfig.rewritten("{}\n", plugins: [plugin])
+        for number in ["-1e400", "-2807062.359E+358", "-7e326"] {
+            let read = try JSONSerialization.jsonObject(with: Data("[\(number)]".utf8)) as? [Double]
+            try #require(read == [-.infinity], "\(number)")
+            let long = "\"long\": \"\(String(repeating: "x", count: JSONText.maxBytes))\", "
+            for text in ["{\"a\": \(number)}", "{\"a\": [{\"b\": [\(number)]}], \"hooks\": {}}", "{\(long)\"a\": \(number)}"] {
+                try #require(JSONText(text) == nil, "\(number)")
+                #expect(throws: IntegrationTransformError.self) {
+                    try ClaudeHookTransform.install(text, scriptPath: hook, family: .remote)
+                }
+                #expect(throws: IntegrationTransformError.self) { try ClaudeHookTransform.uninstall(text, family: .remote) }
+                // One in the backup alone leaves that out of it.
+                #expect(try ClaudeHookTransform.undo(hooked, backup: text, family: .remote) == "{\n\n}\n")
+                #expect(try OpenCodeConfigTransform.undo(
+                    OpenCodeConfig(sorted), backup: OpenCodeConfig(text), family: .remote)
+                    == OpenCodeConfigTransform.uninstall(sorted, family: .remote))
+            }
+        }
+        // The largest there is on either side is a number like any other.
+        let most = "{\"a\": [-1.7976931348623157e308, 1.7976931348623157e308, -0.0, 1e-400]}"
+        #expect(try ClaudeHookTransform.install(most, scriptPath: hook).contains("-1.7976931348623157e+308"))
+    }
+
+    /// Two keys that are one to Swift and two to whatever reads the file
+    /// were made one, and the value of the other was gone from the file.
+    @Test func twoKeysSwiftCallsEqualAreNeverMadeOne() throws {
+        let text = "{\"env\": {\"\u{E9}\": \"1\", \"e\u{301}\": \"2\"}}"
+        let json = try #require(JSONText(text))
+        #expect(json.object == nil)
+        #expect(throws: IntegrationTransformError.self) { try ClaudeHookTransform.install(text, scriptPath: "/x/swarmbar-hook.sh") }
+        // An OpenCode config is written back as it was, both of them in it.
+        let installed = try OpenCodeConfigTransform.install(text, pluginSpec: "/x/swarmbar.js")
+        #expect(installed.utf8.starts(with: text.dropLast().utf8))
+    }
+
+    /// An undo gives the backup back where nothing but SwarmBar's entries
+    /// changed since it was taken. To Swift a key with its accent written in
+    /// another way is the same key, and to whatever reads the file it isn't.
+    @Test func anUndoKeepsWhateverChangedSinceTheBackup() throws {
+        func undone(_ now: String, _ backup: String) throws -> String? {
+            let installed = try ClaudeHookTransform.install(now, scriptPath: "/x/swarmbar-remote-hook.sh", family: .remote)
+            return try ClaudeHookTransform.undo(installed, backup: backup, family: .remote)
+        }
+        let backup = "{ \"\u{E9}\": 1, \"env\": {\"\u{E9}\": \"\u{E9}\"}, \"list\": [\"\u{E9}\", {\"\u{E9}\": 1.0}] }"
+        for same in [backup, "{\"list\":[\"\u{E9}\",{\"\u{E9}\":1}],\"env\":{\"\\u00e9\":\"\u{E9}\"},\"\u{E9}\":1}"] {
+            let left = try #require(try undone(same, backup))
+            #expect(left.utf8.elementsEqual(backup.utf8), "\(same)")
+        }
+        let accents = backup.ranges(of: "\u{E9}")
+        #expect(accents.count == 5)
+        for accent in accents {
+            let now = backup.replacingCharacters(in: accent, with: "e\u{301}")
+            let left = try #require(try undone(now, backup))
+            #expect(!left.utf8.elementsEqual(backup.utf8) && left.utf8.count > backup.utf8.count, "\(left)")
+            #expect(left.unicodeScalars.count { $0 == "\u{301}" } == 1 && left.unicodeScalars.count { $0 == "\u{E9}" } == 4)
+        }
+        // So is anything else, wherever it is.
+        for (old, new) in [("1,", "2,"), ("\"list\"", "\"List\""), ("[\"", "[0, \""), ("1.0}", "1.0, \"b\": {}}"), ("1.0}", "1.0}, []"),
+                           ("{\"\u{E9}\": 1.0}", "{}"), ("{\"\u{E9}\": 1.0}", "[\"\u{E9}\", 1.0]"), ("1, \"env\"", "[], \"env\"")] {
+            let now = backup.replacing(old, with: new)
+            try #require(now != backup && JSONText(now) != nil, "\(now)")
+            #expect(try undone(now, backup)?.utf8.elementsEqual(backup.utf8) == false, "\(now)")
+        }
+    }
+
+    /// Claude's settings come out of an install and an uninstall as they did
+    /// when JSONSerialization read them whole, to the byte.
+    @Test func settingsAreWrittenAsTheyAlwaysWere() throws {
+        func written(_ text: String, _ change: (inout [String: Any]) -> Void) throws -> String {
+            var root = try #require(try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
+            change(&root)
+            let data = try JSONSerialization.data(
+                withJSONObject: root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+            return String(decoding: data, as: UTF8.self) + "\n"
+        }
+        let script = "/x/.swarmbar/swarmbar-remote-hook.sh"
+        let theirs = "{\"matcher\": \"\", \"hooks\": [{\"type\": \"command\", \"command\": \"say done\", \"timeout\": 1.50}]}"
+        var random = SeededRandom(state: 5)
+        for round in 0..<400 {
+            let made = MadeUpJSON.config(using: &random)
+            let hooks = round % 2 == 0 ? "" : ", \"hooks\": {\"Stop\": [\(theirs)], \"Other\": [\(theirs), 7]}"
+            let text = "{\"numbers\": [1.0, 0.1, 1e3, 12345678901234567890, true, null, \"\\/\\u00e9\"], \"made\": \(made)\(hooks)}"
+            let installed = try ClaudeHookTransform.install(text, scriptPath: script, family: .remote)
+            #expect(try installed == written(text) { root in
+                var hooks = root["hooks"] as? [String: Any] ?? [:]
+                for (event, timeout) in ClaudeHookTransform.events {
+                    let ours: [String: Any] = ["type": "command", "command": "bash '\(script)' \(event)", "timeout": timeout]
+                    hooks[event] = (hooks[event] as? [[String: Any]] ?? []) + [["hooks": [ours]]]
+                }
+                root["hooks"] = hooks
+            })
+            #expect(ClaudeHookTransform.isInstalled(installed, family: .remote))
+            #expect(try ClaudeHookTransform.uninstall(installed, family: .remote) == written(text) { _ in })
+        }
+    }
+
+    /// A host's config is held to the helper's limit where the reply is
+    /// read. One on this Mac is its owner's, and may be longer.
+    @Test func settingsOnThisMacMayBeLonger() throws {
+        let rules = (0..<9_000).map { "\"Bash(npm run thing-\($0) --workspace a)\"" }.joined(separator: ", ")
+        let text = "{\"permissions\": {\"allow\": [\(rules)]}}"
+        try #require(text.utf8.count > JSONText.maxBytes)
+        let installed = try ClaudeHookTransform.install(text, scriptPath: "/x/swarmbar-hook.sh")
+        #expect(ClaudeHookTransform.isInstalled(installed))
+        #expect(try !ClaudeHookTransform.isInstalled(ClaudeHookTransform.uninstall(installed)))
+    }
+
+    /// Keys can be picked so that Foundation's dictionaries put all of them
+    /// in one place, where each is compared with every other. No text of
+    /// them costs more than one with as many keys that are just keys.
+    @Test func keysPickedToCollideCostNoMoreThanAnyOthers() throws {
+        let hostile = HostileText.keysOfOneHash(5_000), plain = HostileText.plainKeys(5_000)
+        #expect(Set(hostile.map { ($0 as NSString).hash }).count == 1 && Set(hostile).count == 5_000)
+        #expect(Set(plain).count == 5_000)
+        func cost(_ keys: [String]) throws -> TimeInterval {
+            let rules = "{\"permission\": \(HostileText.object(keys))}"
+            let backup = "{\"permission\": \(HostileText.object(keys.reversed()))}"
+            let env = "{\"env\": \(HostileText.object(keys))}"
+            return try processorSeconds {
+                #expect(OpenCodeRuleOrder.of(rules, backup: backup) != .unknown)
+                #expect(!OpenCodeConfigTransform.isInstalled(rules))
+                let hooked = try ClaudeHookTransform.install(env, scriptPath: "/x/swarmbar-remote-hook.sh", family: .remote)
+                #expect(try !ClaudeHookTransform.isInstalled(ClaudeHookTransform.uninstall(hooked, family: .remote), family: .remote))
+            }
+        }
+        let fair = try cost(plain), took = try cost(hostile)
+        #expect(took <= fair * 2 + 0.1, "\(took) against \(fair)")
+    }
+
+    /// A run of combining marks costs the square of its length wherever a
+    /// key is looked up or sorted. No key has a long one, however written.
+    @Test func aKeyWithALongRunOfMarksIsRefused() throws {
+        let marks = HostileText.marks(40_000)
+        let escaped = HostileText.marks(1_000).unicodeScalars.map { String(format: "\\u%04x", $0.value) }.joined()
+        for key in [marks, "a\(marks)", escaped] {
+            let text = "{\"env\": {\"\(key)\": 1, \"b\(key)\": 2}}"
+            let took = processorSeconds {
+                #expect(JSONText(text) == nil)
+                #expect(throws: IntegrationTransformError.self) { try ClaudeHookTransform.install(text, scriptPath: "/x/swarmbar-hook.sh") }
+            }
+            #expect(took < 0.5, "\(took)")
+        }
+        // A few to a letter are how some languages are written, and a value
+        // is never looked up.
+        let vowels = "{\"\u{5E9}\u{5C1}\u{5B0}\u{5BC}\": \"a\(HostileText.marks(200))\"}"
+        #expect(JSONText(vowels)?.members.count == 1)
+    }
+
+    /// Written back indented, a value takes two bytes for each level it is
+    /// down. A quarter of a megabyte a hundred down came to twenty-five.
+    @Test func nestingNeverMakesASmallFileALargeOne() throws {
+        func nested(_ levels: Int) -> String {
+            let around = levels - 1
+            let inside = String(repeating: "1,", count: (JSONText.maxBytes - 2 * around - 20) / 2) + "1"
+            return "{\"x\": " + String(repeating: "[", count: around) + inside + String(repeating: "]", count: around) + "}"
+        }
+        let deepest = try ClaudeHookTransform.install(nested(JSONText.maxDepth), scriptPath: "/x/swarmbar-hook.sh")
+        #expect(deepest.utf8.count < 40 * JSONText.maxBytes)
+        #expect(throws: IntegrationTransformError.self) {
+            try ClaudeHookTransform.install(nested(100), scriptPath: "/x/swarmbar-hook.sh")
+        }
+    }
+}
+
 /// Repeats the same numbers for the same seed (SplitMix64).
 struct SeededRandom: RandomNumberGenerator {
     var state: UInt64
@@ -868,6 +1137,34 @@ struct OpenCodeRuleOrderTests {
         }
         // Nothing here tells them apart, so the person is asked.
         #expect(OpenCodeRuleOrder.of("{\(moved)}", backup: "{\(rules)}") == .sorted(restored: "{\(rules)}"))
+    }
+
+    /// JSONSerialization is asked about a few keys at a time, and the whole
+    /// of a long list still has to be in its order: one pair out of place,
+    /// wherever it is, is an order a person gave.
+    @Test func aLongListIsSortedOnlyWhereAllOfItIs() throws {
+        func rules(_ keys: [String]) -> String { "{\"permission\": \(HostileText.object(keys))}" }
+        let shuffled = (0..<200).map { "rule \($0 * 77 % 200) *" }
+        let backup = rules(shuffled)
+        let sorted = try Config.keys(Config.rewritten(backup, plugins: nil), "permission")
+        #expect(sorted != shuffled && Set(sorted) == Set(shuffled))
+        #expect(OpenCodeRuleOrder.of(rules(sorted), backup: backup) == .sorted(restored: backup))
+        for place in [0, 1, 61, 62, 63, 64, 65, 125, 126, 127, 189, 197, 198] {
+            var moved = sorted
+            moved.swapAt(place, place + 1)
+            #expect(OpenCodeRuleOrder.of(rules(moved), backup: backup) == .owners, "\(place)")
+        }
+        // Two keys Swift calls equal are two in there, each in its place.
+        let twins = ["e\u{301}", "b", "\u{E9}", "a"]
+        let object = NSDictionary(objects: twins.map { _ in "ask" }, forKeys: twins.map { $0 as NSString })
+        let data = try JSONSerialization.data(withJSONObject: object, options: .sortedKeys)
+        let inOrder = try Config.keys("{\"permission\": \(String(decoding: data, as: UTF8.self))}", "permission")
+        #expect(inOrder.count == 4 && inOrder.first == "a")
+        guard case .sorted(let restored?) = OpenCodeRuleOrder.of(rules(inOrder), backup: rules(twins)) else {
+            Issue.record("the order of \(inOrder) was not taken for a sort's")
+            return
+        }
+        #expect(restored.utf8.elementsEqual(rules(twins).utf8))
     }
 
     /// Comments are normal in opencode.jsonc, and SwarmBar edits no file

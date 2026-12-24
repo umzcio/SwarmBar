@@ -224,6 +224,10 @@ final class RemoteWizardModel {
     @ObservationIgnored private let services: any RemoteWizardServices
     @ObservationIgnored private let registry: RemoteHostRegistry
     @ObservationIgnored private var inputs: [String: HostAssessmentInput] = [:]
+    /// Who runs what on each, from the same look: once, and not at every
+    /// draw, since how many accounts there are and what they are called is
+    /// for the host to say.
+    @ObservationIgnored private var contexts: [String: WatchContext] = [:]
     /// Hosts this run has put in the registry, so a later pick updates them.
     @ObservationIgnored private var registered: Set<String> = []
     /// The path last chosen for a host by default, so a replan may change
@@ -597,25 +601,28 @@ final class RemoteWizardModel {
     private func presentTools(_ alias: String) -> Set<AgentTool> {
         guard let (probe, only) = watchedView(alias) else { return [] }
         var found = Set<AgentTool>()
-        for home in probe.homes where only == nil || home.user == only {
+        for home in probe.homes where only.map(home.isOwned) ?? true {
             for name in probe.tools[home.path] ?? [] {
                 if let tool = ProbeResult.tool(named: name) { found.insert(tool) }
             }
         }
-        for process in probe.processes where only == nil || process.user == only {
+        for process in probe.processes where only.map(process.isRun) ?? true {
             if let tool = ProbeResult.tool(forProcess: process.comm) { found.insert(tool) }
         }
         return found
     }
 
     func watchContext(for alias: String) -> WatchContext? {
-        guard let user = inputs[alias]?.user else { return nil }
+        contexts[alias]
+    }
+
+    private static func watchContext(of user: ProbeResult) -> WatchContext {
         guard !user.processesFailed else {
             return WatchContext(loginUser: user.user, sudoOK: user.sudoOK, otherSessions: nil,
                                 otherUsers: [], otherSummary: "")
         }
         let others = user.processes.filter {
-            $0.user != user.user && ProbeResult.tool(forProcess: $0.comm) != nil
+            ProbeResult.tool(forProcess: $0.comm) != nil && !$0.isRun(by: user.user)
         }
         var counts: [AgentTool: Int] = [:]
         for process in others {
@@ -624,7 +631,7 @@ final class RemoteWizardModel {
         let summary = AgentTool.allCases.compactMap { tool in counts[tool].map { "\($0) \(tool.label)" } }
         return WatchContext(
             loginUser: user.user, sudoOK: user.sudoOK, otherSessions: others.count,
-            otherUsers: Set(others.map(\.user)).sorted(), otherSummary: summary.joined(separator: ", "))
+            otherUsers: ProbeResult.accounts(running: others), otherSummary: summary.joined(separator: ", "))
     }
 
     /// One line per tool whose sessions here are outside tmux, where a
@@ -636,7 +643,7 @@ final class RemoteWizardModel {
         if probe.processesFailed { return [Self.tmuxUnknown] }
         var counts: [AgentTool: Int] = [:]
         for process in probe.processes
-        where process.pane == nil && !process.isServer && (only == nil || process.user == only) {
+        where process.pane == nil && !process.isServer && (only.map(process.isRun) ?? true) {
             if let tool = ProbeResult.tool(forProcess: process.comm), Self.toolsNeedingTmux.contains(tool) {
                 counts[tool, default: 0] += 1
             }
@@ -699,12 +706,11 @@ final class RemoteWizardModel {
     /// Whether an OpenCode config here may still have its permission rules
     /// as an earlier version sorted them, by the last look at the host.
     func mayBeSorted(_ alias: String) -> Bool {
-        guard let plan = plans[alias] else { return false }
-        return !plan.orderRestores.isEmpty || !plan.ordersByHand.isEmpty
+        plans[alias]?.sortedConfigs.isEmpty == false
     }
 
-    /// "Restore order": the plan puts those rules back too, listed with its
-    /// other changes and made with them.
+    /// "Restore order": the plan puts the rules back too in the configs the
+    /// notice is about, listed with its other changes and made with them.
     func restoreOrder(for alias: String) {
         guard !isBusy, let plan = plans[alias] else { return }
         restoringOrder[alias, default: []].formUnion(plan.orderRestores.map(\.path))
@@ -869,6 +875,7 @@ final class RemoteWizardModel {
         seed { watchAs = [:] }
         rows = []
         inputs = [:]
+        contexts = [:]
         setPlans([:])
         path = [:]
         defaultPaths = [:]
@@ -918,6 +925,7 @@ final class RemoteWizardModel {
     /// and it lands exactly as a pick would, short of a second probe.
     private func record(_ alias: String, _ outcome: HostAssessmentInput, setDefaultCheck: Bool) {
         inputs[alias] = outcome
+        contexts[alias] = outcome.user.map(Self.watchContext(of:))
         // A fresh answer replaces whatever the last one led to. Only an
         // unusable name outlives it; step 3 plans again and says anew.
         setRow(alias) { row in
@@ -1032,12 +1040,11 @@ final class RemoteWizardModel {
             case .undo:
                 try services.undoPlan(probe: probe, watchAs: chosen, loginEUID: user.euid, loginUser: user.user)
             }
-            // Asked for once, the order stays part of the plan until there
-            // is nothing left to put back, by SwarmBar or by hand.
-            let unsettled = plan.ordersByHand.union(plan.orderRestores.map(\.path))
-            let asked = restoringOrder[alias]?.intersection(unsettled) ?? []
+            // Asked for once, a config's order stays part of the plan until
+            // there is nothing left to put back, by SwarmBar or by hand.
+            let asked = restoringOrder[alias]?.intersection(plan.sortedConfigs) ?? []
             restoringOrder[alias] = asked.isEmpty ? nil : asked
-            setPlan(asked.isEmpty ? plan : plan.restoringOrder(), for: alias)
+            setPlan(plan.restoringOrder(only: asked), for: alias)
         } catch SetupPlanner.PlanError.noHome(let who) {
             let problem = probe.homesLeftOut ? HostAssessment.homesLeftOutReason : Self.noHomeMessage(user: who)
             setRow(alias) { $0.problem = problem }
@@ -1084,10 +1091,20 @@ final class RemoteWizardModel {
     }
 
     private func recheck(_ alias: String, index: Int) async {
+        let told = plans[alias]?.sortedConfigs ?? []
         setRow(alias) { $0.isChecking = true }
         record(alias, await services.probe(alias), setDefaultCheck: false)
         prepare(alias)
-        if isFinished(alias) { advance(from: index) }
+        guard isFinished(alias) else { return }
+        // A sorted config that comes into view only now, as root's do once
+        // the sudo rule is in place, is one nobody has been told of. Step 3
+        // stays to ask about it, though the run left nothing undone.
+        guard plans[alias]?.sortedConfigs.isSubset(of: told) != false else {
+            progress = [:]
+            appliedPlan = nil
+            return
+        }
+        advance(from: index)
     }
 
     /// Setting up is done when the assessment says Ready, which knows

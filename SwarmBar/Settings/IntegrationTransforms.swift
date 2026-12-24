@@ -68,20 +68,17 @@ enum ClaudeHookTransform {
     /// Reads the parsed commands rather than the raw text, because a file
     /// holding both families would satisfy a substring test for either.
     static func isInstalled(_ text: String, family: BridgeFamily = .local) -> Bool {
-        guard let data = text.data(using: .utf8),
-              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-        else {
-            // Unparseable text: fall back to the script names themselves.
-            switch family {
-            case .local: return text.contains("swarmbar-hook.sh") && !text.contains("swarmbar-remote")
-            case .remote: return text.contains("swarmbar-remote-hook.sh")
-            }
-        }
+        guard let root = read(text) else { return namesScript(text, family) }
         // Valid JSON with no hooks object cannot hold a bridge, whatever else
         // mentions swarmbar (a permission rule, an env var).
-        guard let hooks = root["hooks"] as? [String: Any] else { return false }
-        return hooks.values.contains { value in
-            (value as? [[String: Any]] ?? []).contains { mentionsSwarmBar($0, family: family) }
+        return removing(family, from: root)?.removed == true
+    }
+
+    /// For text that can't be parsed: whether the script's own name is in it.
+    private static func namesScript(_ text: String, _ family: BridgeFamily) -> Bool {
+        switch family {
+        case .local: text.contains("swarmbar-hook.sh") && !text.contains("swarmbar-remote")
+        case .remote: text.contains("swarmbar-remote-hook.sh")
         }
     }
 
@@ -104,8 +101,52 @@ enum ClaudeHookTransform {
     }
 
     static func uninstall(_ text: String, family: BridgeFamily = .local) throws -> String {
-        var root = try parse(text)
-        guard var hooks = root["hooks"] as? [String: Any] else { return text }
+        guard let left = removing(family, from: try parse(text)) else { return text }
+        return try serialize(left.root)
+    }
+
+    /// `uninstall` for an undo on a host, or nil where the file has none of
+    /// the family's entries.
+    ///
+    /// It gives `backup` back, to the byte, when that says exactly what is
+    /// left, which is the usual case: nothing else in the file changed since
+    /// setup. The user then gets their file as they wrote it, rather than a
+    /// copy re-serialized with sorted keys. If anything else changed, the
+    /// backup would undo that too, so what is left stands.
+    static func undo(_ text: String, backup: String?, family: BridgeFamily) throws -> String? {
+        guard let root = read(text) else {
+            guard namesScript(text, family) else { return nil }
+            throw notJSON
+        }
+        guard let left = removing(family, from: root), left.removed else { return nil }
+        guard let backup, let theirs = read(backup), isSame(left.root, theirs) else { return try serialize(left.root) }
+        return backup
+    }
+
+    /// Whether two settings say the same. NSDictionary's own comparison would
+    /// do, but for the names: they are Swift's here, to which one accented
+    /// letter spelled in two ways is one, and to what reads the file it is not.
+    private static func isSame(_ one: Any, _ other: Any) -> Bool {
+        // Foundation's, which JSONText.object leaves wherever there is no
+        // object further down: a string, a number, a list of them.
+        if type(of: one) is AnyClass { return (one as AnyObject).isEqual(other) }
+        if let one = one as? [String: Any], let other = other as? [String: Any] {
+            return one.count == other.count && one.allSatisfy { name, value in
+                guard let place = other.index(forKey: name) else { return false }
+                return other.keys[place].utf8.elementsEqual(name.utf8) && isSame(value, other.values[place])
+            }
+        }
+        guard let one = one as? [Any], let other = other as? [Any] else { return false }
+        return one.count == other.count && zip(one, other).allSatisfy(isSame)
+    }
+
+    /// The settings without the family's entries, and whether there were
+    /// any. Nil where there are no hooks at all.
+    private static func removing(
+        _ family: BridgeFamily, from settings: [String: Any]
+    ) -> (root: [String: Any], removed: Bool)? {
+        var root = settings
+        guard var hooks = root["hooks"] as? [String: Any] else { return nil }
         var removed = false
         for (event, value) in hooks {
             guard let entries = value as? [[String: Any]] else { continue }
@@ -116,7 +157,7 @@ enum ClaudeHookTransform {
         // Emptied by this removal, it goes too: a config that had no hooks
         // before SwarmBar must not keep an empty one after.
         root["hooks"] = removed && hooks.isEmpty ? nil : hooks
-        return try serialize(root)
+        return (root, removed)
     }
 
     private static func mentionsSwarmBar(_ entry: [String: Any], family: BridgeFamily) -> Bool {
@@ -125,12 +166,22 @@ enum ClaudeHookTransform {
     }
 
     private static func parse(_ text: String) throws -> [String: Any] {
-        guard let data = text.data(using: .utf8),
-              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-        else {
-            throw IntegrationTransformError.unparseable("settings.json is not valid JSON")
-        }
+        guard let root = read(text) else { throw notJSON }
         return root
+    }
+
+    private static let notJSON = IntegrationTransformError.unparseable("settings.json is not JSON that SwarmBar can edit")
+
+    /// The settings, or nil when they are not one JSON object, or not one
+    /// that can be written back. What a host says its settings are is read
+    /// so that no choice of keys makes it slow (JSONText.object), and is
+    /// never longer than that takes. A file on this Mac may be.
+    private static func read(_ text: String) -> [String: Any]? {
+        guard text.utf8.count > JSONText.maxBytes else { return JSONText(text)?.object }
+        guard let root = try? JSONSerialization.jsonObject(with: Data(text.utf8)),
+              JSONSerialization.isValidJSONObject(root)
+        else { return nil }
+        return root as? [String: Any]
     }
 
     private static func serialize(_ root: [String: Any]) throws -> String {
@@ -221,6 +272,19 @@ enum TomlHooksTransform {
         return cleaned + "\n\n" + block.joined(separator: "\n") + "\n"
     }
 
+    /// `uninstall` for an undo on a host, or nil where the file has none of
+    /// the family's entries. It gives `backup` back when that says what is
+    /// left, as ClaudeHookTransform's does. TOML has no parser here, but its
+    /// round trip is exact but for the file's end, so that is all that may
+    /// differ.
+    static func undo(_ text: String, backup: String?, family: BridgeFamily) -> String? {
+        guard isInstalled(text, family: family) else { return nil }
+        let left = uninstall(text, family: family)
+        func body(_ text: String) -> String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard let backup, body(left).utf8.elementsEqual(body(backup).utf8) else { return left }
+        return backup
+    }
+
     static func uninstall(_ text: String, family: BridgeFamily = .local) -> String {
         let (begin, end) = markers(family)
         var lines: [String] = []
@@ -272,6 +336,29 @@ enum TomlHooksTransform {
     }
 }
 
+/// An OpenCode config and what is in it, read once however much is asked of
+/// it: whether the plugin is there, what the file is with it or without it,
+/// and whose order its rules are in.
+final class OpenCodeConfig {
+    let text: String
+    /// The config as SwarmBar can edit it. Nil when it is not one JSON
+    /// object, which one with comments is not. An empty file is an empty
+    /// config, as OpenCode reads it.
+    let json: JSONText?
+    /// The config as OpenCode reads it, comments and all. For looking, never
+    /// for writing.
+    private(set) lazy var asRead = json ?? Self.read(JSONText.withoutComments(text))
+
+    init(_ text: String) {
+        self.text = text
+        json = Self.read(text)
+    }
+
+    private static func read(_ text: String) -> JSONText? {
+        JSONText(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "{}\n" : text)
+    }
+}
+
 /// OpenCode's opencode.json(c): a "plugin" array of module specs. The
 /// plugin file itself lives in ~/.config/opencode/plugins/.
 ///
@@ -287,18 +374,27 @@ enum TomlHooksTransform {
 /// replaced or wiped the user's own plugins.
 enum OpenCodeConfigTransform {
     static func isInstalled(_ text: String, family: BridgeFamily = .local) -> Bool {
-        guard let data = text.data(using: .utf8),
-              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-        else {
-            return text.components(separatedBy: "\n").contains { family.owns($0) }
+        isInstalled(OpenCodeConfig(text), family: family)
+    }
+
+    static func isInstalled(_ config: OpenCodeConfig, family: BridgeFamily) -> Bool {
+        guard let json = config.json else {
+            return config.text.components(separatedBy: "\n").contains { family.owns($0) }
         }
-        return ((root["plugin"] as? [Any]) ?? []).contains { ($0 as? String).map(family.owns) ?? false }
+        return json.members.contains { member in
+            guard member.key == pluginKey, case .array(let items) = member.value.kind else { return false }
+            return items.contains { json.string($0).map(family.owns) ?? false }
+        }
+    }
+
+    static func install(_ text: String, pluginSpec: String, family: BridgeFamily = .local) throws -> String {
+        try install(OpenCodeConfig(text), pluginSpec: pluginSpec, family: family)
     }
 
     /// Adds the entry at the end of the list, or puts it where an older one
     /// of this family stands, and drops any other of the family's.
-    static func install(_ text: String, pluginSpec: String, family: BridgeFamily = .local) throws -> String {
-        let config = try parse(text)
+    static func install(_ file: OpenCodeConfig, pluginSpec: String, family: BridgeFamily) throws -> String {
+        let config = try editable(file)
         let entry = JSONText.literal(pluginSpec)
         guard let plugin = try pluginMember(config) else { return adding(entry, to: config) }
         guard let names = try plainNames(plugin.value, in: config) else {
@@ -310,7 +406,7 @@ enum OpenCodeConfigTransform {
             if !names[first].name.utf8.elementsEqual(pluginSpec.utf8) {
                 edits.append(.init(names[first].range, entry))
             }
-            return edits.isEmpty ? text : config.replacing(edits)
+            return edits.isEmpty ? file.text : config.replacing(edits)
         }
         guard let last = names.last else {
             // A list that is there but empty gets a space no list SwarmBar
@@ -324,15 +420,19 @@ enum OpenCodeConfigTransform {
         return config.replacing([.init(end..<end, Array(",".utf8) + spaced + entry)])
     }
 
+    static func uninstall(_ text: String, family: BridgeFamily = .local) throws -> String {
+        try uninstall(OpenCodeConfig(text), family: family)
+    }
+
     /// Takes the family's entries back out, and the list with them when
     /// installing is what added it, which leaves the bytes that were there
     /// before.
-    static func uninstall(_ text: String, family: BridgeFamily = .local) throws -> String {
-        let config = try parse(text)
+    static func uninstall(_ file: OpenCodeConfig, family: BridgeFamily) throws -> String {
+        let config = try editable(file)
         guard let plugin = try pluginMember(config), let names = try plainNames(plugin.value, in: config)
-        else { return text }
+        else { return file.text }
         let ours = Set(names.indices.filter { family.owns(names[$0].name) })
-        guard let first = names.first, !ours.isEmpty else { return text }
+        guard let first = names.first, !ours.isEmpty else { return file.text }
         if ours.count < names.count {
             return config.replacing(removing(ours, from: names.map(\.range), in: config))
         }
@@ -351,7 +451,22 @@ enum OpenCodeConfigTransform {
         return config.replacing([.init((config.root.range.lowerBound + 1)..<kept)])
     }
 
-    /// Whether `text` is, to the byte, what an earlier version's install
+    /// `uninstall` for an undo on a host, or nil where the list has none of
+    /// the family's entries.
+    ///
+    /// The order an OpenCode config is written in is part of what it means,
+    /// so no comparison that ignores order may decide that `backup` says the
+    /// same. What `uninstall` leaves is the owner's own bytes already,
+    /// unless an older version sorted the file, and then only an exact copy
+    /// of what it wrote is unchanged since.
+    static func undo(_ file: OpenCodeConfig, backup: OpenCodeConfig?, family: BridgeFamily) throws -> String? {
+        guard isInstalled(file, family: family) else { return nil }
+        let left = try uninstall(file, family: family)
+        guard let backup, isOlderInstall(file, of: backup, family: family) else { return left }
+        return backup.text
+    }
+
+    /// Whether `file` is, to the byte, what an earlier version's install
     /// made of `original`: read into a dictionary, the entry added, and
     /// written back with sorted keys. If so nobody has touched the file
     /// since, and undoing that install is giving `original` back. The same
@@ -363,21 +478,24 @@ enum OpenCodeConfigTransform {
     /// with an entry of the family's in it: the plugin file goes when the
     /// entry does, and OpenCode does not start with an entry whose file is
     /// gone.
-    static func isOlderInstall(_ text: String, of original: String, family: BridgeFamily) -> Bool {
-        let trimmed = original.trimmingCharacters(in: .whitespacesAndNewlines)
+    private static func isOlderInstall(
+        _ file: OpenCodeConfig, of original: OpenCodeConfig, family: BridgeFamily
+    ) -> Bool {
         guard let others = try? names(original), !others.contains(where: family.owns),
-              let entry = (try? names(text))?.last(where: family.owns),
-              var root = (try? JSONSerialization.jsonObject(
-                with: Data((trimmed.isEmpty ? "{}" : trimmed).utf8))) as? [String: Any]
+              let entry = (try? names(file))?.last(where: family.owns),
+              var root = original.json?.object
         else { return false }
         root["plugin"] = others + [entry]
         guard let data = try? JSONSerialization.data(
             withJSONObject: root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
         else { return false }
         let written = String(decoding: data, as: UTF8.self) + "\n"
-        if written.utf8.elementsEqual(text.utf8) { return true }
-        guard case .sorted(let restored?) = OpenCodeRuleOrder.of(written, backup: original) else { return false }
-        return restored.utf8.elementsEqual(text.utf8)
+        if written.utf8.elementsEqual(file.text.utf8) { return true }
+        // Putting rules back only moves them.
+        guard written.utf8.count == file.text.utf8.count,
+              case .sorted(let restored?) = OpenCodeRuleOrder.of(OpenCodeConfig(written), backup: original)
+        else { return false }
+        return restored.utf8.elementsEqual(file.text.utf8)
     }
 
     private static let pluginKey = Array("plugin".utf8)
@@ -452,8 +570,8 @@ enum OpenCodeConfigTransform {
     }
 
     /// The names in the "plugin" list, none where there is no list.
-    private static func names(_ text: String) throws -> [String] {
-        let config = try parse(text)
+    private static func names(_ file: OpenCodeConfig) throws -> [String] {
+        let config = try editable(file)
         guard let plugin = try pluginMember(config) else { return [] }
         return try plainNames(plugin.value, in: config)?.map(\.name) ?? []
     }
@@ -474,15 +592,8 @@ enum OpenCodeConfigTransform {
     private static let notPlainNames = IntegrationTransformError.unparseable(
         "opencode config's \"plugin\" list holds something other than plain names; edit it by hand")
 
-    /// A config that is one JSON object, or nil. An empty file is an empty
-    /// config, as OpenCode reads it.
-    static func read(_ text: String) -> JSONText? {
-        let isBlank = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        return JSONText(isBlank ? "{}\n" : text)
-    }
-
-    private static func parse(_ text: String) throws -> JSONText {
-        guard let config = read(text) else {
+    private static func editable(_ file: OpenCodeConfig) throws -> JSONText {
+        guard let config = file.json else {
             throw IntegrationTransformError.unparseable(
                 "opencode config could not be parsed (comments in .jsonc are not supported); edit it by hand")
         }

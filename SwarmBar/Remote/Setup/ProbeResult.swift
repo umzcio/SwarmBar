@@ -34,6 +34,19 @@ struct ProbeResult: Decodable, Sendable, Equatable {
             case backupText = "backup_text"
             case backupUnreadable = "backup_unreadable"
         }
+
+        /// The file without its text or its backup's, or with both, as the
+        /// helper reports one it did not read: a backup that is there still
+        /// says so.
+        fileprivate func keeping(text isKept: Bool, backup isBackupKept: Bool) -> ConfigFile {
+            var file = self
+            if !isKept { file.text = nil }
+            if !isBackupKept, backupText != nil {
+                file.backupText = nil
+                file.backupUnreadable = true
+            }
+            return file
+        }
     }
 
     /// One of SwarmBar's remote bridge files in a home. `sha256` is nil
@@ -62,6 +75,37 @@ struct ProbeResult: Decodable, Sendable, Equatable {
         var sha256: String?
     }
 
+    /// What was reported of each home, by its path. That is looked up as the
+    /// host has it (ExactName), since a plan goes to these for every home a
+    /// host lists, a dozen times each.
+    struct HomeTable<Entry: Decodable & Equatable & Sendable>: Decodable, Equatable, Sendable, ExpressibleByDictionaryLiteral {
+        private struct Path: CodingKey {
+            let stringValue: String
+            var intValue: Int? { nil }
+            init(stringValue: String) { self.stringValue = stringValue }
+            init?(intValue: Int) { nil }
+        }
+
+        private var entries: [ExactName: Entry] = [:]
+
+        init(dictionaryLiteral entries: (String, Entry)...) {
+            for (path, entry) in entries { self[path] = entry }
+        }
+
+        init(from decoder: any Decoder) throws {
+            let table = try decoder.container(keyedBy: Path.self)
+            for path in table.allKeys { self[path.stringValue] = try table.decode(Entry.self, forKey: path) }
+        }
+
+        subscript(path: String) -> Entry? {
+            get { entries[ExactName(path)] }
+            set { entries[ExactName(path)] = newValue }
+        }
+
+        var count: Int { entries.count }
+        var values: some Collection<Entry> { entries.values }
+    }
+
     /// The ssh alias that was probed. Set by the runner, never by the host.
     var alias: String = ""
     var protocolVersion: Int
@@ -77,22 +121,22 @@ struct ProbeResult: Decodable, Sendable, Equatable {
     /// True when ps failed, so an empty `processes` is unknown, not none.
     var processesFailed: Bool = false
     /// Keyed by home path: which tools have their state directory there.
-    var tools: [String: [String]]
+    var tools: HomeTable<[String]>
     /// Keyed by home path: which tools' remote bridges are in place there.
-    var installed: [String: [String]]
+    var installed: HomeTable<[String]>
     /// Keyed by home path: tools whose setup state could not be told,
     /// because a config that would say could not be read.
-    var installedUnknown: [String: [String]] = [:]
-    var configs: [String: [ConfigFile]] = [:]
+    var installedUnknown: HomeTable<[String]> = [:]
+    var configs: HomeTable<[ConfigFile]> = [:]
     /// Keyed by home path. Optional, like `claudeDirs`, so a probe from an
     /// older installed helper still decodes and reads as needing setup.
-    var bridges: [String: [BridgeFile]]? = nil
+    var bridges: HomeTable<[BridgeFile]>? = nil
     /// Keyed by home path.
-    var claudeDirs: [String: [ClaudeDir]]? = nil
+    var claudeDirs: HomeTable<[ClaudeDir]>? = nil
     /// Keyed by home path: the home's realpath, which every reported file
     /// path is spelled under. Darwin's /var/root is /private/var/root. Nil
     /// from a helper that predates it.
-    var realHomes: [String: String]? = nil
+    var realHomes: HomeTable<String>? = nil
     var helper: [HelperFile] = []
     /// The probing helper's own sha256 when it ran from an installed file,
     /// as it does under the narrow sudo rule; nil when it came from stdin.
@@ -114,10 +158,20 @@ struct ProbeResult: Decodable, Sendable, Equatable {
         case realHomes = "real_homes"
     }
 
+    /// Whether a string could be one of the few words the helper has for a
+    /// tool, a process or a profile's settings: short, and in ASCII. Only
+    /// then is it compared with them. A host can send megabytes for one, or
+    /// tens of thousands with an accent or two in them, and to find that
+    /// they are not "claude" took up to minutes (String.hasLongRunOfMarks).
+    private static func isWord(_ name: String) -> Bool {
+        name.utf8.count <= 32 && name.utf8.allSatisfy { $0 < 0x80 }
+    }
+
     /// The helper's tool names, as in its SPECS table and the probe's
     /// `tools`, `installed` and `configs`.
     static func tool(named name: String) -> AgentTool? {
-        switch name {
+        guard isWord(name) else { return nil }
+        return switch name {
         case "claude": .claudeCode
         case "codex": .codex
         case "kimi": .kimiCode
@@ -132,7 +186,8 @@ struct ProbeResult: Decodable, Sendable, Equatable {
     /// A process's resolved name, the way discovery maps it: both Kimi
     /// binaries are Kimi Code, and Antigravity's CLI is `agy`.
     static func tool(forProcess comm: String) -> AgentTool? {
-        switch comm {
+        guard isWord(comm) else { return nil }
+        return switch comm {
         case "claude": .claudeCode
         case "codex": .codex
         case "kimi", "kimi-code": .kimiCode
@@ -142,6 +197,11 @@ struct ProbeResult: Decodable, Sendable, Equatable {
         case "agy": .antigravity
         default: nil
         }
+    }
+
+    /// The accounts that run these, each once, in order.
+    static func accounts(running processes: [RemoteProcessRecord]) -> [String] {
+        Set(processes.map { ExactName($0.user) }).sorted().map(\.text)
     }
 
     /// Fixed ceilings on what one probe reply may list, as
@@ -155,16 +215,25 @@ struct ProbeResult: Decodable, Sendable, Equatable {
         /// warnings, helpers, and each home's tools, configs, bridges and
         /// Claude dirs.
         let records: Int
-        /// Every config's text and backup text, summed.
+        /// Every config's text and backup text, summed. A plan goes through
+        /// as much of a reply within this as weighs no more (`weight`).
         let textBytes: Int
+        /// What the homes are called, summed: the path, realpath and owner
+        /// of each. Reading a reply looks some of that up as Strings, where
+        /// a name past ASCII can take a hundred times as long as another. So
+        /// all such names among the reply's own, the tables' above all, are
+        /// held to as much (ProbeRunner.hasUnusableName). As many homes as
+        /// `records` leaves room for come to no more, each with a dozen
+        /// letters of any script to its name.
+        var nameBytes = 2 * 1024 * 1024
 
         static let standard = Limits(records: 50_000, textBytes: 24 * 1024 * 1024)
     }
 
     /// What is over `limits`, or nil when the reply is within them.
     func excess(_ limits: Limits = .standard) -> String? {
-        func entries<T>(_ table: [String: [T]]?) -> Int {
-            (table ?? [:]).reduce(0) { $0 + 1 + $1.value.count }
+        func entries<T>(_ table: HomeTable<[T]>?) -> Int {
+            table?.values.reduce(0) { $0 + 1 + $1.count } ?? 0
         }
         let records = homes.count + processes.count + processes.reduce(0) { $0 + $1.open.count }
             + warnings.count + helper.count + (realHomes?.count ?? 0)
@@ -175,6 +244,9 @@ struct ProbeResult: Decodable, Sendable, Equatable {
             $0 + ($1.text?.utf8.count ?? 0) + ($1.backupText?.utf8.count ?? 0)
         }
         guard text <= limits.textBytes else { return "\(text) bytes of config text is over the limit" }
+        let names = homes.reduce(0) { $0 + $1.path.utf8.count + $1.user.utf8.count }
+            + (realHomes?.values.reduce(0) { $0 + $1.utf8.count } ?? 0)
+        guard names <= limits.nameBytes else { return "\(names) bytes of home names is over the limit" }
         return nil
     }
 
@@ -208,7 +280,8 @@ struct ProbeResult: Decodable, Sendable, Equatable {
         }
         var result = self
         result.python = DisplayText.line(python)
-        result.warnings = warnings.map { DisplayText.line($0) }
+        // Far more than the helper sends, and nobody reads that many.
+        result.warnings = warnings.prefix(1_000).map { DisplayText.line($0) }
         result.processes = processes.map(\.forSetup)
         // One that can't be used counts as not reported, which never reads
         // as a helper that is current or in place.
@@ -219,7 +292,84 @@ struct ProbeResult: Decodable, Sendable, Equatable {
         let listed = result.homes.count
         result.homes = result.homes.filter(isUsable)
         if result.homes.count < listed { result.homesLeftOut = true }
+        result.keepOwnBridges()
+        result.keepTextsThatCanBeRead(limits.textBytes)
         return result
+    }
+
+    /// Leaves in each home the bridge files that SwarmBar has there, each
+    /// once. Those three are all the helper lists, and all that is looked for
+    /// in what it lists, for one tool after another in every home.
+    private mutating func keepOwnBridges() {
+        for home in homes {
+            guard let listed = bridges?[home.path] else { continue }
+            var own = Set(SetupPlanner.bridgePaths(home: home.path).map(ExactName.init))
+            bridges?[home.path] = listed.filter { own.remove(ExactName($0.path)) != nil }
+        }
+    }
+
+    /// Leaves out each config text and backup that no plan is to go through,
+    /// as the helper leaves out one past its own limits: the config keeps
+    /// its path and hash, and reads as one that could not be read.
+    ///
+    /// That is a text longer than the helper ever sends (CONFIG_TEXT_MAX),
+    /// or one nothing can compare (String.hasLongRunOfMarks), and then
+    /// whatever there is no room for in `most`. The homes with the least to
+    /// read go first there, as they do at the helper, so one with too much
+    /// is the one that goes without, and costs no other home anything. Of
+    /// two with as much, the one listed first.
+    private mutating func keepTextsThatCanBeRead(_ most: Int) {
+        var weighed: [(home: String, weight: Int, files: [(file: ConfigFile, weight: Int)])] = []
+        for home in homes {
+            guard let files = configs[home.path] else { continue }
+            let each = files.map { file in
+                let text = file.text.flatMap(Self.weight), backup = file.backupText.flatMap(Self.weight)
+                return (file: file.keeping(text: text != nil, backup: backup != nil), weight: (text ?? 0) + (backup ?? 0))
+            }
+            weighed.append((home.path, each.reduce(0) { $0 + $1.weight }, each))
+        }
+        var room = most
+        for place in weighed.indices.sorted(by: { (weighed[$0].weight, $0) < (weighed[$1].weight, $1) }) {
+            configs[weighed[place].home] = weighed[place].files.map { file, weight in
+                guard weight <= room else { return file.keeping(text: false, backup: false) }
+                room -= weight
+                return file
+            }
+        }
+    }
+
+    /// What it takes to go through a text, in bytes of a plain one, or nil
+    /// for one that nothing goes through.
+    ///
+    /// Its length alone says little. Every key is put in a table, compared
+    /// and sorted, every value, escape and line is taken on its own, and
+    /// past ASCII each comparison takes several times as long. So 24 MB of
+    /// short keys held up the main actor for seconds, and 24 MB of real
+    /// configs for a tenth of one.
+    private static func weight(_ text: String) -> Int? {
+        guard text.utf8.count <= JSONText.maxBytes, !text.hasLongRunOfMarks else { return nil }
+        var weight = 0
+        // A key is a string before a colon, and goes back to what set it off.
+        var last: UInt8 = 0, sinceSetOff = 0
+        for byte in text.utf8 {
+            sinceSetOff += 1
+            switch byte {
+            case UInt8(ascii: " "), UInt8(ascii: "\t"), UInt8(ascii: "\r"):
+                weight += 1
+                continue
+            case UInt8(ascii: "\n"):
+                weight += 8
+                continue
+            case UInt8(ascii: ","), UInt8(ascii: "{"), UInt8(ascii: "["):
+                weight += 16
+                sinceSetOff = 0
+            case UInt8(ascii: ":"): weight += last == UInt8(ascii: "\"") ? 64 + 2 * sinceSetOff : 1
+            case UInt8(ascii: "\\"): weight += 32
+            default: weight += byte < 0x80 ? 1 : 8
+            }
+            last = byte
+        }
+        return weight
     }
 
     /// Whether everything reported of a home can be used as it came.
@@ -227,21 +377,20 @@ struct ProbeResult: Decodable, Sendable, Equatable {
         let configs = configs[home.path] ?? [], bridges = bridges?[home.path] ?? []
         return home.path.hasPrefix("/")
             && [home.path, realHomes?[home.path] ?? home.path, home.user].allSatisfy(Self.isPlain)
-            && configs.allSatisfy { Self.isPath($0.path) && Self.isHash($0.sha256) }
+            && configs.allSatisfy { Self.isWord($0.tool) && Self.isPath($0.path) && Self.isHash($0.sha256) }
             && bridges.allSatisfy { Self.isPath($0.path) && Self.isHash($0.sha256) }
-            && (claudeDirs?[home.path] ?? []).allSatisfy { Self.isPath($0.path) }
+            && (claudeDirs?[home.path] ?? []).allSatisfy { Self.isPath($0.path) && Self.isWord($0.settings) }
     }
 
     /// A name that is already one short line with nothing hidden in it, so
     /// what is shown is exactly what is matched.
-    private static func isPlain(_ name: String) -> Bool {
-        name.utf8.count <= 4 * DisplayText.maxScalars && DisplayText.line(name) == name
-    }
+    private static func isPlain(_ name: String) -> Bool { DisplayText.isLine(name) }
 
-    /// Only its length: a path with odd characters in it is planned as a
-    /// hand edit, which shows it escaped (SetupPlanner.proseQuoted).
+    /// Only its length, and that it can be compared: a path with odd
+    /// characters in it is planned as a hand edit, which shows it escaped
+    /// (SetupPlanner.proseQuoted).
     private static func isPath(_ path: String) -> Bool {
-        path.utf8.count <= maxPathBytes
+        path.utf8.count <= maxPathBytes && !path.hasLongRunOfMarks
     }
 
     /// A sha256 in hex, or none reported. A plan puts it in shell lines.
@@ -266,38 +415,44 @@ struct ProbeResult: Decodable, Sendable, Equatable {
     /// composed in one and not in the other) are two homes whose entries
     /// were decoded into one. Whose they are is lost, so neither is used.
     private mutating func keepEachHomeOnce() {
-        func sameBytes(_ one: String, _ other: String) -> Bool { one.utf8.elementsEqual(other.utf8) }
         // By path first, on its own: every copy of a path has the same one
         // realpath, at whatever length the host gave it. Looked up for each
         // copy, that made a reply of a few megabytes minutes of work.
-        var seen: [String: Int] = [:]
-        var listed: [(home: RemoteHome, isOne: Bool)] = []
-        for home in homes {
-            guard let place = seen[home.path] else {
-                seen[home.path] = listed.count
-                listed.append((home, true))
-                continue
-            }
-            if !sameBytes(listed[place].home.path, home.path) { listed[place].isOne = false }
-        }
-        var places: [String: Int] = [:]
-        var kept: [(home: RemoteHome?, real: String)] = []
-        for (home, isOne) in listed {
+        var seen: Set<ExactName> = []
+        var listed: [(home: RemoteHome, real: String)] = []
+        for home in homes where seen.insert(ExactName(home.path)).inserted {
             let real = realHomes?[home.path] ?? home.path
-            guard let place = places[real] else {
+            // What is no path is never compared as Swift does it.
+            if Self.isPath(home.path), Self.isPath(real) { listed.append((home, real)) } else { homesLeftOut = true }
+        }
+        let twins = Self.lookalikes(listed.map(\.home.path)), realTwins = Self.lookalikes(listed.map(\.real))
+        var places: [ExactName: Int] = [:]
+        var kept: [RemoteHome?] = []
+        for (home, real) in listed {
+            let path = ExactName(home.path), real = ExactName(real)
+            let isOne = !twins.contains(path) && !realTwins.contains(real)
+            if !isOne { homesLeftOut = true }
+            if let place = places[real] {
+                if !isOne { kept[place] = nil } else if path == real, kept[place] != nil { kept[place] = home }
+            } else {
                 places[real] = kept.count
-                kept.append((isOne ? home : nil, real))
-                if !isOne { homesLeftOut = true }
-                continue
-            }
-            if !isOne || !sameBytes(kept[place].real, real) {
-                kept[place].home = nil
-                homesLeftOut = true
-            } else if let first = kept[place].home, home.path == real, first.path != real {
-                kept[place].home = home
+                kept.append(isOne ? home : nil)
             }
         }
-        homes = kept.compactMap(\.home)
+        homes = kept.compactMap { $0 }
+    }
+
+    /// The names in a list that Swift calls equal to another one there and a
+    /// host doesn't. To find them each is looked up as a String, which is
+    /// done here and nowhere else.
+    private static func lookalikes(_ names: [String]) -> Set<ExactName> {
+        var met = Set<String>(minimumCapacity: names.count)
+        var alike: Set<ExactName> = []
+        for name in names {
+            let (isNew, first) = met.insert(name)
+            if !isNew, ExactName(first) != ExactName(name) { alike.formUnion([ExactName(first), ExactName(name)]) }
+        }
+        return alike
     }
 
     /// Whether this view shows root's installed helper to be the one with
@@ -329,11 +484,12 @@ private extension RemoteProcessRecord {
     ///
     /// Its owner's name is shown, and compared only with the login user's.
     /// That one is plain, so a name that isn't can't have been equal to it,
-    /// and making it a line to show changes no answer. Refusing the reply
-    /// over it would let one odd process cost everybody the check.
+    /// and calling its owner unknown, as a row does, changes no answer.
+    /// Refusing the reply over it would let one odd process cost everybody
+    /// the check.
     var forSetup: RemoteProcessRecord {
         RemoteProcessRecord(
-            pid: pid, ppid: ppid, user: DisplayText.line(user), comm: comm, args: "", cwd: "", tty: "", pane: pane,
-            open: [], openFailed: openFailed, isServer: isServer)
+            pid: pid, ppid: ppid, user: DisplayText.isLine(user) ? user : RemoteHome.unnamedOwner, comm: comm, args: "",
+            cwd: "", tty: "", pane: pane, open: [], openFailed: openFailed, isServer: isServer)
     }
 }

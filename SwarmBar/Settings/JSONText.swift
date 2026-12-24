@@ -18,6 +18,13 @@ struct JSONText {
         /// Offsets into `bytes`, as every range here is.
         let range: Range<Int>
         let kind: Kind
+
+        fileprivate var isObjectOrList: Bool {
+            switch kind {
+            case .object, .array: true
+            case .string, .other: false
+            }
+        }
     }
 
     struct Member {
@@ -46,26 +53,82 @@ struct JSONText {
     let root: Node
     /// The root object's members.
     let members: [Member]
+    /// The root as JSONSerialization reads it with every object made a list
+    /// of its keys and values in turn.
+    private let lists: Any
 
-    /// Far past any real config. A host chooses what it reports as one, and
-    /// every value here costs memory many times its size in the text.
-    static let maxBytes = 4 * 1024 * 1024
-    /// Nor does a real one nest anywhere near this deep, and what reads one
-    /// by recursion has to fit in the 512 KB any thread but the first has.
-    static let maxDepth = 100
+    /// The most the helper sends of a config (CONFIG_TEXT_MAX), and far past
+    /// any real one. A host chooses what it reports as one, and every value
+    /// here costs memory many times its size in the text.
+    static let maxBytes = 256 * 1024
+    /// Nor does a real one nest anywhere near this deep. What reads one by
+    /// recursion has to fit in the 512 KB any thread but the first has, and
+    /// written out indented, 256 KB nested a hundred deep came to 25 MB.
+    static let maxDepth = 32
 
     /// Nil unless the text is one JSON object. JSONSerialization decides
     /// that, so what counts as JSON is what it always was: no comments, but
     /// a trailing comma is let by, as OpenCode does.
+    ///
+    /// It is never shown an object, though, only the lists Reader makes of
+    /// them. It would put an object's keys in a table by a hash that anybody
+    /// can work out, and a host chooses the keys: 256 KB of them picked to
+    /// land in one place took a tenth of a second to read, each time.
+    ///
+    /// And nil for a text it could not write back. It reads -1e400 as minus
+    /// infinity, and to write that it raises an exception that nothing in
+    /// Swift can catch, so one such number on a host ended the app.
     init?(_ text: String) {
         guard text.utf8.count <= Self.maxBytes else { return nil }
-        let trimmed = Data(text.trimmingCharacters(in: .whitespacesAndNewlines).utf8)
-        guard (try? JSONSerialization.jsonObject(with: trimmed)) is [String: Any] else { return nil }
         var reader = Reader(bytes: Array(text.utf8))
         guard let root = reader.object(), case .object(let members) = root.kind else { return nil }
+        let trimmed = String(decoding: reader.lists, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let lists = try? JSONSerialization.jsonObject(with: Data(trimmed.utf8)),
+              JSONSerialization.isValidJSONObject(lists)
+        else { return nil }
         bytes = reader.bytes
         self.root = root
         self.members = members
+        self.lists = lists
+    }
+
+    /// The object as JSONSerialization reads it, with the same numbers and
+    /// strings, but in Swift's own dictionaries, whose hash nobody can work
+    /// out ahead. A key is as the file has it, where JSONSerialization drops
+    /// a U+FEFF it opens with. Nil where two of an object's keys are one to
+    /// Swift and two in the file (an accent composed in one and not in the
+    /// other), since one of them would be lost.
+    var object: [String: Any]? { Self.object(members, lists) }
+
+    private static func object(_ members: [Member], _ lists: Any) -> [String: Any]? {
+        guard let list = lists as? [Any], list.count == 2 * members.count else { return nil }
+        var object = [String: Any](minimumCapacity: members.count)
+        for (index, member) in members.enumerated() {
+            let key = String(decoding: member.key, as: UTF8.self)
+            guard let value = value(member.value, list[2 * index + 1]) else { return nil }
+            if let place = object.index(forKey: key) {
+                // Of a key written twice it takes the first.
+                guard object.keys[place].utf8.elementsEqual(key.utf8) else { return nil }
+            } else {
+                object[key] = value
+            }
+        }
+        return object
+    }
+
+    private static func value(_ node: Node, _ lists: Any) -> Any? {
+        switch node.kind {
+        case .object(let members): return object(members, lists)
+        case .array(let nodes) where nodes.contains(where: \.isObjectOrList):
+            guard let list = lists as? [Any], list.count == nodes.count else { return nil }
+            var values: [Any] = []
+            for (node, lists) in zip(nodes, list) {
+                guard let value = value(node, lists) else { return nil }
+                values.append(value)
+            }
+            return values
+        case .array, .string, .other: return lists
+        }
     }
 
     /// The text with each range replaced and every other byte as it was.
@@ -147,8 +210,8 @@ struct JSONText {
         return data.map(Array.init) ?? Array("\"\"".utf8)
     }
 
-    /// What a string literal's bytes say, as UTF-8. The escapes are ones
-    /// JSONSerialization has already accepted.
+    /// What a string literal's bytes say, as UTF-8. An escape that is none
+    /// says nothing in particular: JSONSerialization refuses the text.
     private static func decoded(_ literal: ArraySlice<UInt8>) -> [UInt8] {
         let inside = literal.dropFirst().dropLast()
         guard inside.contains(UInt8(ascii: "\\")) else { return Array(inside) }
@@ -179,20 +242,31 @@ struct JSONText {
             || byte == UInt8(ascii: "\t")
     }
 
-    /// Finds the values in text JSONSerialization has already accepted, in
-    /// one pass. Anything it does not expect still ends the read, so the two
-    /// have to agree. Every character that matters is ASCII, and no byte of
-    /// a longer UTF-8 sequence is, so bytes are enough.
+    /// Finds the values in a text, in one pass. It checks how objects and
+    /// lists are put together and leaves every string, number and word to
+    /// JSONSerialization, which reads `lists` after it, so a text counts
+    /// only where the two agree. Every character that matters is ASCII, and
+    /// no byte of a longer UTF-8 sequence is, so bytes are enough.
     private struct Reader {
         let bytes: [UInt8]
+        /// The text with `[` and `]` for the braces of each object and a
+        /// comma for each colon: the same values, one place each.
+        private(set) var lists: [UInt8]
         var at = 0
         private var depth = 0
 
-        init(bytes: [UInt8]) { self.bytes = bytes }
+        init(bytes: [UInt8]) {
+            self.bytes = bytes
+            lists = bytes
+        }
 
-        /// The object that is the whole text, whatever leads up to it.
+        /// The object that is the whole text, whatever leads up to it. Not
+        /// one in a list, which is the one thing that could lead up to it
+        /// and still be JSON.
         mutating func object() -> Node? {
-            guard let open = bytes.firstIndex(of: UInt8(ascii: "{")) else { return nil }
+            guard let open = bytes.firstIndex(of: UInt8(ascii: "{")),
+                  !bytes[..<open].contains(UInt8(ascii: "["))
+            else { return nil }
             at = open
             return value()
         }
@@ -202,6 +276,7 @@ struct JSONText {
             let start = at
             switch bytes[at] {
             case UInt8(ascii: "{"):
+                lists[at] = UInt8(ascii: "[")
                 var members: [Member] = []
                 let closed = items(until: UInt8(ascii: "}")) { reader in
                     guard let member = reader.member() else { return false }
@@ -244,6 +319,7 @@ struct JSONText {
                 skipWhitespace()
             }
             guard at < bytes.count else { return false }
+            lists[at] = UInt8(ascii: "]")
             at += 1
             return true
         }
@@ -252,9 +328,14 @@ struct JSONText {
             guard bytes[at] == UInt8(ascii: "\""), let keyRange = string() else { return nil }
             skipWhitespace()
             guard at < bytes.count, bytes[at] == UInt8(ascii: ":") else { return nil }
+            lists[at] = UInt8(ascii: ",")
             at += 1
             skipWhitespace()
-            return value().map { Member(key: JSONText.decoded(bytes[keyRange]), keyRange: keyRange, value: $0) }
+            let key = JSONText.decoded(bytes[keyRange])
+            // Keys are looked up and sorted, which one like that can't be.
+            guard key.allSatisfy({ $0 < 0x80 }) || !String(decoding: key, as: UTF8.self).hasLongRunOfMarks
+            else { return nil }
+            return value().map { Member(key: key, keyRange: keyRange, value: $0) }
         }
 
         /// A string literal, quotes included.
@@ -277,6 +358,23 @@ struct JSONText {
 
         private mutating func skipWhitespace() {
             while at < bytes.count, JSONText.isWhitespace(bytes[at]) { at += 1 }
+        }
+    }
+}
+
+extension String {
+    /// Whether it holds more combining marks in a row than any text does.
+    ///
+    /// To compare two strings, look one up, sort them or tell where a
+    /// Character ends, Swift and Foundation put each such run in order, at a
+    /// cost that grows with the square of its length. A key or a line of
+    /// 256 KB of them, which a host can send, took seconds each time.
+    var hasLongRunOfMarks: Bool {
+        guard utf8.contains(where: { $0 >= 0x80 }) else { return false }
+        var marks = 0
+        return unicodeScalars.contains { scalar in
+            marks = StrictJSONObject.isMark(scalar) ? marks + 1 : 0
+            return marks > StrictJSONObject.maxMarks
         }
     }
 }

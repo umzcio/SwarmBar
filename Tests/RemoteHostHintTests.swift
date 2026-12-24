@@ -31,8 +31,8 @@ struct RemoteHostHintTests {
             user: user, euid: user == "root" ? 0 : 1000, sudoOK: sudo,
             homes: homes.map { RemoteHome(path: $0, user: $0 == "/root" ? "root" : "dev") },
             processes: processes,
-            tools: Dictionary(uniqueKeysWithValues: homes.map { ($0, tools) }),
-            installed: Dictionary(uniqueKeysWithValues: homes.map { ($0, installed) }))
+            tools: .init(Dictionary(uniqueKeysWithValues: homes.map { ($0, tools) })),
+            installed: .init(Dictionary(uniqueKeysWithValues: homes.map { ($0, installed) })))
     }
 
     // MARK: Row text

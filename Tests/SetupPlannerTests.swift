@@ -2,6 +2,13 @@ import Foundation
 import Testing
 @testable import SwarmBar
 
+extension ProbeResult.HomeTable {
+    init(_ entries: [String: Entry]) {
+        self = [:]
+        for (path, entry) in entries { self[path] = entry }
+    }
+}
+
 /// Synthetic probes only: every host, user and path here is made up.
 @Suite struct SetupPlannerTests {
     static let bridges = BundledBridges(
@@ -33,8 +40,9 @@ import Testing
             alias: "devbox", protocolVersion: 3, system: system, python: "3.12.3", hostname: "devbox",
             user: user, euid: euid ?? (user == "root" ? 0 : 1000), sudoOK: sudo,
             homes: homes.keys.sorted().map { RemoteHome(path: $0, user: homes[$0]!) },
-            processes: [], tools: tools, installed: installed, installedUnknown: unknown,
-            configs: configs, bridges: bridges, claudeDirs: claudeDirs, realHomes: realHomes)
+            processes: [], tools: .init(tools), installed: .init(installed), installedUnknown: .init(unknown),
+            configs: .init(configs), bridges: bridges.map { .init($0) }, claudeDirs: claudeDirs.map { .init($0) },
+            realHomes: realHomes.map { .init($0) })
     }
 
     /// Letters and digits in no order, the same ones each time for a seed:
@@ -268,12 +276,13 @@ import Testing
         for change in changes {
             guard let home = change.home?.path, let text = newText(change) else { continue }
             if change.path.hasSuffix(".sh") || change.path.hasSuffix(".js") {
+                let others = probe.bridges?[home] ?? []
                 probe.bridges = probe.bridges ?? [:]
-                probe.bridges?[home, default: []].append(.init(path: change.path, sha256: sha(text)))
+                probe.bridges?[home] = others + [.init(path: change.path, sha256: sha(text))]
             } else {
                 let tool = change.path.hasSuffix("settings.json") ? "claude" : "opencode"
-                probe.configs[home, default: []].removeAll { $0.path == change.path }
-                probe.configs[home, default: []].append(config(tool, change.path, text))
+                probe.configs[home] = (probe.configs[home] ?? []).filter { $0.path != change.path }
+                    + [config(tool, change.path, text)]
                 probe.claudeDirs?[home]?.removeAll { "\($0.path)/settings.json" == change.path }
             }
         }
@@ -313,6 +322,8 @@ import Testing
 
     /// A home the plan has no room for is left out whole, the order of its
     /// OpenCode rules included, and is offered that along with the rest.
+    /// The same when undoing: a config changed since a sort is offered its
+    /// order there too, but not in a home the undo doesn't get to.
     @Test func aHomeLeftOutForRoomIsNotOfferedItsOrder() throws {
         let home = "/home/last"
         let config = "\(home)/.config/opencode/opencode.json"
@@ -321,9 +332,9 @@ import Testing
             probe.homes.append(RemoteHome(path: home, user: "last"))
             probe.tools[home] = ["claude", "opencode"]
             probe.claudeDirs?[home] = Self.missing("\(home)/.claude-a", "\(home)/.claude-b", "\(home)/.claude-c")
-            probe.configs[home] = [Self.config(
-                "opencode", config, try ReorderedOpenCodeConfig.rewritten(plugins: [SetupPlanner.pluginSpec(home: home)]),
-                backup: ReorderedOpenCodeConfig.original)]
+            let sorted = try ReorderedOpenCodeConfig.rewritten(plugins: [SetupPlanner.pluginSpec(home: home)])
+                .replacingOccurrences(of: "\"provider\" : {", with: "\"model\" : \"m\",\n  \"provider\" : {")
+            probe.configs[home] = [Self.config("opencode", config, sorted, backup: ReorderedOpenCodeConfig.original)]
             return probe
         }
         let full = try Self.planFromRoot(add(to: Self.manyHomes(SetupPlanner.maxChanges / 4 - 1)))
@@ -331,6 +342,17 @@ import Testing
         #expect(full.changes.count == SetupPlanner.maxChanges - 4)
         #expect(full.orderRestores.isEmpty && full.ordersByHand.isEmpty)
         #expect(try Self.planFromRoot(add(to: Self.manyHomes(1))).orderRestores.map(\.path) == [config])
+
+        // An undo takes two bridge files out of each of these homes, and
+        // three changes in the last one.
+        func undo(_ homes: Int) throws -> SetupPlan {
+            try SetupPlanner.undoPlan(probe: add(to: Self.manyHomes(homes)), watchAs: .everyUser)
+        }
+        let crowded = try undo(SetupPlanner.maxChanges / 2 - 1)
+        #expect(crowded.homesLeftOut)
+        #expect(crowded.changes.count == SetupPlanner.maxChanges - 2)
+        #expect(crowded.sortedConfigs.isEmpty)
+        #expect(try undo(1).orderRestores.map(\.path) == [config])
     }
 
     /// One home may list tens of thousands of configs, and its owner decides
@@ -1175,7 +1197,8 @@ import Testing
     /// which is SwarmBar's own doing too.
     @Test func undoGivesTheFileBackAfterRestoringTheOrder() throws {
         let sorted = try ReorderedOpenCodeConfig.rewritten(plugins: [Self.openCodeSpec])
-        let asked = try Self.plan(Self.openCodeProbe(sorted, backup: ReorderedOpenCodeConfig.original)).restoringOrder()
+        let asked = try Self.plan(Self.openCodeProbe(sorted, backup: ReorderedOpenCodeConfig.original))
+            .restoringOrder(only: [Self.openCodePath])
         let restored = try #require(Self.text(asked, at: Self.openCodePath))
         let undo = try SetupPlanner.undoPlan(
             probe: Self.openCodeProbe(restored, backup: ReorderedOpenCodeConfig.original), watchAs: .everyUser)
@@ -1250,7 +1273,7 @@ import Testing
         #expect(plan.changes.isEmpty)
         #expect(plan.orderRestores.map(\.path) == [Self.openCodePath])
 
-        let asked = plan.restoringOrder()
+        let asked = plan.restoringOrder(only: [Self.openCodePath])
         #expect(asked.orderRestores.isEmpty)
         let change = try #require(asked.changes.first)
         #expect(asked.changes.count == 1)
@@ -1273,7 +1296,7 @@ import Testing
         let sorted = try ReorderedOpenCodeConfig.rewritten(plugins: nil)
         let setUp = try Self.plan(Self.openCodeProbe(
             sorted, backup: ReorderedOpenCodeConfig.original, plugin: "// an older plugin\n"))
-        let both = setUp.restoringOrder()
+        let both = setUp.restoringOrder(only: [Self.openCodePath])
         #expect(both.changes.map(\.path) == setUp.changes.map(\.path))
         #expect(both.changes.map(\.dependsOn) == setUp.changes.map(\.dependsOn))
         let change = try #require(Self.change(both, at: Self.openCodePath))
@@ -1290,13 +1313,49 @@ import Testing
         let undo = try SetupPlanner.undoPlan(
             probe: Self.openCodeProbe(edited, backup: ReorderedOpenCodeConfig.original), watchAs: .everyUser)
         #expect(undo.orderRestores.map(\.path) == [Self.openCodePath])
-        let undone = undo.restoringOrder()
+        let undone = undo.restoringOrder(only: [Self.openCodePath])
         #expect(undone.changes.map(\.path) == undo.changes.map(\.path))
         #expect(undone.changes.last?.dependsOn == [0])
         let left = try #require(Self.text(undone, at: Self.openCodePath))
         #expect(!OpenCodeConfigTransform.isInstalled(left, family: .remote))
         #expect(left.contains("\"model\""))
         #expect(OpenCodeRuleOrder.of(left, backup: ReorderedOpenCodeConfig.original) == .owners)
+    }
+
+    /// Asked about one config, the plan puts that one in order. Every other
+    /// stays among those there is still to ask about, also one the plan
+    /// writes for another reason, and is written as it was going to be.
+    @Test func theOrderIsPutBackOnlyWhereItWasAskedFor() throws {
+        let homes = ["/root": "root", "/home/a": "a", "/home/b": "b"]
+        func path(_ home: String) -> String { "\(home)/.config/opencode/opencode.json" }
+        let original = ReorderedOpenCodeConfig.original
+        for isSetUp in [true, false] {
+            var view = Self.probe(homes: homes, tools: homes.mapValues { _ in ["opencode"] }, bridges: [:])
+            for home in homes.keys {
+                let text = try ReorderedOpenCodeConfig.rewritten(plugins: isSetUp ? [SetupPlanner.pluginSpec(home: home)] : nil)
+                view.configs[home] = [Self.config("opencode", path(home), text, backup: original)]
+                view.bridges?[home] = [.init(path: SetupPlanner.plugin(home: home), sha256: Self.sha(Self.bridges.openCodePlugin))]
+            }
+            let plan = try Self.plan(view)
+            #expect(Set(plan.orderRestores.map(\.path)) == Set(homes.keys.map(path)))
+            #expect(plan.changes.count == (isSetUp ? 0 : 3))
+
+            let asked = plan.restoringOrder(only: [path("/home/a"), path("/home/gone")])
+            #expect(Set(asked.orderRestores.map(\.path)) == [path("/root"), path("/home/b")])
+            #expect(asked.changes.count == (isSetUp ? 1 : 3))
+            let text = try #require(Self.text(asked, at: path("/home/a")))
+            #expect(OpenCodeRuleOrder.of(text, backup: original) == .owners)
+            for home in ["/root", "/home/b"] {
+                #expect(Self.change(asked, at: path(home)) == Self.change(plan, at: path(home)), "\(home)")
+            }
+            // Asked about the rest as well, all of them are in.
+            let all = asked.restoringOrder(only: [path("/root"), path("/home/b")])
+            #expect(all.orderRestores.isEmpty)
+            #expect(Set(all.changes.map(\.path)) == Set(homes.keys.map(path)))
+            #expect(all.changes.allSatisfy { Self.newText($0).map { OpenCodeRuleOrder.of($0, backup: original) } == .owners })
+            // Nobody asked, and nothing is done.
+            #expect(plan.restoringOrder(only: []) == plan)
+        }
     }
 
     /// The hand edit a plan lists for a config whose rules may be sorted.
@@ -1388,7 +1447,8 @@ import Testing
         #expect(try Self.plan(two).orderRestores.map(\.path) == [Self.openCodePath])
 
         let pair = sorted.replacingOccurrences(of: "\"\(Self.openCodeSpec)\"", with: "[\"other\", {}]")
-        let byHand = try Self.plan(Self.openCodeProbe(pair, backup: ReorderedOpenCodeConfig.original)).restoringOrder()
+        let byHand = try Self.plan(Self.openCodeProbe(pair, backup: ReorderedOpenCodeConfig.original))
+            .restoringOrder(only: [Self.openCodePath])
         #expect(byHand.changes.map(\.isSent) == [false, true])
         #expect(byHand.changes.map(\.path) == [Self.openCodePath, Self.openCodePath])
     }
@@ -1631,6 +1691,66 @@ import Testing
         #expect(!plan.changes.contains { $0.path.hasPrefix("/home/b/") })
     }
 
+    /// Where a path is goes by its bytes, for the helper that writes there
+    /// as for the host. To Swift a folder whose name spells an accent in the
+    /// other way is this one, and a config in it was planned here.
+    @Test func aPathIsPlacedAsTheHelperPlacesIt() throws {
+        let home = "/home/jos\u{E9}", twin = "/home/jose\u{301}"
+        try #require(home == twin)
+        #expect(SetupPlanner.relative("\(home)//.claude/settings.json", under: [twin, home]) == ".claude/settings.json")
+        #expect(SetupPlanner.relative("\(twin)/.claude/settings.json", under: [home]) == nil)
+        for path in [home, "\(home)/", "\(home)x/a", "\(home)/../a", "\(home)/./a", "home/a", "", "/"] {
+            #expect(SetupPlanner.relative(path, under: [home]) == nil, "\(path)")
+        }
+        // A mark goes on whatever comes before it, a slash or a name too.
+        #expect(SetupPlanner.relative("\(home)/\u{301}a/b", under: [home])?.utf8.elementsEqual("\u{301}a/b".utf8) == true)
+        for (place, isWritten) in [(".claude/settings.json", true), (".claude\u{301}/settings.json", true), (".claud\u{E9}/settings.json", false),
+                                   (".claude/\u{301}settings.json", false), (".claude/settings.json\u{301}", false), (".claude//settings.json", false)] {
+            #expect(SetupPlanner.isConfigShape(place, tool: .claudeCode) == isWritten, "\(place)")
+        }
+
+        let probe = Self.probe(
+            homes: [home: "u"], tools: [home: ["claude"]],
+            configs: [home: [Self.config("claude", "\(twin)/.claude/settings.json", "{}\n"),
+                             Self.config("claude", "\(home)/.claude/settings.json", "{}\n")]])
+        let plan = try Self.plan(probe)
+        #expect(plan.changes.count == 2 && plan.changes.allSatisfy { $0.path.utf8.starts(with: "\(home)/".utf8) })
+    }
+
+    /// Nor are two profiles one because their names read alike. The second
+    /// was passed over as planned already, without a word, and its host never
+    /// got done. SwarmBar writes no path with a mark in it, so that one is a
+    /// hand edit.
+    @Test func profilesThatReadAlikeAreEachInThePlan() throws {
+        let paths = ["/home/u/.claude-caf\u{E9}/settings.json", "/home/u/.claude-cafe\u{301}/settings.json"]
+        try #require(paths[0] == paths[1])
+        let script = SetupPlanner.claudeScript(home: "/home/u")
+        for isSetUp in [false, true] {
+            let text = isSetUp ? try ClaudeHookTransform.install("{}\n", scriptPath: script, family: .remote) : "{}\n"
+            let probe = Self.probe(
+                homes: ["/home/u": "u"], tools: ["/home/u": ["claude"]], installed: ["/home/u": isSetUp ? ["claude"] : []],
+                configs: ["/home/u": paths.map { Self.config("claude", $0, text) }],
+                bridges: ["/home/u": [.init(path: script, sha256: Self.sha(Self.bridges.claudeHook))]])
+            let plan = isSetUp ? try SetupPlanner.undoPlan(probe: probe, watchAs: .everyUser) : try Self.plan(probe)
+            #expect(plan.changes.map { Array($0.path.utf8) } == paths.map { Array($0.utf8) })
+            #expect(plan.changes.map(\.isSent) == [true, false])
+        }
+    }
+
+    /// The helper refuses to write in a folder whose name reads as a
+    /// backup's, and it goes by code points. By Characters a "~" with an
+    /// accent on it was no "~", and the plan had a change that would fail.
+    @Test func aBackupsNameIsOneAsTheHelperTellsIt() throws {
+        for (name, isBackup) in [
+            (".claude", false), (".claude-work", false), (".claude-caf\u{E9}", false), (".claude.BAK", true),
+            (".claude-old", true), (".claude.pre-move", true), (".claude~", true), (".claude~\u{301}", true),
+            (".claude-\u{4E2D}\u{6587}-Backup", true),
+        ] {
+            #expect(SetupPlanner.isBackupName(name) == isBackup, "\(name)")
+            #expect(SetupPlanner.isConfigShape("\(name)/settings.json", tool: .claudeCode) != isBackup, "\(name)")
+        }
+    }
+
     /// find_01XHGDvasaewVhLHWDzUpN2j (2): a config reached through a link
     /// to a nested folder is at a path the helper's write allowlist
     /// refuses, so no setup path writes it, the prompt included.
@@ -1860,8 +1980,43 @@ import Testing
                                       sha256: String(repeating: "e", count: 64))]])
         let plan = try SetupPlanner.undoPlan(probe: probe, watchAs: .everyUser)
         let prompt = SetupCommand.prompt(plan: plan, hostName: "devbox").text
-        #expect(prompt.contains("Remove: rm -f '/root/.swarmbar/swarmbar-remote-hook.sh'"))
+        // With the copy an earlier version made of its own file beside it.
+        #expect(prompt.contains("Remove: rm -f '/root/.swarmbar/swarmbar-remote-hook.sh' "
+            + "'/root/.swarmbar/swarmbar-remote-hook.sh.backup-swarmbar'\n"))
         #expect(prompt.contains("[ ! -e '/root/.swarmbar/swarmbar-remote-hook.sh' ] && echo removed"))
+    }
+
+    /// A backup is of the person's own file. One of SwarmBar's hook scripts
+    /// or its plugin was only an old version of it, and nothing ever took
+    /// that away again. The helper takes none, and neither does the prompt.
+    @Test func promptBacksUpConfigsAndNotSwarmBarsOwnFiles() throws {
+        let homes = ["/root": "root", "/home/v": "v"]
+        let old = String(repeating: "c", count: 64)
+        let probe = Self.probe(
+            homes: homes, tools: homes.mapValues { _ in ["claude", "kimi", "opencode"] },
+            configs: Dictionary(uniqueKeysWithValues: homes.keys.map { home in
+                (home, [Self.config("claude", "\(home)/.claude/settings.json", "{}\n"),
+                        Self.config("kimi", "\(home)/.kimi-code/config.toml", "a = 1\n"),
+                        Self.config("opencode", "\(home)/.config/opencode/opencode.json", "{}\n")])
+            }),
+            bridges: Dictionary(uniqueKeysWithValues: homes.keys.map { home in
+                (home, [SetupPlanner.claudeScript(home: home), SetupPlanner.kimiScript(home: home),
+                        SetupPlanner.plugin(home: home)].map { .init(path: $0, sha256: old) })
+            }))
+        let plan = try SetupPlanner.plan(probe: probe, watchAs: .everyUser, bundled: Self.bridges,
+                                         kimiEvents: [:], loginEUID: 1000, loginUser: "u")
+        #expect(plan.changes.count == 12)
+        #expect(plan.changes.allSatisfy { $0.isSent && $0.expectSHA256 != "absent" })
+        let prompt = SetupCommand.prompt(plan: plan, hostName: "devbox")
+        #expect(prompt.omitted.isEmpty)
+        for change in plan.changes {
+            let isConfig = !change.path.contains("swarmbar")
+            #expect(SetupPlanner.isBridge(change.path) != isConfig)
+            #expect(prompt.text.contains("cp -p '\(change.path)' '\(change.path).backup-swarmbar'") == isConfig, "\(change.path)")
+            #expect(prompt.text.contains("\(change.path).backup-swarmbar") == isConfig, "\(change.path)")
+        }
+        // Each is still checked for what it was before it is written over.
+        #expect(prompt.text.components(separatedBy: "Before: it must have sha256 \(old).").count == 7)
     }
 
     @Test func promptOmitsOversizedFilesAndTheirDependents() throws {
@@ -1979,7 +2134,8 @@ import Testing
                                             sha256: String(repeating: "e", count: 64))]]),
             watchAs: .everyUser, loginEUID: 1000, loginUser: "u")
         let undone = SetupCommand.prompt(plan: undo, hostName: "devbox").text
-        #expect(undone.contains(#"Remove: sudo -u 'v' -- sh -c 'rm -f '\''/home/v/.swarmbar/swarmbar-remote-hook.sh'\'''"#))
+        #expect(undone.contains(#"Remove: sudo -u 'v' -- sh -c 'rm -f '\''/home/v/.swarmbar/swarmbar-remote-hook.sh'\'' "#
+            + #"'\''/home/v/.swarmbar/swarmbar-remote-hook.sh.backup-swarmbar'\'''"#))
         #expect(undone.contains(#"sudo -u 'v' -- sh -c '[ ! -e '\''/home/v/.swarmbar/swarmbar-remote-hook.sh'\'' ] && echo removed'"#))
     }
 
@@ -2353,6 +2509,33 @@ import Testing
         for dir in ["\(home.path)/.claude", "\(home.path)/.swarmbar"] {
             #expect(try FileManager.default.contentsOfDirectory(atPath: dir).allSatisfy { !$0.hasPrefix(".swarmbar.") })
         }
+    }
+
+    /// One of SwarmBar's own files, updated and then removed by the prompt's
+    /// lines: nothing of it is left, nor of the copy an earlier version made.
+    @Test func promptLinesLeaveNothingOfAnOwnFile() throws {
+        let home = try Home()
+        defer { try? FileManager.default.removeItem(at: home.url) }
+        let file = try home.put(".swarmbar/swarmbar-remote-hook.sh", "#!/bin/sh\n# old\n")
+        func files() throws -> [String] { try FileManager.default.contentsOfDirectory(atPath: "\(home.path)/.swarmbar").sorted() }
+        func text(_ change: PlannedChange) -> String {
+            SetupCommand.prompt(plan: SetupPlan(changes: [change], installHelper: false, sudoersUser: nil, watchAs: .loginUser,
+                                                system: "Darwin"), hostName: "devbox").text
+        }
+        let update = text(PlannedChange(
+            tool: nil, path: file, expectSHA256: SetupPlannerTests.sha("#!/bin/sh\n# old\n"),
+            action: .write(newText: "#!/bin/sh\n# new\n", mode: 0o700), description: "Update"))
+        #expect(!update.contains("Backup: "))
+        #expect(try Self.shFile(try #require(SetupPlannerTests.scripts(in: update).first)) == 0)
+        #expect(try home.read(file) == "#!/bin/sh\n# new\n")
+        #expect(try files() == ["swarmbar-remote-hook.sh"])
+
+        _ = try home.put(".swarmbar/swarmbar-remote-hook.sh.backup-swarmbar", "#!/bin/sh\n# older\n")
+        _ = try home.put(".swarmbar/mine", "mine\n")
+        let removal = text(PlannedChange(tool: nil, path: file, expectSHA256: "", action: .remove, description: "Remove"))
+        let line = try #require(removal.components(separatedBy: "\n").first { $0.hasPrefix("Remove: ") })
+        #expect(try Self.shFile(String(line.dropFirst("Remove: ".count))) == 0)
+        #expect(try files() == ["mine"])
     }
 
     /// The temporary file goes even when cat fails, so a failed write never

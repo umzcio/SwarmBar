@@ -12276,6 +12276,108 @@ class SetupWriteTests(unittest.TestCase):
                          {"ok": False, "error": "not allowed"})
         self.assertTrue(os.path.exists(settings))
 
+    # SwarmBar's own bridge files, relative to a home.
+    OWN = (".swarmbar/swarmbar-remote-hook.sh", ".swarmbar/swarmbar-remote-kimi-hook.sh",
+           ".config/opencode/plugins/swarmbar-remote.js")
+
+    def test_own_bridge_files_are_replaced_without_a_backup(self):
+        # An update left a copy of SwarmBar's own old script beside the new
+        # one, and nothing ever took it away again. Through a step child, as
+        # root makes the change, and in this process.
+        for child in (None, True):
+            for relative in self.OWN:
+                path = self.put(relative, "old\n", 0o700)
+                with mock.patch.object(helper, "STEP_CHILD", child):
+                    self.assertEqual(self.write(path, "new\n", sha("old\n")),
+                                     {"ok": True, "written": True, "backup": None})
+                self.assertEqual(self.read(path), "new\n")
+                self.assertEqual(os.listdir(os.path.dirname(path)), [os.path.basename(path)])
+                self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o700)
+                os.unlink(path)
+        # It is still only written over what the plan was made against.
+        path = self.put(self.OWN[0], "edited\n")
+        self.assertEqual(self.write(path, "new\n", sha("old\n")), {"ok": False, "error": "changed"})
+        self.assertEqual(self.read(path), "edited\n")
+
+    def test_a_link_where_an_own_files_backup_was_holds_up_no_update(self):
+        # Nothing is written there any more, so what is there is not asked
+        # about, and is left as it is.
+        path = self.put(self.OWN[0], "old\n")
+        decoy = self.put("decoy", "decoy\n")
+        os.symlink(decoy, path + ".backup-swarmbar")
+        self.assertTrue(self.write(path, "new\n", sha("old\n"))["ok"])
+        self.assertEqual(self.read(decoy), "decoy\n")
+        self.assertTrue(os.path.islink(path + ".backup-swarmbar"))
+
+    def test_a_failed_update_of_an_own_file_puts_the_old_one_back(self):
+        path = self.put(self.OWN[0], "old\n")
+        real_write = helper._STEPS["write_bytes"]
+        for fails, error, text in ((1, "restored", "old\n"), (2, "not restored", "ne")):
+            calls = []
+
+            def failing(handle, data):
+                calls.append(data)
+                if len(calls) > fails:
+                    return real_write(handle, data)
+                handle.seek(0)
+                handle.truncate()
+                handle.write(b"ne")
+                raise OSError(28, "No space left on device")
+            with mock.patch.dict(helper._STEPS, {"write_bytes": failing}):
+                result = self.write(path, "new\n", sha("old\n"))
+            # No backup was taken, so none is named.
+            self.assertEqual(result, {"ok": False, "error": "write failed: No space left on device; " + error})
+            self.assertEqual(self.read(path), text)
+            self.assertFalse(os.path.lexists(path + ".backup-swarmbar"))
+
+    def test_removing_an_own_file_takes_an_older_versions_backup_along(self):
+        for child in (None, True):
+            with mock.patch.object(helper, "STEP_CHILD", child):
+                for relative in self.OWN:
+                    path = self.put(relative, "new\n")
+                    self.put(relative + ".backup-swarmbar", "old\n")
+                    self.assertEqual(helper.remove_file({"path": path}), {"ok": True, "removed": True})
+                    self.assertEqual(os.listdir(os.path.dirname(path)), [])
+                    # And where an earlier undo removed only the file.
+                    self.put(relative + ".backup-swarmbar", "old\n")
+                    self.assertEqual(helper.remove_file({"path": path}), {"ok": True, "removed": False})
+                    self.assertEqual(os.listdir(os.path.dirname(path)), [])
+
+    def test_removing_an_own_file_leaves_what_is_no_backup(self):
+        # A link or a folder there is nothing SwarmBar made, and no reason
+        # to leave the file itself in place. Nor does anything else go.
+        path = self.put(self.OWN[0], "new\n")
+        beside = self.put(self.OWN[0] + ".mine", "mine\n")
+        decoy = self.put("decoy", "decoy\n")
+        os.symlink(decoy, path + ".backup-swarmbar")
+        self.assertEqual(helper.remove_file({"path": path}), {"ok": True, "removed": True})
+        self.assertTrue(os.path.islink(path + ".backup-swarmbar"))
+        self.assertEqual(self.read(decoy), "decoy\n")
+        os.unlink(path + ".backup-swarmbar")
+        os.mkdir(path + ".backup-swarmbar")
+        self.put(self.OWN[0], "new\n")
+        self.assertEqual(helper.remove_file({"path": path}), {"ok": True, "removed": True})
+        self.assertTrue(os.path.isdir(path + ".backup-swarmbar"))
+        self.assertEqual(self.read(beside), "mine\n")
+        # What is not a file itself is refused, and then nothing goes.
+        os.rmdir(path + ".backup-swarmbar")
+        self.put(self.OWN[0] + ".backup-swarmbar", "old\n")
+        os.mkdir(path)
+        self.assertEqual(helper.remove_file({"path": path}), {"ok": False, "error": "not allowed"})
+        self.assertEqual(self.read(path + ".backup-swarmbar"), "old\n")
+
+    def test_a_configs_backup_outlives_everything(self):
+        # It is the owner's file as it was, and nothing here deletes one.
+        settings = self.put(".claude/settings.json", "one\n")
+        script = self.put(self.OWN[0], "old\n")
+        self.assertEqual(self.write(settings, "two\n", sha("one\n"))["backup"], settings + ".backup-swarmbar")
+        self.write(script, "new\n", sha("old\n"))
+        self.write(settings, "one\n", sha("two\n"))
+        self.assertEqual(helper.remove_file({"path": script})["removed"], True)
+        for path in (settings, settings + ".backup-swarmbar"):
+            self.assertEqual(helper.remove_file({"path": path}), {"ok": False, "error": "not allowed"})
+        self.assertEqual(self.read(settings + ".backup-swarmbar"), "one\n")
+
     def test_mode_1777_dir_is_not_a_home(self):
         shared = os.path.join(self.root, "Shared")
         os.makedirs(shared)
@@ -16475,6 +16577,21 @@ class UninstallTests(unittest.TestCase):
         self.assertTrue(result["ok"], result)
         self.assertEqual(sorted(os.listdir(self.dir)), ["swarmbar-remote-hook.sh"])
         self.assertEqual(result["kept"], [{"path": self.dir, "reason": "other files are still in it"}])
+
+    def test_an_updated_home_is_clear_once_it_is_undone(self):
+        # The copy an update left beside the script kept ~/.swarmbar there
+        # for good, after Undo and Remove alike.
+        scripts = [os.path.join(self.dir, name) for name in ("swarmbar-remote-hook.sh", "swarmbar-remote-kimi-hook.sh")]
+        for script, left in zip(scripts, (True, False)):
+            for path in [script] + ([script + ".backup-swarmbar"] if left else []):
+                with open(path, "w") as handle:
+                    handle.write("old\n")
+            self.assertTrue(helper.write_file({"path": script, "content_b64": encoded("new\n"),
+                                               "expect_sha256": sha("old\n"), "mode": 0o700})["ok"])
+            self.assertTrue(helper.remove_file({"path": script})["removed"])
+        result, _ = self.uninstall()
+        self.assertEqual(result["kept"], [])
+        self.assertFalse(os.path.lexists(self.dir))
 
     def test_another_mac_watching_changes_nothing(self):
         before = sorted(os.listdir(self.dir))

@@ -142,6 +142,10 @@ struct RemoteHome: Decodable, Sendable, Equatable {
     var ownerLabel: String { owner ?? Self.unnamedOwner }
 
     static let unnamedOwner = "unknown user"
+
+    /// Whether `account` owns this home, told as `RemoteProcessRecord.isRun`
+    /// tells whose a process is.
+    func isOwned(by account: String) -> Bool { ExactName(user) == ExactName(account) }
 }
 
 /// The tmux pane an agent runs in, which is how keystrokes reach it.
@@ -191,7 +195,7 @@ struct RemoteProcessRecord: Sendable, Equatable {
     /// Whether `owner` runs this process. By the names' bytes, as the host
     /// tells accounts apart: a String equals another whose accents are
     /// composed differently, and that is another account's.
-    func isRun(by owner: String) -> Bool { user.utf8.elementsEqual(owner.utf8) }
+    func isRun(by owner: String) -> Bool { ExactName(user) == ExactName(owner) }
 
     /// The longest agent's name or start time, and the longest pane, taken
     /// from a host, in UTF-8 bytes. The main actor compares these at every

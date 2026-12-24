@@ -177,9 +177,9 @@ struct RemoteWizardModelTests {
             user: user, euid: user == "root" ? 0 : 1000, sudoOK: sudo,
             homes: homes.keys.sorted().map { RemoteHome(path: $0, user: homes[$0]!) },
             processes: processes,
-            tools: Dictionary(uniqueKeysWithValues: homes.keys.map { ($0, tools) }),
-            installed: Dictionary(uniqueKeysWithValues: homes.keys.map { ($0, installed) }),
-            configs: configs, bridges: bridges, helper: helper)
+            tools: .init(Dictionary(uniqueKeysWithValues: homes.keys.map { ($0, tools) })),
+            installed: .init(Dictionary(uniqueKeysWithValues: homes.keys.map { ($0, installed) })),
+            configs: .init(configs), bridges: bridges.map { .init($0) }, helper: helper)
     }
 
     static let settings = "/home/u/.claude/settings.json"
@@ -1184,6 +1184,111 @@ struct RemoteWizardModelTests {
         #expect(model.step == .done)
     }
 
+    /// One view of a host whose OpenCode is set up in each of these homes,
+    /// where its config reads as `texts` has it. The backups have the order
+    /// their owners wrote.
+    private static func openCodeView(_ user: String, _ texts: [String: String]) -> ProbeResult {
+        probe("beta", user: user, sudo: true,
+              homes: Dictionary(uniqueKeysWithValues: texts.keys.map { ($0, $0 == "/root" ? "root" : "u") }),
+              tools: ["opencode"], installed: ["opencode"],
+              configs: Dictionary(uniqueKeysWithValues: texts.map { home, text in
+                  (home, [SetupPlannerTests.config("opencode", openCode(in: home), text, backup: ReorderedOpenCodeConfig.original)])
+              }),
+              bridges: Dictionary(uniqueKeysWithValues: texts.keys.map { home in
+                  (home, [.init(path: SetupPlanner.plugin(home: home),
+                                sha256: SetupPlannerTests.sha(SetupPlannerTests.bridges.openCodePlugin))])
+              }))
+    }
+
+    private static func openCode(in home: String) -> String { "\(home)/.config/opencode/opencode.json" }
+
+    private static func sorted(in home: String) throws -> String {
+        try ReorderedOpenCodeConfig.rewritten(plugins: [SetupPlanner.pluginSpec(home: home)])
+    }
+
+    /// "Restore order" is the say-so for the configs its notice was about.
+    /// It once went for every sorted one in the plan, so one that came into
+    /// view after it was pressed, root's or another account's, had its
+    /// rules moved too, and with the notice gone nobody had been told.
+    @Test func theOrderIsPutBackOnlyInWhatThePersonWasToldOf() async throws {
+        let mine = try Self.sorted(in: "/home/u"), roots = try Self.sorted(in: "/root")
+        let restored = try #require(ReorderedOpenCodeConfig.restored(mine))
+        let login = Self.openCodeView("u", ["/home/u": mine])
+        services.outcomes = ["beta": [
+            (login, nil, nil), (login, Self.openCodeView("root", ["/home/u": mine, "/root": roots]), nil),
+            (login, Self.openCodeView("root", ["/home/u": restored, "/root": roots]), nil),
+        ]]
+        let (model, registry) = model()
+        registry.upsert(RemoteHost(alias: "beta", watchAs: .loginUser))
+        await model.startSetUp(alias: "beta")
+        model.restoreOrder(for: "beta")
+        #expect(model.orderNotice(for: "beta") == nil)
+
+        // Root's config comes into view, and is asked about like the first.
+        model.watchAs["beta"] = .everyUser
+        await model.waitForChecks()
+        #expect(model.sentChanges(for: "beta").map(\.path) == [Self.openCode(in: "/home/u")])
+        #expect(model.orderNotice(for: "beta") == OpenCodeRuleOrder.sortedNotice(Self.openCode(in: "/root")))
+        let command = try #require(try model.command(for: "beta")?.get())
+        #expect(try SetupPlannerTests.operations(in: command).map { $0["path"] as? String } == [Self.openCode(in: "/home/u")])
+
+        // Left alone, it is written to by nothing and holds nothing up.
+        await model.makeChanges()
+        #expect(services.applied.flatMap(\.plan.changes).map(\.path) == [Self.openCode(in: "/home/u")])
+        #expect(model.step == .done)
+    }
+
+    /// And pressed again, it goes for that one as well.
+    @Test func aConfigThatComesIntoViewCanBeAskedForToo() async throws {
+        let mine = try Self.sorted(in: "/home/u"), roots = try Self.sorted(in: "/root")
+        let login = Self.openCodeView("u", ["/home/u": mine])
+        services.outcomes = ["beta": [
+            (login, nil, nil), (login, Self.openCodeView("root", ["/home/u": mine, "/root": roots]), nil),
+        ]]
+        let (model, registry) = model()
+        registry.upsert(RemoteHost(alias: "beta", watchAs: .loginUser))
+        await model.startSetUp(alias: "beta")
+        model.restoreOrder(for: "beta")
+        model.watchAs["beta"] = .everyUser
+        await model.waitForChecks()
+        model.restoreOrder(for: "beta")
+        #expect(model.orderNotice(for: "beta") == nil)
+        #expect(Set(model.sentChanges(for: "beta").map(\.path)) == [Self.openCode(in: "/home/u"), Self.openCode(in: "/root")])
+    }
+
+    /// The look that ends a run can be the first to show a sorted config, as
+    /// root's view is once the sudo rule is in place. No notice has named it
+    /// yet, so step 3 stays to ask, and goes on with the next look.
+    @Test(arguments: [RemoteWizardModel.Mode.setUp, .undo])
+    func aHostIsNotDoneOverASortedConfigNobodyWasToldOf(mode: RemoteWizardModel.Mode) async throws {
+        let isUndo = mode == .undo
+        func view(_ user: String, _ homes: [String]) throws -> ProbeResult {
+            var view = Self.openCodeView(user, Dictionary(uniqueKeysWithValues: try homes.map {
+                ($0, $0 == "/root" ? try ReorderedOpenCodeConfig.rewritten(plugins: isUndo ? nil : [SetupPlanner.pluginSpec(home: $0)])
+                    : isUndo ? "{}\n" : try OpenCodeConfigTransform.install("{}\n", pluginSpec: SetupPlanner.pluginSpec(home: $0), family: .remote))
+            }))
+            if isUndo { view.bridges = .init(Dictionary(uniqueKeysWithValues: homes.map { ($0, []) })) }
+            return view
+        }
+        let login = try view("u", ["/home/u"])
+        services.outcomes = ["beta": [
+            (login, nil, .timedOut), (login, try view("root", ["/home/u", "/root"]), nil),
+        ]]
+        let (model, registry) = model()
+        registry.upsert(RemoteHost(alias: "beta", watchAs: .everyUser))
+        if isUndo { await model.startUndo(alias: "beta") } else { await model.startSetUp(alias: "beta") }
+        #expect(model.orderNotice(for: "beta") == nil)
+
+        await model.confirmPastedOrRan()
+        #expect(model.step == .setup(hostIndex: 0))
+        #expect(model.orderNotice(for: "beta") == OpenCodeRuleOrder.sortedNotice(Self.openCode(in: "/root")))
+        #expect(model.sentChanges(for: "beta").isEmpty)
+        #expect(!model.unfinishedRun)
+        // Told now, they can go on without it.
+        await model.confirmPastedOrRan()
+        #expect(model.step == .done)
+    }
+
     /// Rules only a person can put back in order hold no undo up: nothing of
     /// SwarmBar's is left, and the order may be the one they want. Its entry
     /// in that same config does, where only they can take that out too.
@@ -1605,6 +1710,31 @@ struct RemoteWizardModelTests {
         #expect(WizardCopy.othersRunAs(alpha) == nil)
         #expect(WizardCopy.hiddenLine(alpha) == nil)
         #expect(model.watchContext(for: "nobody") == nil)
+    }
+
+    /// Step 3 says it at every draw, and draws again for each change it
+    /// makes. How many accounts there are and what they are called is for the
+    /// host to say, and putting 45,000 long names in order took the main
+    /// actor a third of a second each time.
+    @Test func whoRunsWhatIsWorkedOutOnceALook() async throws {
+        let many = (1...4_000).map { Self.process("claude", user: String(repeating: "\u{E9}", count: 200) + "\($0)") }
+        services.outcomes = ["devbox": [
+            (Self.probe("devbox", processes: many), nil, nil),
+            (Self.probe("devbox", processes: [Self.process("codex", user: "root")]), nil, nil),
+        ]]
+        let (model, registry) = model()
+        registry.upsert(RemoteHost(alias: "devbox", watchAs: .loginUser))
+        await model.startSetUp(alias: "devbox")
+        #expect(model.watchContext(for: "devbox")?.otherUsers.count == 4_000)
+        let took = processorSeconds {
+            for _ in 0..<200 { #expect(model.watchContext(for: "devbox")?.otherSessions == 4_000) }
+        }
+        #expect(took < 0.5, "\(took)")
+
+        // Another look says it anew, and no host is told of another's.
+        await model.confirmPastedOrRan()
+        #expect(model.watchContext(for: "devbox")?.otherUsers == ["root"])
+        #expect(model.watchContext(for: "alpha") == nil)
     }
 
     @Test func copyCountsReadNaturally() {

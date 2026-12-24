@@ -18,9 +18,13 @@ enum OpenCodeRuleOrder: Equatable {
 
     /// Either text is nil for a file that is there and can't be read.
     static func of(_ text: String?, backup: String?) -> Self {
-        let (config, before) = (text.flatMap(look), backup.flatMap(look))
+        of(text.map(OpenCodeConfig.init), backup: backup.map(OpenCodeConfig.init))
+    }
+
+    static func of(_ file: OpenCodeConfig?, backup: OpenCodeConfig?) -> Self {
+        let (config, before) = (file?.asRead, backup?.asRead)
         let (rules, originals) = (config.map(sections), before.map(sections))
-        guard let text, let config, let before, let rules, let originals else {
+        guard let file, let config, let before, let rules, let originals else {
             // The one that can be read may settle it: with no rules now, or
             // none then that a sort would have moved, no order was lost.
             let isSettled = rules?.isEmpty == true || originals?.values.contains(where: isMovedByASort) == false
@@ -28,7 +32,7 @@ enum OpenCodeRuleOrder: Equatable {
         }
         var edits: [JSONText.Edit] = []
         // SwarmBar edits no file with comments.
-        var byHand = OpenCodeConfigTransform.read(text) == nil
+        var byHand = file.json == nil
         // Whose "permission" has a rule written since, and whose "tools" moves.
         var changed: Set<[[UInt8]]> = [], moved: Set<[[UInt8]]> = []
         for (path, section) in rules {
@@ -68,11 +72,6 @@ enum OpenCodeRuleOrder: Equatable {
     static func sortedNotice(_ place: String) -> String {
         "An earlier version of SwarmBar may have sorted the permission rules in \(place), "
             + "and OpenCode follows the last one that matches."
-    }
-
-    /// A config as OpenCode reads it, comments and all.
-    private static func look(_ text: String) -> JSONText? {
-        OpenCodeConfigTransform.read(text) ?? OpenCodeConfigTransform.read(JSONText.withoutComments(text))
     }
 
     /// Where OpenCode reads permission rules from, by the keys that lead
@@ -193,14 +192,23 @@ enum OpenCodeRuleOrder: Equatable {
 
     /// Whether keys are in the order that sort gives them. It goes by more
     /// than their letters, so JSONSerialization, which did it, is asked.
+    ///
+    /// Of a few at a time, each lot from the last key of the one before. An
+    /// NSDictionary is what tells apart two keys that Swift calls equal, and
+    /// a host can choose keys that all land in one place in it, where each
+    /// is compared with every other.
     private static func isSorted(_ keys: [[UInt8]]) -> Bool {
-        guard keys.count > 1 else { return true }
-        let object = NSDictionary(
-            objects: keys.map { _ in 0 }, forKeys: keys.map { String(decoding: $0, as: UTF8.self) as NSString })
-        guard let data = try? JSONSerialization.data(
-                withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes]),
-              let sorted = JSONText(String(decoding: data, as: UTF8.self))
-        else { return false }
-        return sorted.members.map(\.key) == keys
+        stride(from: 0, to: keys.count - 1, by: keysAtOnce - 1).allSatisfy { start in
+            let some = keys[start..<min(start + keysAtOnce, keys.count)]
+            let object = NSDictionary(
+                objects: some.map { _ in 0 }, forKeys: some.map { String(decoding: $0, as: UTF8.self) as NSString })
+            guard let data = try? JSONSerialization.data(
+                    withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes]),
+                  let sorted = JSONText(String(decoding: data, as: UTF8.self))
+            else { return false }
+            return sorted.members.lazy.map(\.key).elementsEqual(some)
+        }
     }
+
+    private static let keysAtOnce = 64
 }

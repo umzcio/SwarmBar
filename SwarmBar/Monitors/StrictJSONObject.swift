@@ -232,7 +232,7 @@ enum StrictJSONObject {
 
     /// Whether a scalar is a combining mark. By category, not by combining
     /// class: a few marks have no class and become two that do.
-    private nonisolated static func isMark(_ scalar: Unicode.Scalar) -> Bool {
+    nonisolated static func isMark(_ scalar: Unicode.Scalar) -> Bool {
         guard scalar.value >= 0x300 else { return false }
         switch scalar.properties.generalCategory {
         case .nonspacingMark, .spacingMark, .enclosingMark: return true
