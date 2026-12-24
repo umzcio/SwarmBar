@@ -153,15 +153,21 @@ private enum AgyScreen {
         return (above + frame + (below ?? [status(columns)])).joined(separator: "\n") + "\n"
     }
 
-    /// A subagent asking for approval above the prompt box: a different
-    /// thing, in a box, with its hint in lower case.
-    static let card = [
-        "┏━ reviewer needs approval for Bash ━━━━━━━━━━━━━━━━━━━┓",
-        "┃ rm -rf /work/build                                   ┃",
-        "┃ > 1. Yes, approve                                    ┃",
-        "┃   2. No, deny                                        ┃",
-        "┃ ↑/↓ navigate · 1-2 select · enter confirm · esc deny ┃",
-        "┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛",
+    /// A subagent's alert, which agy stacks right above whatever takes the
+    /// keys. It has one edge, a heavy bar in front of every row, and behind
+    /// each bar a mark nobody sees.
+    static func card(_ rows: [String]) -> [String] { [""] + rows.map { " ┃ \u{206C}" + $0 } }
+
+    /// The alert while it takes the keys itself, with its hint in lower
+    /// case, while the conversation asks something of its own, and for a
+    /// question. Last, the same in a whole box, which agy is not known to draw.
+    static let cards = [
+        card(["reviewer needs approval for Bash", rule(114), "rm -rf /work/build", "", "> 1. Yes, approve",
+              "  2. No, deny", "", "↑/↓ navigate · 1-2 select · enter confirm · esc deny"]),
+        card(["reviewer needs approval for Bash", rule(114), "rm -rf /work/build", "ctrl+k approve · alt+j manage"]),
+        card(["reviewer has a question", rule(114), "Go on?", "ctrl+k answer · alt+j manage"]),
+        ["┏━ reviewer needs approval for Bash ━┓", "┃ ctrl+k approve · alt+j manage      ┃",
+         "┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛"],
     ]
 
     /// What agy draws below its transcript while no gate is up.
@@ -245,7 +251,6 @@ struct AgyPromptScreenTests {
         #expect(found.rows.first == "Create file")
         #expect(found.rows.count == 12)
         #expect(found.rows.last == AgyScreen.status(292))
-        #expect(found.notAbove.isEmpty)
         expectRefused(.create(path: "/work/app/notes.txt", content: "goodbye"), screen)
         expectRefused(touch, screen)
     }
@@ -654,7 +659,7 @@ struct AgyPromptScreenTests {
     }
 
     @Test func aSubagentsCardIsNotTheConversationsGate() {
-        let card = (AgyScreen.transcript + AgyScreen.card + AgyScreen.promptBox()).joined(separator: "\n")
+        let card = (AgyScreen.transcript + AgyScreen.cards[0] + AgyScreen.promptBox()).joined(separator: "\n")
         let panel = ([
             "main › reviewer", AgyScreen.rule(120), "> 1. Yes, approve", "  2. No, deny", "",
             "  ↑/↓ navigate · 1/2 select · enter confirm · esc cancel", AgyScreen.status(120),
@@ -667,12 +672,72 @@ struct AgyPromptScreenTests {
         }
     }
 
-    /// The card takes no keys while the conversation has a gate of its own,
-    /// which is drawn whole below it.
-    @Test func theConversationsGateUnderACardIsAnswered() {
-        let screen = AgyScreen.command("touch /work/app/one", above: AgyScreen.transcript + AgyScreen.card)
-        expectKeys(touch, screen, approve: ["\n"], deny: walk("DOWN", 4))
-        expectRefused(.command("rm -rf /work/build"), screen)
+    /// The conversation's gate is whole below the card and still takes the
+    /// keys. But the card takes them as soon as that gate is gone, "Yes,
+    /// approve" first, so any of ours that came late would approve what the
+    /// subagent asked.
+    @Test func nothingIsPressedWhileASubagentsCardShows() throws {
+        for (request, screen) in oneOfEach {
+            let frame = PromptScreen.rows(screen).dropFirst(AgyScreen.transcript.count)
+            let read = try [true, false].map { try #require(answer($0, request, screen)) }
+            // Last, all a terminal may keep of a blank row in one.
+            for card in AgyScreen.cards + [[" ┃"]] {
+                // Whole, with only its last row left on the screen, and
+                // with something between it and the gate.
+                for above in [AgyScreen.transcript + card, Array(card.suffix(1)), card + ["", "some text"]] {
+                    let carded = (above + frame).joined(separator: "\n")
+                    expectRefused(request, carded, "\(above), \(request)")
+                    expectRefused(.command("rm -rf /work/build"), carded, "\(above), \(request)")
+                    #expect(AgyPromptScreen.showsGate(carded), "\(above), \(request)")
+                    // One that comes up after the screen was read stops the press.
+                    for answer in read { #expect(!PromptScreen.stillShows(answer, on: carded), "\(above), \(request)") }
+                }
+            }
+        }
+    }
+
+    /// A subagent's question, opened in its panel, is the very frame the
+    /// conversation's own would be. Only what stands above it differs: the
+    /// panel's title, or with more lines than fit, how many there are.
+    @Test func aQuestionInASubagentsPanelIsRefused() throws {
+        let request = Request.question(text: "Go on?", options: ["Approve", "Deny"])
+        func asked(above: [String]) -> String {
+            AgyScreen.question(["Go on?"], ["Approve", "Deny", "Write-in..."], above: above)
+        }
+        let read = try [true, false].map { try #require(answer($0, request, asked(above: AgyScreen.transcript))) }
+        let list = ["  main › reviewer", "  ● worked 12s · 4 steps", "  ID: 1a2b", "  " + AgyScreen.rule(60), "",
+                    "  I will delete /work/build.", ""]
+        for above in [list, list.dropLast(), list.suffix(2) + ["  (18\u{2013}45 of 45 lines)"],
+                      ["  (2\u{2013}2 of 9 lines)"]] {
+            let panel = asked(above: above)
+            expectRefused(request, panel, "\(above)")
+            #expect(AgyPromptScreen.showsGate(panel), "\(above)")
+            for answer in read { #expect(!PromptScreen.stillShows(answer, on: panel), "\(above)") }
+        }
+    }
+
+    /// Both stand right above the gate, so one that begins the screen may
+    /// hide either.
+    @Test func aFrameThatBeginsTheScreenIsRefused() {
+        for (request, screen) in oneOfEach {
+            let frame = PromptScreen.rows(screen).dropFirst(AgyScreen.transcript.count).joined(separator: "\n")
+            expectRefused(request, frame, "\(request)")
+            #expect(AgyPromptScreen.showsGate(frame), "\(request)")
+        }
+    }
+
+    /// What agy puts there for the conversation itself: nothing, how far the
+    /// transcript is scrolled, what waits for a review, or its last line.
+    @Test func whatElseStandsAboveAGateIsNoSubagent() {
+        let right = String(repeating: " ", count: 60)
+        for row in ["", right + "↓ 12 lines · 2 turns", right + "2 artifacts · /artifact to review  ↓ 1 line",
+                    "● Create(/work/x) (ctrl+o to expand)", "  │ quoted", "  the main › idea"] {
+            for (request, screen) in oneOfEach {
+                let frame = PromptScreen.rows(screen).dropFirst(AgyScreen.transcript.count)
+                let shown = (["> do it", row] + frame).joined(separator: "\n")
+                #expect(keys(true, request, shown) == ["\n"], "\(row), \(request)")
+            }
+        }
     }
 
     /// Somebody is writing an amendment: Enter would send it.

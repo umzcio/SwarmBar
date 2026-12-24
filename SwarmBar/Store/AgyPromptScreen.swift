@@ -27,6 +27,12 @@ import Foundation
 /// for one. A command that wraps, a preview cut short, and every gate that
 /// names a tool without its arguments go to the terminal.
 ///
+/// So does any gate while a subagent shows on the screen, in one of two
+/// ways. Its alert stands right above the conversation's gate and takes the
+/// keys the moment that is gone, "Yes, approve" first. Its question, opened
+/// in its panel, is the very frame the conversation's own would be, under
+/// the panel's title or line count.
+///
 /// Only the create gate and the question have been seen on a screen, in
 /// August 2026. The rest is how agy 1.6.1 draws them by its own code, so
 /// nothing here is lenient: a gate drawn any other way is refused.
@@ -45,8 +51,7 @@ import Foundation
 ///   long question or path can spell a whole frame, rule and all, and leave
 ///   only that on the screen.
 /// - the arguments no gate names, such as the directory a command runs in.
-/// - whose prompt it is: a subagent's question, opened in its panel, is
-///   drawn exactly as the conversation's own.
+/// - which conversation is the one open in the terminal.
 ///
 /// So the caller reads the conversation's database after the screen as well
 /// as before it, and presses only if the same one step still waits, for the
@@ -73,13 +78,16 @@ enum AgyPromptScreen {
         -> Result<PromptAnswer, PromptScreen.Refusal> {
         Result { () throws(Refusal) in
             let gate = try gate(on: screen)
+            guard gate.start > 0 else {
+                throw Refusal("the gate begins the screen, which may hide a subagent's prompt above it")
+            }
             let (option, opening) = try option(answering: request, allow: allow, on: gate)
             let step = option < gate.cursor ? "UP" : "DOWN"
             let answer = PromptAnswer(
-                rows: gate.rows, once: [opening],
+                rows: gate.rows, notAbove: subagentRightAbove, once: [opening] + subagentAnywhere,
                 keys: Array(repeating: step, count: abs(option - gate.cursor)) + ["\n"])
             guard PromptScreen.stillShows(answer, on: screen) else {
-                throw Refusal("a second row on the screen opens as the gate's own does")
+                throw Refusal("a card or a subagent's panel shows, or a second row opens as the gate's own does")
             }
             return answer
         }
@@ -89,6 +97,17 @@ enum AgyPromptScreen {
     /// Not while somebody writes an amendment into it, which Enter would send, and
     /// not one taller than the terminal, so a false does not say nothing is asked.
     nonisolated static func showsGate(_ screen: String) -> Bool { (try? gate(on: screen)) != nil }
+
+    /// What a subagent's rows open with, wherever they are: the heavy bar in
+    /// front of each row of its alert, and the title of its panel. The answer
+    /// to a /btw question stands behind the same bar, and there Enter
+    /// dismisses it. The press allows one row to open with any of these or as
+    /// the gate's own does, and the gate's own is that one.
+    private nonisolated static let subagentAnywhere = ["┃", "main › "]
+    /// And only right above the gate: how many lines the panel has, which is
+    /// what is left of it once its title has scrolled away, and the bottom
+    /// edge of an alert in a whole box, should agy draw one.
+    private nonisolated static let subagentRightAbove = ["(", "┗"]
 
     // MARK: - What answers a request
 
@@ -233,6 +252,8 @@ enum AgyPromptScreen {
 
     /// A gate's frame, or a question's.
     private struct Gate {
+        /// The row of the screen its header is on, counted from zero.
+        let start: Int
         /// Its rows, from the header to the last on the screen.
         let rows: [String]
         let header: String
@@ -322,7 +343,7 @@ enum AgyPromptScreen {
             (start, title, body) = (rule - 1, rows[top], min(rule + 2, top - 1)..<(top - 1))
         }
         return Gate(
-            rows: Array(rows[start...]), header: rows[start], title: title, body: Array(rows[body]),
+            start: start, rows: Array(rows[start...]), header: rows[start], title: title, body: Array(rows[body]),
             options: options, cursor: cursor, hint: rows[hint], columns: columns)
     }
 
