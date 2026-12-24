@@ -40,12 +40,19 @@ struct HelperEvent: Sendable {
     /// process is torn down for any reason. The name cannot collide with a
     /// helper event, which never starts with an underscore.
     static let helperExited = "_helper_exited"
+    /// A held request is over: answered, given up on, or let go.
+    static let holdEnded = "hook_resolved"
 }
 
 /// Ceilings on the events one channel may be holding for its reader. An
 /// event line leaves the StdoutBudget once it is queued here, so without
 /// these the helper would decide how much memory the Mac spends queueing
 /// what it pushes faster than the relay takes it.
+///
+/// Each home has a share of its own, because one helper speaks for every
+/// home on its host and any of their owners can send events as fast as they
+/// like. With one ceiling for all of them, a single account could reach it
+/// and take the helper away from everyone else, held requests and all.
 struct EventLimits: Sendable {
     /// One event line. The helper answers a hook body over 256 KB with {}
     /// and never forwards it, and JSON escaping at most sextuples a byte,
@@ -55,19 +62,42 @@ struct EventLimits: Sendable {
     let queuedEvents: Int
     /// Their lines' bytes, summed.
     let queuedBytes: Int
+    /// The most of each that one home's events may be.
+    let homeEvents: Int
+    let homeBytes: Int
 
+    /// A home's share is the whole unless it is given one.
+    init(lineBytes: Int, queuedEvents: Int, queuedBytes: Int, homeEvents: Int? = nil, homeBytes: Int? = nil) {
+        self.lineBytes = lineBytes
+        self.queuedEvents = queuedEvents
+        self.queuedBytes = queuedBytes
+        self.homeEvents = homeEvents ?? queuedEvents
+        self.homeBytes = homeBytes ?? queuedBytes
+    }
+
+    /// Eight homes' worth in all. A home's share takes the most its helper
+    /// lets it send at once twice over (HOME_EVENT_BURST in
+    /// swarmbar-helper.py), and its longest line.
     static let standard = EventLimits(
         lineBytes: 4 * 1024 * 1024,
-        queuedEvents: 1024,
-        queuedBytes: 32 * 1024 * 1024)
+        queuedEvents: 8 * 1024,
+        queuedBytes: 32 * 1024 * 1024,
+        homeEvents: 1024,
+        homeBytes: 4 * 1024 * 1024)
 }
 
-/// What a channel's events are holding, counted when the reader queues one
-/// and released when the event is gone (see EventTicket).
+/// What a channel's events are holding, for each home and in all, counted
+/// when the reader queues one and released when the event is gone (see
+/// EventTicket).
 final class EventBudget: Sendable {
-    private struct State {
+    private struct Share {
         var events = 0
         var bytes = 0
+    }
+    private struct State {
+        var all = Share()
+        /// Homes with something held. Nil is what names no home.
+        var homes: [String?: Share] = [:]
     }
 
     let limits: EventLimits
@@ -77,46 +107,270 @@ final class EventBudget: Sendable {
         self.limits = limits
     }
 
-    /// True, and counted, when one more event of `bytes` fits.
-    func admit(_ bytes: Int) -> Bool {
+    /// Whether one more event of `bytes` fits its home's own share.
+    func hasRoom(_ bytes: Int, home: String?) -> Bool {
+        state.withLock { hasRoom(bytes, home: home, $0) }
+    }
+
+    /// True, and counted, when one more event of `bytes` fits its home's
+    /// share and the whole.
+    func admit(_ bytes: Int, home: String? = nil) -> Bool {
         state.withLock { state in
-            guard bytes <= limits.lineBytes,
-                  state.events < limits.queuedEvents,
-                  state.bytes + bytes <= limits.queuedBytes
+            guard hasRoom(bytes, home: home, state),
+                  state.all.events < limits.queuedEvents,
+                  state.all.bytes + bytes <= limits.queuedBytes
             else { return false }
-            state.events += 1
-            state.bytes += bytes
+            count(bytes, home: home, &state)
             return true
         }
     }
 
-    func release(_ bytes: Int) {
+    /// Counts an event that has a place whatever else is held.
+    func charge(_ bytes: Int, home: String?) {
+        state.withLock { count(bytes, home: home, &$0) }
+    }
+
+    func release(_ bytes: Int, home: String? = nil) {
         state.withLock { state in
-            state.events = max(0, state.events - 1)
-            state.bytes = max(0, state.bytes - bytes)
+            state.all.events = max(0, state.all.events - 1)
+            state.all.bytes = max(0, state.all.bytes - bytes)
+            guard var share = state.homes[home] else { return }
+            share.events -= 1
+            share.bytes -= bytes
+            state.homes[home] = share.events > 0 ? share : nil
         }
     }
 
     var held: (events: Int, bytes: Int) {
-        state.withLock { ($0.events, $0.bytes) }
+        state.withLock { ($0.all.events, $0.all.bytes) }
+    }
+
+    private func hasRoom(_ bytes: Int, home: String?, _ state: borrowing State) -> Bool {
+        let share = state.homes[home] ?? Share()
+        return bytes <= limits.lineBytes && share.events < limits.homeEvents
+            && share.bytes + bytes <= limits.homeBytes
+    }
+
+    private func count(_ bytes: Int, home: String?, _ state: inout State) {
+        state.all.events += 1
+        state.all.bytes += bytes
+        state.homes[home, default: Share()].events += 1
+        state.homes[home, default: Share()].bytes += bytes
     }
 }
 
 /// One admitted event's share of its budget, given back when the last copy
-/// of the event is released: when the stream drops it, or when its reader
+/// of the event is released: when the queue drops it, or when its reader
 /// has handled it and let it go. Tying the count to the event's own life
 /// means nothing has to remember to release it.
 final class EventTicket: Sendable {
     private let budget: EventBudget
     private let bytes: Int
+    private let home: String?
 
-    init(budget: EventBudget, bytes: Int) {
+    init(budget: EventBudget, bytes: Int, home: String? = nil) {
         self.budget = budget
         self.bytes = bytes
+        self.home = home
     }
 
     deinit {
-        budget.release(bytes)
+        budget.release(bytes, home: home)
+    }
+}
+
+/// The events of one channel on their way to the relay, across every helper
+/// process it runs. Each home's stay in the order they came, and the homes
+/// take turns: the relay reads the sending home's state for each event, in
+/// files that home sizes, and in one line a home with a few hundred slow
+/// ones queued kept every other home's held request from the screen for
+/// minutes.
+final class EventQueue: Sendable {
+    /// What the queue has to know of an event line, read off it by the
+    /// channel's reader. A home or an id longer than any real one is none at
+    /// all, since the queue remembers both.
+    struct Arrival: Sendable {
+        let name: String
+        let home: String?
+        let rid: String?
+        let held: Bool
+
+        init(name: String, home: String? = nil, rid: String? = nil, held: Bool = false) {
+            self.name = name
+            self.home = home.flatMap { $0.utf8.count <= RemoteMirror.maxRemotePathBytes ? $0 : nil }
+            self.rid = rid.flatMap { $0.utf8.count <= EventQueue.maxRequestIDBytes ? $0 : nil }
+            self.held = held
+        }
+    }
+
+    enum Outcome: Equatable {
+        case queued
+        /// Its home already has as much as one home may, so that home goes
+        /// without it and no other does. `letGo` is the held request the
+        /// helper is now waiting on for nothing, which has to be answered
+        /// {} or its agent waits out the hold.
+        case dropped(letGo: String?)
+        /// Nothing the relay could act on.
+        case ignored
+        /// Past what the queue holds, and no one home's doing.
+        case overflowed
+    }
+
+    /// The helper's own are 32 characters, and it relays none over 64.
+    static let maxRequestIDBytes = 128
+    /// Held requests remembered for one home, twice what a helper holds for
+    /// it at once. Past that the oldest are ones whose end was lost.
+    static let maxAskingPerHome = 64
+    /// And for all of them together, which is more homes with a full set
+    /// waiting than any host has. Each keeps a place for its end, so this
+    /// and the size of one bound what can be queued past the limits.
+    static let maxAsking = 2048
+    /// The line that ends one holds its id and its home's path.
+    static let maxHoldEndBytes = 16 * 1024
+
+    let budget: EventBudget
+
+    private struct State {
+        /// The newest helper process to have gone, while the relay has yet
+        /// to hear of it.
+        var exited: HelperEvent?
+        var exitedGeneration = 0
+        /// Queued events by home, oldest first, and whose turn is next.
+        var lines: [String?: [HelperEvent]] = [:]
+        var turns: [String?] = []
+        /// Held requests the relay was given and not yet the end of, by
+        /// home, oldest first.
+        var asking: [String: [String]] = [:]
+        var finished = false
+
+        mutating func append(_ event: HelperEvent, home: String?) {
+            if lines[home] == nil { turns.append(home) }
+            lines[home, default: []].append(event)
+        }
+
+        mutating func next() -> HelperEvent? {
+            if let exited {
+                self.exited = nil
+                return exited
+            }
+            guard !turns.isEmpty else { return nil }
+            let home = turns.removeFirst()
+            guard var line = lines.removeValue(forKey: home), !line.isEmpty else { return nil }
+            let event = line.removeFirst()
+            if !line.isEmpty {
+                lines[home] = line
+                turns.append(home)
+            }
+            return event
+        }
+
+        /// Remembers a held request. False when there are too many in all
+        /// for this to be a real host.
+        mutating func ask(_ rid: String, home: String) -> Bool {
+            var requests = asking[home] ?? []
+            guard !requests.contains(rid) else { return true }
+            requests = requests.suffix(EventQueue.maxAskingPerHome - 1) + [rid]
+            asking[home] = requests
+            return asking.values.reduce(0) { $0 + $1.count } <= EventQueue.maxAsking
+        }
+
+        /// Forgets a held request that is over, and says whose it was. The
+        /// home a helper names is only where to look first: an older helper
+        /// names none.
+        mutating func settle(_ rid: String, named: String?) -> String? {
+            let home = named.flatMap { asking[$0]?.contains(rid) == true ? $0 : nil }
+                ?? asking.first { $0.value.contains(rid) }?.key
+            guard let home else { return nil }
+            let rest = asking[home]?.filter { $0 != rid } ?? []
+            asking[home] = rest.isEmpty ? nil : rest
+            return home
+        }
+    }
+    private let state = Mutex(State())
+    /// Rung when there is something to take. One ring is kept while nobody
+    /// is waiting, so none is ever missed.
+    private let bell: AsyncStream<Void>
+    private let ring: AsyncStream<Void>.Continuation
+
+    init(limits: EventLimits) {
+        budget = EventBudget(limits: limits)
+        (bell, ring) = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
+    }
+
+    /// Takes one event line from a helper process.
+    func offer(_ line: Data, _ arrival: Arrival, generation: Int) -> Outcome {
+        let outcome = state.withLock { state -> Outcome in
+            // Its process has gone since, and whatever it held with it.
+            guard generation > state.exitedGeneration else { return .ignored }
+            let home: String?
+            if arrival.name == HelperEvent.holdEnded {
+                // Never refused: the row would go on offering Approve for a
+                // request that is over. It costs a flood nothing it had not
+                // paid for, since there is one for each held request the
+                // relay was given. For any other there is nothing to end.
+                guard let rid = arrival.rid, let asker = state.settle(rid, named: arrival.home) else {
+                    return .ignored
+                }
+                guard line.count <= Self.maxHoldEndBytes else { return .overflowed }
+                home = asker
+                budget.charge(line.count, home: home)
+            } else {
+                home = arrival.home
+                // Held for an answer that could never name it.
+                if arrival.held, arrival.rid == nil { return .ignored }
+                guard budget.hasRoom(line.count, home: home) else {
+                    return home == nil ? .overflowed : .dropped(letGo: arrival.held ? arrival.rid : nil)
+                }
+                if arrival.held, let rid = arrival.rid, let home, !state.ask(rid, home: home) {
+                    return .overflowed
+                }
+                guard budget.admit(line.count, home: home) else { return .overflowed }
+            }
+            state.append(HelperEvent(
+                name: arrival.name, payload: line, generation: generation,
+                ticket: EventTicket(budget: budget, bytes: line.count, home: home)), home: home)
+            return .queued
+        }
+        if outcome == .queued { ring.yield() }
+        return outcome
+    }
+
+    /// A helper process has gone, and everything it was holding with it. The
+    /// relay hears that next, ahead of whatever is queued, so no row goes on
+    /// offering an answer to it. What it had queued goes: the relay takes no
+    /// event from a process it knows is gone, and would otherwise read the
+    /// mirror for each one first.
+    func helperExited(generation: Int) {
+        state.withLock { state in
+            state.exitedGeneration = max(state.exitedGeneration, generation)
+            state.exited = HelperEvent(
+                name: HelperEvent.helperExited, payload: Data(), generation: state.exitedGeneration)
+            state.lines = [:]
+            state.turns = []
+            state.asking = [:]
+        }
+        ring.yield()
+    }
+
+    /// No more events will come. What is queued is still handed over.
+    func finish() {
+        state.withLock { $0.finished = true }
+        ring.finish()
+    }
+
+    /// The next event, waiting for one. Nil once there will be no more, or
+    /// when the task asking is cancelled.
+    func next() async -> HelperEvent? {
+        while true {
+            let (event, finished) = state.withLock { ($0.next(), $0.finished) }
+            if let event { return event }
+            if finished { return nil }
+            var rings = bell.makeAsyncIterator()
+            guard await rings.next() != nil else {
+                // Finished, perhaps with an event queued since the look above.
+                return Task.isCancelled ? nil : state.withLock { $0.next() }
+            }
+        }
     }
 }
 
@@ -410,7 +664,7 @@ actor SSHChannel {
     /// Events from every process this channel runs, across restarts, for
     /// the channel's whole life.
     nonisolated let events: AsyncStream<HelperEvent>
-    private nonisolated let eventSink: AsyncStream<HelperEvent>.Continuation
+    private nonisolated let eventQueue: EventQueue
 
     /// The most stdout a helper may have in flight without ending a line.
     /// The reply line is the largest thing an honest helper sends, so this
@@ -428,8 +682,15 @@ actor SSHChannel {
     static let loggedStrayLines = 4
     private nonisolated let log: @Sendable (String) -> Void
     /// Shared by every process this channel runs, since `events` outlives
-    /// each one and what an exited helper queued is still held.
-    nonisolated let eventBudget: EventBudget
+    /// each one and an event being handled is still held when its helper
+    /// has gone.
+    nonisolated var eventBudget: EventBudget { eventQueue.budget }
+    /// Held requests being let go because nobody will see them.
+    private var lettingGo = 0
+    /// The most of those at once. A helper holds 32 for a home, so this is
+    /// eight homes flooding together, and it is what keeps a host that sends
+    /// held requests without end from having the Mac answer without end.
+    static let maxLettingGo = 256
 
     /// `log` is for tests, which count what a helper can make it write.
     init(
@@ -439,13 +700,14 @@ actor SSHChannel {
     ) {
         self.launch = launch
         self.stdoutAllowance = StdoutAllowance(limit: stdoutLimit)
-        self.eventBudget = EventBudget(limits: eventLimits)
         self.log = log
-        (events, eventSink) = AsyncStream.makeStream(of: HelperEvent.self)
+        let queue = EventQueue(limits: eventLimits)
+        eventQueue = queue
+        events = AsyncStream { await queue.next() }
     }
 
     deinit {
-        eventSink.finish()
+        eventQueue.finish()
         chunkSink?.finish()
         reader?.cancel()
         process?.terminate()
@@ -635,7 +897,7 @@ actor SSHChannel {
 
     var currentBackoff: Int { Self.backoffSeconds(afterFailures: failures) }
 
-    private var label: String {
+    private nonisolated var label: String {
         switch launch {
         case .ssh(let alias, _): alias
         case .local: "the local helper"
@@ -716,7 +978,7 @@ actor SSHChannel {
         reader = Task.detached { [weak self] in
             defer { budget.end() }
             var lines = LineSplitter()
-            var strays = 0
+            var heard = Heard(generation: generation)
             for await chunk in chunks {
                 lines.append(chunk)
                 // Asked before every line and not only between chunks: one
@@ -724,8 +986,7 @@ actor SSHChannel {
                 // hands over the rest of a torn-down process's chunks
                 // whether anyone wants them or not.
                 while !Task.isCancelled, let line = lines.next() {
-                    guard let self, await self.route(line, generation: generation, strays: &strays)
-                    else { return }
+                    guard let self, await self.route(line, &heard) else { return }
                     budget.release(line.count + 1)
                 }
                 if Task.isCancelled { return }
@@ -740,40 +1001,66 @@ actor SSHChannel {
         }
     }
 
+    /// What one process's reader has met so far.
+    private struct Heard {
+        let generation: Int
+        var strays = 0
+        var droppedEvents = false
+    }
+
     /// Sends one line where it belongs, off the actor. False when the
     /// process that sent it is finished with and its reader should stop.
-    private nonisolated func route(_ line: Data, generation: Int, strays: inout Int) async -> Bool {
+    private nonisolated func route(_ line: Data, _ heard: inout Heard) async -> Bool {
+        let generation = heard.generation
         switch Self.frame(of: line) {
         case .response(let id, let ok):
             if await deliver(Reply(line: line, ok: ok, generation: generation), id: id) { return true }
-        case .event(let name):
-            // An event line past its own ceiling, or one more than the queue
-            // may hold, is a helper pushing faster or bigger than anything
-            // honest does. Like an endless line, it ends this process rather
-            // than being dropped quietly: a dropped hook would leave its
-            // agent waiting out the whole hold.
-            guard eventBudget.admit(line.count) else {
+        case .event(let arrival):
+            switch eventQueue.offer(line, arrival, generation: generation) {
+            case .queued, .ignored:
+                return true
+            case .dropped(let request):
+                if !heard.droppedEvents {
+                    heard.droppedEvents = true
+                    log("SwarmBar: \(label): events from \(DisplayText.line(arrival.home ?? "")) come faster "
+                        + "than they are handled, so some are dropped")
+                }
+                // Not left to run out: the helper would hold its agent for
+                // an answer no one here can be asked for.
+                if let request { await letGo(request, generation: generation) }
+                return true
+            case .overflowed:
                 await eventsOverflowed(generation: generation)
                 return false
             }
-            let ticket = EventTicket(budget: eventBudget, bytes: line.count)
-            eventSink.yield(HelperEvent(
-                name: name, payload: line, generation: generation, ticket: ticket))
-            return true
         case .unrouted:
             break
         }
         // Nobody is waiting on it: an answer to nothing, a greeting the
         // login shell printed, a request the helper could not parse.
-        strays += 1
-        if strays <= Self.loggedStrayLines {
+        heard.strays += 1
+        if heard.strays <= Self.loggedStrayLines {
             log("SwarmBar: unrouted helper line: \(String(decoding: line.prefix(200), as: UTF8.self))")
-        } else if strays == Self.loggedStrayLines + 1 {
+        } else if heard.strays == Self.loggedStrayLines + 1 {
             log("SwarmBar: more unrouted helper lines, not logged")
         }
-        guard strays > Self.maxStrayLines else { return true }
+        guard heard.strays > Self.maxStrayLines else { return true }
         await sentStrayLines(generation: generation)
         return false
+    }
+
+    /// Answers a held request nobody here will see with {}, so its agent
+    /// falls back to its own prompt now rather than when the hold runs out.
+    /// Only while the process holding it runs: `request` starts one when
+    /// there is none, and a new one has never heard of it.
+    private func letGo(_ rid: String, generation: Int) {
+        guard lettingGo < Self.maxLettingGo else { return }
+        lettingGo += 1
+        Task {
+            defer { lettingGo -= 1 }
+            guard generation == self.generation, process?.isRunning == true else { return }
+            _ = try? await request("hook_reply", ["rid": .string(rid), "body": .object([:])])
+        }
     }
 
     /// The helper sent more than the ceiling without ending a line. Counted
@@ -792,9 +1079,10 @@ actor SSHChannel {
         noteFailure("\(label) sent output SwarmBar can't read")
     }
 
-    /// The helper pushed an event line past `EventLimits.lineBytes`, or
-    /// more events than the queue holds. The same failure as an endless
-    /// line: the process goes and the next one waits out the backoff.
+    /// The helper pushed more events than the queue holds, and no one home
+    /// is behind it, or an event for nobody past what one may be. The same
+    /// failure as an endless line: the process goes and the next one waits
+    /// out the backoff.
     private func eventsOverflowed(generation: Int) {
         guard generation == self.generation, process != nil else { return }
         noteFailure("\(label) sent events faster than SwarmBar handles them")
@@ -802,7 +1090,7 @@ actor SSHChannel {
 
     private enum Frame {
         case response(Int, ok: Bool)
-        case event(String)
+        case event(EventQueue.Arrival)
         case unrouted
     }
 
@@ -810,6 +1098,24 @@ actor SSHChannel {
         let id: Int?
         let event: String?
         let ok: Bool?
+        /// An event's, for the queue. One of another type is left out
+        /// rather than costing the line, since a reply may use the name for
+        /// something else.
+        let home: String?
+        let rid: String?
+        let held: Bool?
+
+        enum CodingKeys: CodingKey { case id, event, ok, home, rid, held }
+
+        init(from decoder: Decoder) throws {
+            let line = try decoder.container(keyedBy: CodingKeys.self)
+            id = try line.decodeIfPresent(Int.self, forKey: .id)
+            event = try line.decodeIfPresent(String.self, forKey: .event)
+            ok = try line.decodeIfPresent(Bool.self, forKey: .ok)
+            home = try? line.decodeIfPresent(String.self, forKey: .home)
+            rid = try? line.decodeIfPresent(String.self, forKey: .rid)
+            held = try? line.decodeIfPresent(Bool.self, forKey: .held)
+        }
     }
 
     private nonisolated static func frame(of line: Data) -> Frame {
@@ -817,7 +1123,10 @@ actor SSHChannel {
             return .unrouted
         }
         if let id = envelope.id { return .response(id, ok: envelope.ok == true) }
-        if let event = envelope.event { return .event(event) }
+        if let event = envelope.event {
+            return .event(.init(
+                name: event, home: envelope.home, rid: envelope.rid, held: envelope.held == true))
+        }
         return .unrouted
     }
 
@@ -862,8 +1171,7 @@ actor SSHChannel {
             // must stop offering answers to it now, not when a hold window
             // runs out. Said here because every way a process ends, a
             // crash, a timeout or a shutdown, comes through here.
-            eventSink.yield(HelperEvent(
-                name: HelperEvent.helperExited, payload: Data(), generation: generation))
+            eventQueue.helperExited(generation: generation)
         }
         output?.readabilityHandler = nil
         errorOutput?.readabilityHandler = nil

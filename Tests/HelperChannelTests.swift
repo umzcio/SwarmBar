@@ -28,11 +28,15 @@ private func localHelper() throws -> HelperLaunch {
 /// `lines` writes `text` as a line `count` times before it answers, and
 /// `strays` answers to `count` requests nobody made. `defer` is answered
 /// only by the next `flush`. `junkflood` writes one line that is nothing,
-/// then floods without ever answering.
+/// then floods without ever answering. `hooks` pushes `count` events from
+/// `home`, held or not, and `homes` one from each of `count` homes;
+/// `hooksanddie` exits after them. `replies` says what `hook_reply` brought.
 private func scriptedHelper() throws -> HelperLaunch {
     let source = """
     import json, sys, time
-    deferred = []
+    deferred, replies = [], []
+    def hook(home, n, held):
+        return json.dumps({"event": "hook", "home": home, "rid": "%s-%d" % (home, n), "held": held}) + "\\n"
     for line in sys.stdin:
         request = json.loads(line)
         command = request.get("cmd")
@@ -47,6 +51,18 @@ private func scriptedHelper() throws -> HelperLaunch {
         if command == "strays":
             for n in range(request["count"]):
                 print(json.dumps({"ok": True, "id": 900000 + n}))
+        if command in ("hooks", "hooksanddie"):
+            sys.stdout.write("".join(hook(request["home"], n, request["held"]) for n in range(request["count"])))
+        if command == "hooksanddie":
+            sys.stdout.flush()
+            sys.exit(0)
+        if command == "homes":
+            sys.stdout.write("".join(hook("/home/%d" % n, 0, False) for n in range(request["count"])))
+        if command == "hook_reply":
+            replies.append({"rid": request["rid"], "body": request["body"]})
+        if command == "replies":
+            print(json.dumps({"ok": True, "id": request["id"], "replies": replies}), flush=True)
+            continue
         if command == "junkflood":
             sys.stdout.write("junk\\n")
             while True:
@@ -675,6 +691,103 @@ struct HelperChannelTests {
             return true
         }
         #expect(channel.eventBudget.held == (0, 0))
+        await channel.shutdown()
+    }
+
+    private struct Replies: Decodable {
+        struct Entry: Decodable, Equatable {
+            let rid: String
+            let body: JSONValue
+        }
+        let replies: [Entry]
+    }
+
+    private func replies(_ channel: SSHChannel) async throws -> [Replies.Entry] {
+        try JSONDecoder().decode(Replies.self, from: try await channel.request("replies")).replies
+    }
+
+    private func home(of event: HelperEvent?) -> String? {
+        event.flatMap { (try? JSONSerialization.jsonObject(with: $0.payload)) as? [String: Any] }?["home"] as? String
+    }
+
+    private let oneHomeInEight = EventLimits(
+        lineBytes: 64 * 1024, queuedEvents: 400, queuedBytes: 4 * 1024 * 1024,
+        homeEvents: 50, homeBytes: 512 * 1024)
+
+    /// One account on a host watched for all of them could end the helper
+    /// for everyone by sending events faster than they were handled. Here
+    /// none is handled until the flood is over, as slow as a relay can be,
+    /// and the helper is one that limits nothing itself.
+    @Test("a flood from one home costs that home alone, and another's request is still answered",
+          .enabled(if: pythonAvailable), .timeLimit(.minutes(1)))
+    func oneHomesFloodCostsItAlone() async throws {
+        let log = LogRecorder()
+        let channel = SSHChannel(launch: try scriptedHelper(), eventLimits: oneHomeInEight, log: log.log)
+        let a = "/home/a", b = "/home/b"
+        func push(_ home: String, _ count: Int, held: Bool) async throws {
+            _ = try await channel.request(
+                "hooks", ["home": .string(home), "count": .int(count), "held": .bool(held)])
+        }
+        try await push(a, 5_000, held: false)
+        try await push(a, 100, held: true)
+        try await push(b, 1, held: true)
+        #expect(await channel.generation == 1)
+        #expect(await channel.reachability == .reachable)
+        #expect(await channel.currentBackoff == 1)
+        #expect(channel.eventBudget.held.events == 51)
+
+        // Every held request among what was dropped is let go, so that no
+        // agent waits out the hold for an answer nobody was asked for.
+        await settle { (try? await replies(channel).count) == 100 }
+        let letGo = try await replies(channel)
+        #expect(Set(letGo.map(\.rid)) == Set((0..<100).map { "\(a)-\($0)" }))
+        #expect(letGo.allSatisfy { $0.body == .object([:]) })
+        #expect(log.lines.count == 1, "\(log.lines)")
+
+        // The other home's is the relay's second event, not its fifty-first.
+        var events = channel.events.makeAsyncIterator()
+        #expect(home(of: await events.next()) == a)
+        #expect(home(of: await events.next()) == b)
+        let answer = JSONValue.object(["decision": .string("allow")])
+        try await channel.sendHookReply(rid: "\(b)-0", body: answer)
+        #expect(try await replies(channel).last == .init(rid: "\(b)-0", body: answer))
+        #expect(await channel.generation == 1)
+        await channel.shutdown()
+    }
+
+    /// No home is past its share, so nobody can be asked to go without.
+    @Test("events from more homes than the queue holds tear the helper down",
+          .enabled(if: pythonAvailable), .timeLimit(.minutes(1)))
+    func tooManyHomesAreCutOff() async throws {
+        let channel = SSHChannel(launch: try scriptedHelper(), eventLimits: oneHomeInEight, log: { _ in })
+        await #expect {
+            _ = try await channel.request("homes", ["count": .int(1_000)], timeout: .seconds(20))
+        } throws: { error in
+            guard case SSHChannelError.closed = error else { return false }
+            return true
+        }
+        #expect(await channel.currentBackoff == 2)
+        // What it had queued went with it, and the relay hears that first.
+        #expect(channel.eventBudget.held == (0, 0))
+        var events = channel.events.makeAsyncIterator()
+        #expect(await events.next()?.name == HelperEvent.helperExited)
+        await channel.shutdown()
+    }
+
+    /// A request needs a helper and starts one when there is none, which
+    /// would never have heard of what is being let go.
+    @Test("letting a request go never starts another helper", .enabled(if: pythonAvailable))
+    func lettingGoStartsNothing() async throws {
+        let channel = SSHChannel(launch: try scriptedHelper(), eventLimits: oneHomeInEight, log: { _ in })
+        await #expect(throws: SSHChannelError.self) {
+            _ = try await channel.request(
+                "hooksanddie", ["home": .string("/home/a"), "count": .int(200), "held": .bool(true)],
+                timeout: .seconds(20))
+        }
+        await settle { channel.stdoutAllowance.readers == 0 }
+        for _ in 0..<50 { await Task.yield() }
+        #expect(await channel.waitingRequests == 0)
+        #expect(await channel.generation == 1)
         await channel.shutdown()
     }
 

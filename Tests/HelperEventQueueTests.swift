@@ -1,0 +1,277 @@
+import Foundation
+import Synchronization
+import Testing
+@testable import SwarmBar
+
+/// The line between a host's helper and the relay. One home's events may
+/// cost that home alone: every rule here has another home, or the relay's
+/// next event, on the other side of it.
+///
+/// A lost event would leave a test waiting for it, so each has a limit.
+@Suite("Helper event queue", .timeLimit(.minutes(1)))
+struct HelperEventQueueTests {
+    private let limits = EventLimits(
+        lineBytes: 1_000, queuedEvents: 40, queuedBytes: 20_000, homeEvents: 10, homeBytes: 5_000)
+
+    private func hook(_ home: String?, rid: String? = nil, held: Bool = false) -> EventQueue.Arrival {
+        .init(name: "hook", home: home, rid: rid, held: held)
+    }
+
+    private func end(_ rid: String, home: String? = nil) -> EventQueue.Arrival {
+        .init(name: "hook_resolved", home: home, rid: rid)
+    }
+
+    /// A line that says which one it is, so what comes out can be told apart.
+    private func line(_ label: String, bytes: Int = 0) -> Data {
+        Data(label.utf8) + Data(count: max(0, bytes - label.utf8.count))
+    }
+
+    private func labels(_ queue: EventQueue, _ count: Int) async -> [String] {
+        var taken: [String] = []
+        for _ in 0..<count {
+            guard let event = await queue.next() else { break }
+            taken.append(event.payload.isEmpty ? event.name : String(decoding: event.payload, as: UTF8.self))
+        }
+        return taken
+    }
+
+    @Test("a home past its share loses its own events, and another home's come next")
+    func aFloodingHomePaysAlone() async {
+        let queue = EventQueue(limits: limits)
+        for n in 0..<10 {
+            #expect(queue.offer(line("a\(n)"), hook("/home/a", rid: "a\(n)"), generation: 1) == .queued)
+        }
+        for n in 10..<200 {
+            #expect(queue.offer(line("a\(n)"), hook("/home/a", rid: "a\(n)"), generation: 1)
+                == .dropped(letGo: nil))
+        }
+        // The helper is waiting on a held one, so it has to hear {}.
+        #expect(queue.offer(line("ah"), hook("/home/a", rid: "ah", held: true), generation: 1)
+            == .dropped(letGo: "ah"))
+
+        #expect(queue.offer(line("b0"), hook("/home/b", rid: "b0", held: true), generation: 1) == .queued)
+        #expect(await labels(queue, 11) == ["a0", "b0"] + (1..<10).map { "a\($0)" })
+        // Handled, they leave the home its share again.
+        #expect(queue.budget.held == (0, 0))
+        #expect(queue.offer(line("a"), hook("/home/a"), generation: 1) == .queued)
+    }
+
+    @Test("a home's share is bounded in bytes too, and one line past the ceiling costs its home only")
+    func aHomePaysForItsBytes() {
+        let queue = EventQueue(limits: limits)
+        for _ in 0..<5 {
+            #expect(queue.offer(line("a", bytes: 1_000), hook("/home/a"), generation: 1) == .queued)
+        }
+        #expect(queue.offer(line("a", bytes: 1), hook("/home/a"), generation: 1) == .dropped(letGo: nil))
+        #expect(queue.offer(line("b", bytes: 1_001), hook("/home/b", rid: "r", held: true), generation: 1)
+            == .dropped(letGo: "r"))
+        #expect(queue.offer(line("b", bytes: 1_000), hook("/home/b"), generation: 1) == .queued)
+        #expect(queue.budget.held == (6, 6_000))
+    }
+
+    /// Nothing the helper says puts these down to anyone, so past the share
+    /// it is the helper that is broken.
+    @Test("events naming no home share one place, and past it the queue overflows")
+    func namelessEventsOverflow() {
+        let queue = EventQueue(limits: limits)
+        for _ in 0..<10 {
+            #expect(queue.offer(line("x"), hook(nil), generation: 1) == .queued)
+        }
+        #expect(queue.offer(line("x"), hook(nil), generation: 1) == .overflowed)
+        #expect(queue.offer(line("b"), hook("/home/b"), generation: 1) == .queued)
+        #expect(EventQueue(limits: limits).offer(line("x", bytes: 1_001), hook(nil), generation: 1) == .overflowed)
+        // A name no home could have is no name: the queue would keep it.
+        let long = String(repeating: "x", count: RemoteMirror.maxRemotePathBytes + 1)
+        #expect(queue.offer(line("x"), hook(long), generation: 1) == .overflowed)
+    }
+
+    @Test("more than the queue holds with every home inside its share overflows it")
+    func manyHomesOverflow() {
+        let queue = EventQueue(limits: limits)
+        for n in 0..<40 {
+            #expect(queue.offer(line("x"), hook("/home/\(n)"), generation: 1) == .queued)
+        }
+        #expect(queue.offer(line("x"), hook("/home/new"), generation: 1) == .overflowed)
+        #expect(queue.budget.held.events == 40)
+    }
+
+    /// Losing it would leave a row offering Approve for a request that is
+    /// over, so nothing its own home or any other has queued keeps it out.
+    @Test("the end of a hold always gets through, behind its request")
+    func theEndOfAHoldAlwaysFits() async {
+        let queue = EventQueue(limits: limits)
+        #expect(queue.offer(line("ask"), hook("/home/a", rid: "r1", held: true), generation: 1) == .queued)
+        for home in ["/home/a", "/home/b", "/home/c", "/home/d"] {
+            for _ in 0..<20 { _ = queue.offer(line("."), hook(home), generation: 1) }
+        }
+        #expect(queue.budget.held.events == 40)
+        #expect(queue.offer(line("end"), end("r1", home: "/home/a"), generation: 1) == .queued)
+        #expect(queue.budget.held.events == 41)
+        let order = await labels(queue, 41)
+        #expect(order.first == "ask")
+        #expect(order.last == "end")
+        #expect(queue.budget.held == (0, 0))
+    }
+
+    /// Helpers before this one left the home out of it.
+    @Test("an end that names no home counts against the home that asked")
+    func anUnnamedEndIsTheAskersOwn() async {
+        let queue = EventQueue(limits: limits)
+        _ = queue.offer(line("a ask"), hook("/home/a", rid: "ra", held: true), generation: 1)
+        _ = queue.offer(line("b ask"), hook("/home/b", rid: "rb", held: true), generation: 1)
+        _ = queue.offer(line("b more"), hook("/home/b"), generation: 1)
+        #expect(queue.offer(line("b end"), end("rb"), generation: 1) == .queued)
+        // Filed with b's own, so it stays behind all of them.
+        #expect(await labels(queue, 4) == ["a ask", "b ask", "b more", "b end"])
+    }
+
+    @Test("an end to a request the relay was never told of says nothing and takes no room")
+    func aStrayEndIsDropped() {
+        let queue = EventQueue(limits: limits)
+        for n in 0..<500 {
+            #expect(queue.offer(line("."), end("r\(n)"), generation: 1) == .ignored)
+        }
+        // A request that was itself dropped, and one never held.
+        for _ in 0..<10 { _ = queue.offer(line("."), hook("/home/a"), generation: 1) }
+        #expect(queue.offer(line("."), hook("/home/a", rid: "lost", held: true), generation: 1)
+            == .dropped(letGo: "lost"))
+        #expect(queue.offer(line("."), end("lost", home: "/home/a"), generation: 1) == .ignored)
+        _ = queue.offer(line("."), hook("/home/b", rid: "status", held: false), generation: 1)
+        #expect(queue.offer(line("."), end("status", home: "/home/b"), generation: 1) == .ignored)
+        #expect(queue.budget.held.events == 11)
+        // And each ends once.
+        _ = queue.offer(line("."), hook("/home/b", rid: "r", held: true), generation: 1)
+        #expect(queue.offer(line("."), end("r"), generation: 1) == .queued)
+        #expect(queue.offer(line("."), end("r"), generation: 1) == .ignored)
+    }
+
+    /// It has a place past every limit, so a host must not be able to fill
+    /// that place with whatever it likes.
+    @Test("an end too long to be one breaks the helper off")
+    func anOversizedEndOverflows() {
+        let queue = EventQueue(limits: .standard)
+        _ = queue.offer(line("."), hook("/home/a", rid: "r", held: true), generation: 1)
+        #expect(queue.offer(line("end", bytes: EventQueue.maxHoldEndBytes + 1), end("r"), generation: 1)
+            == .overflowed)
+        // The longest path a home can have, escaped, still fits.
+        #expect(EventQueue.maxHoldEndBytes > 3 * RemoteMirror.maxRemotePathBytes + 200)
+    }
+
+    @Test("a held request nobody could answer is not queued")
+    func aHeldRequestNeedsAnID() {
+        let queue = EventQueue(limits: limits)
+        #expect(queue.offer(line("."), hook("/home/a", rid: nil, held: true), generation: 1) == .ignored)
+        let long = String(repeating: "r", count: EventQueue.maxRequestIDBytes + 1)
+        #expect(queue.offer(line("."), hook("/home/a", rid: long, held: true), generation: 1) == .ignored)
+    }
+
+    /// A helper whose ends were lost, or that never sends them, must not
+    /// have the Mac remember its requests without end, nor stop a home from
+    /// asking once it has.
+    @Test("the requests remembered for a home are bounded, the newest kept")
+    func rememberedRequestsAreBounded() async {
+        let queue = EventQueue(limits: limits)
+        let asked = EventQueue.maxAskingPerHome + 5
+        for n in 0..<asked {
+            #expect(queue.offer(line("."), hook("/home/a", rid: "r\(n)", held: true), generation: 1) == .queued)
+            _ = await queue.next()
+        }
+        #expect(queue.offer(line("."), end("r0"), generation: 1) == .ignored)
+        #expect(queue.offer(line("."), end("r\(asked - 1)"), generation: 1) == .queued)
+        // Across homes there is a bound as well, which no real host reaches.
+        let many = EventQueue(limits: limits)
+        for n in 0..<EventQueue.maxAsking {
+            #expect(many.offer(line("."), hook("/home/\(n)", rid: "r", held: true), generation: 1) == .queued)
+            _ = await many.next()
+        }
+        #expect(many.offer(line("."), hook("/home/new", rid: "r", held: true), generation: 1) == .overflowed)
+    }
+
+    /// Its holds went with it, so every row waiting on one is wrong until
+    /// the relay hears, and nothing it had queued can change that.
+    @Test("an exited helper is the relay's next event, and what it had queued is gone")
+    func anExitComesFirst() async {
+        let queue = EventQueue(limits: limits)
+        for n in 0..<10 {
+            _ = queue.offer(line("a\(n)"), hook("/home/a", rid: "a\(n)", held: true), generation: 1)
+        }
+        queue.helperExited(generation: 1)
+        #expect(queue.budget.held == (0, 0))
+        // A line its reader was still on.
+        #expect(queue.offer(line("late"), hook("/home/a", rid: "late", held: true), generation: 1) == .ignored)
+        // The next helper's come after it, and its own requests start anew.
+        #expect(queue.offer(line("new"), hook("/home/a", rid: "n", held: true), generation: 2) == .queued)
+        #expect(queue.offer(line("."), end("a0"), generation: 2) == .ignored)
+        let exited = await queue.next()
+        #expect(exited?.name == HelperEvent.helperExited)
+        #expect(exited?.generation == 1)
+        #expect(await labels(queue, 1) == ["new"])
+        // Two exits with nobody reading are told as one, the newest.
+        queue.helperExited(generation: 2)
+        queue.helperExited(generation: 3)
+        #expect(await queue.next()?.generation == 3)
+        _ = queue.offer(line("last"), hook("/home/a"), generation: 4)
+        #expect(await labels(queue, 1) == ["last"])
+    }
+
+    @Test("a reader waits for the next event, and ends with the queue or its own task")
+    func aReaderWaits() async {
+        let queue = EventQueue(limits: limits)
+        let reader = Task { await queue.next()?.payload }
+        try? await Task.sleep(for: .milliseconds(20))
+        _ = queue.offer(line("one"), hook("/home/a"), generation: 1)
+        #expect(await reader.value == line("one"))
+
+        let cancelled = Task { await queue.next() == nil }
+        try? await Task.sleep(for: .milliseconds(20))
+        cancelled.cancel()
+        #expect(await cancelled.value)
+
+        let other = EventQueue(limits: limits)
+        _ = other.offer(line("kept"), hook("/home/a"), generation: 1)
+        other.finish()
+        // What was queued is still handed over, then the end.
+        #expect(await other.next()?.payload == line("kept"))
+        #expect(await other.next() == nil)
+    }
+
+    /// A number from the bundled helper, written there as a product.
+    private func helperConstant(_ name: String) throws -> Int {
+        let script = try #require(Bundle.main.url(forResource: "swarmbar-helper", withExtension: "py"))
+        let source = try String(contentsOf: script, encoding: .utf8)
+        let line = try #require(source.split(separator: "\n").first { $0.hasPrefix(name + " = ") })
+        return try line.dropFirst(name.count + 3).split(separator: "*").reduce(1) {
+            $0 * (try #require(Int($1.trimmingCharacters(in: .whitespaces))))
+        }
+    }
+
+    /// The helper decides what one home may send, and the Mac what one home
+    /// may have waiting. A home the helper has let send must not then lose
+    /// it here, and whatever it lets through must never end the helper.
+    @Test("what the helper lets one home send fits here and never overflows the queue")
+    func theHelpersOwnLimitsFit() throws {
+        let mine = EventLimits.standard
+        let burst = try helperConstant("HOME_EVENT_BURST"), rate = try helperConstant("HOME_EVENTS_PER_SECOND")
+        let waiting = try helperConstant("EMIT_HOME_SHARE"), largest = try helperConstant("MAX_RELAYED_EVENT")
+        #expect(mine.homeEvents >= burst + waiting)
+        #expect(mine.homeBytes >= (try helperConstant("EMIT_HOME_BYTES")))
+        #expect(mine.lineBytes >= largest)
+        #expect(mine.queuedEvents >= (try helperConstant("EMIT_QUEUE_SIZE")))
+        #expect(mine.queuedBytes >= (try helperConstant("EMIT_QUEUE_BYTES")))
+        #expect(EventQueue.maxAskingPerHome >= 2 * (try helperConstant("MAX_HOLDS")))
+
+        // Its burst, all it may have waiting and ten minutes at its rate,
+        // with the relay standing still. Then another home of large events.
+        let queue = EventQueue(limits: mine), small = Data(count: 400)
+        for n in 0..<(burst + waiting + rate * 600) {
+            let outcome = queue.offer(small, hook("/home/a", rid: "a\(n)", held: n % 3 == 0), generation: 1)
+            if n < burst + waiting { #expect(outcome == .queued) }
+            #expect(outcome != .overflowed)
+        }
+        let big = Data(count: largest)
+        for n in 0..<40 {
+            #expect(queue.offer(big, hook("/home/big", rid: "\(n)"), generation: 1) != .overflowed)
+        }
+        #expect(queue.offer(small, hook("/home/b", rid: "b", held: true), generation: 1) == .queued)
+    }
+}
