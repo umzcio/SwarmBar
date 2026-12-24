@@ -1700,6 +1700,46 @@ class RealPathTests(unittest.TestCase):
         with self.assertRaises(OSError):
             helper.real_path(self.base + "/a\x00b/c")
 
+    def test_an_accounts_home_in_another_users_directory_costs_a_few_looks(self):
+        # Whose a directory is takes resolving every account's home, and a
+        # bot's may lie in its keeper's, who can put any number of links in
+        # the way. That failed every snapshot and probe of the host.
+        head, _ = self.chain(1500)
+        home, stray, behind = [os.path.join(self.base, name) for name in ("u", "lost+found", "bot")]
+        for path in (home, stray):
+            os.mkdir(path)
+        os.symlink(head, behind)
+        uid, gid = os.getuid(), os.getgid()
+
+        def account(name, uid, home):
+            return mock.Mock(pw_name=name, pw_uid=uid, pw_gid=gid, pw_dir=home)
+        mine = account("u", uid, home)
+        real, read = os.readlink, []
+        for keeps, refused in ((os.path.join(head, "bot"), False), (behind, True)):
+            del read[:]
+            with mock.patch.dict(os.environ, {}), \
+                    mock.patch.object(helper, "home_candidates", return_value=[stray, home, behind]), \
+                    mock.patch("pwd.getpwall", return_value=[account("bot", uid + 1, keeps), mine]), \
+                    mock.patch("pwd.getpwuid", return_value=mine), \
+                    mock.patch.object(helper, "run_command", FakeRunner(ps="")), \
+                    mock.patch.object(helper.os, "readlink",
+                                      lambda path, **options: read.append(path) or real(path, **options)), \
+                    mock.patch.object(helper.os.path, "realpath", too_deep_under(head, behind)):
+                os.environ.pop("SWARMBAR_HELPER_HOMES")
+                snap = helper.snapshot()
+                probed = helper.probe()
+            # Once for the account and once for the link beside the homes,
+            # each time either is asked about.
+            self.assertLess(len(read), 24 * helper.LINK_HOPS_MAX)
+            for found in (snap, probed):
+                self.assertTrue(found["ok"])
+                self.assertEqual([each["path"] for each in found["homes"]], [home])
+                # It is somebody's home and cannot be looked at, which is
+                # said. A directory that is nobody's says nothing.
+                self.assertEqual([w for w in found["warnings"] if behind in w] != [], refused)
+                self.assertFalse([w for w in found["warnings"] if stray in w])
+        self.addCleanup(forget_snapshots)
+
 
 class HeldRolloutTests(unittest.TestCase):
     """Codex writes nothing more to a rollout while its prompt waits, so a

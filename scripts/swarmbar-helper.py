@@ -338,13 +338,25 @@ def owned_home(path):
     """
     try:
         import pwd
-        real = os.path.realpath(path)
+        real = real_path(path)
         info = os.stat(real)
         if not stat_module.S_ISDIR(info.st_mode) or not only_owner_can_write(info):
             return False
-        return os.path.realpath(pwd.getpwuid(info.st_uid).pw_dir) == real
+        return real_path(pwd.getpwuid(info.st_uid).pw_dir) == real
     except (ImportError, KeyError, OSError):
         return False
+
+
+def resolved_home(path):
+    """Where a home really is, or the path as it stands when that cannot be
+    told. An account's home may lie where another user can write, a bot's in
+    its keeper's say, and a chain of links put in its way there may cost
+    that account its home, never every other home its place in the reply
+    (real_path)."""
+    try:
+        return real_path(path)
+    except OSError:
+        return path
 
 
 def home_refusal(path):
@@ -357,9 +369,9 @@ def home_refusal(path):
         return None
     try:
         import pwd
-        real = os.path.realpath(path)
+        real = resolved_home(path)
         owners = [entry for entry in pwd.getpwall()
-                  if entry.pw_dir and os.path.realpath(entry.pw_dir) == real]
+                  if entry.pw_dir and resolved_home(entry.pw_dir) == real]
     except (ImportError, OSError):
         return None
     if not owners:
@@ -431,7 +443,7 @@ def home_dirs():
     named = collections.OrderedDict()
     for path in home_candidates():
         if owned_home(path):
-            named.setdefault(os.path.realpath(path), []).append(path)
+            named.setdefault(resolved_home(path), []).append(path)
     return [names[0] if len(names) == 1 else home_name(real, names)
             for real, names in named.items()]
 
@@ -1223,7 +1235,7 @@ class HomeWalk(object):
         self.home = home.rstrip("/") or "/"
         self.unreadable = {}
         self.foreign = cross_user(home)
-        self.real_home = os.path.realpath(home)
+        self.real_home = resolved_home(home)
         self.left = MAX_WALK_ENTRIES
         # When this turn at looking ends and whether that is a full share of
         # the time, and the most of a share that any turn has used.
@@ -4103,7 +4115,7 @@ def owner_only_path(home, resolved, uid):
     followed. Anything less and someone else chose what sits at that
     path: a hardlink to /etc/sudoers in a shared directory has exactly
     the right name."""
-    real_home = os.path.realpath(home).rstrip("/")
+    real_home = resolved_home(home).rstrip("/")
     if uid is None or not resolved.startswith(real_home + "/"):
         return False
     current = real_home
@@ -4350,7 +4362,7 @@ def own_state_dir(home, directory, foreign):
     except OSError:
         return False
     return stat_module.S_ISDIR(info.st_mode) and info.st_uid == foreign \
-        and inside(resolved, os.path.realpath(home))
+        and inside(resolved, resolved_home(home))
 
 
 def home_tools(home):
@@ -4566,7 +4578,7 @@ def probe():
         # Every path above is a realpath. The Mac relates each to its home
         # by these, since a home can be spelled through a link (Darwin's
         # /var/root is /private/var/root).
-        "real_homes": dict((path, os.path.realpath(path)) for path in paths),
+        "real_homes": dict((path, resolved_home(path)) for path in paths),
         "helper": installed_helpers(paths),
         "self_sha256": own_digest(),
         "warnings": warnings,
@@ -6379,7 +6391,7 @@ def grok_session(home, session_id, turn=contextlib.nullcontext()):
         return True
     foreign = cross_user(home)
     if foreign is not None:
-        return grok_session_walked(os.path.realpath(home), foreign, session_id, turn)
+        return grok_session_walked(resolved_home(home), foreign, session_id, turn)
     grok = os.path.join(home, ".grok")
     try:
         # Not followed, and never blocking on a FIFO: this may run as root
@@ -6993,7 +7005,7 @@ def allowed_target(path, patterns=ALLOWED):
         return None
     lexical = os.path.normpath(path)
     for home in home_dirs():
-        real_home = os.path.realpath(home)
+        real_home = resolved_home(home)
         spellings = set(h.rstrip("/") + "/" for h in (home, real_home))
         if not any(lexical.startswith(prefix) for prefix in spellings):
             continue
@@ -7120,7 +7132,7 @@ def write_file(request):
     if target is None:
         return {"ok": False, "error": "not allowed"}
     home, resolved = target
-    job = {"path": path, "target": resolved, "home": os.path.realpath(home),
+    job = {"path": path, "target": resolved, "home": resolved_home(home),
            "content_b64": content, "expect_sha256": expect, "mode": mode}
     return run_file_step(home_owner(home), "write", job)
 
@@ -7133,7 +7145,7 @@ def remove_file(request):
     if target is None:
         return {"ok": False, "error": "not allowed"}
     home, resolved = target
-    job = {"path": path, "target": resolved, "home": os.path.realpath(home)}
+    job = {"path": path, "target": resolved, "home": resolved_home(home)}
     return run_file_step(home_owner(home), "remove", job)
 
 
@@ -8060,7 +8072,7 @@ def codex_answer(request):
         return {"ok": False, "error": "malformed request"}
     # Compared with each home as text, so that nothing is ever looked up by a
     # path the request names.
-    home = next((each for each in home_dirs() if request["home"] in (each, os.path.realpath(each))), None)
+    home = next((each for each in home_dirs() if request["home"] in (each, resolved_home(each))), None)
     owner = home_owner(home) if home is not None else (None, None, None)
     if owner[1] is None or os.geteuid() not in (0, owner[1]):
         return {"ok": False, "error": "not allowed"}
@@ -8367,10 +8379,10 @@ def kimi_events(request):
             return {"events": None, "error": "%s is not on PATH" % binary}
         return {"events": None, "error": "not a Kimi-family binary"}
     home = request.get("home")
-    homes = dict((os.path.realpath(h), h) for h in home_dirs())
-    if not isinstance(home, str) or "\x00" in home or os.path.realpath(home) not in homes:
+    homes = dict((resolved_home(h), h) for h in home_dirs())
+    home = homes.get(resolved_home(home)) if isinstance(home, str) and "\x00" not in home else None
+    if home is None:
         return {"events": None, "error": "not a home"}
-    home = homes[os.path.realpath(home)]
     # The sudo rule lets its login send any request, and the Mac never
     # asks this through it, so a program the request names runs only as
     # the login who invoked sudo.
@@ -8384,7 +8396,7 @@ def kimi_events(request):
     except OSError as error:
         return {"events": None, "error": "cannot make a config for doctor: %s" % error_text(error)}
     try:
-        real_home = os.path.realpath(home)
+        real_home = resolved_home(home)
         if ids:
             # Never root's PATH for another user: the system's, then the
             # owner's own, where kimi and bun-installed builds live.
