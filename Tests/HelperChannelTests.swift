@@ -209,7 +209,11 @@ struct HelperChannelTests {
         // python /usr/bin/python3 would launch for the selected Xcode.
         #expect(source.hasPrefix("#!/bin/sh\n\"\"\":\"\n"))
         #expect(source.contains("\nexec /usr/bin/python3 -I \"$0\" \"$@\"\n\":\"\"\"\n"))
-        #expect(source.contains(#"exec "$f/Versions/Current/bin/python3" -I "$0" "$@""#))
+        #expect(source.contains(#"p="$f/Versions/Current/bin/python3""#))
+        #expect(source.contains(#"set -- "$p" -I "$0" "$@""#))
+        // And starts it from an empty environment, so nothing the caller
+        // exported reaches what it loads.
+        #expect(source.contains(#"exec /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin "$@""#))
         #expect(HelperLaunch.ssh(alias: "devbox", watchAs: .loginUser).arguments.last
             == #"exec python3 -I "$HOME/.swarmbar/swarmbar-helper""#)
     }

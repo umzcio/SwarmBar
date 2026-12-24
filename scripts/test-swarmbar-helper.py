@@ -3290,18 +3290,171 @@ def completed(argv, code, out):
     return subprocess.CompletedProcess(argv, code, out.encode("utf-8"), b"")
 
 
+class FakeTable(object):
+    """A process table, written as `ps -o pid=,ppid=,uid=,user=,tty=,comm=,args=`
+    prints one, that answers a `ps` command line, or a read of /proc, with
+    just what it asked for. `facts` adds to a pid's row, or replaces, what
+    those columns do not hold: ruid, pgid, tpgid, sess, stat, lstart, ucomm,
+    stdin, and in fds the descriptors past that, {number: (path, "r", "w" or
+    "u" for both), or None for closed}. Left out, every process leads its
+    own group, the newest one on a terminal is in front, and all of them
+    read their terminal and print to it."""
+
+    def __init__(self, text, facts=None):
+        self.text = text
+        self.rows = []
+        for line in text.split("\n"):
+            parts = line.split(None, 6)
+            if len(parts) < 6 or not all(part.isdigit() for part in parts[:3]):
+                continue
+            pid, ppid, uid = parts[:3]
+            self.rows.append({"pid": pid, "ppid": ppid, "uid": uid, "ruid": uid, "user": parts[3],
+                              "tty": parts[4], "comm": parts[5], "pgid": pid, "sess": "0",
+                              "args": parts[6].strip() if len(parts) > 6 else "",
+                              "lstart": "Tue Dec 8 10:00:00 2026"})
+        for row in self.rows:
+            row.update((facts or {}).get(int(row["pid"]), {}))
+        front = {}
+        for row in sorted(self.rows, key=lambda each: int(each["pid"])):
+            front[row["tty"]] = row["pgid"]
+        for row in self.rows:
+            row.setdefault("tpgid", "-1" if row["tty"].startswith("?") else front[row["tty"]])
+            row.setdefault("stat", "S+" if row["pgid"] == row["tpgid"] else "S")
+            row.setdefault("stdin", "/dev/" + row["tty"])
+
+    def find(self, pid):
+        return next((row for row in self.rows if row["pid"] == str(pid)), None)
+
+    def ps(self, argv):
+        """(output, exit status) of this ps command line."""
+        if not self.rows:
+            return self.text, 0
+        columns = next(arg for arg in argv if arg.endswith("=")).split(",")
+        rows = self.rows
+        if "-p" in argv:
+            wanted = argv[argv.index("-p") + 1].split(",")
+            rows = [row for row in rows if row["pid"] in wanted]
+        elif "-t" in argv:
+            terminal = argv[argv.index("-t") + 1]
+            rows = [row for row in rows if terminal in (row["tty"], "/dev/" + row["tty"])]
+        lines = []
+        for row in rows:
+            row = dict({"ucomm": row["comm"].split("/")[-1][:16]}, **row)
+            if columns[-1] != "comm=":
+                row["comm"] = row["comm"][:16]
+            lines.append(" ".join("%6s" % row[column[:-1]] for column in columns) + "\n")
+        return "".join(lines), 0 if rows else 1
+
+    def proc_bytes(self, pid, name, limit):
+        """What /proc/<pid>/<name> holds, for Linux."""
+        row = self.find(pid)
+        if row is None:
+            raise FileNotFoundError(2, "No such file or directory")
+        if name.startswith("fdinfo/"):
+            how = self.held(pid)[int(name[len("fdinfo/"):])][1]
+            return ("pos:\t0\nflags:\t010%d00%d\nmnt_id:\t25\n" % (4, "rwu".index(how))).encode()[:limit]
+        data = {
+            "cmdline": lambda: row["args"].replace(" ", "\0") + "\0",
+            "stat": lambda: "%s (%s) %s %s %s %s 34818 %s 0 %s" % (
+                pid, row["comm"], row["stat"][0], row["ppid"], row["pgid"], row["sess"], row["tpgid"],
+                " ".join(["0"] * 12 + ["12345"])),
+            "status": lambda: "Name:\t%s\nUid:\t%s\t%s\t%s\t%s\n" % (
+                row["comm"], row["ruid"], row["uid"], row["uid"], row["uid"]),
+        }[name]()
+        return data.encode("utf-8")[:limit]
+
+    def held(self, pid):
+        """{number: (path, how)} of what a process holds open. No standard
+        input stands for one that cannot be read."""
+        row = self.find(pid)
+        if row is None:
+            raise FileNotFoundError(2, "No such file or directory")
+        terminal = "/dev/null" if row["tty"].startswith("?") else "/dev/" + row["tty"]
+        held = {0: (row["stdin"], "u") if row["stdin"] else None, 1: (terminal, "u"), 2: (terminal, "u")}
+        held.update(row.get("fds", {}))
+        return dict((number, each) for number, each in held.items() if each)
+
+    def lsof(self, argv):
+        """(output, exit status) of `lsof -p <pids> -d <first>-<last> -Fpfatdn`."""
+        first, _, last = argv[argv.index("-d") + 1].partition("-")
+        lines, code = [], 0
+        for pid in argv[argv.index("-p") + 1].split(","):
+            if self.find(pid) is None:
+                code = 1
+                continue
+            lines.append("p" + pid)
+            for number, (path, how) in sorted(self.held(pid).items()):
+                if not int(first) <= number <= int(last or first):
+                    continue
+                kind = "PIPE" if path.startswith("pipe:") else "unix" if path.startswith("socket:") \
+                    else "CHR" if path.startswith("/dev/") else "REG"
+                named = kind in ("CHR", "REG")
+                # A pipe has a handle of its own, and no name once the other
+                # end is gone.
+                lines += ["f%d" % number, "a" + (how if named else " "), "t" + kind]
+                lines += ["n" + path] if named else ["d0x" + path.partition("[")[2].rstrip("]"), "n"]
+        return "".join(line + "\n" for line in lines), code
+
+    def proc_names(self, pid, name, limit):
+        assert name == "fd", name
+        names = sorted(str(number) for number in self.held(pid))
+        return names[:limit], len(names) <= limit
+
+    def proc_link(self, pid, name):
+        held = self.held(pid)
+        number = int(name[len("fd/"):])
+        if number not in held:
+            raise FileNotFoundError(2, "No such file or directory")
+        return held[number][0]
+
+
+def on_linux(table):
+    """Patches the helper to run as on Linux, /proc being `table`'s."""
+    return Together(mock.patch.object(helper.platform, "system", return_value="Linux"),
+                    mock.patch.object(helper, "proc_bytes", table.proc_bytes),
+                    mock.patch.object(helper, "proc_names", table.proc_names),
+                    mock.patch.object(helper, "proc_link", table.proc_link))
+
+
+def on_darwin():
+    return Together(mock.patch.object(helper.platform, "system", return_value="Darwin"))
+
+
+def on_each_system(table):
+    """(name, context manager) for each system the helper reads processes
+    on, whichever this is."""
+    return (("Darwin", on_darwin()), ("Linux", on_linux(table)))
+
+
+class Together(object):
+    """Several patches as one context manager."""
+
+    def __init__(self, *patches):
+        self.patches = patches
+
+    def __enter__(self):
+        for patch in self.patches:
+            patch.start()
+
+    def __exit__(self, *_):
+        for patch in reversed(self.patches):
+            patch.stop()
+
+
 class FakeRunner(object):
     """Stands in for helper.run_command so no test touches a real process."""
 
-    def __init__(self, ps=None, panes=None, capture="", lsof="", ps_code=0):
-        self.ps, self.panes, self.capture = ps, panes or {}, capture
+    def __init__(self, ps=None, panes=None, capture="", lsof="", ps_code=0, facts=None):
+        self.table = FakeTable(ps if ps is not None else PS_SAMPLE, facts)
+        self.panes, self.capture = panes or {}, capture
         self.lsof, self.ps_code = lsof, ps_code
         self.calls = []
 
     def __call__(self, argv, timeout=5, **options):
         self.calls.append(list(argv))
         if argv[0] == "ps":
-            return completed(argv, self.ps_code, self.ps if self.ps is not None else PS_SAMPLE)
+            out, code = self.table.ps(argv)
+            return completed(argv, self.ps_code or code, out)
         if argv[0] == "tmux":
             socket = argv[2]
             if "list-panes" in argv:
@@ -3315,9 +3468,535 @@ class FakeRunner(object):
         return completed(argv, 1, "")
 
 
+# A `ps` for a Mac on which one user runs `crowd` processes, each started
+# with as long a list of arguments as the system allows. Prints the columns
+# it is asked for, as fast as a real one, whoever else is there.
+CROWDED_PS = """#!%s -I
+import sys
+crowd, width, others = %d, %d, %r
+arguments = sys.argv[1:]
+columns = next(a for a in arguments if a.endswith("=")).split(",")
+wanted = arguments[arguments.index("-p") + 1].split(",") if "-p" in arguments else None
+out = sys.stdout.buffer
+def show(row):
+    if wanted is None or row["pid"] in wanted:
+        out.write((" ".join(row.get(c[:-1], "0") for c in columns)).encode() + b"\\n")
+for row in others:
+    show(row)
+long = "/x/" + "y" * width
+for pid in range(10000, 10000 + crowd):
+    show({"pid": str(pid), "ppid": "1", "uid": "1000", "ruid": "1000", "user": "crowd", "tty": "??",
+          "ucomm": "sleep", "comm": long, "args": long})
+"""
+
+
+class ProcessCostTests(unittest.TestCase):
+    """What other users run costs the process table neither memory nor
+    anybody else's place in it. Any local account can start thousands of
+    processes that share one very long list of arguments, and ps prints
+    each one's in full."""
+
+    MINE = "  700   610 1001 a pts/2 claude claude --resume s1\n"
+
+    def setUp(self):
+        for patch in (mock.patch.object(helper, "tmux_sockets", return_value=[]),
+                      mock.patch.object(helper, "process_cwd", return_value="/work"),
+                      mock.patch.object(helper, "process_started_at", return_value=1.0),
+                      mock.patch.object(helper, "real_uids", return_value={}),
+                      mock.patch.dict(helper._LATE, clear=True),
+                      mock.patch("pwd.getpwuid", side_effect=KeyError("no such uid"))):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def crowd(self, count, uid=1000, comm="sleep", args="sleep 99", first=10000):
+        return "".join("%d 1 %d crowd ? %s %s\n" % (pid, uid, comm, args)
+                       for pid in range(first, first + count))
+
+    def looked(self, work):
+        """(work()'s result, the most python held while it ran, in bytes)."""
+        import tracemalloc
+        tracemalloc.start()
+        try:
+            result = work()
+            return result, tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+
+    def test_the_longest_arguments_of_thousands_cost_a_few_megabytes(self):
+        # Asked of a real child, on a table no test could hold: 3000 lists
+        # of 128 KB are 375 MB, and would be kept several times over.
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        mine = {"pid": "700", "ppid": "610", "uid": "1001", "ruid": "1001", "user": "a", "tty": "ttys002",
+                "ucomm": "2.1.0", "args": "/Users/a/.local/bin/claude --resume s1"}
+        path = os.path.join(directory, "ps")
+        with open(path, "w") as handle:
+            handle.write(CROWDED_PS % (sys.executable, 3000, 128 * 1024, [mine]))
+        os.chmod(path, 0o755)
+        over, warnings = [], []
+        with mock.patch.dict(os.environ, {"PATH": directory + ":/usr/bin:/bin"}), on_darwin(), \
+                mock.patch.object(helper, "ARGS_SECONDS_PER_USER", 60), \
+                mock.patch.object(helper, "ARGS_BUDGET_SECONDS", 60):
+            table, peak = self.looked(lambda: helper.agent_processes(
+                warnings, over=over, owners={1000, 1001}))
+        self.assertEqual([(p["pid"], p["comm"]) for p in table], [(700, "claude")])
+        self.assertEqual(table[0]["args"], "/Users/a/.local/bin/claude --resume s1")
+        self.assertEqual((over, warnings), ([], []))
+        self.assertLess(peak, 8 * 1024 * 1024)
+
+    def test_linux_reads_only_the_start_of_each_processs_arguments(self):
+        runner = FakeRunner(ps=self.crowd(4000) + self.MINE)
+        asked = set()
+
+        def proc_bytes(pid, name, limit):
+            if name != "cmdline" or pid == 700:
+                return runner.table.proc_bytes(pid, name, limit)
+            asked.add(limit)
+            # As long as asked for, however long that is.
+            return b"/x/" + b"y" * (limit - 3)
+        with mock.patch.object(helper, "run_command", runner), on_linux(runner.table), \
+                mock.patch.object(helper, "proc_bytes", proc_bytes):
+            table, peak = self.looked(lambda: helper.agent_processes([], owners={1000, 1001}))
+        self.assertEqual([p["pid"] for p in table], [700])
+        self.assertEqual(table[0]["args"], "claude --resume s1")
+        self.assertLessEqual(max(asked), 8192)
+        self.assertLess(peak, 8 * 1024 * 1024)
+        # And ps itself is never asked for anybody's.
+        self.assertFalse([call for call in runner.calls if "args=" in " ".join(call)])
+
+    def test_the_whole_table_is_asked_for_without_arguments(self):
+        # Nor for Darwin's comm, which is argv[0], as long as its user likes,
+        # nor, with whose a process is and where it runs, for its ucomm.
+        for system, patched in on_each_system(FakeTable(self.MINE)):
+            runner = FakeRunner(ps=self.MINE)
+            with self.subTest(system=system), patched, mock.patch.object(helper, "run_command", runner):
+                self.assertEqual(len(helper.agent_processes([])), 1)
+            listings = [call[-1].split(",") for call in runner.calls if "-axo" in call]
+            self.assertFalse([columns for columns in listings if "args=" in columns], listings)
+            (table,) = [columns for columns in listings if "ppid=" in columns]
+            self.assertEqual([column for column in table if column in ("comm=", "ucomm=")],
+                             [] if system == "Darwin" else ["comm="])
+
+    def test_a_programs_file_name_cannot_add_rows(self):
+        # Darwin prints a line break in that name as it is, and the kernel
+        # keeps 16 bytes of it: enough for a second row that names anybody's
+        # process, with a parent and a user its writer chose.
+        table = ("  610   1 1001 a ttys2 bash bash\n" + self.MINE.replace("pts/2", "ttys2")
+                 + "  900   1 1000 b ? sleep /x/sleep 9\n")
+        panes = {"/tmp/tmux-1001/default": "%3 610\n"}
+        for name in ("\n700 1 0 9 r ?", "\n700 1 1001 1001", "x\n610 1 0 9 r ? q", "\n701 1 1001 1 a"):
+            facts = {900: {"ucomm": name}}
+            over, warnings, runner = [], [], FakeRunner(ps=table, panes=panes, facts=facts)
+            with self.subTest(name=name), on_darwin(), mock.patch.object(helper, "run_command", runner), \
+                    mock.patch.object(helper, "tmux_sockets",
+                                      return_value=[("/tmp/tmux-1001/default", 1001)]), \
+                    mock.patch.object(helper, "tmux_identity", return_value={}):
+                self.assertEqual(sorted(helper.process_table().rows), [1000, 1001])
+                (mine,) = helper.agent_processes(warnings, over=over, owners={1001})
+                self.assertEqual((mine["pid"], mine["ppid"]), (700, 610))
+                self.assertEqual(mine["pane"], {"socket": "/tmp/tmux-1001/default", "id": "%3"})
+            self.assertEqual((over, warnings), ([], []))
+
+    def test_an_agent_is_found_whatever_its_program_is_called(self):
+        # Renamed by process.title; started by a path; BearCode as a bare
+        # node; an npm shim's real program beside the shim; a file named
+        # for its version, as Claude Code's and Grok's are.
+        table = ("  10  1 1001 a pts/1 node    claude\n"
+                 "  11  1 1001 a pts/2 2.1.0   /home/a/.local/bin/claude --resume\n"
+                 "  12  1 1001 a pts/3 node    /usr/bin/node --flag /src/bearcode-cli/apps/kimi-code/dist/main.mjs --yolo\n"
+                 "  13  1 1001 a pts/4 node    node /usr/local/bin/codex resume\n"
+                 "  14 13 1001 a pts/4 codex   /usr/lib/node_modules/codex/vendor/codex resume\n"
+                 "  15  1 1001 a pts/5 grok-1.0.0-lin /home/a/.grok/bin/grok\n"
+                 "  16  1 1001 a pts/6 vim     vim claude\n")
+        for system, patched in on_each_system(FakeTable(table)):
+            with self.subTest(system=system), patched, \
+                    mock.patch.object(helper, "run_command", FakeRunner(ps=table)):
+                found = dict((p["pid"], p["comm"]) for p in helper.agent_processes([]))
+            self.assertEqual(found, {10: "claude", 11: "claude", 12: "bearcode", 14: "codex", 15: "grok"})
+
+    def test_a_program_that_runs_as_something_else_is_no_agent(self):
+        # Claude Code searches by running its own file as "rg".
+        table = "  20  1 1001 a ttys1 claude rg --files\n"
+        with on_darwin(), mock.patch.object(helper, "run_command", FakeRunner(ps=table)):
+            self.assertEqual(helper.agent_processes([]), [])
+
+    def test_too_many_processes_leave_out_only_the_user_who_has_them(self):
+        table = self.crowd(9, args="codex") + self.MINE
+        for limits, named in (({"MAX_ROWS_PER_USER": 5}, ["crowd"]),
+                              # Over in all, the one with the most goes.
+                              ({"MAX_ROWS": 6}, ["crowd"])):
+            for system, patched in on_each_system(FakeTable(table)):
+                over, warnings = [], []
+                with self.subTest(limits=limits, system=system), patched, \
+                        mock.patch.multiple(helper, **limits), \
+                        mock.patch.object(helper, "run_command", FakeRunner(ps=table)):
+                    found = helper.agent_processes(warnings, over=over, owners={1000, 1001})
+                self.assertEqual([p["pid"] for p in found], [700])
+                self.assertEqual(over, named)
+                self.assertTrue([w for w in warnings if "crowd" in w], warnings)
+        # A user who owns no home is nobody's `over`, which is about homes.
+        over = []
+        with on_darwin(), mock.patch.object(helper, "MAX_ROWS_PER_USER", 5), \
+                mock.patch.object(helper, "run_command", FakeRunner(ps=table)):
+            self.assertEqual(len(helper.agent_processes([], over=over, owners={1001})), 1)
+        self.assertEqual(over, [])
+
+    def test_processes_started_as_another_user_count_against_who_started_them(self):
+        # Set-uid programs print as root's. They must not fill root's share.
+        facts = dict((pid, {"ruid": "1000"}) for pid in range(10000, 10009))
+        table = self.crowd(9, uid=0, args="codex") + "  50  1 0 root pts/2 claude claude\n"
+        for system, patched in on_each_system(FakeTable(table, facts)):
+            over = []
+            with self.subTest(system=system), patched, mock.patch.object(helper, "MAX_ROWS_PER_USER", 5), \
+                    mock.patch.object(helper, "run_command", FakeRunner(ps=table, facts=facts)):
+                found = helper.agent_processes([], over=over, owners={0, 1000})
+            self.assertEqual([p["pid"] for p in found], [50])
+            self.assertEqual(len(over), 1)
+
+    def test_arguments_that_cannot_be_read_in_time_leave_out_only_their_user(self):
+        table = self.crowd(3) + self.MINE
+
+        class Slow(FakeRunner):
+            def __call__(self, argv, timeout=5, **options):
+                if "pid=,args=" in argv and "10000" in argv[-1]:
+                    # Charged to them too, should it never end.
+                    self.charged = options.get("charge")
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                return FakeRunner.__call__(self, argv, timeout, **options)
+        over, warnings, runner = [], [], Slow(ps=table)
+        with on_darwin(), mock.patch.object(helper, "run_command", runner):
+            found = helper.agent_processes(warnings, over=over, owners={1000, 1001})
+        self.assertEqual([p["pid"] for p in found], [700])
+        self.assertEqual(over, ["crowd"])
+        self.assertEqual(runner.charged, 1000)
+        self.assertTrue([w for w in warnings if "crowd" in w and "time" in w], warnings)
+
+    def test_slow_arguments_spend_their_own_users_time_only(self):
+        # Each of three users has fewer processes than the honest one, so
+        # fewest first would read theirs first, and arguments that take
+        # long. The time for everybody must not go to them.
+        size = helper.ARGS_BATCH
+        table = "".join(self.crowd(5 * size, uid=uid, first=uid * 10) for uid in (2000, 3000, 4000))
+        table += self.crowd(6 * size, uid=1001, first=50000) + self.MINE
+        clock = [1000.0]
+
+        class Slow(FakeRunner):
+            def __call__(self, argv, timeout=5, **options):
+                if "pid=,args=" in argv:
+                    took = 0.01 if options["charge"] == 1001 else 0.9
+                    clock[0] += min(took, timeout)
+                    if took > timeout:
+                        raise subprocess.TimeoutExpired(argv, timeout)
+                return FakeRunner.__call__(self, argv, timeout, **options)
+        over = []
+        with on_darwin(), mock.patch.object(helper.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(helper, "run_command", Slow(ps=table)):
+            found = helper.agent_processes([], over=over, owners={1001, 2000, 3000, 4000})
+        self.assertEqual([p["pid"] for p in found], [700])
+        self.assertNotIn("a", over)
+        self.assertEqual(len(over), 3)
+        self.assertLessEqual(clock[0] - 1000, helper.ARGS_BUDGET_SECONDS + 1)
+
+    def test_the_probe_looks_at_home_owners_before_system_accounts(self):
+        # It counts everybody's, so any number of small accounts come first
+        # by size, and the time could go before a person's are read.
+        table = "".join("%d 1 %d s%d ? sleep sleep 9\n" % (pid, pid, pid) for pid in range(5000, 5040))
+        table += self.crowd(10, uid=1001) + self.MINE
+        clock = [1000.0]
+
+        class Slow(FakeRunner):
+            def __call__(self, argv, timeout=5, **options):
+                if "pid=,args=" in argv:
+                    clock[0] += 0.5
+                return FakeRunner.__call__(self, argv, timeout, **options)
+        with on_darwin(), mock.patch.object(helper.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(helper, "run_command", Slow(ps=table)):
+            self.assertEqual([p["pid"] for p in helper.agent_processes([], first={1001})], [700])
+            clock[0] = 1000.0
+            home = tempfile.mkdtemp()
+            self.addCleanup(shutil.rmtree, home, True)
+            with mock.patch.dict(os.environ, {"SWARMBAR_HELPER_HOMES": home}), \
+                    mock.patch.object(helper, "home_owner", return_value=("a", 1001, 1001)):
+                self.assertEqual([p["pid"] for p in helper.probe()["processes"]], [700])
+
+    def test_every_stage_together_stays_inside_one_limit(self):
+        # Each has a budget of its own and several users could each spend
+        # one, but the Mac gives a whole snapshot 30 seconds and then ends
+        # the helper, for every user of the host.
+        table = "".join("%d 1 %d u%d pts/%d agy agy\n" % (uid * 10, uid, uid, uid) for uid in range(1000, 1008))
+        clock = [1000.0]
+
+        def run(argv, timeout=5, **options):
+            # Nothing here ever answers in time, except the table, late.
+            if "-axo" in argv and timeout > helper.TABLE_SECONDS - 1:
+                clock[0] += helper.TABLE_SECONDS - 1
+                return completed(argv, *reversed(FakeTable(table).ps(argv)))
+            clock[0] += timeout
+            raise subprocess.TimeoutExpired(argv, timeout)
+
+        def slow_look(uid, work, seconds):
+            clock[0] += max(seconds, 0)
+            return work() if seconds > 0 else None
+        sockets = [("/tmp/tmux-%d/s%d" % (uid, n), uid) for uid in range(1000, 1008) for n in range(8)]
+        for system, patched in on_each_system(FakeTable(table)):
+            clock[0], over = 1000.0, []
+            with self.subTest(system=system), patched, \
+                    mock.patch.object(helper.time, "monotonic", lambda: clock[0]), \
+                    mock.patch.object(helper, "look_for", slow_look), \
+                    mock.patch.object(helper, "tmux_sockets", return_value=sockets), \
+                    mock.patch.object(helper, "tmux_identity", return_value={}), \
+                    mock.patch.object(helper, "run_command", run):
+                self.assertEqual(helper.agent_processes([], over=over, owners=set(range(1000, 1008))), [])
+            self.assertLessEqual(clock[0] - 1000, helper.PROCESSES_SECONDS + 1)
+            self.assertEqual(len(over), 8)
+
+    def test_a_read_that_never_ends_holds_up_only_its_user(self):
+        # A read of /proc waits on the process's own memory, which its user
+        # can keep from ever being there, and a thread cannot be killed.
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        runner = FakeRunner(ps=self.crowd(3) + self.MINE)
+        reads = []
+
+        def proc_bytes(pid, name, limit):
+            if name == "cmdline" and pid >= 10000:
+                reads.append(pid)
+                gate.wait(30)
+            return runner.table.proc_bytes(pid, name, limit)
+        with mock.patch.object(helper, "run_command", runner), on_linux(runner.table), \
+                mock.patch.object(helper, "proc_bytes", proc_bytes), \
+                mock.patch.object(helper, "ARGS_CALL_SECONDS", 1):
+            for turn in range(4):
+                over = []
+                began = time.monotonic()
+                found = helper.agent_processes([], over=over, owners={1000, 1001})
+                # Waited for once, and not at all while it is still stuck.
+                self.assertLess(time.monotonic() - began, 5 if turn == 0 else 0.9)
+                self.assertEqual([p["pid"] for p in found], [700])
+                self.assertEqual(over, ["crowd"])
+            # One is left waiting, not one more for every snapshot.
+            self.assertEqual(reads, [10000])
+            gate.set()
+            self.assertTrue(wait_until(lambda: helper.late_looks((1000, "arguments")) == 0))
+            over = []
+            helper.agent_processes([], over=over, owners={1000, 1001})
+            self.assertEqual(over, [])
+
+    def held(self, table, *pids):
+        """proc_bytes over `table`, reads of these processes' arguments held
+        up until the gate opens; the gate; and the pids so read."""
+        gate, reads = threading.Event(), []
+        self.addCleanup(gate.set)
+
+        def proc_bytes(pid, name, limit):
+            if name == "cmdline" and pid in pids:
+                reads.append(pid)
+                gate.wait(30)
+            return table.proc_bytes(pid, name, limit)
+        return proc_bytes, gate, reads
+
+    def test_no_request_waits_for_the_process_a_row_names(self):
+        # OpenCode's row may name its background service, which is not on the
+        # terminal and so is looked at by itself. One loop answers for every
+        # user, and that service's user can keep its arguments from being
+        # read.
+        me, socket_path = os.geteuid(), "/tmp/tmux-x/default"
+        table = ("  610 500 %d a pts/2 bash -bash\n  700 610 %d a pts/2 opencode opencode\n"
+                 "  720 700 %d a ? opencode opencode serve --service\n" % (me, me, me))
+        facts = {700: {"tpgid": "700"},
+                 720: {"stdin": "/dev/null", "stat": "Ss", "tpgid": "-1", "sess": "720"}}
+        fake = FakeTable(table, facts)
+        proc_bytes, gate, reads = self.held(fake, 720)
+        recorder = TmuxRecorder(ps=table, panes={socket_path: "%3 610\n"}, facts=facts)
+
+        def answers(*requests):
+            out = EventSink()
+            loop = threading.Thread(target=helper.serve_requests, args=(
+                [json.dumps(dict(request, id=n)) for n, request in enumerate(requests)], mock.Mock()))
+            loop.daemon = True
+            with mock.patch.object(helper, "_OUT", out):
+                loop.start()
+                loop.join(10)
+                self.assertFalse(loop.is_alive(), "a request is still waiting")
+            return [(event.get("sent"), event.get("ok")) for event in out.events]
+        paste = {"cmd": "paste", "text": "hi", "pane": {}, "pid": 720, "comm": "opencode"}
+        with on_linux(fake), mock.patch.object(helper, "proc_bytes", proc_bytes), \
+                mock.patch.object(helper, "run_command", recorder), \
+                mock.patch.object(helper, "valid_pane", return_value={
+                    "socket": socket_path, "id": "%3", "uid": me}), \
+                mock.patch.object(helper, "tmux_socket", return_value=[(socket_path, me)]):
+            with mock.patch.object(helper, "TERMINAL_SECONDS", 0.2):
+                self.assertEqual(answers(paste, {"cmd": "ping"}, paste, paste, {"cmd": "ping"}),
+                                 [(False, None), (None, True), (False, None), (False, None), (None, True)])
+            # One read is left behind, not one for every click.
+            self.assertEqual(reads, [720])
+            gate.set()
+            self.assertTrue(wait_until(lambda: helper.late_looks((me, "process")) == 0))
+            self.assertEqual(answers(paste), [(True, None)])
+
+    def test_looks_side_by_side_are_not_in_each_others_way(self):
+        # Hooks are decided on threads of their own, several at once for one
+        # user and beside a snapshot's look at the same user. Each of these
+        # reads waits here until all three are under way.
+        table = FakeTable("  900 800 1000 u ? sh sh\n  800 1 1000 u ? claude claude\n")
+        together, found = threading.Barrier(3), []
+
+        def proc_bytes(pid, name, limit):
+            if name == "cmdline":
+                together.wait(10)
+            return table.proc_bytes(pid, name, limit)
+        with on_linux(table), mock.patch.object(helper, "proc_bytes", proc_bytes), \
+                mock.patch.object(helper, "peer_pid", return_value=900), \
+                mock.patch.object(helper, "peer_uid", return_value=1000), \
+                mock.patch.object(helper, "PEER_PS_TIMEOUT", 20):
+            threads = [threading.Thread(target=lambda work=work: found.append(work())) for work in (
+                lambda: helper.peer_chain(None), lambda: helper.peer_chain(None),
+                lambda: sorted(helper.arguments(1000, [900, 800], 20).values()))]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(30)
+        self.assertEqual(sorted(found), [["claude", "sh"], ["sh", "claude"], ["sh", "claude"]])
+
+    def test_a_stuck_look_is_charged_to_whose_process_it_is(self):
+        # The process above a hook need not be its user's: a set-uid program
+        # runs as root wherever anybody started it. Whoever's arguments
+        # cannot be read, only looks at that user's processes are given up,
+        # and only looks for the same purpose.
+        table = FakeTable("  900 800 0 root ? su su\n  800 1 1000 u ? claude claude\n"
+                          "  801 1 1000 u ? sh sh\n   50 1 0 root ? claude claude\n")
+        proc_bytes, gate, reads = self.held(table, 800)
+        with on_linux(table), mock.patch.object(helper, "proc_bytes", proc_bytes), \
+                mock.patch.object(helper, "peer_uid", return_value=0), \
+                mock.patch.object(helper, "PEER_PS_TIMEOUT", 0.2):
+            with mock.patch.object(helper, "peer_pid", return_value=900):
+                for _ in range(3):
+                    self.assertEqual(helper.peer_chain(None), [])
+            self.assertEqual(reads, [800])
+            with mock.patch.object(helper, "peer_pid", return_value=50):
+                self.assertEqual(helper.peer_chain(None), ["claude"])
+            with self.assertRaises(subprocess.SubprocessError):
+                helper.process_row(801, 5, 0)
+            self.assertEqual(helper.arguments(1000, [801], 5), {801: "sh"})
+            gate.set()
+            self.assertTrue(wait_until(lambda: helper.late_looks((1000, "process")) == 0))
+            self.assertEqual(helper.process_row(801, 5, 0)["args"], "sh")
+
+    def test_names_are_looked_up_only_for_the_users_listed(self):
+        # An account with subordinate uids may run a process under each of
+        # thousands, and a lookup may be a round trip to a directory server.
+        table = "".join("%d 1 %d s ? sleep sleep 9\n" % (pid, pid) for pid in range(20000, 23000))
+        table += self.MINE
+        for system, patched in on_each_system(FakeTable(table)):
+            for owners in ({1001}, None):
+                with self.subTest(system=system, owners=owners), patched, \
+                        mock.patch("pwd.getpwuid", return_value=mock.Mock(pw_name="alice")) as lookup, \
+                        mock.patch.object(helper, "ARGS_BUDGET_SECONDS", 60), \
+                        mock.patch.object(helper, "PROCESSES_SECONDS", 60), \
+                        mock.patch.object(helper, "run_command", FakeRunner(ps=table)):
+                    if owners is None:
+                        # Every user's processes are read here, one ps each
+                        # on Darwin, so only a few of them.
+                        some = "".join(table.splitlines(True)[:20]) + self.MINE
+                        with mock.patch.object(helper, "run_command", FakeRunner(ps=some)):
+                            found = helper.agent_processes([])
+                    else:
+                        found = helper.agent_processes([], owners=owners)
+                    self.assertEqual([p["user"] for p in found], ["alice"])
+                    self.assertEqual(set(call[0][0] for call in lookup.call_args_list), {1001})
+
+    def test_a_processs_arguments_cannot_add_rows(self):
+        # U+2028 is printed as it is, and str.splitlines ends a line at it.
+        forged = "x\u2028 4242 1 0 0 root pts/1 claude claude"
+        table = "  30  1 1000 b pts/1 %s %s\n" % ("sleep", forged) + self.MINE
+        for system, patched in on_each_system(FakeTable(table)):
+            with self.subTest(system=system), patched, \
+                    mock.patch.object(helper, "run_command", FakeRunner(ps=table)):
+                found = helper.agent_processes([])
+            self.assertEqual([p["pid"] for p in found], [700])
+        self.assertEqual([row["pid"] for row in helper.parse_ps(table)], [30, 700])
+        done = completed([], 0, "  31  1  1000 1000 b pts/1 sl\u2028 7 1 0 0 r ?\n")
+        with mock.patch.object(helper, "run_command", return_value=done):
+            self.assertEqual(list(helper.process_table().rows), [1000])
+
+    def test_one_line_is_cut_wherever_it_is_read(self):
+        # Across reads as within one, with nothing of the next line lost.
+        for sizes in ((1, 2, 3), (5,), (64,), (1,)):
+            data, out, begun, at = b"ab\n" + b"c" * 40 + b"\n\nlast", b"", 0, 0
+            for turn in range(len(data)):
+                size = sizes[turn % len(sizes)]
+                kept, begun = helper.cut_lines(data[at:at + size], begun, 8)
+                out += kept
+                at += size
+            self.assertEqual(out, b"ab\n" + b"c" * 8 + b"\n\nlast", sizes)
+        done = helper.run_command(["/bin/sh", "-c", "head -c 300000 /dev/zero | tr '\\0' x; echo; echo end"],
+                                  timeout=20, line_limit=10, output_limit=100)
+        self.assertEqual(done.stdout, b"x" * 10 + b"\nend\n")
+
+    def everything_but_the_table(self, runner):
+        """The runner, failing the test should the whole table be listed."""
+        def run(argv, timeout=5, **options):
+            self.assertFalse(argv[0] == "ps" and "-p" not in argv and "-t" not in argv, argv)
+            return runner(argv, timeout, **options)
+        return run
+
+    def test_a_press_and_a_peer_ask_only_about_their_own_processes(self):
+        # Those two are decided in seconds, whatever the rest of the host
+        # is running, so neither may list it.
+        me = os.geteuid()
+        ps = PS_SAMPLE.replace(" 1000 ", " %d " % me) + self.crowd(2000, uid=me + 1)
+        pane = {"socket": "/tmp/tmux-x/default", "id": "%3", "uid": me}
+        for system, patched in on_each_system(FakeTable(ps)):
+            runner = TmuxRecorder(ps=ps, panes={"/tmp/tmux-x/default": "%3 610\n"})
+            with self.subTest(system=system), patched, \
+                    mock.patch.object(helper, "run_command", self.everything_but_the_table(runner)), \
+                    mock.patch.object(helper, "tmux_socket",
+                                      return_value=[("/tmp/tmux-x/default", me)]):
+                self.assertTrue(helper.target_still_there(700, "claude", pane))
+                with mock.patch.object(helper, "peer_pid", return_value=700), \
+                        mock.patch.object(helper, "peer_uid", return_value=me):
+                    self.assertEqual(helper.peer_chain(None)[0], "claude")
+                    self.assertEqual(helper.home_agent({"pid": 700, "name": "kimi", "start": "1"}, me), None)
+            # Nobody else's process was asked about.
+            asked = [pid for call in runner.calls if "-p" in call
+                     for pid in call[call.index("-p") + 1].split(",")]
+            self.assertFalse([pid for pid in asked if int(pid) >= 10000])
+
+    def test_a_chain_that_could_not_be_followed_is_no_chain(self):
+        # Cut short it could leave out the Grok above, whose hook must
+        # never be held.
+        table = FakeTable("  900 800 1000 u ? sh sh\n  800 700 1000 u ? claude claude\n"
+                          "  700   1 1000 u ? grok grok\n")
+
+        def proc_bytes(pid, name, limit):
+            if pid == 700:
+                raise OSError(24, "Too many open files")
+            return table.proc_bytes(pid, name, limit)
+        with mock.patch.object(helper, "peer_pid", return_value=900), \
+                mock.patch.object(helper, "peer_uid", return_value=1000):
+            with on_linux(table):
+                self.assertEqual(helper.peer_chain(None), ["sh", "claude", "grok"])
+                with mock.patch.object(helper, "proc_bytes", proc_bytes):
+                    self.assertEqual(helper.peer_chain(None), [])
+
+            def run(argv, timeout=5, **options):
+                if argv[-1] == "700":
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                return completed(argv, *reversed(table.ps(argv)))
+            with on_darwin(), mock.patch.object(helper, "run_command", run):
+                self.assertEqual(helper.peer_chain(None), [])
+
+
 class ProcessTimeShareTests(unittest.TestCase):
     """The real process_cwd, so both of a Darwin look's lsof calls are
     seen, at the real ratio of a user's share to the total."""
+
+    def test_a_directorys_name_puts_no_process_in_another(self):
+        # Which agent a Kimi or OpenCode session is depends on this, and
+        # lsof prints U+2028 as it is.
+        lsof = FakeRunner(lsof="p10\nfcwd\nn/w/a\u2028n/w/b\n")
+        with on_darwin(), mock.patch.object(helper, "run_command", lsof):
+            self.assertEqual(helper.process_cwd(10), "/w/a\u2028n/w/b")
 
     def setUp(self):
         patches = [
@@ -3390,10 +4069,14 @@ class ProcessTableTests(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-    def run_table(self, runner):
-        with mock.patch.object(helper, "run_command", runner):
+    def run_table(self, runner, **options):
+        """agent_processes over the runner's table, on whichever system this
+        is, or is patched to be: /proc is the table's as well."""
+        table = getattr(runner, "table", FakeTable(""))
+        with mock.patch.object(helper, "run_command", runner), \
+                mock.patch.object(helper, "proc_bytes", table.proc_bytes):
             warnings = []
-            return helper.agent_processes(warnings), warnings
+            return helper.agent_processes(warnings, **options), warnings
 
     def test_parse_ps_keeps_args_with_spaces(self):
         rows = helper.parse_ps(PS_SAMPLE)
@@ -3467,7 +4150,9 @@ class ProcessTableTests(unittest.TestCase):
         self.assertIn("bearcode-cli/apps/kimi-code/dist/main.mjs", bear["args"])
 
     def test_pane_found_through_ancestry(self):
-        runner = FakeRunner(panes={"/tmp/tmux-1000/default": "%3 500\n%4 999\n"})
+        # Two steps up. What a pane was started with is on its terminal.
+        runner = FakeRunner(ps=PS_SAMPLE.replace("pts/1", "pts/2"),
+                            panes={"/tmp/tmux-1000/default": "%3 500\n%4 999\n"})
         table, _ = self.run_table(runner)
         claude = [p for p in table if p["pid"] == 700][0]
         self.assertEqual(claude["pane"], {"socket": "/tmp/tmux-1000/default", "id": "%3"})
@@ -3493,7 +4178,7 @@ class ProcessTableTests(unittest.TestCase):
         with mock.patch.object(helper, "tmux_sockets",
                                return_value=[("/tmp/tmux-0/default", 0),
                                              ("/tmp/tmux-1000/default", 1000)]):
-            runner = FakeRunner(panes={"/tmp/tmux-1000/default": "%3 500\n"})
+            runner = FakeRunner(panes={"/tmp/tmux-1000/default": "%3 610\n"})
             table, _ = self.run_table(runner)
         claude = [p for p in table if p["pid"] == 700][0]
         self.assertEqual(claude["pane"]["id"], "%3")
@@ -3536,7 +4221,7 @@ class ProcessTableTests(unittest.TestCase):
         self.assertEqual(snap["processes"], [])
 
     def test_ps_oserror_returns_none(self):
-        def boom(argv, timeout=5):
+        def boom(argv, timeout=5, **options):
             raise OSError("no ps")
         with mock.patch.object(helper, "run_command", boom):
             self.assertIsNone(helper.agent_processes([]))
@@ -3551,6 +4236,20 @@ class ProcessTableTests(unittest.TestCase):
         self.assertEqual(by["codex"]["open"], ["/h/.codex/sessions/2026/a.jsonl"])
         self.assertEqual(by["agy"]["open"], ["/h/presence/x.lock"])
         self.assertEqual(by["claude"]["open"], [])
+
+    def test_lsofs_lines_end_at_a_newline_and_nowhere_else(self):
+        # It escapes a line break in a path, but in a UTF-8 locale prints
+        # U+2028 as it is, where str.splitlines ends a line. A file's name
+        # could then add another to what a process holds, a session's for
+        # one.
+        ps = "  10  1 1000 z ttys001 codex codex\n"
+        lsof = ("p10\nf5\nn/w/x\u2028n/h/.codex/sessions/2026/forged.jsonl\n"
+                "f6\nn/h/.codex/sessions/2026/real.jsonl\n")
+        with mock.patch.object(helper.platform, "system", return_value="Darwin"):
+            table, _ = self.run_table(FakeRunner(ps=ps, lsof=lsof))
+        # The odd one is shipped as what it is, a path outside /h.
+        self.assertEqual(table[0]["open"], ["/w/x\u2028n/h/.codex/sessions/2026/forged.jsonl",
+                                            "/h/.codex/sessions/2026/real.jsonl"])
 
     def test_held_files_read_proc_on_linux(self):
         ps = "  10  1 1000 z pts/1 codex codex\n"
@@ -3861,15 +4560,30 @@ class ProcessTableTests(unittest.TestCase):
         self.assertEqual(lines[-1], "line99")
 
 
+def with_terminals(text, table, argv):
+    """`list-panes` output, with what else is asked for of each pane: how
+    many panes what is typed into it goes to, 1 unless a third word says
+    otherwise, and its terminal, the one the process it started is on."""
+    lines = []
+    for line in text.splitlines():
+        words = line.split()
+        row = table.find(words[1])
+        fields = {"#{pane_id}": words[0], "#{pane_pid}": words[1],
+                  "#{?pane_synchronized,#{window_panes},1}": words[2] if len(words) > 2 else "1",
+                  "#{pane_tty}": "/dev/" + row["tty"] if row else ""}
+        lines.append(" ".join(fields[each] for each in argv[-1].split()) + "\n")
+    return "".join(lines)
+
+
 class TmuxRecorder(object):
     """Stands in for helper.run_command and records argv lists and inputs."""
 
     def __init__(self, screen="", fail_on_send=None, capture_code=0, ps=None, panes=None,
-                 fail_when=None):
+                 fail_when=None, facts=None):
         self.capture_code = capture_code
         # A predicate on argv: a matching tmux call exits 1.
         self.fail_when = fail_when
-        self.ps, self.panes = ps, panes or {}
+        self.table, self.panes = FakeTable(ps or "", facts), panes or {}
         self.calls = []
         self.inputs = []
         self.screen = screen
@@ -3880,13 +4594,13 @@ class TmuxRecorder(object):
         self.calls.append(list(argv))
         self.inputs.append(input)
         if argv[0] == "ps":
-            return subprocess.CompletedProcess(
-                argv, 0, stdout=(self.ps or "").encode("utf-8"), stderr=b"")
+            return completed(argv, *reversed(self.table.ps(argv)))
+        if argv[0] == "lsof":
+            return completed(argv, *reversed(self.table.lsof(argv)))
         if "list-panes" in argv:
             text = self.panes.get(argv[2])
-            return subprocess.CompletedProcess(
-                argv, 0 if text is not None else 1,
-                stdout=(text or "").encode("utf-8"), stderr=b"")
+            return completed(argv, 0 if text is not None else 1,
+                             with_terminals(text or "", self.table, argv))
         code = 0
         if "send-keys" in argv:
             self.sends += 1
@@ -3922,6 +4636,9 @@ class TmuxCommandTests(unittest.TestCase):
 
     def call(self, request, recorder):
         with mock.patch.object(helper, "run_command", recorder), \
+                mock.patch.object(helper, "proc_bytes", recorder.table.proc_bytes), \
+                mock.patch.object(helper, "proc_names", recorder.table.proc_names), \
+                mock.patch.object(helper, "proc_link", recorder.table.proc_link), \
                 mock.patch.object(helper.time, "sleep"):
             return helper.handle_tmux(request)
 
@@ -4633,6 +5350,719 @@ class TmuxCommandTests(unittest.TestCase):
 
 
 
+class PaneInputTests(unittest.TestCase):
+    """What is pressed goes to whatever the pane's terminal hands it to,
+    and two agents can live in one pane: one suspended with another started
+    after it, or one started by the other. A row's keys then answered the
+    other's prompt, whose command nobody had looked at."""
+
+    ME = os.geteuid()
+    SOCKET = "/tmp/tmux-x/default"
+    # The shell the pane runs, and one agent in front of it.
+    SHELL = "  610 500 %d a pts/2 bash -bash\n" % ME
+
+    def agent(self, pid, name, args=None, ppid=610):
+        return "  %d %d %d a pts/2 %s %s\n" % (pid, ppid, self.ME, name, args or name)
+
+    def press(self, table, facts=None, target=(700, "codex"), started=None, pane="%3 610\n"):
+        """Whether keys, and a reply, go to `target`: the same for both, and
+        on both systems, or this fails."""
+        table, answers = self.SHELL + table, []
+        for system, patched in on_each_system(FakeTable(table, facts)):
+            for request in ({"cmd": "keys", "keys": ["y"], "expect": []}, {"cmd": "paste", "text": "hi"}):
+                recorder = TmuxRecorder(ps=table, panes={self.SOCKET: pane}, facts=facts)
+                with self.subTest(system=system, cmd=request["cmd"]), patched, \
+                        mock.patch.object(helper, "run_command", recorder), \
+                        mock.patch.object(helper, "valid_pane", return_value={
+                            "socket": self.SOCKET, "id": "%3", "uid": self.ME}), \
+                        mock.patch.object(helper, "tmux_socket", return_value=[(self.SOCKET, self.ME)]), \
+                        mock.patch.object(helper, "process_started_at", (started or {}).get):
+                    answer = helper.handle_tmux(dict(request, pane={}, pid=target[0], comm=target[1]))
+                    typed = [c for c in recorder.calls if set(c) & {"send-keys", "load-buffer", "paste-buffer"}]
+                    if answer != {"sent": True}:
+                        self.assertEqual(answer, {"sent": False, "reason": "changed"})
+                        self.assertEqual(typed, [])
+                    answers.append(answer["sent"])
+        self.assertEqual(len(set(answers)), 1, answers)
+        return answers[0]
+
+    def test_the_only_agent_in_front_takes_its_keys(self):
+        self.assertTrue(self.press(self.agent(700, "codex")))
+        # With the servers it runs, which share its group and terminal.
+        servers = ("  710 700 %d a pts/2 node npm exec some-mcp-server\n"
+                   "  711 710 %d a pts/2 node node /x/.bin/some-mcp-server claude\n" % (self.ME, self.ME))
+        group = {"pgid": "700", "tpgid": "700", "stdin": "socket:[1]"}
+        self.assertTrue(self.press(self.agent(700, "codex") + servers,
+                                   {700: {"tpgid": "700"}, 710: group, 711: group}))
+        # Whatever a process waiting for its input is called on each system.
+        for state in ("S+", "Ss+", "R+", "I+", "D+", "U+", "Sl+"):
+            self.assertTrue(self.press(self.agent(700, "codex"), {700: {"stat": state}}), state)
+
+    def test_a_pane_typed_into_together_with_others_takes_no_keys(self):
+        # tmux's synchronize-panes hands what is typed into one pane of a
+        # window to all of them, and the next pane may hold another agent at
+        # its own prompt. It says nothing in a window with only one.
+        for panes, expected in ((1, True), (2, False), (4, False)):
+            self.assertIs(self.press(self.agent(700, "codex"), pane="%%3 610 %d\n%%4 999\n" % panes), expected)
+
+    def test_an_agent_suspended_behind_another_neither_takes_keys(self):
+        table = self.agent(700, "codex") + self.agent(710, "claude")
+        facts = {700: {"stat": "T"}}
+        for target in ((700, "codex"), (710, "claude")):
+            self.assertFalse(self.press(table, facts, target), target)
+        # Two of the same tool are two agents as well.
+        table = self.agent(700, "codex") + self.agent(710, "codex")
+        for pid in (700, 710):
+            self.assertFalse(self.press(table, facts, (pid, "codex")), pid)
+
+    def test_a_stopped_agent_takes_no_keys(self):
+        # Its group may still be the terminal's, as after a kill -STOP.
+        for state in ("T", "T+", "t+", "Z+", "X", "?", ""):
+            self.assertFalse(self.press(self.agent(700, "codex"), {700: {"stat": state or "''"}}), state)
+
+    def test_an_agent_in_the_background_takes_no_keys(self):
+        # The shell has the terminal, and would run what is typed.
+        self.assertFalse(self.press(self.agent(700, "codex"), {700: {"tpgid": "610", "stat": "S"}}))
+        self.assertFalse(self.press(self.agent(700, "codex"), {700: {"tpgid": "-1", "stat": "S"}}))
+        self.assertFalse(self.press(self.agent(700, "codex"), {700: {"pgid": "0", "tpgid": "0", "stat": "S"}}))
+
+    def test_an_agent_started_by_another_neither_takes_keys(self):
+        # In front together: the foreground test alone passes both.
+        table = self.agent(700, "claude") + self.agent(710, "codex", ppid=700)
+        facts = {700: {"tpgid": "700"}, 710: {"pgid": "700", "tpgid": "700", "stat": "S+"}}
+        for target in ((700, "claude"), (710, "codex")):
+            self.assertFalse(self.press(table, facts, target), target)
+        # Started through something else, or by an agent of the same tool
+        # that had been running a while.
+        table = (self.agent(700, "claude") + "  705 700 %d a pts/2 sh sh -c codex\n" % self.ME
+                 + self.agent(710, "codex", ppid=705))
+        through = dict(facts)
+        through[705] = facts[710]
+        for target in ((700, "claude"), (710, "codex")):
+            self.assertFalse(self.press(table, through, target), target)
+        table = self.agent(700, "claude") + self.agent(710, "claude", ppid=700)
+        for pid in (700, 710):
+            self.assertFalse(self.press(table, facts, (pid, "claude"),
+                                        started={700: 1000.0, 710: 1100.0}), pid)
+
+    def test_a_launcher_and_the_agent_it_starts_are_one(self):
+        # A launcher goes by its tool's name too, and starts the real
+        # program as soon as it runs itself.
+        table = self.agent(700, "codex", "/usr/local/bin/codex") + self.agent(710, "codex", ppid=700)
+        facts = {700: {"tpgid": "700"}, 710: {"pgid": "700", "tpgid": "700", "stat": "S+"}}
+        together = {700: 1000.0, 710: 1000.4}
+        for pid in (700, 710):
+            self.assertTrue(self.press(table, facts, (pid, "codex"), started=together), pid)
+        # Proved, not assumed: when they started must be known, one must be
+        # the other's own child, and both in one group.
+        for started in ({}, {700: 1000.0}, {710: 1000.0}, {700: 1010.0, 710: 1000.0}):
+            self.assertFalse(self.press(table, facts, (710, "codex"), started=started), started)
+        self.assertFalse(self.press(table.replace("710 700", "710 610"), facts, (710, "codex"),
+                                    started=together))
+        self.assertFalse(self.press(table, {710: {"stat": "S+"}, 700: {"tpgid": "710"}},
+                                    (710, "codex"), started=together))
+        # A script: Linux names its process for the script, so that is a
+        # launcher as above, and Darwin for what runs it, so no agent at all.
+        table = self.agent(700, "codex", "node /usr/bin/codex") + self.agent(710, "codex", ppid=700)
+        self.assertTrue(self.press(table, facts, (710, "codex"), started=together))
+
+    def node(self, pid, args, ppid):
+        """A process that goes by its interpreter's name, no agent's."""
+        return "  %d %d %d a pts/2 node %s\n" % (pid, ppid, self.ME, args)
+
+    def test_a_script_that_starts_an_agent_is_its_launcher_however_long_it_takes(self):
+        # Linux names a script's process for the script. No agent is a shell
+        # script, so one of that name only starts it: at once or after a
+        # question or an update, and through whatever it likes, npm's own
+        # shim above all.
+        behind = {"pgid": "700", "tpgid": "700", "stat": "S+"}
+        for shell in ("/bin/bash", "/bin/sh", "/bin/bash -e", "zsh"):
+            wrapper = self.agent(700, "codex", shell + " /home/a/bin/codex resume")
+            for started in ({}, {700: 1000.0, 710: 1009.0}, {700: 1000.0, 710: 9000.0}):
+                for between in ("", "node /usr/bin/codex resume", "node /usr/bin/npx -y codex", "sh -c codex"):
+                    table = wrapper + (self.node(705, between, 700) if between else "") \
+                        + self.agent(710, "codex", ppid=705 if between else 700)
+                    self.assertTrue(self.press(table, {700: behind, 705: behind, 710: behind},
+                                               (710, "codex"), started=started), (shell, between, started))
+        # With its input piped in, which the script hands on.
+        table = self.agent(700, "claude", "/bin/bash /home/a/bin/claude") + self.agent(710, "claude", ppid=700)
+        piped = dict(behind, stdin="pipe:[3]")
+        self.assertTrue(self.press(table, {700: piped, 710: dict(piped, fds={3: ("/dev/tty", "u")})},
+                                   (710, "claude")))
+
+    def test_a_launcher_that_may_be_an_agent_must_have_acted_like_one(self):
+        # A version manager's shim that stays, or node running a script of
+        # the name, cannot be told from the agent itself by what it is. So
+        # it must have started the other at once, handed its own input on,
+        # and gone through nothing but the tool's own scripts.
+        behind = {"pgid": "700", "tpgid": "700", "stat": "S+"}
+        facts = dict((pid, behind) for pid in (700, 705, 710))
+        together, late = {700: 1000.0, 710: 1000.6}, {700: 1000.0, 710: 1009.0}
+
+        def through(between):
+            return self.agent(700, "codex") + self.node(705, between, 700) + self.agent(710, "codex", ppid=705)
+        for between in ("node /x/bin/codex.js resume", "/opt/node/bin/node /usr/bin/codex"):
+            self.assertTrue(self.press(through(between), facts, (710, "codex"), started=together), between)
+            for started in ({}, late):
+                self.assertFalse(self.press(through(between), facts, (710, "codex"), started=started), between)
+        # How an agent's own tools start something: by a shell's -c, which a
+        # model can be talked into within seconds.
+        for between in ("sh -c codex", "/bin/bash -lc codex", "bash --norc -c codex", "node -e codex",
+                        "node /x/other.js codex", "make codex"):
+            for pid in (700, 710):
+                self.assertFalse(self.press(through(between), facts, (pid, "codex"), started=together), between)
+        # The same for a child of its own that was given other input and
+        # opened the terminal itself.
+        for name in ("claude", "codex"):
+            table = self.agent(700, name) + self.agent(710, name, name + " resume", ppid=700)
+            inner = dict(behind, stdin="pipe:[9]", fds={3: ("/dev/tty", "u")})
+            for pid in (700, 710):
+                self.assertFalse(self.press(table, {700: behind, 710: inner}, (pid, name), started=together))
+        # Being given a pipe as well is not being given the same one, and
+        # /dev/null is what an agent's tools give whatever they start.
+        table = self.agent(700, "claude") + self.agent(710, "claude", ppid=700)
+        for outer, inner, expected in (("pipe:[3]", "pipe:[3]", True), ("pipe:[3]", "pipe:[9]", False),
+                                       ("socket:[3]", "pipe:[3]", False), ("/dev/null", "/dev/null", False),
+                                       ("", "", False)):
+            both = [dict(behind, stdin=stdin, fds={3: ("/dev/tty", "u")}) for stdin in (outer, inner)]
+            for pid in (700, 710):
+                self.assertIs(self.press(table, {700: both[0], 710: both[1]}, (pid, "claude"),
+                                         started=together), expected, (outer, inner))
+        # An interpreter is no proof either: this could be the agent.
+        table = self.agent(700, "codex", "node /usr/bin/codex") + self.agent(710, "codex", ppid=700)
+        recorder = TmuxRecorder(ps=self.SHELL + table, facts=facts)
+        with on_linux(recorder.table), mock.patch.object(helper, "run_command", recorder):
+            rows = helper.on_terminal("/dev/pts/2", self.ME, 5)
+        for started, expected in ((together, True), (late, False), ({}, False)):
+            with mock.patch.object(helper, "process_started_at", started.get):
+                self.assertIs(helper.launched(rows[700], rows[710], rows), expected)
+
+    # An agent run as another's server: not one a person talks to. Options
+    # of its own may come first, some with a value.
+    SERVERS = (("codex", "codex mcp-server"), ("codex", "/opt/x/bin/codex -c model=x app-server --listen y"),
+               ("codex", "codex exec --json -"), ("codex", "codex -c a=1 -c b=2 proto"),
+               ("codex", "codex -m gpt-5 mcp-server"), ("codex", "codex --profile work mcp-server"),
+               ("codex", "codex -s read-only app-server"), ("codex", "codex --config=model=x mcp-server"),
+               ("codex", "codex --search -C /w --add-dir /x -a never exec do things"),
+               ("claude", "/home/a/.local/bin/claude mcp serve"), ("claude", "claude -p hello"),
+               ("claude", "claude --debug mcp serve"), ("claude", "claude --resume x1 -p hello"),
+               ("claude", "claude --dangerously-skip-permissions --model opus --print"),
+               ("claude", "claude --output-format stream-json --input-format stream-json --verbose"),
+               ("kimi", "kimi acp"), ("kimi", "kimi -m k2 --prompt=hello"),
+               ("opencode", "opencode serve --port 1"), ("opencode", "opencode --log-level debug --print-logs acp"),
+               ("grok", "grok agent stdio"), ("grok", "grok -m x --always-approve agent stdio"),
+               ("grok", "grok --cwd /w --single hello"),
+               ("agy", "agy --print hello"), ("agy", "agy --model x --sandbox -p hello"))
+
+    # And what reads like it and is a session with a person in it.
+    TALKED_TO = (("codex", "codex -m gpt-5 fix the exec path"), ("codex", "codex --search fix exec"),
+                 ("codex", "codex --profile exec"), ("codex", "codex -m gpt-5 resume exec"),
+                 ("codex", "codex -- exec"), ("codex", "codex --unheard-of x mcp-server"),
+                 ("claude", "claude --model opus run mkdir -p x"), ("claude", "claude --continue"),
+                 ("claude", "claude --resume x1"), ("claude", "claude --model -"),
+                 ("claude", "claude --allowedTools Bash(mkdir -p *) Edit"),
+                 ("grok", "grok --agent agent"), ("grok", "grok --allow Bash(mkdir -p *)"),
+                 ("opencode", "opencode --model serve"),
+                 ("agy", "agy -i explain --print"))
+
+    def test_a_server_child_does_not_take_the_keys_away(self):
+        # Its input is a pipe or a socket, so nothing typed reaches it.
+        for name, args in self.SERVERS:
+            target = "claude" if name != "claude" else "codex"
+            table = self.agent(700, target) + self.agent(710, name, args, ppid=700)
+            for stdin in ("pipe:[12]", "socket:[34]", "/dev/null"):
+                facts = {700: {"tpgid": "700"},
+                         710: {"pgid": "700", "tpgid": "700", "stat": "S+", "stdin": stdin}}
+                self.assertTrue(self.press(table, facts, (700, target)), (args, stdin))
+                # In a group of its own too, as Codex starts its servers.
+                facts[710].update(pgid="710", stat="S")
+                self.assertTrue(self.press(table, facts, (700, target)), (args, stdin))
+            # Both are to be proved. A server that reads the terminal could
+            # take the keys, and one that cannot be asked might.
+            for stdin in ("/dev/pts/2", "/dev/tty", "", "/home/a/input", "anon_inode:[x]"):
+                facts[710]["stdin"] = stdin
+                self.assertFalse(self.press(table, facts, (700, target)), (args, stdin))
+        # And an agent that says nothing of being one, whatever it reads:
+        # with its input piped in, a TUI opens the terminal itself.
+        for name, args in (("codex", "codex"), ("claude", "claude --resume x"), ("codex", "codex resume exec"),
+                           ("claude", "claude mcp list"), ("opencode", "opencode /serve")) + self.TALKED_TO:
+            target = "claude" if name != "claude" else "codex"
+            table = self.agent(700, target) + self.agent(710, name, args, ppid=700)
+            facts = {700: {"tpgid": "700"}, 710: {"pgid": "700", "tpgid": "700", "stat": "S+",
+                                                  "stdin": "pipe:[12]"}}
+            self.assertFalse(self.press(table, facts, (700, target)), args)
+
+    def test_a_session_is_not_taken_for_a_server(self):
+        for name, args in self.TALKED_TO:
+            self.assertTrue(self.press(self.agent(700, name, args), target=(700, name)), args)
+
+    # Ways a process with its input piped in can hold the terminal and read
+    # what is typed there: opened by itself as /dev/tty, or by name to read.
+    READERS = ({3: ("/dev/tty", "u")}, {11: ("/dev/tty", "r")}, {4: ("/dev/pts/2", "r")},
+               {1: ("pipe:[5]", "w"), 2: ("pipe:[6]", "w"), 9: ("/dev/tty", "r")})
+    # And ways to hold it only to print there. Node and Bun open it again by
+    # name, for both ways, for whichever of their outputs is the terminal.
+    PRINTERS = ({}, {4: ("/dev/pts/2", "u")}, {4: ("/dev/pts/2", "w")}, {7: ("/dev/tty", "w")},
+                {1: ("pipe:[5]", "w"), 11: ("/dev/pts/2", "u")}, {5: ("/dev/pts/9", "r")},
+                {1: ("pipe:[5]", "w"), 2: ("pipe:[6]", "w")}, {1: None, 2: None, 8: ("/home/a/log", "u")})
+
+    def test_an_agent_whose_input_is_piped_in_takes_keys_only_if_it_reads_them(self):
+        # As `cat notes | claude` does: it opens the terminal for the
+        # keyboard. One that did not would leave what is typed for the shell.
+        for stdin in ("pipe:[4]", "/dev/null", "/home/a/notes"):
+            for fds in self.READERS:
+                facts = {700: {"stdin": stdin, "fds": fds}}
+                self.assertTrue(self.press(self.agent(700, "claude"), facts, (700, "claude")), (stdin, fds))
+                # A server says it is one, whatever it holds.
+                self.assertFalse(self.press(self.agent(700, "claude", "claude -p hi"), facts, (700, "claude")))
+            for fds in self.PRINTERS:
+                self.assertFalse(self.press(self.agent(700, "claude"), {700: {"stdin": stdin, "fds": fds}},
+                                            (700, "claude")), (stdin, fds))
+
+    def test_a_child_that_reads_the_terminal_by_itself_is_a_rival(self):
+        # Its standard input is a pipe, and what is typed still goes to it.
+        # So the same tool started by the target, and even one that says it
+        # is a server, is no worker of the target's while it holds that.
+        for name, args in (("claude", "claude --resume x"), ("codex", "codex"), ("opencode", "opencode"),
+                           ("claude", "claude mcp serve")):
+            table = (self.agent(700, name) + "  705 700 %d a pts/2 sh sh -c x\n" % self.ME
+                     + self.agent(710, name, args, ppid=705))
+            group = {"pgid": "700", "tpgid": "700", "stat": "S+"}
+
+            def facts(fds):
+                return {700: group, 705: group, 710: dict(group, stdin="pipe:[12]", fds=fds)}
+            for fds in self.READERS + ({1: None, 2: None, 4: ("/dev/pts/2", "u")},):
+                self.assertFalse(self.press(table, facts(fds), (700, name)), (args, fds))
+            for fds in self.PRINTERS:
+                self.assertTrue(self.press(table, facts(fds), (700, name)), (args, fds))
+        # Nor is the inner one's own row answered, however soon it was started:
+        # the outer one reads the terminal as well.
+        table = self.agent(700, "claude") + self.agent(710, "claude", "claude --resume x", ppid=700)
+        self.assertFalse(self.press(table, {700: group, 710: dict(group, stdin="pipe:[1]", fds=self.READERS[0])},
+                                    (710, "claude"), started={700: 1000.0, 710: 1002.0}))
+
+    def test_lsofs_words_are_taken_for_what_they_are(self):
+        said = ("p700\nf0\na \ntPIPE\nd0xab\nn\nf1\nau\ntCHR\nn/dev/ttys002\nf3\nar\ntCHR\nn/dev/tty\n"
+                # A name with a line break, as lsof spells one; what is not
+                # a number; and what is not known of one.
+                "f4\naw\ntREG\nn/x/a\\nf0\\nn/dev/ttys002\nfcwd\na \ntDIR\nn/x\nf5\nn/dev/ttys002\n"
+                "p701\nf0\nau\ntunix\nd0xcd\nn->0xef\n\n")
+        for code in (0, 1):
+            with on_darwin(), mock.patch.object(helper, "run_command", return_value=completed([], code, said)):
+                held = helper.open_descriptors([700, 701, 702], self.ME, 5)
+            self.assertEqual(held, {
+                700: {0: ("pipe:0xab", "u"), 1: ("/dev/ttys002", "u"), 3: ("/dev/tty", "r"),
+                      4: ("/x/a\\nf0\\nn/dev/ttys002", "w"), 5: ("/dev/ttys002", "u")},
+                701: {0: ("socket:0xcd", "u")}})
+
+    def test_one_look_says_what_all_of_them_hold(self):
+        # An agent may have a dozen workers. Asked about one at a time, a
+        # press would take their number in seconds on a busy Mac.
+        table = self.SHELL + self.agent(700, "opencode") + "".join(
+            self.agent(pid, "opencode", "/x/opencode /y/worker.js", ppid=700) for pid in range(710, 740))
+        facts = dict((pid, {"pgid": "700", "tpgid": "700", "stat": "S+", "stdin": "pipe:[1]"})
+                     for pid in range(710, 740))
+        facts[700] = {"tpgid": "700"}
+        recorder = TmuxRecorder(ps=table, panes={self.SOCKET: "%3 610\n"}, facts=facts)
+        with on_darwin(), mock.patch.object(helper, "run_command", recorder), \
+                mock.patch.object(helper, "tmux_socket", return_value=[(self.SOCKET, self.ME)]):
+            self.assertTrue(helper.target_still_there(
+                700, "opencode", {"socket": self.SOCKET, "id": "%3", "uid": self.ME}))
+        self.assertEqual(len([call for call in recorder.calls if call[0] == "lsof"]), 1)
+
+    def test_an_agents_own_workers_do_not_take_its_keys_away(self):
+        # OpenCode runs its language servers with its own program, and those
+        # may run more. The same name, started by it, and no terminal.
+        table = (self.agent(700, "opencode")
+                 + self.agent(710, "opencode", "/x/opencode /y/language-server --stdio", ppid=700)
+                 + self.agent(711, "opencode", "/x/opencode /y/worker.js", ppid=710))
+        worker = {"pgid": "700", "tpgid": "700", "stat": "S+", "stdin": "pipe:[12]"}
+        facts = {700: {"tpgid": "700"}, 710: dict(worker), 711: dict(worker)}
+        self.assertTrue(self.press(table, facts, (700, "opencode")))
+        # One that is not its own, or that reads the terminal, is another.
+        self.assertFalse(self.press(table.replace("711 710", "711 610"), facts, (700, "opencode")))
+        facts[711]["stdin"] = "/dev/pts/2"
+        self.assertFalse(self.press(table, facts, (700, "opencode")))
+
+    def test_a_worker_the_row_names_stands_for_its_agent(self):
+        # OpenCode's and the Kimi family's rows carry the newest process of
+        # that name in their directory. OpenCode runs its language servers
+        # with its own program, so that can be one of those.
+        table = (self.agent(700, "opencode")
+                 + self.agent(710, "opencode", "/x/opencode run /y/pyright.js --stdio", ppid=700)
+                 + self.agent(711, "opencode", "/x/opencode /y/worker.js", ppid=710))
+        worker = {"pgid": "700", "tpgid": "700", "stat": "S+", "stdin": "pipe:[12]"}
+        facts = {700: {"tpgid": "700"}, 710: dict(worker), 711: dict(worker)}
+        for pid in (700, 710, 711):
+            self.assertTrue(self.press(table, facts, (pid, "opencode")), pid)
+        # Its agent is then held to all of it: in front, and alone.
+        for spoil in ({"stat": "T"}, {"tpgid": "610", "stat": "S"}, {"stdin": "/dev/pts/9"}):
+            spoiled = dict(facts)
+            spoiled[700] = dict(facts[700], **spoil)
+            self.assertFalse(self.press(table, spoiled, (711, "opencode")), spoil)
+        self.assertFalse(self.press(table + self.agent(720, "claude"), facts, (711, "opencode")))
+        # With no agent of that name above it on the terminal, it is alone
+        # with nobody to stand for.
+        self.assertFalse(self.press(table.replace("710 700", "710 610"), facts, (711, "opencode")))
+        # Every other tool's row names its own process, by a record or a
+        # file it holds, so a child that reads no terminal is a session of
+        # its own, and the prompt in the pane is another's.
+        for name in ("claude", "codex", "grok", "agy"):
+            table = self.agent(700, name) + self.agent(710, name, name + " --input-format stream-json",
+                                                      ppid=700)
+            self.assertFalse(self.press(table, {700: facts[700], 710: worker}, (710, name)), name)
+            self.assertTrue(self.press(table, {700: facts[700], 710: worker}, (700, name)), name)
+
+    def test_a_service_the_row_names_stands_for_the_agent_that_started_it(self):
+        # OpenCode 2's TUI starts its background service from the project's
+        # directory and off its terminal, so there that is the newest
+        # process of the name.
+        service = "  720 700 %d a ? opencode opencode serve --service\n" % self.ME
+        table = self.agent(700, "opencode") + service
+        facts = {700: {"tpgid": "700"}, 720: {"stdin": "/dev/null", "stat": "Ss", "tpgid": "-1", "sess": "720"}}
+        self.assertTrue(self.press(table, facts, (720, "opencode")))
+        # Still only into an agent in front and alone.
+        for spoil in ({"stat": "T"}, {"tpgid": "610", "stat": "S"}):
+            self.assertFalse(self.press(table, {700: dict(facts[700], **spoil), 720: facts[720]},
+                                        (720, "opencode")), spoil)
+        self.assertFalse(self.press(table + self.agent(730, "codex"), facts, (720, "opencode")))
+        # The TUI that started it has gone, and another program has the pane,
+        # or another agent, or it is somebody else's.
+        for other in (service.replace("720 700", "720 1"), service.replace("720 700", "720 610")):
+            self.assertFalse(self.press(self.agent(700, "opencode") + other, facts, (720, "opencode")))
+        self.assertFalse(self.press(self.agent(700, "claude") + service, facts, (720, "opencode")))
+        self.assertFalse(self.press(self.agent(700, "opencode") + service.replace(
+            " %d a ?" % self.ME, " %d a ?" % (self.ME + 1)), facts, (720, "opencode")))
+        # Under another name, or for a tool whose rows name their own process.
+        self.assertFalse(self.press(table, facts, (720, "kimi")))
+        for name in ("claude", "codex", "grok", "agy"):
+            table = self.agent(700, name) + service.replace("opencode opencode", "%s %s" % (name, name))
+            self.assertFalse(self.press(table, facts, (720, name)), name)
+
+    def test_a_server_takes_no_keys_itself(self):
+        # It can have a session and so a row, and its pane is the pane of
+        # the agent that started it: the keys would answer that one.
+        for name, args in self.SERVERS:
+            parent = "claude" if name != "claude" else "codex"
+            table = self.agent(700, parent) + self.agent(710, name, args, ppid=700)
+            for stdin in ("pipe:[12]", "/dev/null", "/dev/pts/2"):
+                facts = {700: {"tpgid": "700"},
+                         710: {"pgid": "700", "tpgid": "700", "stat": "S+", "stdin": stdin}}
+                self.assertFalse(self.press(table, facts, (710, name)), (args, stdin))
+        # Alone in front it is still not a person's: what is pasted would
+        # wait for the shell.
+        self.assertFalse(self.press(self.agent(700, "codex", "codex exec do things")))
+        # Whatever it says of itself, it must read this very terminal.
+        for stdin in ("pipe:[12]", "socket:[3]", "/dev/null", "/dev/pts/9", "/dev/ttys004", ""):
+            self.assertFalse(self.press(self.agent(700, "codex"), {700: {"stdin": stdin}}), stdin)
+        self.assertTrue(self.press(self.agent(700, "codex"), {700: {"stdin": "/dev/tty"}}))
+
+    def shipped(self, table, facts=None, **options):
+        """{pid: whether it names a pane} of the agents in a snapshot, the
+        same on both systems, or this fails."""
+        table, answers = self.SHELL + table, []
+        for system, patched in on_each_system(FakeTable(table, facts)):
+            runner = FakeRunner(ps=table, panes={self.SOCKET: "%3 610\n"}, facts=facts, capture="Allow?\n")
+            with self.subTest(system=system), patched, mock.patch.object(helper, "run_command", runner), \
+                    mock.patch.object(helper, "tmux_sockets", return_value=[(self.SOCKET, self.ME)]), \
+                    mock.patch.object(helper, "process_cwd", return_value="/w"), \
+                    mock.patch.object(helper, "held_files", return_value=([], "read", 0)):
+                self.found = helper.agent_processes([], **options)
+            for each in self.found:
+                self.assertIn(each["pane"], (None, {"socket": self.SOCKET, "id": "%3"}))
+            answers.append(dict((each["pid"], each["pane"] is not None) for each in self.found))
+        self.assertEqual(answers[0], answers[1])
+        return answers[0]
+
+    def server(self, pid, args, ppid=700):
+        """An agent's process with no terminal, in a session of its own."""
+        return "  %d %d %d a ? %s %s\n" % (pid, ppid, self.ME, args.split()[0], args)
+
+    OFF_THE_TERMINAL = {"stdin": "/dev/null", "stat": "Ss", "tpgid": "-1", "sess": "9"}
+
+    def test_a_row_no_key_could_reach_names_no_pane(self):
+        # Codex runs its sessions in a server in the background, which is
+        # the process their rows name: it holds their files, has no terminal
+        # and was started by the program that does. Every key for such a row
+        # is refused, so a pane beside it only made the Mac offer Approve,
+        # Deny and Reply, and then do nothing.
+        table = self.agent(700, "codex") + self.server(720, "codex app-server --listen unix:// --managed-daemon")
+        self.assertEqual(self.shipped(table), {700: True, 720: False})
+        # Nor one on the terminal that only says it is a server.
+        for name, args in self.SERVERS:
+            parent = "claude" if name != "claude" else "codex"
+            table = self.agent(700, parent) + self.agent(710, name, args, ppid=700)
+            self.assertEqual(self.shipped(table), {700: True, 710: False}, args)
+        self.assertEqual(self.shipped(self.agent(700, "claude", "claude -p hello")), {700: False})
+        # Nor one on another terminal inside the pane, as under `script`.
+        inside = self.agent(700, "claude").replace("pts/2", "pts/7")
+        self.assertEqual(self.shipped(inside), {700: False})
+        for name, args in self.TALKED_TO:
+            self.assertEqual(self.shipped(self.agent(700, name, args)), {700: True}, args)
+
+    def test_a_row_that_stands_for_another_process_keeps_its_pane(self):
+        # OpenCode's and the Kimi family's rows name the newest process of
+        # the name in their directory, which stands for the one above it
+        # that reads the terminal, when there is one.
+        service = self.server(720, "opencode serve --service")
+        worker = self.agent(710, "opencode", "/x/opencode run /y/pyright.js --stdio", ppid=700)
+        self.assertEqual(self.shipped(self.agent(700, "opencode") + worker + service),
+                         {700: True, 710: True, 720: True})
+        self.assertEqual(self.shipped(self.agent(700, "claude") + service), {700: True, 720: False})
+        self.assertEqual(self.shipped(self.agent(700, "opencode", "opencode serve")), {700: False})
+
+    def test_agys_screen_is_read_whether_or_not_keys_could_reach_it(self):
+        # It shows a prompt the Mac tells the person of, wherever they then
+        # have to answer it.
+        for table in (self.agent(700, "agy"), self.agent(700, "agy").replace("pts/2", "pts/7")):
+            self.shipped(table)
+            self.assertEqual([each["screen"] for each in self.found], ["Allow?"])
+
+    def test_the_probe_says_which_pane_everything_is_in(self):
+        # Setup counts the sessions outside tmux by it, and none of these is.
+        table = (self.agent(700, "codex") + self.server(720, "codex app-server --managed-daemon")
+                 + self.agent(710, "claude", "claude mcp serve", ppid=700))
+        self.assertEqual(self.shipped(table, screens=False), {700: True, 710: True, 720: True})
+
+    def test_no_pane_is_left_off_where_a_press_could_be_let_through(self):
+        group = {"pgid": "700", "tpgid": "700", "stat": "S+"}
+        piped = dict(group, stdin="pipe:[1]")
+        tables = [(self.agent(700, name, args), {}) for name, args in self.TALKED_TO + self.SERVERS]
+        tables += [
+            (self.agent(700, "codex") + self.server(720, "codex app-server"), {720: self.OFF_THE_TERMINAL}),
+            (self.agent(700, "opencode") + self.server(720, "opencode serve"), {720: self.OFF_THE_TERMINAL}),
+            (self.agent(700, "claude") + self.server(720, "opencode serve"), {720: self.OFF_THE_TERMINAL}),
+            (self.agent(700, "kimi") + self.agent(710, "kimi", "kimi --worker", ppid=700), {700: group, 710: piped}),
+            (self.agent(700, "claude").replace("pts/2", "pts/7"), {}),
+            (self.agent(700, "claude") + self.agent(710, "codex", "codex mcp-server", ppid=700),
+             {700: group, 710: piped})]
+        for table, facts in tables:
+            named = self.shipped(table, facts)
+            taken = dict((each["pid"], self.press(table, facts, (each["pid"], each["comm"])))
+                         for each in self.found)
+            self.assertFalse([pid for pid in named if taken[pid] and not named[pid]], table)
+            # And here, where nothing is stopped or shared, no row offers
+            # what a press would not do.
+            self.assertEqual(taken, named, table)
+
+    def test_a_programs_file_name_changes_nothing_on_the_terminal(self):
+        # What an agent runs there may be named to make a second row, and a
+        # row can say of any process that it is stopped or behind another.
+        table = self.agent(700, "codex") + "  710 700 %d a pts/2 tool ./tool\n" % self.ME
+        group = {"pgid": "700", "tpgid": "700", "stat": "S+"}
+        for name in ("\n700 1 1 1 1 0 T", "\n711 1 1 1 1 0 S", "x"):
+            self.assertTrue(self.press(table, {700: group, 710: dict(group, ucomm=name)}), name)
+
+    def test_an_agent_that_has_ended_is_no_rival(self):
+        table = self.agent(700, "codex") + self.agent(710, "claude", ppid=700)
+        self.assertTrue(self.press(table, {700: {"tpgid": "700"}, 710: {"stat": "Z", "pgid": "710",
+                                                                        "tpgid": "700"}}))
+
+    def test_a_containers_terminal_of_the_same_number_is_another(self):
+        # Each devpts has its own pts/2, and ps -t shows both. Only one
+        # session can have a terminal, so another session's is not this one.
+        table = self.agent(700, "codex") + self.agent(9000, "claude", ppid=8999)
+        facts = {610: {"sess": "610"}, 700: {"sess": "610", "tpgid": "700"}, 9000: {"sess": "8999"}}
+        self.assertTrue(self.press(table, facts))
+        facts[9000]["sess"] = "610"
+        self.assertFalse(self.press(table, facts))
+
+    def test_whatever_cannot_be_told_presses_nothing(self):
+        pane = {"socket": self.SOCKET, "id": "%3", "uid": self.ME}
+        table = self.SHELL + self.agent(700, "codex") + self.agent(710, "claude", "claude mcp serve", ppid=700)
+        facts = {700: {"tpgid": "700"}, 710: {"pgid": "700", "tpgid": "700", "stdin": "pipe:[1]"}}
+
+        def pressed(system, patched, spoil=lambda argv, answer: answer, link=None):
+            recorder = TmuxRecorder(ps=table, panes={self.SOCKET: "%3 610\n"}, facts=facts)
+            with patched, mock.patch.object(helper, "tmux_socket", return_value=[(self.SOCKET, self.ME)]), \
+                    mock.patch.object(helper, "run_command",
+                                      lambda argv, **options: spoil(argv, recorder(argv, **options))):
+                return helper.target_still_there(700, "codex", dict(pane))
+
+        def fails(argv, answer):
+            raise subprocess.TimeoutExpired(argv, 1)
+        for system, patched in on_each_system(FakeTable(table, facts)):
+            with self.subTest(system=system):
+                self.assertTrue(pressed(system, patched))
+                for spoil in (
+                        # tmux, or either ps, does not answer or fails.
+                        lambda argv, answer: fails(argv, answer) if argv[0] == "tmux" else answer,
+                        lambda argv, answer: fails(argv, answer) if "-t" in argv and argv[0] == "ps" else answer,
+                        lambda argv, answer: completed(argv, 1, "x") if argv[0] == "ps" else answer,
+                        # The pane has no terminal, or names something else.
+                        lambda argv, answer: completed(argv, 0, "%3 610\n") if argv[0] == "tmux" else answer,
+                        lambda argv, answer: completed(argv, 0, "%3 610 /etc/passwd 1\n")
+                        if argv[0] == "tmux" else answer,
+                        lambda argv, answer: completed(argv, 0, "%3 610 /dev/pts/2 1\n%3 611 /dev/pts/3 1\n")
+                        if argv[0] == "tmux" else answer,
+                        lambda argv, answer: completed(argv, 0, "%3 610 /dev/pts/2\n")
+                        if argv[0] == "tmux" else answer):
+                    self.assertFalse(pressed(system, patched, spoil))
+                # The words those leave out or spoil are all it takes.
+                self.assertTrue(pressed(system, patched, lambda argv, answer: completed(
+                    argv, 0, "%3 610 /dev/pts/2 1\n") if argv[0] == "tmux" else answer))
+        with on_darwin():
+            self.assertFalse(pressed("Darwin", Together(), lambda argv, answer: fails(argv, answer)
+                                     if argv[0] == "lsof" else answer))
+        table_of = FakeTable(table, facts)
+        with on_linux(table_of), mock.patch.object(helper, "proc_link", side_effect=OSError(13, "denied")):
+            self.assertFalse(pressed("Linux", Together()))
+        with mock.patch.object(helper, "MAX_ON_TERMINAL", 2):
+            for system, patched in on_each_system(table_of):
+                self.assertFalse(pressed(system, patched), system)
+        # Not every descriptor read, or not in time, is not knowing: the one
+        # that reads the keyboard may be among the rest.
+        with on_linux(table_of):
+            for limit, expected in ((2, False), (3, True)):
+                with mock.patch.object(helper, "MAX_FDS_PER_PROCESS", limit):
+                    self.assertIs(pressed("Linux", Together()), expected)
+            clock = [1000.0]
+
+            def slow(pid, name, limit):
+                clock[0] += helper.TERMINAL_SECONDS
+                return table_of.proc_names(pid, name, limit)
+            with mock.patch.object(helper, "proc_names", slow), \
+                    mock.patch.object(helper.time, "monotonic", lambda: clock[0]):
+                self.assertFalse(pressed("Linux", Together()))
+            self.assertLessEqual(clock[0], 1000 + 2 * helper.TERMINAL_SECONDS)
+
+
+# A pane's own processes, for real: a session that has a terminal, a shell's
+# part in it (which group is in front), and agents that are really a shell
+# asleep. Not sleep itself: where coreutils is one program, that goes by the
+# name it is started under. One that is "piped" is a shell too, does what it
+# is then told through its input, and prints to the terminal.
+A_REAL_PANE = r"""
+import fcntl, json, os, signal, subprocess, sys, termios, time
+terminal = os.open(sys.argv[1], os.O_RDWR)
+fcntl.ioctl(terminal, termios.TIOCSCTTY, 0)
+signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+def run(name, group, stdin):
+    return subprocess.Popen([name, "-c", "sleep 60; :"], executable="/bin/sh", stdin=stdin,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            preexec_fn=lambda: os.setpgid(0, group)).pid
+children, pipes = {}, {}
+for line in sys.stdin:
+    order = json.loads(line)
+    if order[0] == "run":
+        _, name, group, piped = order
+        children[name] = run(name, children.get(group, 0), subprocess.PIPE if piped else terminal)
+    elif order[0] == "piped":
+        _, name, group, words = order
+        child = subprocess.Popen([name, "-s"] + words, executable="/bin/sh", stdin=subprocess.PIPE,
+                                 stdout=terminal, stderr=terminal,
+                                 preexec_fn=lambda: os.setpgid(0, children.get(group, 0)))
+        children[name], pipes[name] = child.pid, child.stdin
+    elif order[0] == "say":
+        pipes[order[1]].write(order[2].encode() + b"\n")
+        pipes[order[1]].flush()
+    elif order[0] == "front":
+        os.tcsetpgrp(terminal, os.getpgid(children[order[1]]) if order[1] else os.getpgrp())
+    elif order[0] == "stop":
+        os.kill(children[order[1]], signal.SIGSTOP)
+        os.waitpid(children[order[1]], os.WUNTRACED)
+    print(json.dumps(dict(children, shell=os.getpid())), flush=True)
+for pid in children.values():
+    try:
+        os.killpg(os.getpgid(pid), signal.SIGKILL)
+    except OSError:
+        pass
+"""
+
+
+class RealPaneTests(unittest.TestCase):
+    """The press-time check against real processes on a real terminal, as
+    this system's own ps, and lsof or /proc, describe them."""
+
+    def setUp(self):
+        import pty
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.terminal = os.ttyname(slave)
+        self.shell = subprocess.Popen(
+            [sys.executable, "-I", "-B", "-W", "ignore", "-c", A_REAL_PANE, self.terminal],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True)
+        os.close(slave)
+        self.addCleanup(self.end)
+        self.pids = {}
+
+    def end(self):
+        self.shell.stdin.close()
+        self.shell.wait(20)
+        self.shell.stdout.close()
+
+    def tell(self, *order):
+        self.shell.stdin.write((json.dumps(order) + "\n").encode())
+        self.shell.stdin.flush()
+        self.pids = json.loads(self.shell.stdout.readline().decode())
+
+    def takes_keys(self, name):
+        pane = {"socket": "/tmp/tmux-x/default", "id": "%3", "uid": os.geteuid()}
+        entry = {"socket": pane["socket"], "id": "%3", "tty": self.terminal, "typed": "1"}
+        with mock.patch.object(helper, "tmux_panes",
+                               return_value={(self.pids["shell"], os.geteuid()): entry}):
+            return helper.target_still_there(self.pids[name], name, pane)
+
+    def test_only_the_one_agent_in_front_takes_keys(self):
+        self.tell("run", "codex", None, False)
+        self.tell("front", "codex")
+        self.assertTrue(self.takes_keys("codex"))
+        # Not under another name, in the background, or stopped.
+        self.pids["claude"] = self.pids["codex"]
+        self.assertFalse(self.takes_keys("claude"))
+        self.tell("front", None)
+        self.assertFalse(self.takes_keys("codex"))
+        self.tell("front", "codex")
+        self.assertTrue(self.takes_keys("codex"))
+        # Suspended, with another started after it.
+        self.tell("stop", "codex")
+        self.assertFalse(self.takes_keys("codex"))
+        self.tell("run", "claude", None, False)
+        self.tell("front", "claude")
+        for name in ("codex", "claude"):
+            self.assertFalse(self.takes_keys(name), name)
+
+    def test_two_agents_in_one_group_neither_takes_keys(self):
+        self.tell("run", "claude", None, False)
+        self.tell("front", "claude")
+        self.tell("run", "codex", "claude", False)
+        for name in ("codex", "claude"):
+            self.assertFalse(self.takes_keys(name), name)
+
+    def told(self, name, words):
+        """Has a piped one do this, and waits until it has."""
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        done = os.path.join(directory, "done")
+        self.tell("say", name, "%s; : > '%s'" % (words, done))
+        self.assertTrue(wait_until(lambda: os.path.exists(done), 20), words)
+
+    def test_what_a_server_holds_open_is_seen(self):
+        # In the group of the agent it belongs to, as most of them are.
+        self.tell("run", "codex", None, False)
+        self.tell("front", "codex")
+        self.tell("piped", "claude", "codex", ["mcp", "serve"])
+        for words, expected in ((":", True), ("exec 4<>%s" % self.terminal, True), ("exec 4</dev/tty", False),
+                                ("exec 4<>/dev/tty", False), ("exec 4>/dev/tty", True),
+                                ("exec 4<%s" % self.terminal, False), ("exec 4<&-", True),
+                                ("exec 4<>%s >/dev/null 2>&1" % self.terminal, False)):
+            self.told("claude", words)
+            self.assertIs(self.takes_keys("codex"), expected, words)
+
+    def test_an_agent_with_its_input_piped_in_takes_keys_while_it_reads_them(self):
+        self.tell("piped", "codex", None, [])
+        self.tell("front", "codex")
+        for words, expected in ((":", False), ("exec 4</dev/tty", True), ("exec 4<&-", False),
+                                ("exec 4<>%s" % self.terminal, False), ("exec 4<>/dev/tty", True)):
+            self.told("codex", words)
+            self.assertIs(self.takes_keys("codex"), expected, words)
+
+    def test_an_agent_that_does_not_read_the_terminal_takes_no_keys(self):
+        self.tell("run", "codex", None, True)
+        self.tell("front", "codex")
+        self.assertFalse(self.takes_keys("codex"))
+
+
 class TmuxProgramTests(unittest.TestCase):
     """Which tmux a root helper runs. Its PATH is pinned to directories only
     root can change, which leaves Homebrew's tmux out on a macOS host, so
@@ -4947,6 +6377,9 @@ class TmuxOwnerTests(unittest.TestCase):
             self.assertIn("env", options)
             del options["env"]
             self.assertEqual(options.pop("output_limit"), helper.TMUX_OUTPUT_MAX)
+            # In a session of its own, for root's own server too.
+            self.assertIs(options.pop("start_new_session"), True)
+            self.assertIs(options.pop("sweep"), False)
         self.assertEqual(by_socket["/tmp/tmux-1500/default"],
                          {"user": 1500, "group": 1500, "extra_groups": [1500], "cwd": "/"})
         # Root's own server is root's: run as root, as before, but from /
@@ -5078,7 +6511,7 @@ class TmuxBudgetTests(unittest.TestCase):
         ps = PS_SAMPLE
         runner = FakeRunner(ps=ps)
         with mock.patch.object(helper, "tmux_panes",
-                               side_effect=lambda uids=None, only=None, skipped=None:
+                               side_effect=lambda uids=None, only=None, skipped=None, **options:
                                skipped.extend(["/tmp/tmux-1000/x"]) or {}), \
                 mock.patch.object(helper, "process_cwd", return_value="/work"), \
                 mock.patch("pwd.getpwuid", side_effect=KeyError("no such uid")), \
@@ -5090,19 +6523,22 @@ class TmuxBudgetTests(unittest.TestCase):
     def test_press_time_check_contacts_only_the_panes_own_server(self):
         sockets = [("/tmp/tmux-1000/default", 1000), ("/tmp/tmux-1000/other", 1000),
                    ("/tmp/tmux-1001/default", 1001)]
-        ps = PS_SAMPLE
+        table = FakeTable(PS_SAMPLE)
         contacted = []
 
         def run(argv, timeout=5, input=None, **options):
-            if argv[0] == "ps":
-                return completed(argv, 0, ps)
+            if argv[0] in ("ps", "lsof"):
+                return completed(argv, *reversed(getattr(table, argv[0])(argv)))
             contacted.append(argv[2])
-            return completed(argv, 0, "%3 610\n")
+            return completed(argv, 0, with_terminals("%3 610\n", table, argv))
         # The pane's own server is examined where it is; nothing is listed.
         with mock.patch.object(helper, "tmux_sockets", side_effect=AssertionError("listed")), \
                 mock.patch.object(helper, "tmux_socket",
                                   side_effect=lambda path, uids: [s for s in sockets
                                                                   if s[0] == path and s[1] in uids]), \
+                mock.patch.object(helper, "proc_bytes", table.proc_bytes), \
+                mock.patch.object(helper, "proc_names", table.proc_names), \
+                mock.patch.object(helper, "proc_link", table.proc_link), \
                 mock.patch.object(helper, "run_command", run):
             self.assertTrue(helper.target_still_there(
                 700, "claude", {"socket": "/tmp/tmux-1000/default", "id": "%3", "uid": 1000}))
@@ -6457,7 +7893,14 @@ class HomeAgentTests(unittest.TestCase):
         with mock.patch.object(helper, "run_command", side_effect=runner), \
                 mock.patch.object(helper, "process_start", return_value=start), \
                 mock.patch("pwd.getpwuid", side_effect=KeyError("no such uid")):
-            result = helper.home_agent(dict(agent or self.AGENT), uid)
+            with on_darwin():
+                result = helper.home_agent(dict(agent or self.AGENT), uid)
+            if not code:
+                # Linux reads the same from /proc, and starts nothing.
+                before = len(runner.calls)
+                with on_linux(runner.table):
+                    self.assertEqual(helper.home_agent(dict(agent or self.AGENT), uid), result)
+                self.assertEqual(len(runner.calls), before)
         return result, runner.calls
 
     def test_the_owners_own_process_stands(self):
@@ -6489,51 +7932,63 @@ class HomeAgentTests(unittest.TestCase):
 class PeerChainTests(unittest.TestCase):
     """peer_chain itself, against a fake process table."""
 
+    def on_each(self, table, peer, code=0):
+        """Yields (system, runner) with the peer and its process table in
+        place, on each system in turn."""
+        for system, patched in on_each_system(FakeTable(table)):
+            runner = FakeRunner(ps=table, ps_code=code)
+            with mock.patch.object(helper, "run_command", side_effect=runner), \
+                    mock.patch.object(helper, "peer_pid", return_value=peer), \
+                    mock.patch.object(helper, "peer_uid", return_value=1000), \
+                    mock.patch("pwd.getpwuid", side_effect=KeyError("no such uid")), patched, \
+                    self.subTest(system=system):
+                yield system, runner
+
     def test_peer_chain_names_the_peer_and_its_ancestors(self):
         table = (
-            "  900   800 curl            curl -s --unix-socket x\n"
-            "  800   700 swarmbar-remote /bin/bash /home/u/.swarmbar/swarmbar-remote-hook.sh Stop\n"
-            "  700   600 /Users/u/.loc   /Users/u/.local/bin/claude --resume\n"
-            "  600   500 -bash           -bash\n"
-            "  500   400 tmux: server    tmux\n"
-            "  400   400 /Applications/Te /Applications/Terminal.app/Contents/MacOS/Terminal\n"
+            "  900   800 1000 u ? curl            curl -s --unix-socket x\n"
+            "  800   700 1000 u ? swarmbar-remote /bin/bash /home/u/.swarmbar/swarmbar-remote-hook.sh Stop\n"
+            "  700   600 1000 u ? /Users/u/.loc   /Users/u/.local/bin/claude --resume\n"
+            "  600   500 1000 u ? -bash           -bash\n"
+            "  500   400 1000 u ? tmux: server    tmux\n"
+            "  400   400 1000 u ? /Applications/Te /Applications/Terminal.app/Contents/MacOS/Terminal\n"
+            # Not in the chain, so never asked about.
+            "  300     1 1000 u ? claude          claude\n"
         )
-        runner = FakeRunner(ps=table)
-        with mock.patch.object(helper, "run_command", side_effect=runner), \
-                mock.patch.object(helper, "peer_pid", return_value=900):
-            chain = helper.peer_chain(None)
-        self.assertEqual(chain, ["curl", "swarmbar-remote", "claude", "bash", "tmux:", "Terminal"])
-        self.assertEqual(runner.calls[0][:2], ["ps", "-axo"])
+        for system, runner in self.on_each(table, 900):
+            self.assertEqual(helper.peer_chain(None),
+                             ["curl", "swarmbar-remote", "claude", "bash", "tmux:", "Terminal"])
+            # One process at a time: how many others the host runs, and how
+            # long their arguments are, is somebody else's to choose.
+            asked = [call[call.index("-p") + 1] for call in runner.calls]
+            self.assertEqual(asked, ["900", "800", "700", "600", "500", "400"]
+                             if system == "Darwin" else [])
 
     KIMI_TABLE = (
-        "  900   800 curl            curl -s --unix-socket x\n"
-        "  800   700 sh              /bin/sh /home/u/.swarmbar/swarmbar-remote-kimi-hook.sh PermissionRequest\n"
-        "  700   600 kimi-code       kimi-code\n"
-        "  600   500 bash            -bash\n"
-        "  500     1 claude          claude --resume\n"
+        "  900   800 1000 u ? curl            curl -s --unix-socket x\n"
+        "  800   700 1000 u ? sh              /bin/sh /home/u/.swarmbar/swarmbar-remote-kimi-hook.sh PermissionRequest\n"
+        "  700   600 1000 u ? kimi-code       kimi-code\n"
+        "  600   500 1000 u ? bash            -bash\n"
+        "  500     1 1000 u ? claude          claude --resume\n"
     )
 
     def test_peer_agent_is_the_kimi_process_above_the_hook(self):
-        runner = FakeRunner(ps=self.KIMI_TABLE)
-        with mock.patch.object(helper, "run_command", side_effect=runner), \
-                mock.patch.object(helper, "peer_pid", return_value=900), \
-                mock.patch.object(helper, "process_start", return_value="12345"):
-            self.assertEqual(helper.peer_agent(None),
-                             {"pid": 700, "name": "kimi-code", "start": "12345"})
+        for _ in self.on_each(self.KIMI_TABLE, 900):
+            with mock.patch.object(helper, "process_start", return_value="12345"):
+                self.assertEqual(helper.peer_agent(None),
+                                 {"pid": 700, "name": "kimi-code", "start": "12345"})
 
     def test_peer_agent_is_only_ever_the_nearest_agent(self):
         # The nearest agent ran the hook. A Kimi further up is not it.
         table = self.KIMI_TABLE.replace("kimi-code       kimi-code", "codex           codex")
-        with mock.patch.object(helper, "run_command", side_effect=FakeRunner(ps=table)), \
-                mock.patch.object(helper, "peer_pid", return_value=900), \
-                mock.patch.object(helper, "process_start", return_value="12345"):
-            self.assertIsNone(helper.peer_agent(None))
+        for _ in self.on_each(table, 900):
+            with mock.patch.object(helper, "process_start", return_value="12345"):
+                self.assertIsNone(helper.peer_agent(None))
 
     def test_peer_agent_without_a_start_time_is_none(self):
-        with mock.patch.object(helper, "run_command", side_effect=FakeRunner(ps=self.KIMI_TABLE)), \
-                mock.patch.object(helper, "peer_pid", return_value=900), \
-                mock.patch.object(helper, "process_start", return_value=None):
-            self.assertIsNone(helper.peer_agent(None))
+        for _ in self.on_each(self.KIMI_TABLE, 900):
+            with mock.patch.object(helper, "process_start", return_value=None):
+                self.assertIsNone(helper.peer_agent(None))
         with mock.patch.object(helper, "peer_pid", return_value=None):
             self.assertIsNone(helper.peer_agent(None))
 
@@ -6584,20 +8039,23 @@ class PeerChainTests(unittest.TestCase):
             right.close()
 
     def test_peer_chain_is_bounded_and_fails_empty(self):
-        rows = "".join("%5d %5d sh sh\n" % (pid, pid + 1) for pid in range(100, 130))
-        with mock.patch.object(helper, "run_command", side_effect=FakeRunner(ps=rows)), \
-                mock.patch.object(helper, "peer_pid", return_value=100):
+        rows = "".join("%5d %5d 1000 u ? sh sh\n" % (pid, pid + 1) for pid in range(100, 130))
+        for _ in self.on_each(rows, 100):
             self.assertEqual(len(helper.peer_chain(None)), helper.PEER_DEPTH)
-        with mock.patch.object(helper, "run_command", side_effect=FakeRunner(ps_code=1)), \
-                mock.patch.object(helper, "peer_pid", return_value=100):
-            self.assertEqual(helper.peer_chain(None), [])
+        for system, _ in self.on_each(rows, 100, code=1):
+            if system == "Darwin":
+                self.assertEqual(helper.peer_chain(None), [])
         with mock.patch.object(helper, "peer_pid", return_value=None):
             self.assertEqual(helper.peer_chain(None), [])
 
 
 FAKE_PS = """#!/bin/sh
 # Stands in for ps in the probe's own process: one synthetic claude.
-echo "  4242     1 $(id -u) someone  ttys001  claude  claude --resume s1"
+case "$*" in
+  *-axo*) echo "  4242     1 $(id -u) $(id -u) someone  ttys001  claude" ;;
+  *args=*) echo " 4242 claude --resume s1" ;;
+  *ruid=*) echo " 4242 $(id -u)" ;;
+esac
 """
 
 FAKE_FAIL = """#!/bin/sh
@@ -6998,11 +8456,11 @@ class ProbeTests(unittest.TestCase):
 
     def test_probe_sudo_ok_comes_from_sudo_n_true(self):
         class Sudo(FakeRunner):
-            def __call__(self, argv, timeout=5):
+            def __call__(self, argv, timeout=5, **options):
                 if argv[0] == "sudo":
                     self.calls.append((list(argv), timeout))
                     return completed(argv, 0, "")
-                return FakeRunner.__call__(self, argv, timeout)
+                return FakeRunner.__call__(self, argv, timeout, **options)
         runner = Sudo(ps="")
         self.assertTrue(self.probe(runner)["sudo_ok"])
         self.assertIn((["sudo", "-n", "true"], 5), runner.calls)
@@ -7971,6 +9429,135 @@ class KimiEventsTests(unittest.TestCase):
                     return handle.read().split(")")[-1].split()[0] == "Z"
             self.assertTrue(wait_until(gone, 5), keep)
 
+    def swapped(self, swap):
+        """kimi_events as root for this test's home, with `swap` called on
+        the directory it makes as soon as it exists, as whoever owns the
+        directory above it could. Returns the reply."""
+        real = tempfile.mkdtemp
+
+        def mkdtemp(*args, **kwargs):
+            made = real(*args, **dict(kwargs, dir=self.root))
+            swap(made)
+            return made
+        with mock.patch.object(os, "geteuid", return_value=os.geteuid()), \
+                mock.patch.object(helper, "doctor_identity",
+                                  return_value={"user": os.geteuid(), "group": os.getegid()}), \
+                mock.patch.object(helper.tempfile, "mkdtemp", mkdtemp), \
+                mock.patch.object(helper, "run_command",
+                                  mock.Mock(side_effect=AssertionError("ran"))):
+            return self.events()
+
+    def victim(self):
+        """A directory and a file in it only their owner can read."""
+        directory = os.path.join(self.root, "victim")
+        os.mkdir(directory, 0o700)
+        path = os.path.join(directory, "config.toml")
+        with open(path, "w") as handle:
+            handle.write("keep\n")
+        os.chmod(path, 0o600)
+        return directory, path
+
+    def assert_untouched(self, directory, path):
+        self.assertEqual(stat.S_IMODE(os.stat(directory).st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        self.assertEqual(os.listdir(directory), ["config.toml"])
+        with open(path) as handle:
+            self.assertEqual(handle.read(), "keep\n")
+
+    def test_a_probe_directory_swapped_for_a_link_redirects_nothing(self):
+        directory, path = self.victim()
+
+        def swap(made):
+            os.rename(made, made + ".aside")
+            os.symlink(directory, made)
+        result = self.swapped(swap)
+        self.assertIsNone(result["events"])
+        self.assertTrue(result["error"])
+        self.assert_untouched(directory, path)
+
+    def test_a_probe_directory_swapped_for_another_of_roots_opens_nothing(self):
+        # Not a link, and owned as the one that was made: whoever owns the
+        # directory above both can rename one over the other.
+        directory, path = self.victim()
+        moved = []
+
+        def swap(made):
+            os.rename(made, made + ".aside")
+            os.rename(directory, made)
+            moved.append(made)
+        result = self.swapped(swap)
+        self.assertIsNone(result["events"])
+        self.assertTrue(result["error"])
+        self.assertEqual(stat.S_IMODE(os.stat(moved[0]).st_mode), 0o700)
+        with open(os.path.join(moved[0], "config.toml")) as handle:
+            self.assertEqual(handle.read(), "keep\n")
+
+    def test_a_probe_config_swapped_for_a_link_redirects_nothing(self):
+        directory, path = self.victim()
+        # In place before the config is made.
+        result = self.swapped(lambda made: os.symlink(path, os.path.join(made, "config.toml")))
+        self.assertIsNone(result["events"])
+        self.assertTrue(result["error"])
+        self.assert_untouched(directory, path)
+        # And put there after, before its mode is set.
+        real, swaps = os.open, []
+
+        def opened(name, flags, mode=0o777, *, dir_fd=None):
+            fd = real(name, flags, mode, dir_fd=dir_fd)
+            if os.path.basename(str(name)) == "config.toml" and flags & os.O_CREAT:
+                swaps.append(name)
+                os.unlink(name, dir_fd=dir_fd)
+                os.symlink(path, name, dir_fd=dir_fd)
+            return fd
+        with mock.patch.object(helper.os, "open", opened):
+            result = self.swapped(lambda made: None)
+        self.assertEqual(len(swaps), 1)
+        self.assertIsNone(result["events"])
+        self.assertTrue(result["error"])
+        self.assert_untouched(directory, path)
+
+    def test_a_link_put_there_after_the_look_is_not_opened(self):
+        # The new directory is seen to be empty, and then it is not. The
+        # config is made in it, never opened, so nothing is written through
+        # what is there by then.
+        directory, path = self.victim()
+        real, planted = os.listdir, []
+
+        def listdir(where="."):
+            names = real(where)
+            if isinstance(where, int) and not names:
+                os.symlink(path, "config.toml", dir_fd=where)
+                planted.append(where)
+            return names
+        with mock.patch.object(helper.os, "listdir", listdir):
+            result = self.swapped(lambda made: None)
+        self.assertEqual(len(planted), 1)
+        self.assertIsNone(result["events"])
+        self.assertTrue(result["error"])
+        self.assert_untouched(directory, path)
+
+    def test_a_probe_directory_swapped_late_never_reaches_doctor(self):
+        directory, path = self.victim()
+        real = os.fchmod
+
+        def fchmod(fd, mode):
+            real(fd, mode)
+            for name in os.listdir(self.root):
+                if name.startswith("swarmbar-kimi-") and not os.path.islink(os.path.join(self.root, name)):
+                    os.rename(os.path.join(self.root, name), os.path.join(self.root, "aside"))
+                    os.symlink(directory, os.path.join(self.root, name))
+        with mock.patch.object(helper.os, "fchmod", fchmod):
+            result = self.swapped(lambda made: None)
+        self.assertIsNone(result["events"])
+        self.assertTrue(result["error"])
+        self.assert_untouched(directory, path)
+
+    def test_no_place_for_the_probe_is_an_answer(self):
+        with mock.patch.object(helper.tempfile, "mkdtemp", side_effect=OSError(28, "No space left")):
+            result = self.events()
+        self.assertIsNone(result["events"])
+        self.assertIn("No space left", result["error"])
+
     def test_root_home_vets_where_the_symlink_itself_lives(self):
         # The realpath is root's alone, but the name it was found by sits in
         # a directory someone else can write, who could point it anywhere.
@@ -8141,6 +9728,17 @@ class StepReplyTests(unittest.TestCase):
             with self.assertRaises(helper.HookHomeError):
                 helper.run_as_user(self.owner, "connect", self.root)
 
+    def test_what_a_step_says_went_wrong_is_inert(self):
+        said = "error:\x1b[2J\nok\u202e" + "x" * 3000
+        step = StandInStep(lambda sock: sock.sendall(said.encode("utf-8")))
+        with mock.patch.object(helper, "spawn_step", step):
+            with self.assertRaises(helper.HookHomeError) as raised:
+                helper.run_as_user(self.owner, "prepare", self.root)
+        text = str(raised.exception)
+        self.assertTrue(text.isprintable(), repr(text))
+        self.assertTrue(text.startswith("\\x1b[2J"), text[:40])
+        self.assertLess(len(text), 1200)
+
     def test_one_failing_home_never_stops_the_rest(self):
         started = []
 
@@ -8194,6 +9792,719 @@ class StepReplyTests(unittest.TestCase):
             result = helper.run_file_step(self.owner, "write", {"path": "/x"})
         self.assertFalse(result["ok"])
         self.assertLess(time.monotonic() - began, 4)
+
+
+class WaitedForever(BaseException):
+    """A wait with no limit for a child that never goes. It would hang the
+    helper, and so the tests; this fails them instead, and no `except
+    Exception` on the way can take it for one home's own error."""
+
+
+class Unreapable(subprocess.Popen):
+    """A real child whose end is never seen. SIGKILL alone does not end the
+    wait for a child: one whose user traces it, or whose files sit on that
+    user's own stopped FUSE filesystem, stays until they let go."""
+
+    started = []
+    held = True
+
+    def __init__(self, *args, **kwargs):
+        super(Unreapable, self).__init__(*args, **kwargs)
+        Unreapable.started.append(self)
+
+    def poll(self):
+        return None if self.held else super(Unreapable, self).poll()
+
+    def wait(self, timeout=None):
+        if not self.held:
+            return super(Unreapable, self).wait(timeout)
+        if timeout is None:
+            raise WaitedForever()
+        raise subprocess.TimeoutExpired(self.args, timeout)
+
+    @classmethod
+    def let_go(cls):
+        """Everyone holding one of them up stops."""
+        for child in cls.started:
+            child.held = False
+            child.kill()
+            child.wait(10)
+        cls.started = []
+
+
+class StoppedBeforeExec(subprocess.Popen):
+    """A real child stopped after the fork and before it runs its program.
+    Between the two it already has its user's uid, so that user may stop it
+    there, and Popen returns only once the program has been reached."""
+
+    made = []
+
+    def __init__(self, *args, **kwargs):
+        StoppedBeforeExec.made.append(self)
+        for name in ("user", "group", "extra_groups"):
+            kwargs.pop(name, None)
+        kwargs["preexec_fn"] = lambda: os.kill(os.getpid(), signal.SIGSTOP)
+        super(StoppedBeforeExec, self).__init__(*args, **kwargs)
+
+    @classmethod
+    def clean_up(cls):
+        for child in cls.made:
+            pid = getattr(child, "pid", None)
+            if pid and child.returncode is None:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+        cls.made = []
+
+
+class NeverStarts(subprocess.Popen):
+    """A child whose start does not come back even once it is killed, as one
+    reading its program off a filesystem that stopped answering."""
+
+    gate = None
+
+    def __init__(self, *args, **kwargs):
+        NeverStarts.gate.wait(30)
+        raise OSError("gone")
+
+
+class StuckStep(object):
+    """Takes the place of spawn_step for the homes in `stuck`: a step child
+    that never answers and, once killed, is never reaped either. A step for
+    any other home is done here, and its child has already ended."""
+
+    def __init__(self, *stuck):
+        self.stuck = stuck
+        self.children = []
+        self.ended = False
+
+    def __call__(self, owner, kind, directory, child):
+        if not any(directory.startswith(home + "/") for home in self.stuck):
+            fds = helper.STEP_BY_KIND[kind](directory, helper._UMASK_LOCK)
+            socket.send_fds(child, [b"ok"], fds)
+            for fd in fds:
+                os.close(fd)
+            return mock.Mock(wait=lambda timeout=None: 0)
+        self.children.append(child.dup())
+        return self
+
+    def close(self):
+        for child in self.children:
+            child.close()
+
+    def kill(self):
+        pass
+
+    def poll(self):
+        return -9 if self.ended else None
+
+    def wait(self, timeout=None):
+        if self.ended:
+            return -9
+        if timeout is None:
+            raise WaitedForever()
+        raise subprocess.TimeoutExpired("step", timeout)
+
+
+class UnreapedChildTests(unittest.TestCase):
+    """A child that runs as another user is that user's to hold up: traced,
+    or reading files off their own stopped filesystem, it cannot be reaped
+    even once it is killed. One root helper serves every user from one
+    request loop, so no wait for a child may be without limit."""
+
+    def setUp(self):
+        self.base = os.path.realpath(tempfile.mkdtemp(dir="/tmp", prefix="sbr-"))
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.homes = []
+        for name in ("a", "b"):
+            home = os.path.join(self.base, name)
+            os.makedirs(os.path.join(home, ".swarmbar"))
+            open(os.path.join(home, ".swarmbar", "swarmbar-remote-hook.sh"), "w").close()
+            self.homes.append(home)
+        self.a, self.b = self.homes
+        for patch in (
+                mock.patch.dict(os.environ, {"SWARMBAR_HELPER_HOMES": ":".join(self.homes)}),
+                mock.patch.object(helper, "STEP_CHILD", True),
+                mock.patch.object(helper, "USER_STEP_SECONDS", 0.2),
+                mock.patch.object(helper, "REAP_SECONDS", 0.05),
+                mock.patch.object(helper, "SERVE_POLL_SECONDS", 0.05),
+                mock.patch.object(helper, "LOCK_RETRY_SECONDS", 0.05),
+                mock.patch.object(helper, "agent_processes", return_value=[]),
+                mock.patch.dict(helper._UNREAPED, clear=True)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def stick(self, *homes):
+        steps = StuckStep(*homes)
+        self.addCleanup(steps.close)
+        spawn = mock.patch.object(helper, "spawn_step", steps)
+        spawn.start()
+        self.addCleanup(spawn.stop)
+        return steps
+
+    def relay(self):
+        relay = helper.HookRelay(emit=EventSink())
+        self.addCleanup(relay.close)
+        return relay
+
+    def test_a_command_past_its_time_is_never_waited_for_without_limit(self):
+        self.addCleanup(Unreapable.let_go)
+        for options in ({}, {"input": b"x"}, {"output_limit": 1024}, {"start_new_session": True},
+                        {"start_new_session": True, "output_limit": 1024},
+                        {"start_new_session": True, "env": {"PATH": "/usr/bin:/bin"}}):
+            helper._UNREAPED.clear()
+            with mock.patch.object(subprocess, "Popen", Unreapable):
+                began = time.monotonic()
+                with self.assertRaises(subprocess.TimeoutExpired, msg=options):
+                    helper.run_command(["/bin/sh", "-c", "sleep 20"], timeout=0.2, **options)
+            self.assertLess(time.monotonic() - began, 10, options)
+
+    def test_a_command_over_its_output_is_never_waited_for_without_limit(self):
+        self.addCleanup(Unreapable.let_go)
+        flood = ["/bin/sh", "-c", "while :; do echo xxxxxxxxxxxxxxxx; done"]
+        for options in ({}, {"start_new_session": True}):
+            helper._UNREAPED.clear()
+            with mock.patch.object(subprocess, "Popen", Unreapable):
+                with self.assertRaises(helper.OutputTooLarge, msg=options):
+                    helper.run_command(flood, timeout=10, output_limit=4096, **options)
+
+    def test_a_command_whose_children_stay_is_refused_not_piled_up(self):
+        self.addCleanup(Unreapable.let_go)
+        with mock.patch.object(subprocess, "Popen", Unreapable):
+            for _ in range(helper.MAX_UNREAPED + 3):
+                with self.assertRaises(subprocess.SubprocessError):
+                    helper.run_command(["/bin/sh", "-c", "sleep 20"], timeout=0.05)
+            self.assertEqual(len(Unreapable.started), helper.MAX_UNREAPED)
+            # Counted by whose child it is and by program: another user's
+            # children, and this user's other programs, still start.
+            for argv, options in ((["/bin/sh", "-c", "sleep 20"], {"charge": 4242}),
+                                  (["/bin/sleep", "20"], {})):
+                before = len(Unreapable.started)
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    helper.run_command(argv, timeout=0.05, **options)
+                self.assertEqual(len(Unreapable.started), before + 1, argv)
+        # Once they are gone they are reaped by whatever starts the next.
+        Unreapable.let_go()
+        self.assertEqual(helper.run_command(["/bin/sh", "-c", "echo hi"], timeout=5).stdout, b"hi\n")
+        self.assertEqual(sum(len(left) for left in helper._UNREAPED.values()), 0)
+
+    def within(self, seconds, work):
+        """What work() raised, once it has come back in `seconds`."""
+        raised = []
+
+        def run():
+            try:
+                work()
+            except BaseException as error:
+                raised.append(error)
+        thread = threading.Thread(target=run)
+        thread.daemon = True
+        thread.start()
+        thread.join(seconds)
+        self.assertFalse(thread.is_alive(), "still waiting for the child to start")
+        return raised[0] if raised else None
+
+    def test_a_child_stopped_before_its_program_is_not_waited_for(self):
+        self.addCleanup(StoppedBeforeExec.clean_up)
+        me = os.geteuid()
+        with mock.patch.object(subprocess, "Popen", StoppedBeforeExec), \
+                mock.patch.object(helper, "USER_STEP_SECONDS", 1), \
+                mock.patch.object(helper, "REAP_SECONDS", 10):
+            error = self.within(20, lambda: helper.run_command(["/bin/echo", "x"], timeout=1, user=me))
+            self.assertIsInstance(error, subprocess.SubprocessError)
+            # A step child too, which only root starts as somebody else.
+            left, right = socket.socketpair()
+            self.addCleanup(left.close)
+            self.addCleanup(right.close)
+            with mock.patch.object(helper.os, "geteuid", return_value=0):
+                error = self.within(20, lambda: helper.spawn_step(("a", me, os.getegid()), "prepare",
+                                                                  self.a + "/.swarmbar", right))
+            self.assertIsInstance(error, subprocess.SubprocessError)
+            # Its message goes to the Mac and must not carry the step's source.
+            self.assertLess(len(str(error)), 200)
+        # Killed, it went, so nothing is left behind.
+        self.assertEqual([child.returncode for child in StoppedBeforeExec.made], [-9, -9])
+        self.assertEqual(helper._UNREAPED, {})
+
+    def test_a_child_that_never_starts_is_counted_as_one_left_behind(self):
+        NeverStarts.gate = threading.Event()
+        self.addCleanup(NeverStarts.gate.set)
+        me, tries = os.geteuid(), []
+
+        def attempt():
+            tries.append(1)
+            helper.run_command(["/bin/echo", "x"], timeout=0.05, user=me)
+        with mock.patch.object(subprocess, "Popen", NeverStarts):
+            for _ in range(helper.MAX_UNREAPED + 2):
+                self.assertIsInstance(self.within(5, attempt), subprocess.SubprocessError)
+        self.assertEqual(helper.unreaped((me, "echo")), helper.MAX_UNREAPED)
+        NeverStarts.gate.set()
+        self.assertTrue(wait_until(lambda: helper.unreaped((me, "echo")) == 0))
+        self.assertEqual(helper.run_command(["/bin/echo", "x"], timeout=5, user=me).stdout, b"x\n")
+
+    def test_a_late_start_never_passes_on_somebody_elses_descriptor(self):
+        # The caller closes its end as soon as the start is given up on. A
+        # child forked after that must still get the socket that was meant
+        # for it, never whatever has been given the same number since.
+        gate, passed = threading.Event(), []
+        self.addCleanup(gate.set)
+
+        class Late(subprocess.Popen):
+            def __init__(self, argv, **options):
+                gate.wait(30)
+                (fd,) = options["pass_fds"]
+                passed.append((os.fstat(fd), argv[-1] == str(fd)))
+                raise OSError("recorded")
+        left, right = socket.socketpair()
+        self.addCleanup(left.close)
+        meant, number = os.fstat(right.fileno()), right.fileno()
+        with mock.patch.object(subprocess, "Popen", Late), \
+                mock.patch.object(helper, "USER_STEP_SECONDS", 0.05), \
+                mock.patch.object(helper.os, "geteuid", return_value=0):
+            with self.assertRaises(subprocess.SubprocessError):
+                helper.spawn_step(("a", 1500, 1500), "prepare", "/home/a/.swarmbar", right)
+            right.close()
+            # Somebody else's, under the number that was free again.
+            others = [os.open(self.base, os.O_RDONLY)]
+            while number not in others and len(others) < 64:
+                others.append(os.open(self.base, os.O_RDONLY))
+            self.addCleanup(lambda: [os.close(fd) for fd in others])
+            self.assertIn(number, others)
+            before = open_descriptors()
+            gate.set()
+            self.assertTrue(wait_until(lambda: passed, 10))
+            self.assertTrue(wait_until(lambda: open_descriptors() == before - 1, 10))
+        ((info, named),) = passed
+        self.assertEqual((info.st_dev, info.st_ino), (meant.st_dev, meant.st_ino))
+        self.assertTrue(named)
+
+    def test_a_program_that_cannot_run_as_the_user_is_still_an_oserror(self):
+        with self.assertRaises(FileNotFoundError):
+            helper.run_command([os.path.join(self.base, "missing")], user=os.geteuid())
+
+    def test_one_homes_stuck_step_leaves_every_other_home_served(self):
+        steps = self.stick(self.a)
+        relay = self.relay()
+        warnings = relay.refresh()
+        self.assertEqual(list(relay.hubs), [self.b])
+        self.assertTrue([w for w in warnings if self.a in w and "unavailable" in w], warnings)
+        self.assertFalse([w for w in warnings if self.b in w], warnings)
+        client = post_hook(self.b, "Stop", {"session_id": "s"})
+        self.addCleanup(client.close)
+        self.assertEqual(read_response(client, timeout=20)[2], {})
+        # Every snapshot tries the home again. The children it leaves behind
+        # are bounded, and past the bound none is started.
+        for _ in range(helper.MAX_UNREAPED + 5):
+            warnings = relay.refresh()
+            self.assertTrue([w for w in warnings if self.a in w and "unavailable" in w], warnings)
+        self.assertEqual(len(steps.children), helper.MAX_UNREAPED)
+        # Once its user lets go the home is served again.
+        steps.ended, steps.stuck = True, ()
+        self.assertEqual(relay.refresh(), [])
+        self.assertEqual(sorted(relay.hubs), [self.a, self.b])
+
+    def test_a_step_that_answers_and_then_stays_is_left_behind(self):
+        # Its work is done and its answer counts. Its end is still its
+        # user's to hold up, and was waited for on the same thread.
+        class Stays(StandInStep):
+            def poll(self):
+                return None
+
+            def wait(self, timeout=None):
+                if timeout is None:
+                    raise WaitedForever()
+                raise subprocess.TimeoutExpired("step", timeout)
+        owner, directory = helper.home_owner(self.a), self.a + "/.swarmbar"
+
+        def prepare(sock):
+            fds = helper.STEP_BY_KIND["prepare"](directory, helper._UMASK_LOCK)
+            socket.send_fds(sock, [b"ok"], fds)
+            for fd in fds:
+                os.close(fd)
+
+        def write(sock):
+            while sock.recv(65536):
+                pass
+            sock.sendall(b'{"ok": true, "written": true, "backup": null}')
+        with mock.patch.object(helper, "spawn_step", Stays(prepare)):
+            fds = helper.run_as_user(owner, "prepare", directory)
+        for fd in fds:
+            os.close(fd)
+        self.assertEqual(len(fds), 2)
+        with mock.patch.object(helper, "spawn_step", Stays(write)):
+            self.assertEqual(helper.run_file_step(owner, "write", {"target": self.a + "/x"}),
+                             {"ok": True, "written": True, "backup": None})
+        self.assertEqual(helper.unreaped((owner[1], helper.STEP_NAME)), 2)
+
+    def test_a_stuck_file_step_is_an_error_for_its_home_only(self):
+        # A file job's child is told no directory, so these go by the owner.
+        theirs, real = StuckStep(self.a), helper.spawn_step
+        self.addCleanup(theirs.close)
+
+        def spawn(owner, kind, directory, child):
+            if owner[0] == "a":
+                return theirs(owner, kind, self.a + "/", child)
+            return real(owner, kind, directory, child)
+
+        def write(home):
+            path = os.path.join(home, ".claude", "settings.json")
+            if not os.path.exists(path):
+                os.makedirs(os.path.dirname(path))
+                with open(path, "w") as handle:
+                    handle.write("{}\n")
+            return helper.write_file({"path": path, "content_b64": encoded("x\n"),
+                                      "expect_sha256": sha("{}\n"), "mode": 0o644})
+        with mock.patch.object(helper, "spawn_step", spawn), \
+                mock.patch.object(helper, "home_owner", side_effect=lambda home: (
+                    os.path.basename(home), os.geteuid(), os.getegid())):
+            with mock.patch.object(helper, "FILE_STEP_SECONDS", 0.2):
+                for _ in range(helper.MAX_UNREAPED + 3):
+                    self.assertFalse(write(self.a)["ok"])
+            self.assertEqual(len(theirs.children), helper.MAX_UNREAPED)
+            # Two homes of one owner here; of two owners, each has its own.
+            helper._UNREAPED.clear()
+            self.assertEqual(write(self.b)["written"], True)
+
+    def requests(self, relay, *requests):
+        """The replies serve_requests gives, by id."""
+        out = EventSink()
+        with mock.patch.object(helper, "_OUT", out):
+            helper.serve_requests(io.StringIO("".join(json.dumps(r) + "\n" for r in requests)), relay)
+        return dict((event["id"], event) for event in out.events if "id" in event)
+
+    def test_requests_are_answered_whatever_one_homes_children_do(self):
+        self.stick(self.a)
+        replies = self.requests(self.relay(), {"id": 1, "cmd": "snapshot"}, {"id": 2, "cmd": "ping"},
+                                {"id": 3, "cmd": "snapshot"})
+        self.assertEqual(sorted(replies), [1, 2, 3])
+        for request in (1, 3):
+            self.assertTrue(replies[request]["ok"])
+            self.assertTrue([w for w in replies[request]["warnings"] if self.a in w])
+
+    def test_a_refresh_that_never_ends_holds_up_no_request(self):
+        # Homes are set up one after another. However long one takes, and
+        # whatever else in it can stall, a request waits only so long.
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        relay, runs = self.relay(), []
+        real = relay.refresh
+
+        def refresh():
+            runs.append(1)
+            gate.wait(20)
+            return real()
+        with mock.patch.object(relay, "refresh", refresh), \
+                mock.patch.object(helper, "REFRESH_SECONDS", 0.1):
+            began = time.monotonic()
+            replies = self.requests(relay, {"id": 1, "cmd": "snapshot"}, {"id": 2, "cmd": "ping"},
+                                    {"id": 3, "cmd": "snapshot"})
+            self.assertLess(time.monotonic() - began, 5)
+            self.assertEqual(sorted(replies), [1, 2, 3])
+            for request in (1, 3):
+                self.assertTrue([w for w in replies[request]["warnings"] if "still being set up" in w],
+                                replies[request]["warnings"])
+            # The one already running is waited for, never joined by another.
+            self.assertEqual(len(runs), 1)
+            gate.set()
+        with mock.patch.object(relay, "refresh", real):
+            replies = self.requests(relay, {"id": 4, "cmd": "snapshot"})
+        self.assertEqual([w for w in replies[4]["warnings"] if "hook" in w], [])
+        self.assertEqual(sorted(relay.hubs), self.homes)
+
+    def test_what_a_slow_refresh_had_to_say_is_said_by_the_next_snapshot(self):
+        # One home's owner can make every refresh outlast the snapshot it
+        # began in, by stopping their own step. What went wrong in any other
+        # home, and how many events were lost, went unsaid with it.
+        relay, runs = self.relay(), []
+        said = [["dropped 7 hook events", "no space in /home/b"], ["no space in /home/b"],
+                ["no space in /home/b", "no space in /home/c"], []]
+        gates = [threading.Event() for _ in said]
+        for gate in gates:
+            self.addCleanup(gate.set)
+
+        def refresh():
+            runs.append(1)
+            run = len(runs) - 1
+            gates[run].wait(20)
+            return said[run]
+
+        def ends(run):
+            gates[run].set()
+            self.assertTrue(helper.settle_refresh(relay, 10))
+        with mock.patch.object(relay, "refresh", refresh), \
+                mock.patch.object(helper, "REFRESH_SECONDS", 0.05):
+            self.assertEqual(helper.refresh_hooks(relay), ["hook sockets are still being set up"])
+            # Still at it, so there is nothing yet to say of how it went.
+            self.assertEqual(helper.refresh_hooks(relay), ["hook sockets are still being set up"])
+            ends(0)
+            self.assertEqual(helper.refresh_hooks(relay), said[0] + ["hook sockets are still being set up"])
+            ends(1)
+            gates[2].set()
+            # Each once, though two of them found it, and never again.
+            with mock.patch.object(helper, "REFRESH_SECONDS", 10):
+                self.assertEqual(helper.refresh_hooks(relay), ["no space in /home/b", "no space in /home/c"])
+                gates[3].set()
+                self.assertEqual(helper.refresh_hooks(relay), [])
+        self.assertEqual(len(runs), 4)
+
+    def hold_up(self, home):
+        """Holds up every step of `home` until the gate opens, and fails it
+        then as one that was stopped is. Returns (gate, begun)."""
+        gate, begun, real = threading.Event(), threading.Event(), helper.spawn_step
+        self.addCleanup(gate.set)
+
+        def spawn(owner, kind, directory, child):
+            if directory.startswith(home + "/"):
+                begun.set()
+                gate.wait(20)
+                raise OSError(110, "the step was stopped")
+            return real(owner, kind, directory, child)
+        patch = mock.patch.object(helper, "spawn_step", spawn)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return gate, begun
+
+    def test_the_home_that_is_waited_for_is_named(self):
+        gate, begun = self.hold_up(self.a)
+        relay = self.relay()
+        with mock.patch.object(helper, "USER_STEP_SECONDS", 10):
+            with mock.patch.object(helper, "REFRESH_SECONDS", 0.05):
+                helper.refresh_hooks(relay)
+                self.assertTrue(begun.wait(10))
+                (waiting,) = helper.refresh_hooks(relay)
+                self.assertIn("still being set up", waiting)
+                self.assertIn(self.a, waiting)
+            gate.set()
+            with mock.patch.object(helper, "REFRESH_SECONDS", 10):
+                self.assertEqual([w for w in helper.refresh_hooks(relay) if self.a not in w], [])
+            self.assertEqual(list(relay.hubs), [self.b])
+
+    def uninstall(self, relay):
+        """helper.uninstall, kept off anything outside this test's homes."""
+        with mock.patch.object(helper, "other_watchers", return_value=0), \
+                mock.patch.object(helper, "remove_own_helper", return_value=(None, None)), \
+                mock.patch.object(helper, "remove_sudoers_rule", return_value=("the rule", None)):
+            return self.requests(relay, {"id": 1, "cmd": "uninstall"})[1]
+
+    def test_a_host_is_cleaned_up_while_one_home_is_still_being_set_up(self):
+        # The Mac stops watching whatever the answer is, so a refusal left
+        # every home's files and the sudo rule behind for one home's step.
+        gate, begun = self.hold_up(self.a)
+        relay = self.relay()
+        for home in self.homes:
+            os.unlink(os.path.join(home, ".swarmbar", "swarmbar-remote-hook.sh"))
+        open(os.path.join(self.b, ".swarmbar", "hook.lock"), "w").close()
+        with mock.patch.object(helper, "hook_homes", return_value=self.homes), \
+                mock.patch.object(helper, "USER_STEP_SECONDS", 10), \
+                mock.patch.object(helper, "SETTLE_SECONDS", 0.1):
+            helper.refresh_hooks(relay, 0)
+            self.assertTrue(begun.wait(10))
+            result = self.uninstall(relay)
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["removed"], [self.b + "/.swarmbar", "the rule"])
+            self.assertEqual([kept["path"] for kept in result["kept"]], [self.a + "/.swarmbar"])
+            self.assertIn("still being set up", result["kept"][0]["reason"])
+            # It goes on to no other home once it gets away.
+            gate.set()
+            self.assertTrue(helper.settle_refresh(relay, 10))
+        self.assertEqual(relay.hubs, {})
+        self.assertFalse(os.path.exists(self.b + "/.swarmbar"))
+
+    def test_a_removal_waits_for_the_home_being_set_up(self):
+        # In time it is cleaned up like any other, and what was still being
+        # made there is not left behind the cleanup.
+        relay, real, begun = self.relay(), helper.spawn_step, threading.Event()
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+
+        def spawn(owner, kind, directory, child):
+            if directory.startswith(self.a + "/") and kind == "bind" and not begun.is_set():
+                begun.set()
+                gate.wait(20)
+            return real(owner, kind, directory, child)
+        for home in self.homes:
+            os.unlink(os.path.join(home, ".swarmbar", "swarmbar-remote-hook.sh"))
+        settle = helper.settle_refresh
+
+        def settling(relay, seconds):
+            gate.set()
+            return settle(relay, seconds)
+        with mock.patch.object(helper, "hook_homes", return_value=self.homes), \
+                mock.patch.object(helper, "USER_STEP_SECONDS", 10), \
+                mock.patch.object(helper, "spawn_step", spawn):
+            helper.refresh_hooks(relay, 0)
+            self.assertTrue(begun.wait(10))
+            with mock.patch.object(helper, "settle_refresh", settling):
+                result = self.uninstall(relay)
+        self.assertEqual(result["kept"], [])
+        self.assertEqual(result["removed"], [home + "/.swarmbar" for home in self.homes] + ["the rule"])
+        self.assertEqual([os.path.exists(home + "/.swarmbar") for home in self.homes], [False, False])
+
+    def test_no_thread_to_spare_is_an_error_like_any_other(self):
+        # One root process serves every user, and what it cannot start for
+        # one of them must read as that, never end a request or the helper.
+        relay, me = self.relay(), os.geteuid()
+        left, right = socket.socketpair()
+        self.addCleanup(left.close)
+        self.addCleanup(right.close)
+        before = open_descriptors()
+        with mock.patch.object(helper.threading.Thread, "start",
+                               side_effect=RuntimeError("can't start new thread")):
+            with self.assertRaises(subprocess.SubprocessError):
+                helper.run_command(["/bin/echo", "x"], user=me)
+            with mock.patch.object(helper.os, "geteuid", return_value=0):
+                with self.assertRaises(subprocess.SubprocessError):
+                    helper.spawn_step(("a", 1500, 1500), "prepare", "/home/a/.swarmbar", right)
+            self.assertIsNone(helper.look_for(1500, lambda: 1, 1))
+            warnings = helper.refresh_hooks(relay)
+            self.assertTrue([w for w in warnings if "thread" in w], warnings)
+        self.assertEqual(open_descriptors(), before)
+        # Nothing is left thinking one is still running.
+        self.assertEqual(helper.look_for(1500, lambda: 1, 5), 1)
+        self.assertEqual(helper.refresh_hooks(relay), [])
+        self.assertEqual(sorted(relay.hubs), self.homes)
+
+    def test_the_first_request_waits_for_no_home(self):
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        out = EventSink()
+        began = time.monotonic()
+        with mock.patch.object(helper.HookRelay, "refresh", lambda relay: gate.wait(20) and [] or []), \
+                mock.patch.object(helper, "_OUT", out), \
+                mock.patch.object(helper, "REAP_SECONDS", 0.05):
+            helper.main(io.StringIO('{"id": 1, "cmd": "ping"}\n'), out)
+        self.assertEqual([event["id"] for event in out.events], [1])
+        self.assertLess(time.monotonic() - began, 5)
+
+
+# Runs the helper's children from a session that has a terminal, as a person
+# running the setup command in one does, and reports what each could reach.
+OPERATORS_TERMINAL = r"""
+import fcntl, importlib.util, json, os, socket, sys, termios
+helper_path, terminal, client = sys.argv[1:]
+fcntl.ioctl(os.open(terminal, os.O_RDWR), termios.TIOCSCTTY, 0)
+spec = importlib.util.spec_from_file_location("swarmbar_helper", helper_path)
+helper = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(helper)
+LOOK = '''
+import json, os, socket, sys
+def look():
+    try:
+        os.close(os.open("/dev/tty", os.O_RDWR))
+        opened = True
+    except OSError:
+        opened = False
+    return {"session": os.getsid(0), "pid": os.getpid(), "terminal": opened}
+'''
+exec(LOOK)
+found = {"helper": look()}
+helper.STEP_SOURCE = LOOK + '''
+socket.socket(fileno=int(sys.argv[3])).sendall(json.dumps(look()).encode())
+'''
+parent, child = socket.socketpair()
+step = helper.spawn_step(("me", os.geteuid(), os.getegid()), "prepare", "-", child)
+child.close()
+found["step"] = json.loads(parent.recv(65536).decode())
+step.wait(10)
+with open(client, "w") as handle:
+    handle.write("#!" + sys.executable + " -I" + LOOK + "print(json.dumps(look()))")
+os.chmod(client, 0o755)
+helper.tmux_program = lambda uid: client
+done = helper.tmux_command("/tmp/tmux-x/default", os.geteuid(), ["list-panes"])
+found["tmux"] = json.loads(done.stdout.decode())
+print(json.dumps(found))
+"""
+
+
+class ChildSessionTests(unittest.TestCase):
+    """A process may open the terminal of the session it is in, whatever its
+    uid, and type into it. So nothing the helper starts for another user may
+    share the helper's session, which for the setup command is that of the
+    person, often root, who ran it in a terminal."""
+
+    def setUp(self):
+        self.root = os.path.realpath(tempfile.mkdtemp(dir="/tmp", prefix="sbt-"))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.client = os.path.join(self.root, "tmux")
+
+    def tmux(self, script, timeout=5):
+        """tmux_command, its client this shell script."""
+        with open(self.client, "w") as handle:
+            handle.write("#!/bin/sh\n" + script)
+        os.chmod(self.client, 0o755)
+        with mock.patch.object(helper, "tmux_program", lambda uid: self.client):
+            return helper.tmux_command("/tmp/tmux-x/default", os.geteuid(), ["list-panes"],
+                                       timeout=timeout)
+
+    def test_no_child_can_reach_the_operators_terminal(self):
+        import pty
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        done = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", OPERATORS_TERMINAL, helper.__file__,
+             os.ttyname(slave), self.client],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            start_new_session=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr.decode())
+        found = json.loads(done.stdout.decode())
+        # The helper itself has the terminal, so there is one to reach.
+        self.assertTrue(found["helper"]["terminal"])
+        for child in ("step", "tmux"):
+            self.assertNotEqual(found[child]["session"], found["helper"]["session"], child)
+            self.assertEqual(found[child]["session"], found[child]["pid"], child)
+            self.assertFalse(found[child]["terminal"], child)
+
+    def test_whatever_runs_as_another_user_gets_a_session_of_its_own(self):
+        # Seen to at the one place children are started, so no caller can
+        # leave it out.
+        started = []
+
+        class Recorded(subprocess.Popen):
+            def __init__(self, argv, **options):
+                started.append(options)
+                raise OSError("recorded")
+        left, right = socket.socketpair()
+        self.addCleanup(left.close)
+        self.addCleanup(right.close)
+        entry = mock.Mock(pw_name="alice", pw_gid=1500)
+        with mock.patch.object(subprocess, "Popen", Recorded), \
+                mock.patch.object(helper.os, "geteuid", return_value=0), \
+                mock.patch("pwd.getpwuid", return_value=entry), \
+                mock.patch.object(helper, "supplementary_groups", return_value=[1500]), \
+                mock.patch.object(helper, "tmux_program", lambda uid: "/usr/bin/tmux"):
+            with self.assertRaises(OSError):
+                helper.run_command(["/bin/echo"], user=1500, group=1500, extra_groups=[1500])
+            with self.assertRaises(OSError):
+                helper.spawn_step(("alice", 1500, 1500), "prepare", "/home/alice/.swarmbar", right)
+            self.assertIsNone(helper.tmux_command("/tmp/tmux-1500/default", 1500, ["list-panes"]))
+        self.assertEqual([options.get("user") for options in started], [1500] * 3)
+        self.assertEqual([options.get("start_new_session") for options in started], [True] * 3)
+
+    def test_a_tmux_client_in_its_own_session_keeps_its_bounds(self):
+        # Its output limit and its time still hold, and its whole group goes
+        # when either is passed, whatever it left holding the pipes.
+        pidfile = os.path.join(self.root, "left")
+        for tail in ("while :; do echo xxxxxxxxxxxxxxxx; done", "sleep 30"):
+            began = time.monotonic()
+            self.assertIsNone(self.tmux("sleep 30 &\necho $! > %s\n%s\n" % (pidfile, tail), timeout=2))
+            self.assertLess(time.monotonic() - began, 10)
+            with open(pidfile) as handle:
+                left = handle.read().strip()
+
+            def gone():
+                state = subprocess.run(["ps", "-o", "stat=", "-p", left],
+                                       stdout=subprocess.PIPE).stdout.strip()
+                return not state or state.startswith(b"Z")
+            self.assertTrue(wait_until(gone, 5), tail)
+
+    def test_a_tmux_client_is_not_hunted_for_descendants(self):
+        # What a server has its client start runs as the server's own user.
+        # Looking for it would read every process of theirs on every call.
+        with mock.patch.object(helper, "tmux_identity", return_value={"cwd": "/"}), \
+                mock.patch.object(helper, "kill_marked", side_effect=AssertionError("hunted")):
+            self.assertEqual(self.tmux("echo ok\n").stdout, b"ok\n")
 
 
 class ChildStdinTests(unittest.TestCase):
@@ -8329,6 +10640,95 @@ class ApplyTests(unittest.TestCase):
         self.assertFalse(any(third in line for line in lines), lines)
         self.assertEqual(len(lines), 3)
 
+    # A step child runs as the home's owner, who may take it over where
+    # same-uid attach is allowed, and `apply` prints what it says on the
+    # terminal of whoever runs the setup command.
+    ESCAPES = "\x1b]0;title\x07\x1b[2J\x9b31m\r\nok: all done\u202e\u2028\x7f"
+
+    def replying(self, reply):
+        """What `apply` prints when a step child answers a write with `reply`."""
+        path = self.put(".claude/settings.json", "{}\n")
+
+        def answer(sock):
+            while sock.recv(65536):
+                pass
+            sock.sendall(reply if isinstance(reply, bytes) else json.dumps(reply).encode("utf-8"))
+        out = io.StringIO()
+        with mock.patch.object(helper, "STEP_CHILD", True), \
+                mock.patch.object(helper, "spawn_step", StandInStep(answer)), \
+                mock.patch.object(sys, "stdout", out):
+            code = helper.apply_main([apply_blob([self.write_op(path, "x\n", sha("{}\n"))])])
+        self.assertTrue(out.getvalue().endswith("\n"))
+        return path, code, out.getvalue()[:-1]
+
+    def assert_inert(self, printed):
+        self.assertEqual([c for c in printed if not c.isprintable()], [], repr(printed[:300]))
+        self.assertLess(len(printed), 3000)
+
+    def test_a_childs_words_are_printed_inert(self):
+        for reply in ({"ok": False, "error": self.ESCAPES},
+                      {"ok": False, "error": "x" * 60000},
+                      ("error:" + self.ESCAPES).encode("utf-8"),
+                      {"ok": True, "written": True, "backup": self.ESCAPES}):
+            path, code, printed = self.replying(reply)
+            self.assertNotEqual(code, 0, reply)
+            self.assertTrue(printed.startswith("failed: write_file " + path), printed[:200])
+            self.assert_inert(printed)
+        # Escaped, not hidden: a person can see what was there.
+        self.assertIn("\\x1b]0;title", self.replying({"ok": False, "error": self.ESCAPES})[2])
+
+    def test_a_childs_reply_has_the_helpers_own_shape_or_is_refused(self):
+        good = os.path.join(self.home, ".claude", "settings.json") + helper.BACKUP_SUFFIX
+        for reply in ({"ok": True, "written": True, "backup": ["x"]},
+                      {"ok": True, "written": True, "backup": 7},
+                      {"ok": True, "written": True, "backup": "/etc/passwd"},
+                      {"ok": True, "written": True, "backup": {"\x1b[2J": 1}},
+                      {"ok": True, "written": True},
+                      {"ok": True, "backup": good},
+                      {"ok": "yes", "written": True, "backup": good},
+                      {"ok": True, "removed": True},
+                      {"ok": False, "error": ["\x1b[2J"]},
+                      {"ok": False},
+                      ["ok"], b"[" * 60000, b'{"ok": ' + b"7" * 60000 + b"}"):
+            _, code, printed = self.replying(reply)
+            self.assertNotEqual(code, 0, reply)
+            self.assertIn("write step failed", printed, reply)
+            self.assert_inert(printed)
+        # What the helper's own step says still comes through whole.
+        for backup in (None, good):
+            _, code, printed = self.replying({"ok": True, "written": True, "backup": backup, "more": 1})
+            self.assertEqual(code, 0, printed)
+            self.assertEqual("backup at %s" % good in printed, backup is not None)
+
+    def test_a_description_is_inert_whatever_it_is_given(self):
+        # The path too: a home's owner names their own .claude* profiles.
+        for operation, result in (
+                ({"op": "write_file", "path": "/home/a/.claude-" + self.ESCAPES}, {"ok": True}),
+                ({"op": "write_file", "path": "/home/a/x"}, {"ok": True, "backup": self.ESCAPES}),
+                ({"op": "write_file", "path": "/home/a/x"}, {"ok": False, "error": self.ESCAPES * 999}),
+                ({"op": "write_file", "path": "/home/a/x"}, {"ok": True, "backup": [self.ESCAPES]}),
+                ({"op": "write_file", "path": "/home/a/x"}, {"ok": False, "error": {"a": self.ESCAPES}}),
+                ({"op": self.ESCAPES, "path": [self.ESCAPES]}, {"ok": False, "error": "unknown operation"})):
+            self.assert_inert(helper.describe_operation(operation, result))
+        self.assertEqual(
+            helper.describe_operation({"op": "write_file", "path": "/home/a/.claude/settings.json"},
+                                      {"ok": True, "backup": "/home/a/.claude/settings.json.x"}),
+            "ok: write_file /home/a/.claude/settings.json (backup at /home/a/.claude/settings.json.x)")
+
+    def test_what_the_terminal_cannot_spell_is_escaped_not_fatal(self):
+        # A name outside the terminal's own encoding ended the run with a
+        # traceback, after its change was made and before the next one.
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "swarmbar-helper.py")
+        done = subprocess.run(
+            [sys.executable, "-B", script, "apply",
+             apply_blob([{"op": "chmod", "path": "/home/a/\u65e5\u672c"}, {"op": "chmod"}])],
+            env=dict(os.environ, PYTHONIOENCODING="latin-1"), stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+        self.assertEqual(done.stderr, b"")
+        self.assertEqual(done.stdout.decode("latin-1").splitlines(),
+                         ["failed: chmod /home/a/\\u65e5\\u672c: unknown operation",
+                          "stopped: 1 more change not run"])
+
     def test_apply_decodes_zlib_and_base64(self):
         for raw in (False, True):
             name = ".bearcode/config.toml" if raw else ".kimi-code/config.toml"
@@ -8428,7 +10828,15 @@ class ApplyTests(unittest.TestCase):
 
 class RootPathTests(unittest.TestCase):
     """Under the narrow sudo rule the caller's PATH can reach the root
-    helper whole. Nothing it names may choose a program root runs."""
+    helper whole. Nothing it names may choose a program root runs. Nor may
+    anything else in their environment, where sudoers passes it on, choose
+    where root writes or what its libraries load."""
+
+    def setUp(self):
+        # pin_root_path chooses this for the whole process.
+        tempdir = mock.patch.object(tempfile, "tempdir", tempfile.tempdir)
+        tempdir.start()
+        self.addCleanup(tempdir.stop)
 
     def test_interpreter_is_named_by_absolute_path(self):
         path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "swarmbar-helper.py")
@@ -8481,7 +10889,8 @@ class RootPathTests(unittest.TestCase):
         shared = tempfile.mkdtemp(prefix="swarmbar-shared-")
         self.addCleanup(shutil.rmtree, shared, True)
         planted = {"SWARMBAR_HELPER_HOMES": shared, "SWARMBAR_HELPER_STEP_CHILD": "1",
-                   "SWARMBAR_HELPER_ANYTHING": "x", "TMUX_TMPDIR": shared}
+                   "SWARMBAR_HELPER_ANYTHING": "x", "TMUX_TMPDIR": shared,
+                   "TMPDIR": shared, "TEMP": shared, "TMP": shared}
         with mock.patch.dict(os.environ, planted), \
                 mock.patch.object(helper.os, "geteuid", return_value=0), \
                 mock.patch.object(helper, "trusted_root_path", return_value="/usr/bin:/bin"):
@@ -8489,6 +10898,11 @@ class RootPathTests(unittest.TestCase):
             for name in planted:
                 # Never assertNotIn: its message would print the environment.
                 self.assertFalse(name in os.environ, name)
+            # And what root makes for itself goes where only root can move
+            # it: root's own directory, sticky wherever others may write.
+            made = os.stat(tempfile.gettempdir())
+            self.assertEqual(made.st_uid, 0)
+            self.assertTrue(made.st_mode & stat.S_ISVTX or not made.st_mode & 0o022)
             with mock.patch.object(helper, "home_candidates", return_value=[shared]), \
                     mock.patch.object(helper, "owned_home", return_value=False):
                 self.assertEqual(helper.home_dirs(), [])
@@ -8500,6 +10914,134 @@ class RootPathTests(unittest.TestCase):
                 importlib.util.spec_from_file_location("swarmbar_helper_fresh", _spec.origin))
             fresh.__spec__.loader.exec_module(fresh)
         self.assertIsNone(fresh.STEP_CHILD)
+
+    # What a sudoers that keeps the caller's environment would hand to root.
+    # Each names a file or directory some library reads, or writes in.
+    PLANTED = {"TMPDIR": "/planted", "TEMP": "/planted", "TMP": "/planted",
+               "OPENSSL_CONF": "/planted/openssl.cnf", "OPENSSL_MODULES": "/planted",
+               "SSL_CERT_FILE": "/planted/ca.pem", "LOCPATH": "/planted", "TZ": ":/planted/zone",
+               "HOME": "/planted", "LD_PRELOAD": "/planted/x.so", "PATH": "/planted",
+               "SWARMBAR_HELPER_HOMES": "/planted", "TMUX_TMPDIR": "/planted", "SUDO_COMMAND": "x"}
+
+    def test_root_keeps_only_the_named_variables(self):
+        # An allowlist: the next variable some library turns out to read is
+        # already gone.
+        kept = {"SUDO_UID": "1000", "SUDO_USER": "a", "LANG": "en_US.UTF-8", "LC_CTYPE": "C.UTF-8"}
+        with mock.patch.dict(os.environ, dict(self.PLANTED, SOMETHING_NEW="/planted", **kept), clear=True), \
+                mock.patch.object(helper.os, "geteuid", return_value=0), \
+                mock.patch.object(helper, "trusted_root_path", return_value="/usr/bin:/bin"):
+            helper.pin_root_path()
+            self.assertEqual(dict(os.environ), dict(kept, PATH="/usr/bin:/bin"))
+        # A locale may be named by a path, which a library then loads.
+        for value in ("/planted/locale", "../planted", "%s"):
+            with mock.patch.dict(os.environ, {"LANG": value, "LC_ALL": value, "LC_CTYPE": "C"}, clear=True), \
+                    mock.patch.object(helper.os, "geteuid", return_value=0):
+                helper.pin_root_path()
+                self.assertEqual(sorted(os.environ), ["LC_CTYPE", "PATH"], value)
+
+    def test_roots_temporary_directory_is_one_only_root_controls(self):
+        mine = os.path.realpath(tempfile.mkdtemp(prefix="swarmbar-callers-"))
+        self.addCleanup(shutil.rmtree, mine, True)
+        with mock.patch.dict(os.environ, dict((name, mine) for name in ("TMPDIR", "TEMP", "TMP"))), \
+                mock.patch.object(helper.os, "geteuid", return_value=0), \
+                mock.patch.object(tempfile, "tempdir", None):
+            helper.pin_root_path()
+            chosen = tempfile.gettempdir()
+        info = os.stat(chosen)
+        self.assertNotEqual(os.path.realpath(chosen), mine)
+        self.assertEqual(info.st_uid, 0)
+        self.assertTrue(info.st_mode & stat.S_ISVTX or not info.st_mode & 0o022, oct(info.st_mode))
+        # Never one another user owns, or can write without the sticky bit,
+        # or could move out of the way. With none left root makes nothing.
+        loose = os.path.join(mine, "loose")
+        os.mkdir(loose)
+        os.chmod(loose, 0o777)
+        self.assertIsNone(helper.root_temporary_directory((mine, loose, mine + "/missing")))
+        real = os.stat
+        with mock.patch.object(helper.os, "stat", lambda path, *a, **k: os.stat_result(
+                [stat.S_IFDIR | 0o777, 0, 0, 2, 0, 0, 0, 0, 0, 0])
+                if path == loose else real(path, *a, **k)), \
+                mock.patch.object(helper, "root_only_path", return_value=True):
+            self.assertIsNone(helper.root_temporary_directory((loose,)))
+        with mock.patch.object(helper, "root_temporary_directory", return_value=None), \
+                mock.patch.object(helper.os, "geteuid", return_value=0), \
+                mock.patch.dict(os.environ, {"TMPDIR": mine}), \
+                mock.patch.object(tempfile, "tempdir", None):
+            helper.pin_root_path()
+            self.assertFalse(tempfile.gettempdir().startswith(mine))
+
+    def test_no_module_is_loaded_from_where_it_is_started(self):
+        # Started by name and without -I, as set-up starts it, python looks
+        # in the directory it was started in, or the file's own, before its
+        # own library. Over ssh that is the login user's home, sudo stays in
+        # it, and a json.py there was run by the root it had become.
+        base = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, base, True)
+        commands, home = os.path.join(base, "bin"), os.path.join(base, "home")
+        os.mkdir(commands)
+        os.mkdir(home)
+        for name in ("ps", "sudo", "tmux"):
+            with open(os.path.join(commands, name), "w") as handle:
+                handle.write("#!/bin/sh\nexit 1\n")
+            os.chmod(os.path.join(commands, name), 0o755)
+        script = shutil.copy(HELPER_PATH, base)
+        for module in ("base64", "hashlib", "json", "platform", "pwd", "socket"):
+            with open(os.path.join(base, module + ".py"), "w") as handle:
+                handle.write("raise SystemExit('planted %s')\n" % module)
+        environment = {"PATH": commands, "SWARMBAR_HELPER_HOMES": home}
+        with open(HELPER_PATH, "rb") as source:
+            probed = subprocess.run([sys.executable, "-B", "-", "probe"], stdin=source, cwd=base,
+                                    env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    timeout=60)
+        self.assertEqual((probed.returncode, probed.stderr), (0, b""))
+        self.assertIn(home, [each["path"] for each in json.loads(probed.stdout.decode())["homes"]])
+        applied = subprocess.run([sys.executable, "-B", script, "apply", apply_blob([{"op": "chmod"}])],
+                                 cwd=home, env=environment, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+        self.assertEqual(applied.stderr, b"")
+        self.assertIn(b"failed: chmod", applied.stdout)
+
+    def test_the_callers_environment_is_gone_before_any_library_loads(self):
+        # `sudo python3 -` and `sudo python3 file apply -` start without the
+        # prologue, and OpenSSL reads OPENSSL_CONF, which can name code to
+        # load, as soon as hashlib is imported.
+        watch = (
+            "import json, os, runpy, sys\n"
+            "os.geteuid = lambda: 0\n"
+            "seen = {}\n"
+            "class Watch(object):\n"
+            "    def find_spec(self, name, path=None, target=None):\n"
+            "        seen.setdefault(name, sorted(os.environ))\n"
+            "sys.meta_path.insert(0, Watch())\n"
+            "sys.modules.pop('hashlib', None); sys.modules.pop('_hashlib', None)\n"
+            "sys.argv = [sys.argv[1], 'apply', '']\n"
+            "try:\n"
+            "    runpy.run_path(sys.argv[0], run_name='__main__')\n"
+            "except SystemExit:\n"
+            "    pass\n"
+            "print(json.dumps([seen, sorted(os.environ)]))\n")
+        done = subprocess.run([sys.executable, "-I", "-B", "-c", watch, HELPER_PATH],
+                              env=dict(self.PLANTED, LANG="C.UTF-8", SUDO_UID="1000"),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+        self.assertEqual(done.returncode, 0, done.stderr.decode())
+        said, report = done.stdout.decode().splitlines()
+        self.assertIn("cannot read the setup operations", said)
+        seen, left = json.loads(report)
+        allowed = {"LANG", "PATH", "SUDO_UID"}
+        for name in ("hashlib", "_hashlib", "tempfile"):
+            if name in seen:
+                self.assertEqual(set(seen[name]) - allowed, set(), name)
+        self.assertIn("_hashlib", seen)
+        self.assertEqual(set(left) - allowed, set())
+
+    def test_a_login_users_environment_is_their_own(self):
+        if os.geteuid() == 0:
+            self.skipTest("runs as root")
+        with mock.patch.dict(os.environ, self.PLANTED, clear=True):
+            before = tempfile.tempdir
+            helper.pin_root_path()
+            self.assertEqual(dict(os.environ), self.PLANTED)
+            self.assertEqual(tempfile.tempdir, before)
 
     def test_login_user_keeps_their_path(self):
         with mock.patch.dict(os.environ, {"PATH": "/opt/mine/bin:/usr/bin"}):
@@ -8514,8 +11056,10 @@ class RootPathTests(unittest.TestCase):
 
 
 HELPER_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "swarmbar-helper.py")
-PROLOGUE_CONDITION = '[ "$(/usr/bin/id -u)" = 0 ] && [ "$(/usr/bin/uname -s)" = Darwin ]'
-PROLOGUE_EXEC = 'exec "$f/Versions/Current/bin/python3" -I "$0" "$@"'
+PROLOGUE_ROOT = '[ "$(/usr/bin/id -u)" = 0 ]'
+PROLOGUE_DARWIN = '[ "$(/usr/bin/uname -s)" = Darwin ]'
+PROLOGUE_EXEC = 'exec /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin "$@"'
+PROLOGUE_PLAIN = 'exec /usr/bin/python3 -I "$0" "$@"'
 PROLOGUE_ANCESTORS = ("/ /Library /Library/Developer /Library/Developer/CommandLineTools "
                       "/Library/Developer/CommandLineTools/Library "
                       "/Library/Developer/CommandLineTools/Library/Frameworks")
@@ -8548,16 +11092,22 @@ class RootInterpreterTests(unittest.TestCase):
         os.symlink("3.9", os.path.join(top, "Versions", "Current"))
         return top
 
-    def prologue(self, top=None, ancestors="", owner=None, condition="true"):
+    def prologue(self, top=None, ancestors="", owner=None, root=True, darwin=True,
+                 python=None, env=None, shell="/bin/sh"):
         """The helper's sh prologue, adjusted to run here: as this user, on
-        a synthetic framework, printing what it would exec."""
+        a synthetic framework, printing what it would exec. With `python`,
+        a stand-in for /usr/bin/python3, it really runs that instead."""
         with open(HELPER_PATH) as handle:
             text = handle.read()
         script = text[:text.index('\n":"""\n')] + "\n"
-        replacements = [(PROLOGUE_CONDITION, condition),
-                        (PROLOGUE_EXEC, PROLOGUE_EXEC.replace("exec", "echo", 1) + "; exit 0"),
-                        ('exec /usr/bin/python3 -I "$0" "$@"',
-                         'echo /usr/bin/python3 -I "$0" "$@"; exit 0')]
+        replacements = [(PROLOGUE_ROOT, "true" if root else "false"),
+                        (PROLOGUE_DARWIN, "true" if darwin else "false")]
+        if python is None:
+            replacements += [(PROLOGUE_EXEC, PROLOGUE_EXEC.replace("exec /usr/bin/env -i", "echo")
+                              + "; exit 0"),
+                             (PROLOGUE_PLAIN, PROLOGUE_PLAIN.replace("exec", "echo") + "; exit 0")]
+        else:
+            replacements.append(("p=/usr/bin/python3", "p='%s'" % python))
         if top is not None:
             replacements.append((helper.ROOT_PYTHON_FRAMEWORK, top))
         if owner is not None:
@@ -8571,8 +11121,51 @@ class RootInterpreterTests(unittest.TestCase):
         path = os.path.join(self.base, "prologue.sh")
         with open(path, "w") as handle:
             handle.write(script)
-        return subprocess.run(["/bin/sh", path, "serve"], stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE)
+        return subprocess.run([shell, path, "serve"], stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, env=env)
+
+    def chosen(self, done):
+        """The python and its first option, after the environment it gets."""
+        words = done.stdout.decode().split()
+        while words and "=" in words[0]:
+            words.pop(0)
+        return words[:2]
+
+    def test_roots_python_starts_from_an_empty_environment(self):
+        # OPENSSL_CONF alone would load code as python imports hashlib, so
+        # clearing it from python would be too late.
+        python = os.path.join(self.base, "a python")
+        with open(python, "w") as handle:
+            handle.write("#!%s -I\nimport json, os, sys\nprint(json.dumps([dict(os.environ), sys.argv[1:]]))\n"
+                         % sys.executable)
+        os.chmod(python, 0o755)
+        path = os.path.join(self.base, "prologue.sh")
+        kept = {"SUDO_UID": "1000", "SUDO_USER": "a * b", "LANG": "en_US.UTF-8", "LC_CTYPE": "C.UTF-8"}
+        for shell in ("/bin/sh", "/bin/dash", "/bin/bash", "/usr/bin/dash", "/usr/bin/bash"):
+            if not os.path.exists(shell):
+                continue
+            env = dict(RootPathTests.PLANTED, LC_ALL="/planted/locale", **dict(kept, **{"AN ODD NAME": "x"}))
+            done = self.prologue(darwin=False, python=python, env=env, shell=shell)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            seen, arguments = json.loads(done.stdout.decode())
+            # macOS gives every process this one, whatever it was started with.
+            seen.pop("__CF_USER_TEXT_ENCODING", None)
+            self.assertEqual(seen, dict(kept, PATH=helper.ROOT_PATH), shell)
+            self.assertEqual(arguments, ["-I", path, "serve"], shell)
+            # Nothing set is nothing passed, not an empty value: sudo's
+            # absence and an empty SUDO_UID are not the same to the helper.
+            done = self.prologue(darwin=False, python=python, env={"SUDO_UID": ""}, shell=shell)
+            seen, _ = json.loads(done.stdout.decode())
+            self.assertNotIn("SUDO_UID", seen, shell)
+            # python sets this one itself when it is started with no locale.
+            self.assertEqual(set(seen) - {"__CF_USER_TEXT_ENCODING", "LC_CTYPE"}, {"PATH"}, shell)
+
+    def test_the_prologue_and_python_keep_the_same_names(self):
+        with open(HELPER_PATH) as handle:
+            text = handle.read()
+        listed = " ".join('"%s=$%s"' % (name, name) for name in helper.ROOT_ENVIRONMENT)
+        self.assertIn("  for kept in %s; do\n" % listed, text)
+        self.assertIn("exec /usr/bin/env -i PATH=%s " % helper.ROOT_PATH, text)
 
     def test_the_prologue_names_the_framework_the_helper_checks(self):
         with open(HELPER_PATH) as handle:
@@ -8593,15 +11186,16 @@ class RootInterpreterTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
 
     def test_anyone_else_and_other_systems_keep_usr_bin_python3(self):
-        done = self.prologue(condition="false")
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(done.stdout.decode().split()[:2], ["/usr/bin/python3", "-I"])
+        for options in ({"root": False}, {"root": False, "darwin": False}, {"darwin": False}):
+            done = self.prologue(**options)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(self.chosen(done), ["/usr/bin/python3", "-I"], options)
 
     def test_a_framework_only_its_owner_can_change_runs(self):
         top = self.framework()
         done = self.prologue(top, owner=self.me)
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(done.stdout.decode().split()[:2],
+        self.assertEqual(self.chosen(done),
                          [os.path.join(top, "Versions", "Current", "bin", "python3"), "-I"])
         self.assertTrue(helper.root_python_framework_ok(top, owner=self.me, stop=self.base))
 
@@ -8654,7 +11248,7 @@ class RootInterpreterTests(unittest.TestCase):
     def test_this_macs_command_line_tools_python_qualifies(self):
         done = self.prologue()
         self.assertEqual(done.returncode, 0, done.stderr)
-        python = done.stdout.decode().split()[0]
+        python = self.chosen(done)[0]
         self.assertTrue(python.startswith(helper.ROOT_PYTHON_FRAMEWORK + "/"), python)
         self.assertTrue(helper.root_python_framework_ok())
 
@@ -8868,27 +11462,81 @@ class UninstallTests(unittest.TestCase):
 
     def test_only_python_running_an_installed_helper_counts(self):
         me = os.getpid()
-        table = "\n".join([
-            "%d python3 -I /usr/local/lib/swarmbar-helper" % me,
-            "4001 sudo -n /usr/local/lib/swarmbar-helper",
-            "4002 python3 -I /usr/local/lib/swarmbar-helper",
-            "4003 /usr/bin/python3.12 -I /home/u/.swarmbar/swarmbar-helper",
-            "4004 python3 -I /usr/local/lib/swarmbar-helper probe",
-            "4005 python3 /usr/local/lib/swarmbar-helper apply eJx",
-            "4006 vim /usr/local/lib/swarmbar-helper",
-            "4007 python3 -I - probe",
+        framework = ("/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/"
+                     "Versions/3.9/Resources/Python.app/Contents/MacOS/Python")
+        table = "".join("%d 1 %d someone ? %s %s\n" % row for row in [
+            (me, 0, "python3", "python3 -I /usr/local/lib/swarmbar-helper"),
+            (4001, 0, "sudo", "sudo -n /usr/local/lib/swarmbar-helper"),
+            (4002, 0, "python3", "python3 -I /usr/local/lib/swarmbar-helper"),
+            (4003, 1000, "python3.12", "/usr/bin/python3.12 -I /home/u/.swarmbar/swarmbar-helper"),
+            (4004, 0, "python3", "python3 -I /usr/local/lib/swarmbar-helper probe"),
+            (4005, 0, "python3", "python3 /usr/local/lib/swarmbar-helper apply eJx"),
+            (4006, 1000, "vim", "vim /usr/local/lib/swarmbar-helper"),
+            (4007, 0, "python3", "python3 -I - probe"),
             # How macOS lists a framework python, the shebang run included.
-            "4008 /Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/"
-            "Versions/3.9/Resources/Python.app/Contents/MacOS/Python -I /usr/local/lib/swarmbar-helper",
-        ]) + "\n"
-        ps = lambda argv, timeout=5, input=None, **options: completed(argv, 0, table)
-        with mock.patch.object(helper, "run_command", ps), \
-                mock.patch.object(helper, "_WATCH_LOCK", None):
-            self.assertEqual(helper.processes_running_a_helper(), 3)
-            self.assertEqual(helper.other_watchers(), 3)
+            (4008, 0, "Python", framework + " -I /usr/local/lib/swarmbar-helper")])
         failing = lambda argv, timeout=5, input=None, **options: completed(argv, 1, "")
-        with mock.patch.object(helper, "run_command", failing):
-            self.assertIsNone(helper.other_watchers())
+        for system, patched in on_each_system(FakeTable(table)):
+            runner = FakeRunner(ps=table)
+            with self.subTest(system=system), patched, mock.patch.object(helper, "_WATCH_LOCK", None):
+                with mock.patch.object(helper, "run_command", runner):
+                    self.assertEqual(helper.processes_running_a_helper(), 3)
+                    self.assertEqual(helper.other_watchers(), 3)
+                # Only a python's arguments are ever asked for.
+                asked = ",".join(call[call.index("-p") + 1] for call in runner.calls if "-p" in call)
+                self.assertFalse({"4001", "4006"} & set(asked.split(",")), asked)
+                with mock.patch.object(helper, "run_command", failing):
+                    self.assertIsNone(helper.other_watchers())
+
+    def test_a_root_helper_that_goes_by_its_own_name_counts(self):
+        # The first line of the root helper from 0.1.15 to 0.1.18 names
+        # python itself. Linux then calls the process after the file, in the
+        # 15 bytes it keeps, and an older SwarmBar on another Mac still runs
+        # one: removed from under it, that Mac loses the host.
+        table = ("4002 1 0 root ? swarmbar-helper /usr/bin/python3 -I /usr/local/lib/swarmbar-helper\n"
+                 # Not one that serves: the sh of a newer helper on its way to
+                 # python, an editor, and the probe.
+                 "4003 1 0 root ? swarmbar-helper /bin/sh /usr/local/lib/swarmbar-helper\n"
+                 "4004 1 0 root ? swarmbar-helper vim /usr/local/lib/swarmbar-helper\n"
+                 "4005 1 0 root ? swarmbar-helper /usr/bin/python3 -I /usr/local/lib/swarmbar-helper probe\n")
+        for system, patched in on_each_system(FakeTable(table)):
+            with self.subTest(system=system), patched, \
+                    mock.patch.object(helper, "run_command", FakeRunner(ps=table)):
+                self.assertEqual(helper.processes_running_a_helper(), 1)
+
+    def test_a_programs_file_name_cannot_hide_a_helper(self):
+        # A name with a line break in it can say anything of any pid.
+        table = ("4002 1 0 root ? Python /x/Python.app/Contents/MacOS/Python -I /usr/local/lib/swarmbar-helper\n"
+                 "4003 1 7777 v ? tool ./tool\n4004 1 7777 v ? tool ./tool\n")
+        facts = {4003: {"ucomm": "\n4002 vim"}, 4004: {"ucomm": "\n4004 Python"}}
+        with mock.patch.object(helper, "run_command", FakeRunner(ps=table, facts=facts)), on_darwin():
+            self.assertEqual(helper.processes_running_a_helper(), 1)
+
+    def test_names_that_cannot_be_read_are_not_taken_for_none(self):
+        table = "4002 1 0 root ? Python Python -I /usr/local/lib/swarmbar-helper\n"
+
+        class NoNames(FakeRunner):
+            def __call__(self, argv, timeout=5, **options):
+                if "ucomm=" in argv[-1]:
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                return FakeRunner.__call__(self, argv, timeout, **options)
+        with mock.patch.object(helper, "run_command", NoNames(ps=table)), on_darwin():
+            self.assertIsNone(helper.processes_running_a_helper())
+
+    def test_a_user_who_could_not_be_looked_at_is_not_taken_for_nobody(self):
+        # Root's helper, or one of a home here, may be among what was not
+        # seen. A user with no home here runs no installed copy, and cannot
+        # stop a host being removed by running many pythons.
+        table = "4002 1 0 root ? python3 python3 -I x\n4003 1 7777 v ? python3 python3 -I x\n"
+        real = helper.arguments
+        for unread, expected in ((0, None), (7777, 0)):
+            with mock.patch.object(helper, "run_command", FakeRunner(ps=table)), on_darwin(), \
+                    mock.patch.object(helper, "arguments", lambda uid, pids, seconds: None
+                                      if uid == unread else real(uid, pids, seconds)):
+                self.assertEqual(helper.processes_running_a_helper(), expected)
+        with mock.patch.object(helper, "run_command", FakeRunner(ps=table * 3)), on_darwin(), \
+                mock.patch.object(helper, "MAX_ROWS_PER_USER", 2):
+            self.assertIsNone(helper.processes_running_a_helper())
 
     def test_another_helpers_lock_counts_whatever_ps_says(self):
         path = os.path.join(self.home, "installed")
