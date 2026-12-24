@@ -2054,6 +2054,18 @@ struct CodexHeadWindowTests {
         }
     }
 
+    /// Behind a rollout's first bytes a remote mirror can hold megabytes of
+    /// nothing. No record runs through that, so it ends the look.
+    @Test func aHoleEndsTheHead() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rollout-\(UUID().uuidString).jsonl")
+        defer { try? FileManager.default.removeItem(at: url) }
+        var bytes = Data(#"{"type":"session_meta""#.utf8)
+        bytes.append(Data(count: 300_000))
+        try bytes.write(to: url)
+        #expect(CodexMonitor.headText(of: url).utf8.count == 32 << 10)
+    }
+
     /// A file with no newline must not be read without bound.
     @Test func theWindowIsCapped() throws {
         let url = FileManager.default.temporaryDirectory

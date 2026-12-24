@@ -537,6 +537,72 @@ struct CodexPassBudgetTests {
         }
     }
 
+    /// The time is looked at before anything is parsed too. A tail that is
+    /// cached takes no read, and there can be thousands.
+    @Test func nothingIsParsedOnceTheTimeIsUp() throws {
+        try inHome({ dir in
+            try rollout(dir, Self.session, CodexOpenRolloutTests.parent)
+            try rollout(dir, Self.other, [CodexLines.ended])
+        }) { home in
+            let dir = home.appendingPathComponent(".codex/sessions/2026/08/01")
+            let asking = dir.appendingPathComponent(CodexOpenRolloutTests.name(Self.session))
+            let quiet = dir.appendingPathComponent(CodexOpenRolloutTests.name(Self.other))
+            for file in [asking, quiet] {
+                #expect(!CodexCellLedger.mayHaveRunningCell(file, budget: Budget(uptime: Self.still)))
+            }
+            let tail = try #require(ClaudeCodeMonitor.tail(of: asking))
+            func status(_ budget: Budget) -> SessionStatus? {
+                CodexMonitor.parsedStatus(of: asking, tail: tail, now: Self.now, budget: budget)?.status
+            }
+            func otherMayBeAsking(_ budget: Budget) -> Bool {
+                let thread = CodexMonitor.ThreadRollout(file: quiet, sessionId: nil, tail: { CodexLines.ended + "\n" })
+                return CodexMonitor.otherThreadMayBeAsking(
+                    file: asking, sessionId: Self.session, among: CodexMonitor.ThreadSet([thread], budget: budget))
+            }
+            #expect(status(Budget(uptime: Self.still)) == .waitingApproval(command: "ls"))
+            #expect(status(Budget(seconds: 0, uptime: Self.still)) == nil)
+            #expect(!otherMayBeAsking(Budget(uptime: Self.still)))
+            #expect(otherMayBeAsking(Budget(seconds: 0, uptime: Self.still)))
+        }
+    }
+
+    /// A press has one budget as well, for its own rollout and for whose
+    /// every other one is. A head it could not pay for is anybody's.
+    @Test func aPressReadsEveryHeadFromItsOwnBudget() throws {
+        let others = (0..<3).map { StableID.uuid(for: "long-\($0)").uuidString.lowercased() }
+        try inHome({ dir in
+            try rollout(dir, Self.session, CodexOpenRolloutTests.parent)
+            for id in others {
+                let meta = CodexLines.line("session_meta", #"{"id":"\#(id)","session_id":"\#(id)","base_instructions":""#
+                    + String(repeating: "x", count: 200_000) + #""}"#)
+                try rollout(dir, id, [meta] + CodexOpenRolloutTests.asking(id: id, session: id).dropFirst())
+            }
+        }) { home in
+            func press(_ budget: Budget) -> ApprovalPrompt? {
+                CodexAnswerCheck.livePending(
+                    sessionID: Self.sessionID, home: home, processes: CodexHolders([]), now: Self.now, budget: budget)
+            }
+            // Enough for any one of them, and not for all.
+            #expect(press(bytes(300_000)) == .unreadable(CodexMonitor.otherThreadReason))
+            #expect(press(Budget(uptime: Self.still)) == ApprovalPrompt("ls"))
+        }
+    }
+
+    /// What was read of a rollout goes with it. One that comes back under its
+    /// name was never read.
+    @Test func aReadingGoesWithItsRollout() throws {
+        try inHome({ dir in try rollout(dir, Self.session, CodexOpenRolloutTests.parent) }) { home in
+            let dir = home.appendingPathComponent(".codex/sessions/2026/08/01")
+            #expect(pass(home, Budget(uptime: Self.still)).count == 1)
+            try FileManager.default.removeItem(at: dir.appendingPathComponent(CodexOpenRolloutTests.name(Self.session)))
+            #expect(pass(home, Budget(uptime: Self.still)).isEmpty)
+            try rollout(dir, Self.session, CodexOpenRolloutTests.parent + bulk(4000))
+            let late = pass(home, Budget(seconds: 0, uptime: Self.still))
+            #expect(late[Self.sessionID]?.status == .working(activity: CodexMonitor.unreadActivity))
+            #expect(late[Self.sessionID]?.projectPath == nil)
+        }
+    }
+
     /// Weighing the old rollouts that are still open comes out of the same
     /// budget, and one there was none left for may be asking.
     @Test func oldOpenRolloutsDrawOnTheSameBudget() throws {

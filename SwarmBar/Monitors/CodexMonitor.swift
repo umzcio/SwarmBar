@@ -159,7 +159,8 @@ struct CodexMonitor: SessionMonitor {
     fileprivate nonisolated static func text(
         of file: URL, startingAt start: Int, budget: CodexCellLedger.Budget, free: Int = 0
     ) throws -> (text: String, fromStart: Bool)? {
-        try autoreleasepool {
+        guard budget.hasTime else { throw NotRead() }
+        return try autoreleasepool {
             try ClaudeCodeMonitor.tailText(of: file, startingAt: start) { bytes in
                 try pay(bytes, from: budget, free: free)
             }.map { read in
@@ -875,7 +876,8 @@ enum CodexAnswerCheck {
     /// are listed again, and the session's own is read, after it.
     nonisolated static func livePending(
         sessionID: UUID, home: URL = FileManager.default.homeDirectoryForCurrentUser,
-        processes: any ProcessFacts = LocalProcessFacts(), now: Date = .now
+        processes: any ProcessFacts = LocalProcessFacts(), now: Date = .now,
+        budget: CodexCellLedger.Budget = CodexCellLedger.Budget()
     ) -> ApprovalPrompt? {
         let root = home.appendingPathComponent(".codex/sessions")
         guard var found = rollouts(of: sessionID, under: root, now: now) else { return nil }
@@ -886,7 +888,6 @@ enum CodexAnswerCheck {
             found = since
         }
         let file = found.own
-        let budget = CodexCellLedger.Budget()
         guard let read = try? CodexMonitor.text(
                   of: file, startingAt: ClaudeCodeMonitor.tailBytes, budget: budget, free: ClaudeCodeMonitor.tailBytes),
               case .waitingApproval(let prompt) = CodexMonitor.parsedStatus(
