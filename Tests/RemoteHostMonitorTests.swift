@@ -24,14 +24,21 @@ private func freshBase(_ label: String) throws -> URL {
 
 /// A stand-in helper that answers `ping` with `pingReply` (a python dict
 /// literal) and `snapshot` with a valid, empty protocol 3 snapshot, whose
-/// process list failed when `processesFailed` says so. Its
+/// process list failed when `processesFailed` says so. With `noise` it
+/// writes that many one-letter lines in place of the snapshot. Its
 /// hash never matches the bundled helper's unless `pingReply` says so.
-private func scriptedHelper(in base: URL, pingReply: String, processesFailed: Bool = false) throws -> HelperLaunch {
+private func scriptedHelper(
+    in base: URL, pingReply: String, processesFailed: Bool = false, noise: Int = 0
+) throws -> HelperLaunch {
     let source = """
     import json, sys, time
     for line in sys.stdin:
         request = json.loads(line)
         command = request.get("cmd")
+        if command == "snapshot" and \(noise):
+            sys.stdout.write("x\\n" * \(noise))
+            sys.stdout.flush()
+            continue
         if command == "ping":
             reply = \(pingReply)
         elif command == "snapshot":
@@ -294,6 +301,26 @@ struct RemoteHostMonitorTests {
         }
     }
 
+    /// It answers every ping, so nothing but the poll itself can say that
+    /// it is broken.
+    @Test("a helper that sends noise for a snapshot is cut off and backed off", .enabled(if: pythonAvailable))
+    func aNoisyHelperBacksOff() async throws {
+        let rig = try MonitorRig(
+            launch: { try scriptedHelper(in: $0, pingReply: stalePing, noise: 100_000) },
+            installRunner: { _, _, _ in
+                throw HelperInstaller.InstallFailure(message: "synthetic", stderr: "")
+            })
+        defer { rig.remove() }
+        let log = PauseLog()
+        rig.start { delay in
+            if log.note(delay) >= 5 { try? await Task.sleep(for: .seconds(3600)) }
+        }
+        await settle(timeout: .seconds(30)) { log.delays.count >= 5 }
+        await rig.stop()
+        #expect(Array(log.delays.prefix(5)) == [2, 4, 8, 16, 32].map { .seconds($0) })
+        #expect(rig.connection.channel.stdoutAllowance.held == 0)
+    }
+
     @Test("a healthy host keeps its usual pace after one bad poll", .enabled(if: pythonAvailable))
     func oneBadPollCostsOneShortWait() async throws {
         let rig = try MonitorRig(mirrorPath: "blocker/mirror")
@@ -391,6 +418,47 @@ struct RemoteHostMonitorTests {
         await settle { !FileManager.default.fileExists(atPath: mirrorRoot.path) }
         #expect(!FileManager.default.fileExists(atPath: mirrorRoot.path))
         #expect(!store.sessions.contains { $0.host == "devbox" })
+    }
+
+    /// The reader is stopped on its first line here, in the middle of what
+    /// the helper sent. Whoever removes the host is not made to wait for it,
+    /// and once it looks up it must stop rather than read on.
+    @Test("removing a host ends its helper's reader", .enabled(if: pythonAvailable), .timeLimit(.minutes(1)))
+    func removingHostEndsItsReader() async throws {
+        let base = try freshBase("remote-supervisor")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let gate = DispatchSemaphore(value: 0), logged = Mutex(0)
+        defer { gate.signal() }
+        let channel = SSHChannel(
+            launch: try scriptedHelper(in: base, pingReply: stalePing, noise: SSHChannel.maxStrayLines / 2),
+            log: { line in
+                guard line.contains("unrouted") else { return }
+                if logged.withLock({ $0 += 1; return $0 }) == 1 { gate.wait() }
+            })
+        let store = SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+        let registry = RemoteHostRegistry(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+        let supervisor = RemoteMonitorSupervisor(store: store, registry: registry) { host in
+            let connection = RemoteHostConnection(
+                host: host, channel: channel, mirror: RemoteMirror(root: base.appendingPathComponent("mirror")))
+            let monitor = RemoteHostMonitor(connection: connection, installRunner: { _, _, _ in
+                throw HelperInstaller.InstallFailure(message: "synthetic", stderr: "")
+            })
+            return (monitor, connection)
+        }
+        registry.onChange = { [supervisor] in supervisor.reconcile() }
+        let host = RemoteHost(alias: "devbox", displayName: "devbox")
+        registry.upsert(host)
+        await settle { logged.withLock { $0 } == 1 }
+        #expect(channel.stdoutAllowance.readers == 1)
+
+        registry.remove(id: host.id)
+        var events = channel.events.makeAsyncIterator()
+        #expect(await events.next()?.name == HelperEvent.helperExited)
+        gate.signal()
+        await settle { channel.stdoutAllowance.readers == 0 }
+        #expect(channel.stdoutAllowance.readers == 0)
+        #expect(channel.stdoutAllowance.held == 0)
+        #expect(logged.withLock { $0 } == 1)
     }
 
     @Test("a tool the pass cannot vouch for keeps its rows", .enabled(if: pythonAvailable))
