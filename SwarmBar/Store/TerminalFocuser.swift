@@ -1144,12 +1144,23 @@ enum TerminalFocuser {
     /// NETWORK addresses are printed, never file paths, which is all this
     /// reads: against a fixed set of pids both spellings produce identical
     /// output.
+    ///
+    /// Nil when lsof did not run to its end, or printed nothing (it lists
+    /// itself at least). That used to read as no rollout being open, which
+    /// is now evidence that an old one has nothing waiting
+    /// (CodexMonitor.isHeldOpen), so "could not look" has to stay apart.
+    ///
+    /// lsof prints the path the kernel resolved. With ~/.codex a link, the
+    /// unresolved root matched nothing it printed, and every rollout there
+    /// read as open in no process, so the root is resolved first.
     nonisolated static func codexPidsBySessionSuffix(
         sessionsRoot: String = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".codex/sessions").path
-    ) -> [String: Int] {
-        guard let output = run("/usr/sbin/lsof", ["-n", "-P", "-F", "pn"]) else { return [:] }
-        return codexPids(inLsofOutput: output, sessionsRoot: sessionsRoot)
+            .appendingPathComponent(".codex/sessions").path,
+        sweep: () -> String? = { run("/usr/sbin/lsof", ["-n", "-P", "-F", "pn"], mustSucceed: true) }
+    ) -> [String: Int]? {
+        guard let output = sweep(), !output.isEmpty else { return nil }
+        return codexPids(
+            inLsofOutput: output, sessionsRoot: CodexMonitor.realPath(sessionsRoot) ?? sessionsRoot)
     }
 
     /// The parsing half, split out from the shell-out so it can be tested.
@@ -1294,7 +1305,11 @@ enum TerminalFocuser {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private nonisolated static func run(_ tool: String, _ arguments: [String], input: String? = nil) -> String? {
+    /// `mustSucceed` gives nil for a tool that failed or was killed, whose
+    /// output may be cut short, as for one that never started.
+    private nonisolated static func run(
+        _ tool: String, _ arguments: [String], input: String? = nil, mustSucceed: Bool = false
+    ) -> String? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: tool)
         process.arguments = arguments
@@ -1313,6 +1328,7 @@ enum TerminalFocuser {
         }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
+        if mustSucceed, process.terminationReason != .exit || process.terminationStatus != 0 { return nil }
         return String(decoding: data, as: UTF8.self)
     }
 }

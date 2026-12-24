@@ -17,7 +17,11 @@ protocol ProcessFacts: Sendable {
     func isNamedAgent(_ pid: Int, names: Set<String>) -> Bool
     func directoryCounts(processNames: [String]) -> [String: Int]
     func directoryCounts(processName: String, orCommandPattern: String) -> [String: Int]
-    func codexPidsBySessionSuffix(sessionsRoot: String) -> [String: Int]
+    /// The process holding each Codex rollout beneath `sessionsRoot` open,
+    /// by the "<uuid>.jsonl" its name ends in, or nil when that could not
+    /// be read. The two differ: a rollout no process has open is asking
+    /// nothing, and one whose holder is unknown may be.
+    func codexPidsBySessionSuffix(sessionsRoot: String) -> [String: Int]?
     func heldFiles(processName: String, inDirectory: String) -> [String: Int]
     func cwd(pid: Int) -> String?
     func pid(processNames: [String], cwd: String) -> Int?
@@ -80,7 +84,7 @@ struct LocalProcessFacts: ProcessFacts {
         ProcessLiveness.directoryCounts(processName: processName, orCommandPattern: orCommandPattern)
     }
 
-    nonisolated func codexPidsBySessionSuffix(sessionsRoot: String) -> [String: Int] {
+    nonisolated func codexPidsBySessionSuffix(sessionsRoot: String) -> [String: Int]? {
         TerminalFocuser.codexPidsBySessionSuffix(sessionsRoot: sessionsRoot)
     }
 

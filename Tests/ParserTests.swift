@@ -61,7 +61,7 @@ struct CodexNoProcesses: ProcessFacts {
     func isAlive(_ pid: Int) -> Bool { false }
     func directoryCounts(processNames: [String]) -> [String: Int] { [:] }
     func directoryCounts(processName: String, orCommandPattern: String) -> [String: Int] { [:] }
-    func codexPidsBySessionSuffix(sessionsRoot: String) -> [String: Int] { [:] }
+    func codexPidsBySessionSuffix(sessionsRoot: String) -> [String: Int]? { [:] }
     func heldFiles(processName: String, inDirectory: String) -> [String: Int] { [:] }
     func cwd(pid: Int) -> String? { nil }
     func pid(processNames: [String], cwd: String) -> Int? { nil }
@@ -1799,7 +1799,7 @@ struct CodexSubagentTests {
         func isAlive(_ pid: Int) -> Bool { false }
         func directoryCounts(processNames: [String]) -> [String: Int] { [:] }
         func directoryCounts(processName: String, orCommandPattern: String) -> [String: Int] { [:] }
-        func codexPidsBySessionSuffix(sessionsRoot: String) -> [String: Int] { [:] }
+        func codexPidsBySessionSuffix(sessionsRoot: String) -> [String: Int]? { [:] }
         func heldFiles(processName: String, inDirectory: String) -> [String: Int] { [:] }
         func cwd(pid: Int) -> String? { nil }
         func pid(processNames: [String], cwd: String) -> Int? { nil }

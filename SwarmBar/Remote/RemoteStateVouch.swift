@@ -22,7 +22,8 @@ enum RemoteStateVouch {
         /// Files shipped or listed unchanged, which the mirror also took.
         var listed: Set<String>
         /// Paths whose mirror copy, or subtree, is kept as it was: the
-        /// helper's omissions and the records the mirror refused.
+        /// helper's omissions and the records the mirror refused. With
+        /// them, every open rollout the snapshot says nothing of.
         var omitted: Set<String>
     }
 
@@ -41,7 +42,44 @@ enum RemoteStateVouch {
                 listed.insert(record.path)
             }
         }
+        omitted.formUnion(openRollouts(in: snapshot).subtracting(listed))
         return Index(listed: listed, omitted: omitted)
+    }
+
+    /// The Codex rollouts a process has open, each in the home of the user
+    /// running it.
+    ///
+    /// Codex stops writing a rollout exactly while its prompt waits, so a
+    /// thread can be asking however long ago its file changed. A helper from
+    /// before that was understood leaves such a rollout out by age and says
+    /// nothing, and a row drawn without it offered Approve while the `y`
+    /// answered a thread nobody had read. One that is open and not listed
+    /// was not read, so it counts as omitted.
+    ///
+    /// Only the home owner's own Codex counts, so no other account can take
+    /// Approve from a home by holding a file in it. Matched by the home's
+    /// path as the snapshot spells it, which is how a row gets its pid
+    /// (RemoteProcessFacts): a session whose process is found that way has
+    /// its threads' rollouts under the same spelling.
+    private nonisolated static func openRollouts(in snapshot: RemoteSnapshot) -> Set<String> {
+        let owners = Dictionary(
+            snapshot.homes.map { (directory($0.path, ".codex/sessions"), $0.user) },
+            uniquingKeysWith: { first, _ in first })
+        var open = Set<String>()
+        for process in snapshot.processes where process.comm == "codex" {
+            for path in process.open {
+                guard let below = path.range(of: "/.codex/sessions/", options: .literal),
+                      owners[String(path[..<below.upperBound])] == process.user,
+                      isRollout(path.split(separator: "/").last.map(String.init) ?? "")
+                else { continue }
+                open.insert(path)
+            }
+        }
+        return open
+    }
+
+    private nonisolated static func isRollout(_ name: String) -> Bool {
+        name.hasPrefix("rollout-") && name.hasSuffix(".jsonl")
     }
 
     /// Whether the row discovery built for `localID` in `home` came from
@@ -64,9 +102,6 @@ enum RemoteStateVouch {
         case .codex:
             let root = directory(home, ".codex/sessions")
             let suffix = "\(localID.uuidString.lowercased()).jsonl"
-            func isRollout(_ name: String) -> Bool {
-                name.hasPrefix("rollout-") && name.hasSuffix(".jsonl")
-            }
             guard vouches(index, root: root, role: { name in
                 guard isRollout(name) else { return nil }
                 return name.lowercased().hasSuffix(suffix) ? .state(primary: true) : .other

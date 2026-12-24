@@ -11,6 +11,7 @@ import Foundation
 /// rules for which files count stay in one place.
 struct RemoteProcessFacts: ProcessFacts {
     private let processes: [RemoteProcessRecord]
+    private let failed: Bool
     private let mirror: RemoteMirror
 
     /// Pids whose open files the helper could not read. Their `open` is
@@ -24,6 +25,7 @@ struct RemoteProcessFacts: ProcessFacts {
         // marks every tool unverified in that case, so those answers are
         // never synced as sessions having ended.
         self.processes = failed ? [] : processes
+        self.failed = failed
         self.mirror = mirror
         self.unreadablePids = failed ? [] : processes.filter(\.openFailed).map(\.pid)
     }
@@ -71,11 +73,14 @@ struct RemoteProcessFacts: ProcessFacts {
         counts(processes.filter { $0.comm == processName || $0.args.contains(orCommandPattern) })
     }
 
-    nonisolated func codexPidsBySessionSuffix(sessionsRoot: String) -> [String: Int] {
-        guard let root = remotePath(sessionsRoot) else { return [:] }
-        return TerminalFocuser.codexPids(
-            inLsofOutput: lsofOutput(processes.filter { $0.comm == "codex" }),
-            sessionsRoot: root)
+    /// Nil when the table failed, or holds a Codex process whose open files
+    /// are unknown: any rollout may be open in that one. (RemoteDiscovery
+    /// keeps that home's earlier Codex rows either way.)
+    nonisolated func codexPidsBySessionSuffix(sessionsRoot: String) -> [String: Int]? {
+        let codex = processes.filter { $0.comm == "codex" }
+        guard !failed, !codex.contains(where: \.openFailed), let root = remotePath(sessionsRoot)
+        else { return nil }
+        return TerminalFocuser.codexPids(inLsofOutput: lsofOutput(codex), sessionsRoot: root)
     }
 
     /// Keys are the host's paths. Callers only read the last component,
