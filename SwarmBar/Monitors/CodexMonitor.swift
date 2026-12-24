@@ -540,11 +540,7 @@ struct CodexMonitor: SessionMonitor {
             }
             let id = meta?.sessionId.flatMap(UUID.init(uuidString:))
                 ?? fallbackId(for: file.lastPathComponent)
-            // Said to be a directory rather than looked up. A remote row's
-            // is on its host, and on a Mac /home is an automount point that
-            // takes some 23 ms to find nothing in: twelve seconds a pass
-            // for a home of five hundred sessions.
-            let projectPath = meta?.cwd.map { URL(fileURLWithPath: $0, isDirectory: true) }
+            let projectPath = meta?.cwd.map(URL.workingDirectory)
             let pid = holders?["\(id.uuidString.lowercased()).jsonl"]
             sessions.append(AgentSession(
                 id: id,

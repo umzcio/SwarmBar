@@ -67,7 +67,7 @@ struct CodexRecordTests {
     /// than a task's stack holds. Three kilobytes in one rollout ended the
     /// app at every poll of the host they were on.
     @Test func aDeepRecordIsNotReadIntoTheGround() async throws {
-        for levels in [CodexRecord.maxDepth, 300, 470, 511, 20_000] {
+        for levels in [StrictJSONObject.maxParsedDepth, 300, 470, 511, 20_000] {
             let seen = try await Self.pass([Self.meta] + Self.started + [Self.member(Self.nested(levels))])
             #expect(seen.status == .working(activity: "Working…"), "\(levels) levels")
         }
@@ -138,7 +138,7 @@ struct CodexRecordTests {
 
     /// Everything Codex was seen to write is read exactly as before.
     @Test func honestRecordsAreReadAsTheyAre() throws {
-        let map = (0..<CodexRecord.maxNames).map { "\"file-\($0)\":{\"added\":\($0)}" }.joined(separator: ",")
+        let map = (0..<StrictJSONObject.maxNames).map { "\"file-\($0)\":{\"added\":\($0)}" }.joined(separator: ",")
         let records = CodexOpenRolloutTests.parent + [
             CodexLines.ended,
             Self.member(Self.nested(100)),
