@@ -116,6 +116,11 @@ struct DiscoveryContext: Sendable {
     /// poll here would only slow the Mac down. A remote host's facts come
     /// from a table already in memory, and remote answering needs the pid.
     var resolvesPids: Bool = false
+    /// What this pass may spend on the home's databases, and on what is
+    /// read beside each to make sense of it. A context is made for one
+    /// pass over one home, and its copies share this, so a home with a
+    /// thousand databases has no more to spend than a home with one.
+    var databaseBudget = SQLiteSnapshot.Budget()
 
     nonisolated static func local() -> DiscoveryContext {
         DiscoveryContext(

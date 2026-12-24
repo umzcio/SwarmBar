@@ -44,10 +44,11 @@ enum RemoteDiscovery {
         var frozenHomes: Set<String> = []
         /// Per home, the tools this pass did not look at there: Codex or
         /// Antigravity when a process of the home's user named after it
-        /// holds open files the helper could not list. Those tools keep
-        /// that home's previous rows, through carryingFrozenHomes, and
-        /// every other home and tool syncs, so one account's unreadable
-        /// process freezes only its own rows.
+        /// holds open files the helper could not list, and OpenCode when
+        /// its database costs more to read than one home may spend. Those
+        /// tools keep that home's previous rows, through
+        /// carryingFrozenHomes, and every other home and tool syncs, so
+        /// one account's unreadable process freezes only its own rows.
         var frozenTools: [String: Set<AgentTool>] = [:]
         /// The owner of the home each row this pass read came from, by the
         /// row's remote id: the user the snapshot's `homes` names for it.
@@ -228,7 +229,13 @@ enum RemoteDiscovery {
                 },
                 screen: { facts.screen(pid: $0) },
                 resolvesPids: true)
-            for (tool, all) in discoverAll(now: now, context: context) where !unread.contains(tool) {
+            let discovered = discoverAll(now: now, context: context)
+            for tool in AgentTool.allCases where discovered[tool] == nil {
+                warnings.append("\(tool.rawValue) sessions in \(DisplayText.line(home.path)) keep their "
+                    + "last reading: they cost more to read than one home may spend")
+                frozenTools[home.path, default: []].insert(tool)
+            }
+            for (tool, all) in discovered where !unread.contains(tool) {
                 let sessions = capped(all)
                 if sessions.count < all.count {
                     warnings.append("kept the newest \(sessions.count) of \(all.count) "
@@ -284,18 +291,24 @@ enum RemoteDiscovery {
         return Array(sessions.sorted { $0.lastActivityAt > $1.lastActivityAt }.prefix(limit))
     }
 
+    /// Every tool's sessions under one home. A tool left out was not
+    /// looked at, which is not the same as having none.
     private nonisolated static func discoverAll(
         now: Date, context: DiscoveryContext
     ) -> [AgentTool: [AgentSession]] {
-        [
+        var found: [AgentTool: [AgentSession]] = [
             .claudeCode: ClaudeCodeMonitor.discover(now: now, context: context),
             .codex: CodexMonitor.discover(now: now, context: context),
             .kimiCode: KimiMonitor.discover(now: now, context: context, tool: .kimiCode),
             .bearCode: KimiMonitor.discover(now: now, context: context, tool: .bearCode),
-            .openCode: OpenCodeMonitor.discover(now: now, context: context),
             .grokBuild: GrokBuildMonitor.discover(now: now, context: context),
             .antigravity: AntigravityMonitor.discover(now: now, context: context),
         ]
+        // After Antigravity, which it shares the home's database budget
+        // with. An Antigravity prompt is only ever found in its database,
+        // where OpenCode's arrive through its plugin.
+        found[.openCode] = OpenCodeMonitor.discover(now: now, context: context)
+        return found
     }
 
     /// Paths `locate` refused, collected from inside a `@Sendable` closure.

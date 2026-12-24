@@ -83,14 +83,23 @@ enum AntigravityConversation {
     /// The newest unsettled step, or nil when every step has settled. Nil
     /// is also what an unreadable database gives, which is correct: no
     /// evidence of a prompt must never become a prompt.
+    ///
+    /// One read on a small budget of its own, for a click that is waiting
+    /// on it. One that runs out of time is nil too, and answers nothing.
     nonisolated static func pending(dbPath: String) -> Pending? {
-        guard FileManager.default.fileExists(atPath: dbPath) else { return nil }
-        return SQLiteSnapshot.read(dbPath: dbPath, tables: ["steps"]) { db -> Pending?? in
-            let sql = """
-                SELECT metadata FROM steps
-                WHERE status <> \(doneStatus)
-                ORDER BY idx DESC
-                """
+        look(dbPath: dbPath, budget: SQLiteSnapshot.Budget(seconds: SQLiteSnapshot.pressTimeBudget)).value ?? nil
+    }
+
+    /// The same on the budget of a pass, saying what came of it: a database
+    /// given up for what it costs says nothing about what is waiting.
+    nonisolated static func look(
+        dbPath: String, budget: SQLiteSnapshot.Budget
+    ) -> SQLiteSnapshot.Outcome<Pending?> {
+        guard FileManager.default.fileExists(atPath: dbPath) else { return .value(nil) }
+        return SQLiteSnapshot.outcome(dbPath: dbPath, tables: ["steps"], budget: budget) { db -> Pending?? in
+            // Put in order here, not by SQLite, which copies every row
+            // whole to sort it wherever no index already has.
+            let sql = "SELECT idx, metadata FROM steps WHERE status <> \(doneStatus)"
             var statement: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
                 // Distinct from "no pending step": the outer optional stays
@@ -98,17 +107,29 @@ enum AntigravityConversation {
                 return nil
             }
             defer { sqlite3_finalize(statement) }
-            var blobs: [Data] = []
-            var cursor = SQLiteSnapshot.Cursor()
+            var steps: [(index: Int64, metadata: Data)] = []
+            var isWhole = true
+            var cursor = SQLiteSnapshot.Cursor(budget)
             while SQLiteSnapshot.nextRow(statement, &cursor) {
-                guard let bytes = sqlite3_column_blob(statement, 0) else {
-                    blobs.append(Data())
-                    continue
+                guard cursor.bytes <= maxMetadataBytes else {
+                    isWhole = false
+                    break
                 }
-                blobs.append(Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, 0))))
+                let metadata = sqlite3_column_blob(statement, 1).map {
+                    Data(bytes: $0, count: Int(sqlite3_column_bytes(statement, 1)))
+                }
+                steps.append((sqlite3_column_int64(statement, 0), metadata ?? Data()))
             }
-            return .some(pending(inMetadata: blobs))
-        } ?? nil
+            // The steps that were read say nothing of the ones that were
+            // not, so neither a failed step nor a cap may pass for the end
+            // of the table: one call then reads as the only one waiting.
+            // Nor are they worth parsing once the budget is gone.
+            guard !cursor.hasFailed, !budget.isOver else { return nil }
+            let newestFirst = steps.sorted { $0.index > $1.index }.map(\.metadata)
+            let found = pending(inMetadata: newestFirst)
+            guard isWhole, !cursor.isCut else { return .some(unreadableCall(summary: found?.summary)) }
+            return .some(found)
+        }
     }
 
     /// What a run of unsettled steps, newest first, says is waiting.

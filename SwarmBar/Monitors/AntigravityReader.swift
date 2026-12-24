@@ -66,6 +66,20 @@ enum AntigravityReader {
             .appendingPathComponent(".system_generated/logs/transcript.jsonl")
     }
 
+    /// When anything of a live conversation was last written: its
+    /// transcript, or its database, whose log is what a step waiting on
+    /// the user touches. Told by the files' own times, unread.
+    nonisolated static func lastTouched(home: URL, conversationID: String) -> Date? {
+        let database = AntigravityConversation.conversationPath(home: home, conversationID: conversationID)
+        return [
+            transcriptPath(home: home, conversationID: conversationID),
+            database,
+            URL(fileURLWithPath: database.path + "-wal", isDirectory: false),
+        ]
+        .compactMap { BoundedRead.facts(of: $0)?.modified }
+        .max()
+    }
+
     nonisolated static func presenceDirectory(home: URL) -> URL {
         home.appendingPathComponent("presence")
     }
@@ -138,24 +152,45 @@ enum AntigravityReader {
         return first.hasPrefix("/") ? first : nil
     }
 
-    nonisolated static func rows(dbPath: String = defaultDatabasePath()) -> [Row] {
-        SQLiteSnapshot.read(dbPath: dbPath, tables: ["conversation_summaries"], query) ?? []
+    /// The conversations that have ended, leaving out in the query itself
+    /// those that ended before `since`: a table holds every one there has
+    /// been, and dating a row costs more than reading it.
+    ///
+    /// None when the table cannot be read or `budget` has run out, which
+    /// leaves out only history: a live conversation is found by its lock.
+    nonisolated static func rows(
+        dbPath: String = defaultDatabasePath(), since: Date? = nil,
+        budget: SQLiteSnapshot.Budget = SQLiteSnapshot.Budget()
+    ) -> [Row] {
+        SQLiteSnapshot.read(dbPath: dbPath, tables: ["conversation_summaries"], budget: budget) {
+            query(db: $0, since: since, budget: budget)
+        } ?? []
     }
 
     /// Returns nil when the database cannot be read, which is different from
     /// an empty table and is what lets SQLiteSnapshot fall back to a copy.
-    private nonisolated static func query(db: OpaquePointer) -> [Row]? {
+    private nonisolated static func query(
+        db: OpaquePointer, since: Date?, budget: SQLiteSnapshot.Budget
+    ) -> [Row]? {
         let sql = """
             SELECT conversation_id, title, preview, workspace_uris, status,
                    not_fully_idle, killed, parent_conversation_id, last_modified_time
             FROM conversation_summaries
+            WHERE last_modified_time >= ?
             """
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return nil }
         defer { sqlite3_finalize(statement) }
+        // By the day, and a day early: the column is text in either of the
+        // spellings below, perhaps in another zone, and both open with the
+        // date.
+        let days = ISO8601DateFormatter()
+        days.formatOptions = [.withFullDate]
+        let oldest = since.map { days.string(from: $0.addingTimeInterval(-24 * 60 * 60)) } ?? ""
+        sqlite3_bind_text(statement, 1, oldest, -1, SQLiteSnapshot.transient)
 
         var rows: [Row] = []
-        var cursor = SQLiteSnapshot.Cursor()
+        var cursor = SQLiteSnapshot.Cursor(budget)
         while SQLiteSnapshot.nextRow(statement, &cursor) {
             func text(_ column: Int32) -> String {
                 guard let c = sqlite3_column_text(statement, column) else { return "" }
