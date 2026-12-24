@@ -159,7 +159,7 @@ struct HostileValueTests {
         #expect(FileManager.default.fileExists(atPath: path))
         let context = DiscoveryContext(
             home: home, processes: RemoteProcessFacts(processes: [], failed: false, mirror: RemoteMirror(root: home)),
-            locate: { URL(fileURLWithPath: $0) }, screen: { _ in nil })
+            locate: { URL(fileURLWithPath: $0) })
         let sessions = atOnce { AntigravityMonitor.discover(now: now, context: context) }
         #expect(sessions.contains { $0.id == StableID.uuid(for: "honest") })
         #expect(sessions.count == (["id", "time"].contains(value) ? 1 : 2))
@@ -203,7 +203,7 @@ struct HostileValueTests {
         let text = try #require(lines[value])
         let sessions = atOnce {
             AntigravityMonitor.discover(
-                home: home, live: ["c1": 7], transcript: { _ in text }, screen: { _ in nil }, cwd: { _ in "/tmp/p" }, now: now)
+                home: home, live: ["c1": 7], transcript: { _ in text }, cwd: { _ in "/tmp/p" }, now: now)
         }
         #expect(sessions.map(\.processAlive) == [true])
         #expect(sessions.first?.status != .working(activity: DiscoveryContext.notLookedAt))

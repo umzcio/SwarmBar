@@ -602,7 +602,7 @@ struct CodexSessionParserTests {
             #"text(await tools.exec_command({cmd:"ls",sandbox_permissions:"require_escalated"}))"#, id: "call_shown")
         let filler = #"{"timestamp":"2026-08-01T10:03:10.000Z","type":"response_item","payload":{"type":"reasoning","note":""# + String(repeating: "x", count: 4000) + #""}}"#
         let context = DiscoveryContext(
-            home: home, processes: CodexNoProcesses(), locate: { URL(fileURLWithPath: $0) }, screen: { _ in nil })
+            home: home, processes: CodexNoProcesses(), locate: { URL(fileURLWithPath: $0) })
 
         func states(_ lines: [String]) throws -> (row: ApprovalPrompt?, press: ApprovalPrompt?) {
             try Data((lines.joined(separator: "\n") + "\n").utf8).write(to: file)
@@ -1854,7 +1854,7 @@ struct CodexSubagentTests {
         try write("rollout-2026-08-01T10-00-00-\(Self.session.uuidString.lowercased()).jsonl", parent)
         for other in others { try write(other.name, other.lines) }
         let context = DiscoveryContext(
-            home: home, processes: NoProcesses(), locate: { URL(fileURLWithPath: $0) }, screen: { _ in nil })
+            home: home, processes: NoProcesses(), locate: { URL(fileURLWithPath: $0) })
         let rows = CodexMonitor.discover(now: .now, context: context)
         #expect(rows.map(\.id) == [Self.session], "subagent rollouts make no rows")
         var shown: ApprovalPrompt?

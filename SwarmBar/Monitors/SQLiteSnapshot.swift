@@ -125,16 +125,6 @@ enum SQLiteSnapshot {
             return work()
         }
 
-        /// Runs `work` with the clock stopped, for a wait that is this
-        /// Mac's and not the home's, such as asking a terminal for its
-        /// screen.
-        nonisolated func untimed<T>(_ work: () -> T) -> T {
-            guard started != nil else { return work() }
-            stop()
-            defer { started = clock() }
-            return work()
-        }
-
         private nonisolated func stop() {
             if let started { used += clock() - started }
             started = nil

@@ -56,8 +56,7 @@ struct CodexRecordTests {
                 rows = CodexMonitor.discover(
                     now: ClaudeSessionParser.date("2026-08-01T10:05:00.000Z")!,
                     context: DiscoveryContext(
-                        home: home, processes: CodexHolders([]), locate: { URL(fileURLWithPath: $0) },
-                        screen: { _ in nil }))
+                        home: home, processes: CodexHolders([]), locate: { URL(fileURLWithPath: $0) }))
             }
             return (rows.first?.status, seconds)
         }.value

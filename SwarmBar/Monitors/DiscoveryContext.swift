@@ -125,7 +125,6 @@ struct DiscoveryContext: Sendable {
     var processes: any ProcessFacts
     /// A path written inside a state file (Kimi's sessionDir), to where it can be read.
     var locate: @Sendable (String) -> URL
-    var screen: @Sendable (Int) -> String?
     /// Codex rollouts whose session the caller has to know afterwards
     /// (CodexMonitor.knownSession), whether or not they make a row: the ones
     /// a host's snapshot left out. None on this Mac.
@@ -160,7 +159,6 @@ struct DiscoveryContext: Sendable {
             home: FileManager.default.homeDirectoryForCurrentUser,
             processes: LocalProcessFacts(),
             locate: { URL(fileURLWithPath: $0) },
-            screen: { TerminalFocuser.screenText(pid: $0) },
             resolvesPids: false
         )
     }

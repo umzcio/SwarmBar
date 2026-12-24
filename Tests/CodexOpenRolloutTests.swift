@@ -105,7 +105,7 @@ struct CodexOpenRolloutTests {
         try Self.write([Rollout(id: Self.session, lines: Self.parent)] + others, in: home)
         let processes = CodexHolders(open?.map(Self.name))
         let rows = CodexMonitor.discover(now: .now, context: DiscoveryContext(
-            home: home, processes: processes, locate: { URL(fileURLWithPath: $0) }, screen: { _ in nil }))
+            home: home, processes: processes, locate: { URL(fileURLWithPath: $0) }))
         #expect(rows.map(\.id) == [UUID(uuidString: Self.session)], "an old or subagent rollout makes no row")
         var shown: ApprovalPrompt?
         if case .waitingApproval(let prompt) = rows.first?.status { shown = prompt }

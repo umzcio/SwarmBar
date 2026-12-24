@@ -475,8 +475,8 @@ struct StrictNestedNameTests {
 struct AntigravityArgumentNameTests {
     private let gate = "Allow this?\n> 1. Yes, allow\n  2. No, deny\n\n  ↑/↓ Navigate · enter Select"
 
-    /// A conversation database holding one unsettled step, and the row the
-    /// monitor makes of it while agy's own gate is on screen.
+    /// A conversation database holding one step that waits, and the row the
+    /// monitor makes of it.
     private func row(_ metadata: Data) throws -> (prompt: ApprovalPrompt?, pending: AntigravityConversation.Pending?) {
         let home = FileManager.default.temporaryDirectory
             .appendingPathComponent("agy-names-\(UUID().uuidString)", isDirectory: true)
@@ -494,8 +494,7 @@ struct AntigravityArgumentNameTests {
         sqlite3_finalize(statement)
         sqlite3_close(db)
         let status = AntigravityMonitor.discover(
-            home: home, live: ["conv": 4242], transcript: { _ in nil },
-            screen: { _ in gate }, cwd: { _ in "/tmp/p" }, now: .now).first?.status
+            home: home, live: ["conv": 4242], transcript: { _ in nil }, cwd: { _ in "/tmp/p" }, now: .now).first?.status
         guard case .waitingApproval(let prompt) = status else {
             Issue.record("expected an approval row, got \(String(describing: status))")
             return (nil, nil)

@@ -14,20 +14,24 @@ import SQLite3
 ///     3    15         3       (the planner response, already written out)
 ///     4    138        9       ask_question, {"questions":[...]}
 ///
-/// Two things there are worth stating plainly, because both are the
-/// opposite of a reasonable guess.
-///
 /// The `permissions` blob column is NOT how a prompt is recorded. It was
 /// NULL on the pending step, as it has been on every step ever sampled.
 /// It looked like the obvious place and it is not the place.
 ///
-/// And the status is what marks a prompt as live: every completed step
-/// says 3, and the pending one said 9. Since 3 is the only value ever seen
-/// on a settled step, this treats "not 3" as unsettled rather than
-/// ascribing a meaning to 9 it has not earned from one sample.
+/// The status is. Its numbers are agy's own, read out of the schema that
+/// the 1.6.1 binary carries: 9 is WAITING, and agy too takes that and
+/// nothing else for a step that asks somebody. Any number but 3 once counted
+/// as a call that might be waiting, with the terminal to say whether it was.
+/// So a call that had failed, or one cleared out of a long conversation, kept
+/// its session at "Running tool" for good, and beside a call that did wait it
+/// made two.
 enum AntigravityConversation {
-    /// The only status value ever observed on a settled step.
-    nonisolated static let doneStatus: Int64 = 3
+    /// WAITING, for a person.
+    nonisolated static let waitingStatus = 9
+    /// PENDING, RUNNING, GENERATING and QUEUED.
+    nonisolated static let goingStatuses = [1, 2, 8, 11]
+    /// DONE, INVALID, CLEARED, CANCELED, ERROR, HALTED and INTERRUPTED.
+    nonisolated static let overStatuses = [3, 4, 5, 6, 7, 10, 12]
 
     /// Past this a step's metadata is not read at all: the step counts as a
     /// call SwarmBar cannot read, and the row offers the terminal. A file
@@ -36,20 +40,38 @@ enum AntigravityConversation {
     /// than any real step holds, and a click waits while it is read: up to
     /// some two tenths of a second for this much.
     nonisolated static let maxMetadataBytes = 2 << 20
+    /// The same for its payload, which holds the metadata again among the
+    /// rest of the step.
+    nonisolated static let maxPayloadBytes = 2 * maxMetadataBytes
 
-    /// A step that has not settled. Two very different things arrive here.
+    /// Why a request is not offered for approval.
+    nonisolated static let unreadableReason =
+        "SwarmBar cannot read what Antigravity is asking to do. Review it in the terminal."
+    nonisolated static let severalReason =
+        "Antigravity may have more than one call waiting, and SwarmBar cannot tell which one it is asking about. Review it in the terminal."
+    nonisolated static let mismatchReason =
+        "SwarmBar cannot tell whether Antigravity is asking about this call alone. Review it in the terminal."
+    nonisolated static let subagentReason =
+        "This conversation has started a subagent, which may be asking too, and SwarmBar cannot tell which request is on screen. Review it in the terminal."
+    nonisolated static let sharedReason =
+        "Antigravity holds another conversation open in the same process, and SwarmBar cannot tell which one is on screen. Review it in the terminal."
+
+    /// What the steps of a conversation that are not over say it is doing.
+    enum State: Sendable, Equatable {
+        /// It asks somebody this.
+        case asking(Pending)
+        /// It asks nobody, and is at work on a call described so.
+        case running(String)
+    }
+
+    /// A step that waits for a person. Two very different things arrive here.
     ///
     /// One is agy's `ask_question` tool, whose arguments carry the question
-    /// and its options, so the database alone proves a person is being
-    /// asked something.
+    /// and its options.
     ///
-    /// The other is an ordinary tool call held at a permission gate, and
-    /// the database says NOTHING about that. Sampled live while agy waited
-    /// on "Allow creation of this file?", the row was a plain
-    /// `write_to_file` call with an unsettled status: no permissions blob,
-    /// no task details, nothing to separate it from the same tool merely
-    /// running. Only the terminal knows, which is why the caller
-    /// corroborates this kind against the screen.
+    /// The other is an ordinary tool call held at a permission gate, whose
+    /// arguments say nothing about that: only the step's status tells it
+    /// from the same tool merely running.
     struct Pending: Sendable, Equatable {
         /// Present only for `ask_question`.
         let question: String?
@@ -62,7 +84,8 @@ enum AntigravityConversation {
         /// arguments, or a plain statement that they could not be read.
         let prompt: ApprovalPrompt
         /// What the gate or the question on screen must draw, or nil for a
-        /// call that could not be read.
+        /// call that could not be read, and for a question that choosing one
+        /// option does not answer.
         var asked: AgyPromptScreen.Request? = nil
 
         /// Approve and deny get the orange approval row with its own
@@ -75,11 +98,20 @@ enum AntigravityConversation {
         /// BoundedRead.name): the model writes the options.
         var isApproval: Bool {
             let lowered = Set(options.compactMap { BoundedRead.name($0, maxBytes: 16)?.lowercased() })
-            return lowered.contains("approve") && lowered.contains("deny")
+            return asked != nil && lowered.contains("approve") && lowered.contains("deny")
         }
+
+        /// Whether Approve and Deny answer it: the row shows all of it, and
+        /// what is on screen can be held to it.
+        var takesAnswer: Bool { prompt.offersApprove && asked != nil && (question == nil || isApproval) }
 
         /// What the row shows.
         var label: String { question ?? summary }
+
+        /// The same step where no answer to it can be trusted to reach it.
+        func withheld(_ reason: String) -> Pending {
+            Pending(question: nil, options: [], summary: summary, prompt: .unreadable(reason, context: summary))
+        }
     }
 
     nonisolated static func conversationPath(home: URL, conversationID: String) -> URL {
@@ -88,96 +120,149 @@ enum AntigravityConversation {
             .appendingPathComponent(conversationID + ".db")
     }
 
-    /// The newest unsettled step, or nil when every step has settled. Nil
-    /// is also what an unreadable database gives, which is correct: no
-    /// evidence of a prompt must never become a prompt.
+    /// What the conversation waits for a person to answer, or nil when it
+    /// waits for nobody. Nil is also what an unreadable database gives, which
+    /// is correct: no evidence of a prompt must never become a prompt.
     ///
     /// One read on a small budget of its own, for a click that is waiting
     /// on it. One that runs out of time is nil too, and answers nothing.
     nonisolated static func pending(dbPath: String) -> Pending? {
-        look(dbPath: dbPath, budget: SQLiteSnapshot.Budget(seconds: SQLiteSnapshot.pressTimeBudget)).value ?? nil
+        let look = look(dbPath: dbPath, budget: SQLiteSnapshot.Budget(seconds: SQLiteSnapshot.pressTimeBudget))
+        guard case .asking(let pending)? = look.value ?? nil else { return nil }
+        return pending
     }
 
-    /// The same on the budget of a pass, saying what came of it: a database
-    /// given up for what it costs says nothing about what is waiting.
+    /// What it is doing, on the budget of a pass, or what came of trying to
+    /// tell: a database given up for what it costs says nothing about what is
+    /// waiting. Nil inside it when no step says.
     nonisolated static func look(
         dbPath: String, budget: SQLiteSnapshot.Budget
-    ) -> SQLiteSnapshot.Outcome<Pending?> {
+    ) -> SQLiteSnapshot.Outcome<State?> {
         guard FileManager.default.fileExists(atPath: dbPath) else { return .value(nil) }
-        return SQLiteSnapshot.outcome(dbPath: dbPath, tables: ["steps"], budget: budget) { db -> Pending?? in
-            // Put in order here, not by SQLite, which copies every row
-            // whole to sort it wherever no index already has.
-            let sql = "SELECT idx, metadata FROM steps WHERE status <> \(doneStatus)"
-            var statement: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
-                // No such table, in a database only just made, is no
-                // pending step. Anything else is distinct from that: the
-                // outer optional stays nil so SQLiteSnapshot retries
-                // against a copy.
-                return sqlite3_errcode(db) == SQLITE_ERROR ? .some(nil) : nil
-            }
-            defer { sqlite3_finalize(statement) }
-            var steps: [(index: Int64, metadata: Data)] = []
-            var isWhole = true
-            var cursor = SQLiteSnapshot.Cursor(budget)
-            while SQLiteSnapshot.nextRow(statement, &cursor) {
-                guard cursor.bytes <= maxMetadataBytes else {
-                    isWhole = false
-                    break
-                }
-                let metadata = sqlite3_column_blob(statement, 1).map {
-                    Data(bytes: $0, count: Int(sqlite3_column_bytes(statement, 1)))
-                }
-                steps.append((sqlite3_column_int64(statement, 0), metadata ?? Data()))
-            }
-            // The steps that were read say nothing of the ones that were
-            // not, so neither a failed step nor a cap may pass for the end
-            // of the table: one call then reads as the only one waiting.
-            // Nor are they worth parsing once the budget is gone.
-            guard !cursor.hasFailed, !budget.isOver else { return nil }
-            let newestFirst = steps.sorted { $0.index > $1.index }.map(\.metadata)
-            let found = pending(inMetadata: newestFirst)
-            guard isWhole, !cursor.isCut else { return .some(unreadableCall(summary: found?.summary)) }
-            return .some(found)
-        }
+        return SQLiteSnapshot.outcome(dbPath: dbPath, tables: ["steps"], budget: budget) { state(in: $0, budget) }
     }
 
-    /// What a run of unsettled steps, newest first, says is waiting.
-    ///
-    /// The newest one alone once decided, and agy can hold more than one
-    /// call unsettled at a time: one planner response carries several tool
-    /// calls. The gate on screen then belongs to whichever call agy is
-    /// asking about, which nothing in the database names, so a row showing
-    /// the newest call could put Approve on a different one. When more than
-    /// one unsettled step carries a tool call, the row says it cannot tell
-    /// which call is being asked about and offers the terminal.
-    ///
-    /// A step that may hold a call SwarmBar cannot see counts toward that
-    /// too. An argument object with no frame around it names no tool, and
-    /// the summary keys that otherwise mark it as a call are the model's to
-    /// leave off, so a step holding an argument object with neither once
-    /// counted as no call, and the readable call beside it passed for the
-    /// only one. Alone, such a step still proves nothing is being asked, as
-    /// before.
-    nonisolated static func pending(inMetadata blobs: [Data]) -> Pending? {
-        var calls: [Pending] = []
-        var unseen = 0
-        for blob in blobs {
-            if let call = pending(inMetadata: blob) {
-                calls.append(call)
-            } else if mayHoldArguments(String(decoding: blob, as: UTF8.self)) {
-                unseen += 1
+    /// One step that is not over: what of it was read, nil for what is not
+    /// there, and whether there was too much of either to read.
+    private struct OpenStep {
+        let index: Int64
+        let metadata: Data?, payload: Data?
+        let isMetadataCut: Bool, isPayloadCut: Bool
+    }
+
+    private nonisolated static func state(in db: OpaquePointer, _ budget: SQLiteSnapshot.Budget) -> State?? {
+        // Which steps count is told without a look at what they hold, which
+        // is read up to a size.
+        func upTo(_ bytes: Int, _ column: String, if condition: String = "TRUE") -> String {
+            "CASE WHEN \(condition) AND octet_length(\(column)) <= \(bytes) THEN \(column) END, octet_length(\(column)) > \(bytes)"
+        }
+        func list(_ statuses: [Int]) -> String { statuses.map(String.init).joined(separator: ", ") }
+        let isWaiting = "status = \(waitingStatus)"
+        // The newest is found here, not by SQLite, which copies every row
+        // whole to sort it wherever no index already has.
+        func sql(payload: String) -> String {
+            """
+            SELECT idx, CASE WHEN \(isWaiting) THEN 2 WHEN status IN (\(list(goingStatuses))) THEN 1 ELSE 0 END,
+                   \(upTo(maxMetadataBytes, "metadata")), \(payload)
+            FROM steps WHERE status IS NULL OR status NOT IN (\(list(overStatuses)))
+            """
+        }
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        // Every database seen has a payload, and one without it says what an
+        // empty one does. With no such table either, in a database only just
+        // made, there is no step. Anything else is distinct from that: the
+        // outer optional stays nil so SQLiteSnapshot retries against a copy.
+        for payload in [upTo(maxPayloadBytes, "step_payload", if: isWaiting), "NULL, 0"] where statement == nil {
+            guard sqlite3_prepare_v2(db, sql(payload: payload), -1, &statement, nil) == SQLITE_OK
+                    || sqlite3_errcode(db) == SQLITE_ERROR
+            else { return nil }
+        }
+        guard statement != nil else { return .some(nil) }
+
+        func blob(_ column: Int32) -> Data? {
+            sqlite3_column_blob(statement, column).map {
+                Data(bytes: $0, count: Int(sqlite3_column_bytes(statement, column)))
             }
         }
-        guard let newest = calls.first else { return nil }
-        guard calls.count == 1, unseen == 0 else {
-            return Pending(
-                question: nil, options: [], summary: newest.summary,
-                prompt: .unreadable(
-                    "Antigravity has more than one call waiting, and SwarmBar cannot tell which one it is asking about. Review it in the terminal.",
-                    context: newest.summary))
+        var asking: OpenStep?, other: OpenStep?
+        var askingCount = 0, isUnsure = false
+        var cursor = SQLiteSnapshot.Cursor(budget)
+        while SQLiteSnapshot.nextRow(statement, &cursor) {
+            let index = sqlite3_column_int64(statement, 0), kind = sqlite3_column_int(statement, 1)
+            if kind == 2 { askingCount += 1 } else if kind == 0 { isUnsure = true }
+            guard index >= (kind == 2 ? asking : other)?.index ?? .min else { continue }
+            let step = OpenStep(
+                index: index, metadata: blob(2), payload: blob(4),
+                isMetadataCut: sqlite3_column_int(statement, 3) != 0, isPayloadCut: sqlite3_column_int(statement, 5) != 0)
+            if kind == 2 { asking = step } else { other = step }
         }
-        return newest
+        // The steps that were read say nothing of the ones that were not, so
+        // neither a failed step nor a cap may pass for the end of the table:
+        // one call then reads as the only one waiting. Nor are they worth
+        // parsing once the budget is gone.
+        guard !cursor.hasFailed, !budget.isOver else { return nil }
+        guard let asking else {
+            guard !cursor.isCut else {
+                budget.giveUp()
+                return nil
+            }
+            return .some(other.flatMap(call).map { .running($0.summary) })
+        }
+        let found = call(asking) ?? unreadableCall(summary: nil)
+        // agy asks about one call at a time, and nothing says which of two
+        // that wait. A step in a state nobody knows may be waiting too.
+        guard askingCount == 1, !isUnsure, !cursor.isCut else {
+            return .some(.asking(found.withheld(severalReason)))
+        }
+        guard found.takesAnswer, startedSubagent(db, budget) else { return .some(.asking(found)) }
+        return .some(.asking(found.withheld(subagentReason)))
+    }
+
+    /// What a step holds, or nil when that is no call.
+    private nonisolated static func call(_ step: OpenStep) -> Pending? {
+        guard !step.isMetadataCut else { return unreadableCall(summary: nil) }
+        let found = step.metadata.flatMap { pending(inMetadata: $0, payload: step.payload) }
+        return step.isPayloadCut && found?.takesAnswer == true ? found?.withheld(unreadableReason) : found
+    }
+
+    /// `pending`, as it stands beside the other conversations that are live,
+    /// each with the process that holds it.
+    ///
+    /// A conversation's lock is held by the process it is open in, and one
+    /// that holds two shows a person one of them, or neither: agy can share
+    /// one server between its windows, and that has no terminal.
+    nonisolated static func asked(_ pending: Pending, by id: String, among live: [String: Int]) -> Pending {
+        let isShared = live.contains { $0.key != id && $0.value == live[id] }
+        return isShared && pending.takesAnswer ? pending.withheld(sharedReason) : pending
+    }
+
+    /// The tools of agy's that start another agent.
+    nonisolated static let subagentTools = ["invoke_subagent", "browser_subagent", "run_workflow", "swarm"]
+
+    /// Whether the conversation has started a subagent, as far back as it
+    /// goes, or may have.
+    ///
+    /// A subagent has no terminal of its own. Its prompt is drawn in this
+    /// one's, takes the keys as soon as the conversation's own gate is gone,
+    /// and opens with the option that allows it. What it waits for is in a
+    /// database of its own that nothing here names, and that it has ended is
+    /// written nowhere that is known. So having started one is enough.
+    ///
+    /// Told by the name in a call's frame (`argumentObjects`), which no text
+    /// in its arguments can spell. The bytes of a step are looked through by
+    /// SQLite, on the budget of the pass.
+    private nonisolated static func startedSubagent(_ db: OpaquePointer, _ budget: SQLiteSnapshot.Budget) -> Bool {
+        let isStart = subagentTools.map { name in
+            let frame = ([0x12, UInt8(name.utf8.count)] + Array(name.utf8)).map { String(format: "%02x", $0) }.joined()
+            return "instr(CAST(metadata AS BLOB), x'\(frame)') > 0"
+        }.joined(separator: " OR ")
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        var cursor = SQLiteSnapshot.Cursor(budget)
+        guard sqlite3_prepare_v2(db, "SELECT 1 FROM steps WHERE \(isStart) LIMIT 1", -1, &statement, nil) == SQLITE_OK
+        else { return true }
+        return SQLiteSnapshot.nextRow(statement, &cursor) || cursor.isCut
     }
 
     /// The metadata column is a protobuf, and the tool call sits in it as
@@ -194,38 +279,20 @@ enum AntigravityConversation {
     /// A blob past `maxMetadataBytes` is not read: it may be a call, and
     /// one SwarmBar cannot read, so it counts as one and offers the
     /// terminal.
-    nonisolated static func pending(inMetadata blob: Data) -> Pending? {
+    ///
+    /// `payload` is the step's own record of what it asks, which has to be
+    /// about this call (AntigravityRequest).
+    nonisolated static func pending(inMetadata blob: Data, payload: Data? = nil) -> Pending? {
         guard blob.count <= maxMetadataBytes else { return unreadableCall(summary: nil) }
-        return pending(inBytes: [UInt8](blob))
-    }
-
-    /// Whether the text holds anything that could open a call's argument
-    /// object: a `{` followed, after any whitespace, by a key's quote or
-    /// by the object's own `}`. Only text with no such opening is positive
-    /// evidence that a step holds no call. The quote or brace after it
-    /// keeps a stray `{` byte in the protobuf around it from counting.
-    nonisolated static func mayHoldArguments(_ text: String) -> Bool {
-        var afterBrace = false
-        for scalar in text.unicodeScalars {
-            if afterBrace {
-                if scalar == "\"" || scalar == "}" { return true }
-                if scalar.properties.isWhitespace { continue }
-            }
-            afterBrace = scalar == "{"
-        }
-        return false
+        return pending(inBytes: [UInt8](blob), payload: payload)
     }
 
     /// A step that may hold a tool call SwarmBar cannot read. It counts as
-    /// a call waiting, so it can never be the one beside a call that can be
-    /// read, and it is never offered for approval.
+    /// a call, and it is never offered for approval.
     private nonisolated static func unreadableCall(summary: String?) -> Pending {
         let summary = summary ?? "Tool call"
         return Pending(
-            question: nil, options: [], summary: summary,
-            prompt: .unreadable(
-                "SwarmBar cannot read what Antigravity is asking to do. Review it in the terminal.",
-                context: summary))
+            question: nil, options: [], summary: summary, prompt: .unreadable(unreadableReason, context: summary))
     }
 
     /// The same, for metadata already in a String. Only ASCII survives the
@@ -235,7 +302,7 @@ enum AntigravityConversation {
         return pending(inBytes: Array(text.utf8))
     }
 
-    private nonisolated static func pending(inBytes bytes: [UInt8]) -> Pending? {
+    private nonisolated static func pending(inBytes bytes: [UInt8], payload: Data? = nil) -> Pending? {
         guard let calls = argumentObjects(in: bytes) else {
             // An argument object that would not parse: whatever it is, it
             // cannot be ruled out as a call.
@@ -250,31 +317,42 @@ enum AntigravityConversation {
         let summary = (written?.isEmpty == false ? written : nil)
             ?? call.tool.map(AntigravityTranscript.humanize)
         guard calls.count == 1 else { return unreadableCall(summary: summary) }
-        // An ask_question call: the question and its options are right
-        // there, so no corroboration is needed. Only when the step's one
-        // framed call NAMES that tool: going by a `questions` key alone let
-        // a model add one to a gated run_command's arguments, and the row
-        // then showed a harmless question while Approve answered the gate
-        // for the command.
-        if call.tool == "ask_question",
-           let questions = call.arguments["questions"] as? [[String: Any]],
-           let first = questions.first,
-           let prompt = first["question"] as? String, !prompt.isEmpty {
-            return Pending(
-                question: prompt,
-                options: (first["options"] as? [String]) ?? [],
-                summary: (call.arguments["toolSummary"] as? String) ?? prompt,
-                prompt: ApprovalPrompt(prompt),
-                asked: .question(text: prompt, options: (first["options"] as? [String]) ?? [])
-            )
-        }
         // A framed call counts whether or not the model wrote summary keys
         // into it. With no frame, only an argument object carrying them
         // says a call is here at all.
-        guard let summary else { return nil }
+        guard let found = question(call) ?? summary.map({ summary in
+            Pending(question: nil, options: [], summary: summary,
+                    prompt: gatedPrompt(call, summary: summary), asked: AntigravityRequest.drawn(for: call))
+        }) else { return nil }
+        guard found.takesAnswer, let payload, let asked = found.asked,
+              !AntigravityRequest.isAbout(call, drawn: asked, in: payload)
+        else { return found }
+        return found.withheld(mismatchReason)
+    }
+
+    /// The question of an ask_question call: it and its options are right
+    /// there. Only when the step's one framed call NAMES that tool: going by
+    /// a `questions` key alone let a model add one to a gated run_command's
+    /// arguments, and the row then showed a harmless question while Approve
+    /// answered the gate for the command.
+    ///
+    /// One call can ask several questions, one after the other, and a
+    /// question can take several options. The row shows the first, and one
+    /// key would answer whichever is on screen, or choose without sending. So
+    /// only a question by itself that takes one option is answered here.
+    private nonisolated static func question(_ call: Frame) -> Pending? {
+        guard call.tool == "ask_question",
+              let questions = call.arguments["questions"] as? [[String: Any]],
+              let first = questions.first,
+              let text = first["question"] as? String, !text.isEmpty
+        else { return nil }
+        let options = (first["options"] as? [String]) ?? []
+        let isMulti = AntigravityRequest.argument("is_multi_select", in: first).map { $0 as? Bool ?? true } ?? false
         return Pending(
-            question: nil, options: [], summary: summary,
-            prompt: gatedPrompt(call, summary: summary), asked: .other(call.tool ?? ""))
+            question: text, options: options,
+            summary: (call.arguments["toolSummary"] as? String) ?? text,
+            prompt: ApprovalPrompt(text),
+            asked: questions.count == 1 && !isMulti ? .question(text: text, options: options) : nil)
     }
 
     /// The gated call's own arguments, for the approval row. The summary
@@ -291,11 +369,7 @@ enum AntigravityConversation {
         var arguments = call.arguments
         arguments.removeValue(forKey: "toolSummary")
         arguments.removeValue(forKey: "toolAction")
-        guard !arguments.isEmpty else {
-            return .unreadable(
-                "SwarmBar cannot read what Antigravity is asking to do. Review it in the terminal.",
-                context: summary)
-        }
+        guard !arguments.isEmpty else { return .unreadable(unreadableReason, context: summary) }
         return ApprovalPrompt(ApprovalPrompt.describe(
             tool: call.tool ?? "Tool call", arguments: arguments,
             acting: ActingArguments.antigravity, ignoringCase: true))
@@ -503,13 +577,13 @@ enum AntigravityAnswerCheck {
     }
 
     private nonisolated static func waiting(_ pending: AntigravityConversation.Pending) -> WaitingCall {
-        let canAnswer = pending.prompt.offersApprove && (pending.question == nil || pending.isApproval)
-        return WaitingCall(
-            prompt: pending.prompt, asked: canAnswer ? pending.asked.map(WaitingCall.Asked.antigravity) : nil)
+        WaitingCall(
+            prompt: pending.prompt,
+            asked: pending.takesAnswer ? pending.asked.map(WaitingCall.Asked.antigravity) : nil)
     }
 
-    /// The newest unsettled step of the live conversation behind a row on
-    /// this Mac, read from its database now.
+    /// What the live conversation behind a row on this Mac waits for, read
+    /// from its database now.
     nonisolated static func livePending(
         sessionID: UUID, home: URL = AntigravityReader.defaultHome(),
         processes: any ProcessFacts = LocalProcessFacts()
@@ -522,12 +596,14 @@ enum AntigravityAnswerCheck {
     private nonisolated static func pending(
         in home: URL, processes: any ProcessFacts, of isRow: (UUID) -> Bool
     ) -> (localID: UUID, pending: AntigravityConversation.Pending?)? {
-        AntigravityReader.liveConversations(home: home, processes: processes).keys.lazy
+        let live = AntigravityReader.liveConversations(home: home, processes: processes)
+        return live.keys.lazy
             .map { (id: $0, localID: StableID.uuid(for: $0)) }
             .first { isRow($0.localID) }
             .map { found in
-                (found.localID, AntigravityConversation.pending(
-                    dbPath: AntigravityConversation.conversationPath(home: home, conversationID: found.id).path))
+                let pending = AntigravityConversation.pending(
+                    dbPath: AntigravityConversation.conversationPath(home: home, conversationID: found.id).path)
+                return (found.localID, pending.map { AntigravityConversation.asked($0, by: found.id, among: live) })
             }
     }
 }
