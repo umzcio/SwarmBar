@@ -303,7 +303,7 @@ private struct IntegrationRow: View {
         case .kimiCode:   return "Hooks in config.toml, answers on screen"
         case .bearCode:   return "Hooks in config.toml, answers on screen"
         case .openCode:   return "Plugin inside the opencode server"
-        case .codex:      return "Reads the session log, answers with hotkeys"
+        case .codex:      return "Reads the session log, answers through its server or hotkeys"
         case .antigravity:
             return antigravityKeystrokes
                 ? "Reads the conversation database, answers on screen"

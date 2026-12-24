@@ -27,11 +27,13 @@ maintainer until a fix is ready. This applies especially to anything touching:
   open, so anything that lets another account or process plant a row,
   resolve a decision, pose as SwarmBar to a bridge, or exhaust the
   connection budget matters here.
-- The **approve and deny paths** (`SwarmBar/Store/TerminalFocuser.swift`).
-  These drive real terminals. A bug that sends the wrong keystroke can
-  approve a command the user denied, which has happened before and is the
-  reason the on-screen selector is read and re-confirmed rather than
-  assumed.
+- The **approve and deny paths** (`SwarmBar/Store/LocalAnswer.swift`,
+  `SwarmBar/Store/TerminalFocuser.swift`, `SwarmBar/Monitors/CodexServer.swift`,
+  `SwarmBar/Remote/RemoteActions.swift`). These drive real terminals and
+  Codex's own server. A bug that sends the wrong keystroke can approve a
+  command the user denied, which has happened before and is the reason an
+  answer goes only to a prompt that draws the row's own request, read again
+  as the key is pressed.
 - **Inline reply delivery**, which types user text into a live coding
   session via bracketed paste. Anything that could break out of the paste or
   submit unverified content belongs here.

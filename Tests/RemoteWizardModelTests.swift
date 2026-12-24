@@ -682,7 +682,7 @@ struct RemoteWizardModelTests {
         let install = "Install SwarmBar's helper at \(HelperLaunch.rootHelperPath)"
         #expect(model.path["devbox"] == .command)
         #expect(model.changeGroups(for: "devbox", forCommand: true)
-            == [.init(title: "Codex", lines: [RemoteWizardModel.nothingToInstall]), .init(title: "Shared", lines: [install])])
+            == [.init(title: "Codex", lines: [RemoteWizardModel.nothingToInstall(for: .codex)]), .init(title: "Shared", lines: [install])])
         let command = try #require(try model.command(for: "devbox")?.get())
         let operations = try SetupPlannerTests.operations(in: command)
         #expect(operations.map { $0["op"] as? String } == ["install_helper"])
@@ -1654,8 +1654,8 @@ struct RemoteWizardModelTests {
         let groups = model.changeGroups(for: "alpha")
         #expect(groups.map(\.title) == ["Claude Code", "Codex", "Kimi Code", "Grok Build"])
         #expect(groups[0].lines == plan.changes.filter { $0.tool == .claudeCode }.map(\.description))
-        #expect(groups[1].lines == [RemoteWizardModel.nothingToInstall])
-        #expect(groups[3].lines == [RemoteWizardModel.nothingToInstall])
+        #expect(groups[1].lines == [RemoteWizardModel.nothingToInstall(for: .codex)])
+        #expect(groups[3].lines == [RemoteWizardModel.nothingToInstall(for: .grokBuild)])
         #expect(groups.flatMap(\.lines).count == plan.changes.count + 2)
         #expect(model.changeGroups(for: "nobody").isEmpty)
     }

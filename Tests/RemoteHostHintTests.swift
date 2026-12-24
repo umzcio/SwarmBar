@@ -161,7 +161,7 @@ struct RemoteHostHintTests {
         #expect(HostRowText.toggleTitle(.kimiCode) == "Kimi Code approvals")
         #expect(HostRowText.toggleTitle(.bearCode) == "BearCode approvals")
         #expect(HostRowText.toggleTitle(.openCode) == "OpenCode approvals")
-        #expect(HostRowText.toggleTitle(.codex) == "Codex keystroke answers")
+        #expect(HostRowText.toggleTitle(.codex) == "Codex approvals")
         #expect(HostRowText.toggleTitle(.grokBuild) == "Grok Build keystroke answers")
         #expect(HostRowText.toggleTitle(.antigravity) == "Antigravity keystroke answers")
     }

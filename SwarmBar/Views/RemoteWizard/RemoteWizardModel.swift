@@ -139,7 +139,11 @@ final class RemoteWizardModel {
     /// A row whose probe was stopped before it answered.
     static let notChecked = "Not checked"
 
-    static let nothingToInstall = "Nothing to install. Answers are keystrokes in tmux."
+    static func nothingToInstall(for tool: AgentTool) -> String {
+        tool == .codex
+            ? "Nothing to install. Answers go through Codex's own server, or are keystrokes in tmux."
+            : "Nothing to install. Answers are keystrokes in tmux."
+    }
     /// ps failed, so which sessions are in tmux is unknown, not none.
     static let tmuxUnknown = "SwarmBar couldn't list the processes on this host, so it can't tell which sessions are in tmux."
     /// A plan that isn't for every home the host is watched for.
@@ -527,7 +531,7 @@ final class RemoteWizardModel {
         for tool in AgentTool.allCases {
             var lines = changes.filter { $0.tool == tool }.map(\.description)
             if Self.keystrokeTools.contains(tool) && present.contains(tool) {
-                lines.append(Self.nothingToInstall)
+                lines.append(Self.nothingToInstall(for: tool))
             }
             if !lines.isEmpty { groups.append(ChangeGroup(title: tool.label, lines: WizardCopy.listed(lines))) }
         }
