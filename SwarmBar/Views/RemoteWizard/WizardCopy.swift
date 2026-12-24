@@ -82,6 +82,58 @@ enum WizardCopy {
 
     /// A lead and the lines it is about, as one notice.
     static func notice(_ lead: String, _ lines: [String]) -> String {
-        ([lead] + lines.map { "• \($0)" }).joined(separator: "\n")
+        ([lead] + listed(lines).map { "• \($0)" }).joined(separator: "\n")
+    }
+
+    // MARK: Long lists
+
+    /// The most lines of one list that are drawn. A host decides how many
+    /// changes its plan holds, up to thousands, and SwiftUI lays every line
+    /// out at once on the main thread: a thousand took it eight seconds.
+    static let maxLines = 40
+    /// The most of one hand edit, in scalars.
+    static let maxEditScalars = 4 * DisplayText.maxScalars
+
+    /// A list as it is drawn: the first of its lines, each a short one, and
+    /// how many more there are. The plan itself is not cut.
+    static func listed(_ lines: [String]) -> [String] {
+        first(of: lines) { DisplayText.line($0) }
+    }
+
+    /// Hand edits as they are drawn. One is all a person has to go by, with
+    /// a path or two in it, so it gets more room than a line. Nothing in it
+    /// is hidden: a path that isn't plain is in it quoted and escaped
+    /// (SetupPlanner.proseQuoted).
+    static func listedEdits(_ edits: [String]) -> [String] {
+        first(of: edits) { edit in
+            guard edit.unicodeScalars.count > maxEditScalars else { return edit }
+            return String(String.UnicodeScalarView(edit.unicodeScalars.prefix(maxEditScalars - 1))) + "…"
+        }
+    }
+
+    private static func first(of lines: [String], _ shortened: (String) -> String) -> [String] {
+        let rest = lines.count - maxLines
+        return lines.prefix(maxLines).map(shortened) + (rest > 0 ? ["and \(rest) more"] : [])
+    }
+
+    /// The changes of a run to draw, by place in its plan: all of a usual
+    /// one. Of a long one, those still to be made and those that weren't, so
+    /// the list moves along with the run and ends as what went wrong.
+    static func outcomesDrawn(_ progress: [Int: SetupApplier.StepOutcome], of count: Int) -> [Int] {
+        guard count > maxLines else { return Array(0..<count) }
+        return Array((0..<count).lazy.filter { index in
+            switch progress[index] {
+            case .changed?, .failed?, nil: true
+            case .done?, .byHand?, .skipped?: false
+            }
+        }.prefix(maxLines))
+    }
+
+    /// "and 900 more, 860 done", for the changes a long run doesn't draw.
+    static func outcomesNotDrawn(_ progress: [Int: SetupApplier.StepOutcome], of count: Int, drawn: Int) -> String? {
+        guard drawn < count else { return nil }
+        let done = progress.values.count { $0 == .done }
+        let made = "\(done) done"
+        return drawn == 0 ? made : "and \(count - drawn) more" + (done > 0 ? ", \(made)" : "")
     }
 }

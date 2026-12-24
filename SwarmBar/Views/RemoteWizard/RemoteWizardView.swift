@@ -248,6 +248,10 @@ struct WizardPill: View {
 /// A monospaced block the user can select from, with a Copy button. Long
 /// text scrolls inside the block rather than pushing the steps away.
 struct WizardCodeBlock: View {
+    /// The most of a text that is drawn, in scalars: more than any setup
+    /// command. A prompt can be megabytes, which take seconds to lay out.
+    static let maxDrawn = 128 * 1024
+
     let text: String
     /// What VoiceOver says for Copy, since every block's button reads the same.
     let copyLabel: String
@@ -278,8 +282,14 @@ struct WizardCodeBlock: View {
         }
     }
 
+    static func drawn(_ text: String) -> String {
+        let start = text.unicodeScalars.prefix(maxDrawn)
+        guard start.endIndex < text.endIndex else { return text }
+        return String(String.UnicodeScalarView(start)) + "\n…\nThis is only the start of it. Copy takes all of it."
+    }
+
     private var code: some View {
-        Text(verbatim: text)
+        Text(verbatim: Self.drawn(text))
             .swarmFont(.mono)
             .textSelection(.enabled)
             .frame(maxWidth: .infinity, alignment: .leading)

@@ -501,7 +501,7 @@ final class RemoteWizardModel {
     /// do and why SwarmBar can't. A skipped change is not one: nothing is
     /// needed there, so it stays in its tool's group.
     func handEdits(for alias: String) -> [String] {
-        plans[alias]?.changes.filter { $0.action == .byHand }.map(\.description) ?? []
+        WizardCopy.listedEdits(plans[alias]?.changes.filter { $0.action == .byHand }.map(\.description) ?? [])
     }
 
     /// Every change but the hand edits, grouped by tool in AgentTool order,
@@ -521,11 +521,11 @@ final class RemoteWizardModel {
             if Self.keystrokeTools.contains(tool) && present.contains(tool) {
                 lines.append(Self.nothingToInstall)
             }
-            if !lines.isEmpty { groups.append(ChangeGroup(title: tool.label, lines: lines)) }
+            if !lines.isEmpty { groups.append(ChangeGroup(title: tool.label, lines: WizardCopy.listed(lines))) }
         }
         let shared = changes.filter { $0.tool == nil }.map(\.description)
             + (forCommand ? commandOnlyChanges(for: alias) : [])
-        if !shared.isEmpty { groups.append(ChangeGroup(title: "Shared", lines: shared)) }
+        if !shared.isEmpty { groups.append(ChangeGroup(title: "Shared", lines: WizardCopy.listed(shared))) }
         return groups
     }
 
@@ -736,7 +736,7 @@ final class RemoteWizardModel {
     /// root view is still being taken, since the plan is about to change.
     /// A run that leaves the host not done returns to its step 3, which
     /// shows the fresh plan with all three paths: nothing is written that
-    /// the screen did not list first.
+    /// the screen did not list, or count, first.
     func makeChanges() async {
         guard !isBusy, let index = currentIndex, let alias = currentAlias, let plan = plans[alias],
               canLetSwarmBarDoIt(alias)
