@@ -17,7 +17,7 @@ private struct FakeFacts: ProcessFacts {
     func isAlive(_ pid: Int) -> Bool { alive.contains(pid) }
     func directoryCounts(processNames: [String]) -> [String: Int] { counts }
     func directoryCounts(processName: String, orCommandPattern: String) -> [String: Int] { counts }
-    func codexPidsBySessionSuffix(sessionsRoot: String) -> [String: Int] {
+    func codexPidsBySessionSuffix(sessionsRoot: String) -> [String: Int]? {
         guard let codex, codex.sessionsRoot == sessionsRoot else { return [:] }
         return codex.pids
     }
@@ -48,8 +48,7 @@ struct DiscoveryContextTests {
         var context = DiscoveryContext(
             home: home,
             processes: facts,
-            locate: { URL(fileURLWithPath: $0) },
-            screen: { _ in nil })
+            locate: { URL(fileURLWithPath: $0) })
         context.resolvesPids = resolvesPids
         return context
     }
@@ -142,12 +141,12 @@ struct DiscoveryContextTests {
             to: sessionDir.appendingPathComponent("state.json"))
         let facts = FakeFacts(counts: ["/home/u/proj": 1], pidsByCwd: ["/home/u/proj": 777])
 
-        let remote = KimiMonitor.discover(
-            now: .now, context: context(home: home, facts: facts, resolvesPids: true))
+        let remote = try #require(KimiMonitor.discover(
+            now: .now, context: context(home: home, facts: facts, resolvesPids: true)))
         #expect(remote.first?.processAlive == true)
         #expect(remote.first?.pid == 777)
 
-        let local = KimiMonitor.discover(now: .now, context: context(home: home, facts: facts))
+        let local = try #require(KimiMonitor.discover(now: .now, context: context(home: home, facts: facts)))
         #expect(local.first?.processAlive == true)
         #expect(local.first?.pid == nil)
     }

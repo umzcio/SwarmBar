@@ -29,6 +29,15 @@ struct ApprovalPrompt: Equatable, Sendable, ExpressibleByStringLiteral {
 
     let text: String
     let fidelity: Fidelity
+    /// Why only the agent's own terminal can answer an exact request, in the
+    /// row's words. Nil for one that can be answered from here, which is any
+    /// until its tool's record says otherwise (`WaitingCall`).
+    ///
+    /// Keys are pressed only into a prompt that provably draws the row's
+    /// request, and some requests no prompt ever draws whole: a file edit in
+    /// Grok, a tool's arguments in Antigravity. Every Approve and Deny of
+    /// such a row was refused, and offered again.
+    private(set) var terminalReason: String?
 
     /// Past this many scalars the request is not shown in the popover at
     /// all, and the row sends the person to the terminal. A real command
@@ -58,6 +67,20 @@ struct ApprovalPrompt: Equatable, Sendable, ExpressibleByStringLiteral {
         self.fidelity = fidelity
     }
 
+    /// Whether two prompts show the same request. Where it can be answered is
+    /// no part of that.
+    static func == (one: ApprovalPrompt, other: ApprovalPrompt) -> Bool {
+        one.text == other.text && one.fidelity == other.fidelity
+    }
+
+    /// The same request, to be answered in its agent's terminal alone where
+    /// there is a `reason`.
+    func answeredInTerminal(because reason: String?) -> ApprovalPrompt {
+        var prompt = self
+        prompt.terminalReason = reason
+        return prompt
+    }
+
     /// Both strings are row text, never the request, so they are bounded
     /// and made visible like any other (`DisplayText`).
     static func unreadable(_ reason: String, context: String = "") -> ApprovalPrompt {
@@ -71,6 +94,10 @@ struct ApprovalPrompt: Equatable, Sendable, ExpressibleByStringLiteral {
     /// The one rule every Approve path checks: only a request the row can
     /// show whole may be approved from it.
     var offersApprove: Bool { isExact }
+
+    /// Whether the row has Approve and Deny for it: a request it shows whole,
+    /// and that an answer from here could reach.
+    var takesAnswerHere: Bool { offersApprove && terminalReason == nil }
 
     // MARK: - Describing a tool call
 
@@ -97,15 +124,29 @@ struct ApprovalPrompt: Equatable, Sendable, ExpressibleByStringLiteral {
     /// and a decoy the tool ignores (a `command` or `path` on Antigravity's
     /// run_command) took it from the command that runs, while the real
     /// command sank into the sorted lines, past the collapsed preview.
+    ///
+    /// `ignoringCase` is for an agent whose decoder matches names whatever
+    /// their case. A `commandline` with no `CommandLine` beside it is then
+    /// the command, so it keeps that argument's place rather than sinking
+    /// below the others as something the tool ignores. It goes there as a
+    /// `key: value` line under the name the call gave it, never beside the
+    /// tool's name: the row then says what is so whether or not the agent
+    /// does read it that way. Refusing it instead would cost Approve for
+    /// every call to a tool that changed the case of a name in this table.
     static func describe(
-        tool: String, arguments: [String: Any], acting: [String: [String]]
+        tool: String, arguments: [String: Any], acting: [String: [String]], ignoringCase: Bool = false
     ) -> String {
         var rest = arguments
         var head = tool
         var lines: [String] = []
-        for (position, key) in (acting[tool] ?? []).enumerated() {
+        for (position, name) in (acting[tool] ?? []).enumerated() {
+            var key = name
+            if ignoringCase, rest[name] == nil {
+                let folded = StrictJSONObject.caseFolded(name)
+                key = rest.keys.first { StrictJSONObject.caseFolded($0) == folded } ?? name
+            }
             guard let value = rest.removeValue(forKey: key) else { continue }
-            if position == 0, let string = value as? String, !hasLineFeed(string) {
+            if position == 0, key == name, let string = value as? String, !hasLineFeed(string) {
                 head += " " + string
             } else {
                 lines.append(describeArgument(key, value))

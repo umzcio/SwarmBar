@@ -37,7 +37,7 @@ struct CompactSessionRow: View {
     /// the row from growing past a line or two.
     private var approvesInline: Bool {
         guard let prompt = approvalPrompt else { return false }
-        return prompt.offersApprove && ApprovalPreviewText.fitsOneLine(prompt.text)
+        return prompt.takesAnswerHere && ApprovalPreviewText.fitsOneLine(prompt.text)
     }
 
     var body: some View {
@@ -71,6 +71,9 @@ struct CompactSessionRow: View {
                 Text(badge)
                     .swarmFont(.meta)
                     .foregroundStyle(.tertiary)
+                    // Middle, so the account and the host both show.
+                    .lineLimit(1)
+                    .truncationMode(.middle)
                     .padding(.horizontal, 4)
                     .padding(.vertical, 1)
                     .background(.quaternary, in: RoundedRectangle(cornerRadius: 3))
@@ -107,10 +110,14 @@ struct CompactSessionRow: View {
                         Text("$ \(first.text)\(first.isCut ? "…" : "")")
                             .swarmFont(.monoCompact)
                             .foregroundStyle(.orange)
-                            .help("Open the full request to review it")
-                    } else {
-                        Text("Request not readable here")
+                            .help(prompt.terminalReason ?? "Open the full request to review it")
+                    } else if case .unreadable(let reason) = prompt.fidelity {
+                        // Why there is nothing to approve, which can be what
+                        // became of an answer: "not readable" once stood here
+                        // for a request that had just been approved.
+                        Text(reason)
                             .foregroundStyle(.orange)
+                            .help(reason)
                     }
                 case .waitingInput(let prompt):
                     Text(prompt.isEmpty ? "Waiting on you" : "\u{201C}\(prompt)\u{201D}")
@@ -137,18 +144,19 @@ struct CompactSessionRow: View {
             // neither can reach it the row says where to go instead.
             if case .waitingApproval = session.status {
                 if let note = terminalOnlyNote {
-                    Text(note)
-                        .swarmFont(.meta)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    terminalNote(note)
                 } else if approvesInline {
                     MicroButton(.approve, help: "Approve") { store.approve(session) }
+                        .countsOnceStill(session)
                     MicroButton(.deny, help: "Deny") { store.deny(session) }
-                } else if approvalPrompt?.offersApprove ?? false {
+                } else if approvalPrompt?.takesAnswerHere ?? false {
                     MicroButton(.review, help: reviewing ? "Hide request" : "Review request") {
                         reviewing.toggle()
                     }
-                } else if session.host == nil, session.projectPath != nil {
+                } else if let host = session.host {
+                    // Opened for review, it says so there.
+                    if !reviewing { terminalNote(RemoteRowLabel.terminalOnlyNote(host: host)) }
+                } else if session.projectPath != nil {
                     MicroButton(.terminal, help: "Open terminal") { store.openInTerminal(session) }
                 }
             }
@@ -163,8 +171,24 @@ struct CompactSessionRow: View {
                 MicroButton(.reply, help: "Reply") { store.replyingTo = session.id }
             }
 
+            // The end of the line, so its width is where the buttons stand.
+            // Anything written to the transcript takes it from minutes back
+            // to seconds, and Approve slid to where Deny had been, under a
+            // click meant for Deny.
             ElapsedTimeText(since: session.elapsedAnchor, ago: session.status.timerReadsAgo)
+                .lineLimit(1)
+                .frame(width: session.status.needsAttention ? ElapsedTimeText.slot * scale : nil, alignment: .trailing)
         }
+    }
+
+    /// As tall as the buttons it stands in for, so that the rows below stay
+    /// put when those come and go.
+    private func terminalNote(_ note: String) -> some View {
+        Text(note)
+            .swarmFont(.meta)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .frame(minHeight: 20 * scale)
     }
 }
 

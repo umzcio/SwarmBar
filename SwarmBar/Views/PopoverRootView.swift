@@ -7,6 +7,15 @@ struct PopoverRootView: View {
 
     private var scale: CGFloat { PopoverScale.stored(scaleSetting).factor }
 
+    /// What a scroll bar that is always shown takes from the width of the
+    /// list. Every row gives it up whether or not there is one just now: the
+    /// bar comes and goes with any row at all, a host's included, and each
+    /// time the buttons at the end of every compact row moved.
+    private var gutter: CGFloat {
+        NSScroller.preferredScrollerStyle == .legacy
+            ? NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy) : 0
+    }
+
     // MenuBarExtra windows size to their content's ideal height, which
     // collapses a ScrollView to zero; measure the content instead.
     @State private var contentHeight: CGFloat = 100
@@ -25,6 +34,9 @@ struct PopoverRootView: View {
             if let id = store.replyingTo,
                let session = store.sessions.first(where: { $0.id == id }) {
                 ReplyComposer(session: session) { store.replyingTo = nil }
+                    // Closed, or its session is gone: the list comes back
+                    // under a pointer that was on Send or Back.
+                    .onDisappear { store.noteRowsMoved() }
             } else {
                 sessionList
             }
@@ -38,8 +50,14 @@ struct PopoverRootView: View {
 
     private var sessionList: some View {
         VStack(spacing: 0) {
-            PopoverHeader()
-            NotificationsBlockedNotice()
+            VStack(spacing: 0) {
+                PopoverHeader()
+                NotificationsBlockedNotice()
+            }
+            // The notice comes and goes, and every row with it.
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { old, new in
+                if old != new { store.noteRowsMoved() }
+            }
 
             ScrollView {
                 VStack(spacing: 0) {
@@ -93,6 +111,8 @@ struct PopoverRootView: View {
                     }
                 }
                 .padding(.bottom, 6)
+                .frame(maxWidth: 380 * scale - gutter)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .onGeometryChange(for: CGFloat.self) { proxy in
                     proxy.size.height
                 } action: { height in
@@ -100,11 +120,27 @@ struct PopoverRootView: View {
                 }
             }
             .frame(height: min(contentHeight, 480 * scale))
+            // A list scrolled to its end that gets shorter slides down, every
+            // row of it, even when what went was below them all. Scrolling by
+            // hand moves the offset and leaves the reach alone.
+            .onScrollGeometryChange(for: ListScroll.self) { geometry in
+                ListScroll(
+                    offset: geometry.contentOffset.y,
+                    reach: max(0, geometry.contentSize.height - geometry.containerSize.height))
+            } action: { old, new in
+                if new.reach < old.reach, new.offset > new.reach { store.noteRowsMoved() }
+            }
 
             PopoverFooter()
         }
         .frame(width: 380 * scale)
     }
+}
+
+/// How far down the list is scrolled, and the furthest it can be.
+private struct ListScroll: Equatable {
+    let offset: CGFloat
+    let reach: CGFloat
 }
 
 struct PopoverHeader: View {

@@ -51,6 +51,26 @@ struct DisplayTextTests {
         }
     }
 
+    /// Asked instead of making the line and comparing: true of exactly the
+    /// text that `line` gives back to the byte.
+    @Test func aLineIsTextThatWouldNotBeChanged() {
+        var texts = [huge, fused, "", " ", "a\nb", "a\u{85}", "a\u{2028}", "\u{202E}a", "a\u{0}", "a\u{7F}", "\u{FEFF}", "\u{AD}", "\u{E000}"]
+        texts += (0...6).map { "e" + String(repeating: "\u{301}", count: $0) + "x" + String(repeating: "\u{20DD}", count: 3) }
+        texts += (299...302).map { String(repeating: "\u{E9}", count: $0) }
+        let pieces = ["a", "Z", " ", "\u{E9}", "e\u{301}", "\u{301}", "\u{316}", "\u{903}", "\u{4E2D}", "\u{1F600}", "\u{200D}", "\u{A0}", "\t", "\u{378}"]
+        var random = SeededRandom(state: 9)
+        for _ in 0..<2_000 {
+            texts.append((0..<Int.random(in: 1...8, using: &random)).map { _ in pieces.randomElement(using: &random)! }.joined())
+        }
+        var kept = 0
+        for text in texts {
+            let isKept = DisplayText.line(text).utf8.elementsEqual(text.utf8)
+            #expect(DisplayText.isLine(text) == isKept, "\(text.prefix(20).debugDescription)")
+            if isKept { kept += 1 }
+        }
+        #expect((500...1_900).contains(kept), "\(kept)")
+    }
+
     @Test func aLongInputIsBoundedPromptly() {
         let clock = ContinuousClock()
         let elapsed = clock.measure {
@@ -108,7 +128,7 @@ struct DisplayTextTests {
     /// paths: a monitor building a session, a hook changing one, a relayed
     /// remote event creating one.
     @Test func hookEventsAreBoundedInTheStore() {
-        let store = SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+        let store = SessionStore(defaults: TestPreferences())
         let id = UUID()
         store.applyHookEvent(
             sessionID: id, tool: .claudeCode, status: .waitingInput(prompt: huge),

@@ -141,7 +141,31 @@ final class SessionStore {
     // Derived slices the popover renders. Active includes live sessions
     // that just finished a turn: their process is still up and their
     // terminal is a click away, so they are not history yet.
-    var attention: [AgentSession] { sessions.filter { $0.status.needsAttention } }
+
+    /// Needs you: this Mac's sessions, then the hosts', and in each the
+    /// order they came to ask what they are asking. A row that asks
+    /// something else, or that went and came back, goes to the end.
+    ///
+    /// So a row is moved only when one above it goes, which each can do
+    /// once, and no host's is ever above one of this Mac's. In the order of
+    /// `sessions` a new one went on top and kept its place there, and one
+    /// account on a watched host that raised a request and dropped it once
+    /// a second kept every row under it moving. Approve waits for its row to
+    /// stand still (`approvalHasSettled`), so it never counted on any of
+    /// them.
+    var attention: [AgentSession] {
+        var places: [UUID: Int] = [:]
+        for (place, row) in attentionShown.enumerated() { places[row.id] = place }
+        func place(_ session: AgentSession) -> Int {
+            guard let place = places[session.id], attentionShown[place].asks == asked(by: session)
+            else { return attentionShown.count }
+            return place
+        }
+        return sessions.enumerated().filter { $1.status.needsAttention }
+            .map { (order: ($1.host == nil ? 0 : 1, place($1), $0), session: $1) }
+            .sorted { $0.order < $1.order }
+            .map(\.session)
+    }
     var active: [AgentSession] {
         sessions.filter { session in
             if session.status.isActive { return true }
@@ -182,7 +206,7 @@ final class SessionStore {
 
     /// What the popover actually lists; the header counts this, not the
     /// full discovery set.
-    var visibleCount: Int { attention.count + active.count + recent.count }
+    var visibleCount: Int { attentionCount + active.count + recent.count }
 
     var anyActive: Bool { !active.isEmpty }
 
@@ -191,7 +215,7 @@ final class SessionStore {
     /// process is still open, and keying the icon off it kept the fill cycle
     /// running whenever any agent was merely sitting in a terminal.
     var anyWorking: Bool { sessions.contains { $0.status.isActive } }
-    var attentionCount: Int { attention.count }
+    var attentionCount: Int { sessions.count { $0.status.needsAttention } }
 
     /// Pending approvals only. The icon's flash is reserved for these;
     /// waiting-on-you sessions surface through the count text so the fill
@@ -231,6 +255,7 @@ final class SessionStore {
 
     func remove(id: UUID) {
         sessions.removeAll { $0.id == id }
+        noteApprovalsShown()
         refreshIconTicker()
     }
 
@@ -246,6 +271,7 @@ final class SessionStore {
         guard isEnabled(tool) else {
             if sessions.contains(where: { $0.tool == tool && $0.host == host }) {
                 sessions.removeAll { $0.tool == tool && $0.host == host }
+                noteApprovalsShown()
                 refreshIconTicker()
             }
             return
@@ -323,28 +349,55 @@ final class SessionStore {
         pruneAlertRecords()
     }
 
-    /// Prompts answered by keystrokes, by row, with the request id they
-    /// answered. Codex records nothing until the approved command has run,
-    /// so its rollout keeps describing the same prompt for as long as the
-    /// command takes, and the row would offer Approve again under the same
-    /// text: a second "y" lands on whatever is on screen by then.
+    /// Prompts answered by keys or by Codex's server, by row, with the
+    /// request id they answered. Codex records nothing until the approved
+    /// command has run, so its rollout keeps describing the same prompt for
+    /// as long as the command takes, and the row would offer Approve again
+    /// under the same text: a second "y" lands on whatever is on screen by
+    /// then.
     ///
     /// The same holds for every tool answered by keys. A selector press
     /// left the row offering Approve under the same text until the next
     /// poll, and a second click then approved whatever prompt the agent
     /// had drawn next. A prompt with no event id is matched by its text.
-    @ObservationIgnored private var answeredPrompts:
-        [UUID: (eventID: String?, prompt: ApprovalPrompt, allow: Bool, tool: AgentTool)] = [:]
+    @ObservationIgnored private var answeredPrompts: [UUID: GivenAnswer] = [:]
 
-    /// How long a request must have been on its row, unchanged, before
-    /// Approve is honoured for it. A held request answered by Approve can
-    /// be replaced by the agent's next one at once (two tool calls in one
-    /// message, the second gated as soon as the first is allowed), drawn in
-    /// the same place with its Approve under the pointer, and the second
-    /// click of a double click, or a click just as the row swapped, then
-    /// allowed a command nobody had read. A second is longer than a double
-    /// click and shorter than reading any command. Deny allows nothing, so
-    /// it is never held back.
+    /// An answer given on a row, and what the row shows in the request's
+    /// place until the session moves past it.
+    private struct GivenAnswer {
+        let eventID: String?
+        let prompt: ApprovalPrompt
+        let status: SessionStatus
+        /// When the request and its buttons come back, for an answer that
+        /// never went out. Nil for one that did.
+        var until: Date?
+
+        /// Whether it was given to this request: the one with its event id,
+        /// or, where requests have none, the one with its text.
+        func isTo(_ asked: ApprovalPrompt, eventID current: String?) -> Bool {
+            eventID.map { $0 == current } ?? (current == nil && asked == prompt)
+        }
+    }
+
+    /// How long a row says why an answer was not sent. Until the next poll
+    /// would be some seconds at most, too short to read a sentence in.
+    static let refusalShown: TimeInterval = 15
+
+    /// How long a row says that an answer was lost on its way. Longer than a
+    /// helper may take to give one, so nothing of it can still be coming.
+    static let lossShown: TimeInterval = 30
+
+    /// How long a request must have been on its row, unchanged and in one
+    /// place, before Approve is honoured for it. A held request answered by
+    /// Approve can be replaced by the agent's next one at once (two tool
+    /// calls in one message, the second gated as soon as the first is
+    /// allowed), drawn in the same place with its Approve under the
+    /// pointer, and the second click of a double click, or a click just as
+    /// the row swapped, then allowed a command nobody had read. So does a
+    /// row that has waited for minutes, once the one above it is answered
+    /// or goes and it slides up to where the pointer is. A second is longer
+    /// than a double click and shorter than reading any command. Deny
+    /// allows nothing, so it is never held back.
     nonisolated static let approveSettle: TimeInterval = 1
 
     /// The store's clock. A seam for tests.
@@ -354,32 +407,80 @@ final class SessionStore {
     /// approve a row it has just made. Never changed by the app.
     @ObservationIgnored var approveSettleInterval: TimeInterval = SessionStore.approveSettle
 
-    /// When each approvable request was first on its row, with what makes
-    /// it that request: its text and its event id. Recorded once the store
-    /// has settled after a change (as alerts are), so a poll's passing
+    /// When each approvable request last came to where it now is, with what
+    /// makes it that request: its text and its event id. Recorded once the
+    /// store has settled after a change (as alerts are), so a poll's passing
     /// flicker does not restart the clock, and a different request, or the
     /// same text asked again, does.
-    @ObservationIgnored private var approvalShownAt:
-        [UUID: (prompt: ApprovalPrompt, eventID: String?, at: Date)] = [:]
+    private var approvalShownAt: [UUID: ApprovalShown] = [:]
+
+    private struct ApprovalShown: Equatable {
+        let prompt: ApprovalPrompt
+        let eventID: String?
+        var at: Date
+    }
+
+    /// What a row in Needs you asks, whatever it says meanwhile about an
+    /// answer to it: the row keeps its place while that is shown and when
+    /// the request itself comes back.
+    private func asked(by session: AgentSession) -> SessionStatus {
+        guard let answer = answeredPrompts[session.id], answer.status == session.status else { return session.status }
+        return .waitingApproval(command: answer.prompt)
+    }
+
+    /// Needs you as it last stood: which rows, in what order, asking what.
+    /// That section is the first in the popover, so together with the rows'
+    /// own heights (`noteRowsMoved`) this is everything above a row.
+    @ObservationIgnored private var attentionShown: [(id: UUID, asks: SessionStatus)] = []
 
     private func noteApprovalsShown() {
         let now = clock()
-        var shown: [UUID: (prompt: ApprovalPrompt, eventID: String?, at: Date)] = [:]
-        for session in sessions {
+        let rows = attention
+        var shown: [UUID: ApprovalShown] = [:]
+        // True while every row so far is the one that stood there before,
+        // and so has not moved the next one. A poll that changes nothing
+        // above a request leaves its time alone, and so does anything below
+        // it; otherwise a busy list could never be answered. What a row
+        // above says moves nothing unless it changes the row's height,
+        // which only the popover can tell.
+        var still = true
+        for (index, session) in rows.enumerated() {
+            still = still && index < attentionShown.count && attentionShown[index].id == session.id
             guard case .waitingApproval(let prompt) = session.status, prompt.offersApprove else { continue }
-            if let last = approvalShownAt[session.id],
-               last.prompt == prompt, last.eventID == session.attentionEventID {
-                shown[session.id] = last
-            } else {
-                shown[session.id] = (prompt, session.attentionEventID, now)
+            let new = ApprovalShown(prompt: prompt, eventID: session.attentionEventID, at: now)
+            guard still, let last = approvalShownAt[session.id],
+                  last.prompt == new.prompt, last.eventID == new.eventID
+            else {
+                shown[session.id] = new
+                continue
             }
+            shown[session.id] = last
         }
-        approvalShownAt = shown
+        if approvalShownAt != shown { approvalShownAt = shown }
+        attentionShown = rows.map { ($0.id, asked(by: $0)) }
     }
 
-    /// Whether the request this row shows has been on screen long enough
-    /// for an Approve to be the answer to it. The row must be the store's
-    /// current request (see `isStillAsking`), with the same event id.
+    /// The row `row` and every one under it, or all of them when it is nil,
+    /// were just drawn somewhere they were not before, so each Approve among
+    /// them starts its wait again. The popover reports here what the store
+    /// cannot see: a row that changed height (a request opened in full, a
+    /// note in it) and the whole list moving. A row not in the list says
+    /// nothing about which ones moved, so it counts as all.
+    func noteRowsMoved(from row: UUID? = nil) {
+        let first = row.flatMap { id in attentionShown.firstIndex { $0.id == id } } ?? 0
+        for moved in attentionShown[first...] { noteApproveMoved(moved.id) }
+    }
+
+    /// The same for one row's Approve, which has just been drawn further
+    /// left or right in it, or has only now appeared there.
+    func noteApproveMoved(_ id: UUID) {
+        approvalShownAt[id]?.at = clock()
+    }
+
+    /// Whether the request this row shows has been on screen, in one place,
+    /// long enough for an Approve to be the answer to it. The row must be
+    /// the store's current request (see `isStillAsking`), with the same
+    /// event id.
     func approvalHasSettled(_ session: AgentSession) -> Bool {
         guard case .waitingApproval(let prompt) = session.status,
               let shown = approvalShownAt[session.id],
@@ -388,9 +489,15 @@ final class SessionStore {
         return clock().timeIntervalSince(shown.at) >= approveSettleInterval
     }
 
-    /// Local sessions whose keystroke answer is on its way. A second click
-    /// meanwhile would read the same screen and could press into whatever
-    /// the first answer left behind, so it sends nothing.
+    /// Since when the row's Approve has been waiting to count, for the
+    /// button to look it. Nil once it does.
+    func approveWaitsSince(_ session: AgentSession) -> Date? {
+        approvalHasSettled(session) ? nil : approvalShownAt[session.id]?.at
+    }
+
+    /// Local sessions whose answer is on its way, by keys or to Codex's
+    /// server. A second click meanwhile would read the same screen and could
+    /// press into whatever the first answer left behind, so it sends nothing.
     @ObservationIgnored private(set) var answersInFlight: Set<UUID> = []
 
     /// Keys answering a prompt reached its terminal. Until the session's
@@ -412,8 +519,49 @@ final class SessionStore {
               case .waitingApproval(let prompt) = session.status,
               answered == nil || answered == prompt
         else { return }
-        answeredPrompts[sessionID] = (session.attentionEventID, prompt, allow, session.tool)
-        noteKeysSent(sessionID, allow: allow, tool: session.tool)
+        show(.waitingApproval(command: .unreadable(Self.keysSentReason(allow: allow, tool: session.tool))),
+             for: prompt, on: session)
+    }
+
+    /// Shows what became of an answer on the row it was given on. The answer
+    /// took a moment, so only while the row still asks the same question: a
+    /// poll that has seen the request settle knows better than this does, and
+    /// one that has taken its place was not answered. By the request's own
+    /// name where it has one, since an agent can ask for the same words again.
+    func noteAnswer(_ outcome: AnswerOutcome, to session: AgentSession, allow: Bool) {
+        guard case .waitingApproval(let answered) = session.status,
+              let current = sessions.first(where: { $0.id == session.id }),
+              case .waitingApproval(let prompt) = current.status
+        else { return }
+        if let asked = session.attentionEventID, let asks = current.attentionEventID {
+            guard asked == asks else { return }
+        } else {
+            guard prompt == answered else { return }
+        }
+        switch outcome {
+        case .confirmed:
+            show(statusAfterAnswer(prompt, allow: allow), for: prompt, on: current)
+        case .sent:
+            noteKeysAnswered(session.id, allow: allow, answered: prompt)
+        case .unconfirmed(let why):
+            show(.waitingApproval(command: .unreadable(why)), for: prompt, on: current)
+        case .lost(let why):
+            show(.waitingApproval(command: .unreadable(why)), for: prompt, on: current,
+                 until: clock() + Self.lossShown)
+        case .refused(let why):
+            show(.waitingApproval(command: .unreadable(why)), for: prompt, on: current,
+                 until: clock() + Self.refusalShown)
+        case .notSent:
+            break
+        }
+    }
+
+    private func show(
+        _ status: SessionStatus, for prompt: ApprovalPrompt, on session: AgentSession, until: Date? = nil
+    ) {
+        answeredPrompts[session.id] = GivenAnswer(
+            eventID: session.attentionEventID, prompt: prompt, status: status.forDisplay, until: until)
+        update(id: session.id) { $0.status = status }
     }
 
     /// What a row whose answer went out by keystroke says until the
@@ -429,24 +577,22 @@ final class SessionStore {
             : "Deny was sent to the terminal. If \(tool.label) is still asking, answer it in the terminal."
     }
 
-    private func noteKeysSent(_ id: UUID, allow: Bool, tool: AgentTool) {
-        update(id: id) {
-            $0.status = .waitingApproval(command: .unreadable(Self.keysSentReason(allow: allow, tool: tool)))
-        }
-    }
-
     private func holdAnsweredPrompts() {
         for (id, answered) in answeredPrompts {
-            guard let session = sessions.first(where: { $0.id == id }),
-                  case .waitingApproval(let prompt) = session.status,
-                  answered.eventID.map({ $0 == session.attentionEventID })
-                    ?? (session.attentionEventID == nil && prompt == answered.prompt)
+            let session = sessions.first { $0.id == id }
+            // This runs at every tool's poll. A row that still says what the
+            // answer put there has not been read since, so there is no news.
+            if let session, session.status == answered.status { continue }
+            guard let session, case .waitingApproval(let prompt) = session.status,
+                  answered.isTo(prompt, eventID: session.attentionEventID),
+                  answered.until.map({ clock() < $0 }) ?? true
             else {
-                // The prompt settled, or a different one is asking.
+                // The prompt settled, a different one is asking, or the
+                // person has been told why this one was not answered.
                 answeredPrompts.removeValue(forKey: id)
                 continue
             }
-            noteKeysSent(id, allow: answered.allow, tool: answered.tool)
+            update(id: id) { $0.status = answered.status }
         }
     }
 
@@ -456,12 +602,14 @@ final class SessionStore {
     /// request it showed may have been answered, or replaced by another
     /// whose options read the same, and an answer for the old one must
     /// not land on the new one.
+    ///
+    /// Nor does an answer to the old one stand in the way of the new, which
+    /// a hook can bring before the poll that forgets what was answered.
     func isStillAsking(_ session: AgentSession) -> Bool {
         guard case .waitingApproval(let shown) = session.status else { return false }
-        if let current = sessions.first(where: { $0.id == session.id }) {
-            guard case .waitingApproval(let prompt) = current.status, prompt == shown else { return false }
-        }
-        return answeredPrompts[session.id] == nil
+        let current = sessions.first { $0.id == session.id } ?? session
+        guard case .waitingApproval(let prompt) = current.status, prompt == shown else { return false }
+        return answeredPrompts[session.id]?.isTo(prompt, eventID: current.attentionEventID) != true
     }
 
     /// Forgets bookkeeping for sessions the store no longer holds, so a
@@ -865,31 +1013,40 @@ final class SessionStore {
 
     // Called by row buttons. Mock sessions (no projectPath) transition state
     // directly. Real sessions are answered through their tool's own control
-    // channel: a held hook decision where one is pending, otherwise tty
-    // keystrokes for the TUI tools, falling back to focusing the terminal
-    // when nothing can be answered remotely. Session state is never written.
+    // channel: a held hook decision where one is pending, otherwise Codex's
+    // own server or keys in the terminal (LocalAnswer), falling back to
+    // focusing the terminal when nothing can be answered from here. Session
+    // state is never written.
     func approve(_ session: AgentSession) {
         guard case .waitingApproval(let command) = session.status else { return }
         // The row as drawn may be a poll behind the request it answers.
         guard isStillAsking(session) else { return }
         // A request the row could not show whole is never approved from
-        // it, whatever the caller: the row offers the terminal instead,
-        // and this is the backstop for any path that forgets.
-        guard command.offersApprove else {
+        // it, whatever the caller, nor one that only its terminal can answer:
+        // the row offers the terminal instead, and this is the backstop for
+        // any path that forgets.
+        guard command.takesAnswerHere else {
             if session.host == nil, session.projectPath != nil { openInTerminal(session) }
             return
         }
-        // Only a request that has been on the row long enough to read, on
-        // every route: a click this soon after the row changed was aimed
-        // at what was there before.
+        // Only a request that has been on the row long enough to read, in
+        // a row that has stood still for as long, on every route: a click
+        // this soon after either changed was aimed at what was there
+        // before.
         guard approvalHasSettled(session) else { return }
+        // This row is about to go, and the person may be halfway through a
+        // double click. What comes under the pointer can be a row from
+        // above as well as from below, where the list was scrolled to its
+        // end and slides back, so every other Approve waits, wherever its
+        // row is.
+        noteRowsMoved()
         if approvalResponder?.resolveApproval(sessionID: session.id, allow: true) == true {
             noteAnswered(session.id, command: command, allow: true)
             return
         }
-        // Every route below reaches into a terminal on THIS Mac, which a
-        // remote session is not in. Its keys go to its own tmux pane on its
-        // host instead, or nowhere.
+        // Every route below reaches a terminal or Codex's server on THIS
+        // Mac, and a remote session has neither here. It is answered on its
+        // own host instead, or nowhere.
         guard session.host == nil else {
             remoteActions?.answer(session, allow: true)
             return
@@ -897,7 +1054,6 @@ final class SessionStore {
         follow(
             ApprovalRouter.route(tool: session.tool, allow: true, in: environment(for: session)),
             for: session, allow: true,
-            choose: TuiPromptLayout.approveOnceOption(in:),
             mockStatus: .runningTool(activity: running(command))
         )
     }
@@ -905,6 +1061,8 @@ final class SessionStore {
     func deny(_ session: AgentSession) {
         guard case .waitingApproval(let command) = session.status else { return }
         guard isStillAsking(session) else { return }
+        // As for Approve: the next click must not be taken for one.
+        noteRowsMoved()
         if approvalResponder?.resolveApproval(sessionID: session.id, allow: false) == true {
             noteAnswered(session.id, command: command, allow: false)
             return
@@ -916,7 +1074,6 @@ final class SessionStore {
         follow(
             ApprovalRouter.route(tool: session.tool, allow: false, in: environment(for: session)),
             for: session, allow: false,
-            choose: TuiPromptLayout.rejectOption(in:),
             mockStatus: .working(activity: "Rethinking approach without that command…")
         )
     }
@@ -929,112 +1086,58 @@ final class SessionStore {
         )
     }
 
-    /// Carries out whatever the router chose. Which option a selector route
-    /// aims at is the caller's, since approve and deny differ only there.
+    /// Carries out whatever the router chose.
     private func follow(
-        _ route: ApprovalRoute,
-        for session: AgentSession,
-        allow: Bool,
-        choose: @escaping @Sendable (String) -> TuiPromptLayout.Option?,
-        mockStatus: SessionStatus
+        _ route: ApprovalRoute, for session: AgentSession, allow: Bool, mockStatus: SessionStatus
     ) {
         if let localAnswerObserver {
             localAnswerObserver(session, route)
             return
         }
         switch route {
-        case .keys, .numberedSelector, .navigateSelector:
-            answerByKeys(session, route: route, allow: allow, choose: choose)
+        case .serverOrPrompt, .numberedSelector:
+            answerByKeys(session, route: route, allow: allow)
         case .focusTerminal:        openInTerminal(session)
         case .mockTransition:       update(id: session.id) { $0.status = mockStatus }
         }
     }
 
-    /// Presses a keystroke answer into a session on this Mac. Carries out
-    /// a key route and reports whether the keys were confirmed sent.
-    typealias KeystrokeAnswerer = @Sendable (
-        AgentSession, ApprovalRoute, @escaping @Sendable (String) -> TuiPromptLayout.Option?
-    ) async -> Bool
+    /// Gives an answer to a session on this Mac by the route it has, and says
+    /// what became of it.
+    typealias KeystrokeAnswerer = @Sendable (AgentSession, ApprovalRoute, _ allow: Bool) async -> AnswerOutcome
 
-    /// Test seam: replaces the terminal with a stub, so the in-flight
-    /// guard and the answered hold can be exercised without iTerm2.
+    /// Test seam: replaces the terminal and Codex's server with a stub, so
+    /// the in-flight guard and what the row says can be exercised without
+    /// either.
     @ObservationIgnored var keystrokeAnswerer: KeystrokeAnswerer?
 
-    /// One keystroke answer per session at a time. Once the keys are
-    /// confirmed sent the row stops offering Approve and Deny for that
-    /// request, until the tool's own state shows a different one.
-    private func answerByKeys(
-        _ session: AgentSession, route: ApprovalRoute, allow: Bool,
-        choose: @escaping @Sendable (String) -> TuiPromptLayout.Option?
-    ) {
-        guard case .waitingApproval(let command) = session.status,
-              answersInFlight.insert(session.id).inserted
-        else { return }
+    /// One answer per session at a time. What became of it goes to the row,
+    /// which offers Approve and Deny for that request again only when
+    /// nothing was sent.
+    private func answerByKeys(_ session: AgentSession, route: ApprovalRoute, allow: Bool) {
+        guard case .waitingApproval = session.status, answersInFlight.insert(session.id).inserted else { return }
         let answerer = keystrokeAnswerer ?? Self.answerAtTerminal
         Task {
-            let sent = await answerer(session, route, choose)
+            let outcome = await answerer(session, route, allow)
             answersInFlight.remove(session.id)
-            if sent { noteKeysAnswered(session.id, allow: allow, answered: command) }
+            noteAnswer(outcome, to: session, allow: allow)
         }
     }
 
-    /// The real answerer: the route's keys, pressed into the session's
-    /// own terminal, falling back to focusing it whenever the prompt
-    /// cannot be confirmed.
-    nonisolated static let answerAtTerminal: KeystrokeAnswerer = { session, route, choose in
-        await Task.detached {
-            let id = session.id, path = session.projectPath, tool = session.tool
-            func giveUp() -> Bool {
-                TerminalFocuser.focus(sessionID: id, tool: tool, projectPath: path)
-                return false
-            }
-            switch route {
-            case .keys(let keys):
-                // Codex's hotkey reads nothing off the screen, so the
-                // rollout is read again first and must still have exactly
-                // the request this row showed waiting.
-                if tool == .codex {
-                    guard case .waitingApproval(let shown) = session.status,
-                          CodexAnswerCheck.mayAnswer(
-                            shown: shown, pending: CodexAnswerCheck.livePending(sessionID: id))
-                    else { return giveUp() }
-                }
-                return TerminalFocuser.sendKeys(sessionID: id, tool: tool, projectPath: path, keys: keys)
-                    ? true : giveUp()
-            case .numberedSelector:
-                return answerNumberedPrompt(session, choose: choose) ? true : giveUp()
-            case .navigateSelector:
-                return answerByNavigation(session, choose: choose) ? true : giveUp()
-            case .focusTerminal, .mockTransition:
-                return false
-            }
-        }.value
+    /// The real answerer, off the main actor: Codex's server can take six
+    /// seconds, and each look at a terminal is a process to wait for.
+    nonisolated static let answerAtTerminal: KeystrokeAnswerer = { session, route, allow in
+        await Task.detached { LocalAnswer.give(session, route: route, allow: allow) }.value
     }
 
-    /// The row after an answer was delivered, by a held reply or by keys
-    /// a helper confirmed it pressed.
+    /// The row once a held decision is on its way to the agent that waits
+    /// for it.
     private func noteAnswered(_ id: UUID, command: ApprovalPrompt, allow: Bool) {
-        update(id: id) {
-            $0.status = allow
-                ? .runningTool(activity: running(command))
-                : .working(activity: "Rethinking after deny…")
-        }
+        update(id: id) { $0.status = statusAfterAnswer(command, allow: allow) }
     }
 
-    /// A remote answer's keys landed. The answer took a round trip, so the
-    /// row is moved on only if it is still asking the SAME question: a poll
-    /// that has already seen the prompt settle knows better than this does,
-    /// and a row now asking about another command was not answered.
-    func noteRemoteAnswerSent(_ session: AgentSession, allow: Bool) {
-        guard case .waitingApproval(let answered) = session.status,
-              let current = sessions.first(where: { $0.id == session.id }),
-              case .waitingApproval(let command) = current.status,
-              command == answered
-        else { return }
-        // Held until the host's own state moves past the prompt, as on
-        // this Mac: the next snapshot can still describe it, and a second
-        // click would answer whatever the agent drew next.
-        noteKeysAnswered(session.id, allow: allow, answered: command)
+    private func statusAfterAnswer(_ command: ApprovalPrompt, allow: Bool) -> SessionStatus {
+        allow ? .runningTool(activity: running(command)) : .working(activity: "Rethinking after deny…")
     }
 
     private func running(_ command: ApprovalPrompt) -> String {
@@ -1052,80 +1155,6 @@ final class SessionStore {
     /// just focus the terminal.
     static var antigravityKeystrokesEnabled: Bool {
         (UserDefaults.standard.object(forKey: "antigravityKeystrokeAnswers") as? Bool) ?? true
-    }
-
-    /// Reads the session's terminal, picks the option matching the
-    /// intent, and presses that number, re-confirming the label at that
-    /// number in the same script. False when the screen can't be read or
-    /// no matching option is on it, so a misread never sends a keystroke
-    /// to an unknown selector.
-    ///
-    /// Every Kimi prompt offers the same options, so the label proves
-    /// nothing about which request is drawn. The row's request must be the
-    /// one request its session's hooks say is waiting, and the panel at the
-    /// bottom of the screen must draw exactly that request
-    /// (KimiAnswerCheck), in this read and again in the one that presses.
-    private nonisolated static func answerNumberedPrompt(
-        _ session: AgentSession,
-        choose: @Sendable (String) -> TuiPromptLayout.Option?
-    ) -> Bool {
-        let id = session.id, path = session.projectPath, tool = session.tool
-        guard case .waitingApproval(let shown) = session.status,
-              let screen = TerminalFocuser.screenText(sessionID: id, tool: tool, projectPath: path),
-              let option = choose(screen),
-              let block = KimiAnswerCheck.promptBlock(
-                shown: shown, screen: screen, request: KimiRequests.answerable(id))
-        else { return false }
-        // The prompt moved or the terminal is gone: never press a digit
-        // into an unverified selector.
-        return TerminalFocuser.answerNumbered(
-            sessionID: id, tool: tool, projectPath: path,
-            number: option.number, expectedLabel: option.label, expectedBlock: block) == .sent
-    }
-
-    /// Reads the selector, works out the distance from the cursor to the
-    /// option wanted, and walks there with arrow keys.
-    ///
-    /// Antigravity's prompt advertises only "↑/↓ Navigate · enter Select",
-    /// so unlike the Kimi family there is no evidence it takes a digit at
-    /// all, and a digit is what once turned a Grok deny into an approve.
-    /// Every step here is computed from the screen: which options exist,
-    /// which one the cursor is on, and therefore how far to move. Nothing
-    /// about the layout is assumed, so a redesigned prompt falls through
-    /// to focusing the terminal instead of pressing into the unknown.
-    private nonisolated static func answerByNavigation(
-        _ session: AgentSession,
-        choose: @Sendable (String) -> TuiPromptLayout.Option?
-    ) -> Bool {
-        let id = session.id, path = session.projectPath, tool = session.tool
-        guard let screen = TerminalFocuser.screenText(sessionID: id, tool: tool, projectPath: path),
-              let option = choose(screen)
-        else { return false }
-        if tool == .antigravity {
-            guard case .waitingApproval(let shown) = session.status,
-                  AntigravityAnswerCheck.mayAnswer(
-                    shown: shown, screen: screen,
-                    pending: AntigravityAnswerCheck.livePending(sessionID: id))
-            else { return false }
-        }
-        if tool == .grokBuild {
-            // Grok's gates all read alike, so its own record of the pending
-            // call, read now, must be the request the row showed.
-            guard case .waitingApproval(let shown) = session.status,
-                  GrokAnswerCheck.mayAnswer(shown: shown, pending: GrokAnswerCheck.livePending(sessionID: id))
-            else { return false }
-        }
-        let selector = TuiPromptLayout.selector(in: screen)
-        guard let cursor = selector.cursor,
-              let cursorLine = selector.cursorLine,
-              let targetLine = TuiPromptLayout.drawnLine(of: option, in: screen),
-              let move = TuiPromptLayout.navigation(from: cursor, to: option.number)
-        else { return false }
-        return TerminalFocuser.answerByNavigation(
-            sessionID: id, tool: tool, projectPath: path,
-            key: move.key, presses: move.presses,
-            expectedCursorLine: cursorLine, expectedLabel: option.label,
-            expectedTargetLine: targetLine) == .sent
     }
 
     // MARK: - Inline reply
@@ -1209,6 +1238,9 @@ final class SessionStore {
                     TerminalFocuser.focus(sessionID: id, tool: tool, projectPath: path)
                     completion(.failed(
                         "This session is showing a list of choices, so nothing was submitted. Answer it in the terminal."))
+                case .elsewhere(let pasted):
+                    TerminalFocuser.focus(sessionID: id, tool: tool, projectPath: path)
+                    completion(.failed(pasted ? Self.replyLeftUnsent : Self.replyNotTyped))
                 case .noTerminal:
                     completion(.failed(
                         "Could not reach this session's terminal. Inline reply needs iTerm2."))
@@ -1216,6 +1248,11 @@ final class SessionStore {
             }
         }
     }
+
+    nonisolated static let replyNotTyped =
+        "SwarmBar can't tell that this session's agent is the one reading its terminal, so nothing was sent. Reply in the terminal."
+    nonisolated static let replyLeftUnsent =
+        "SwarmBar can't tell that this session's agent is still the one reading its terminal, so the reply was not submitted. The text may be waiting there. Check the terminal."
 
     /// A reply was submitted, here or on a host: the session's next turn
     /// has started.

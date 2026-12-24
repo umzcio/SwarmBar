@@ -12,6 +12,8 @@ struct RemoteHostMonitor: SessionMonitor {
     let connection: RemoteHostConnection
     let pollInterval: Duration
     let installRunner: HelperInstaller.Runner?
+    let pause: (@Sendable (Duration) async -> Void)?
+    let clock: @Sendable () -> Date
 
     /// Gentler than the local 3 seconds. Remote hosts relay through
     /// Tailscale and a snapshot is one round trip for the whole host.
@@ -23,13 +25,19 @@ struct RemoteHostMonitor: SessionMonitor {
     /// than one a poll.
     static let staleRetry: Duration = .seconds(60)
 
-    /// `pollInterval` and `installRunner` are for tests, which cannot wait
-    /// ten seconds a poll and must never run ssh.
+    /// `pollInterval`, `installRunner`, `pause` and `clock` are for tests,
+    /// which cannot wait ten seconds a poll and must never run ssh. `pause`
+    /// takes each wait between polls in place of sleeping it, and `clock`
+    /// says what time each finds.
     init(connection: RemoteHostConnection, pollInterval: Duration = .seconds(Self.pollSeconds),
-         installRunner: HelperInstaller.Runner? = nil) {
+         installRunner: HelperInstaller.Runner? = nil,
+         pause: (@Sendable (Duration) async -> Void)? = nil,
+         clock: @escaping @Sendable () -> Date = { .now }) {
         self.connection = connection
         self.pollInterval = pollInterval
         self.installRunner = installRunner
+        self.pause = pause
+        self.clock = clock
     }
 
     /// Whether a failed poll should force a helper reinstall on the next
@@ -83,8 +91,12 @@ struct RemoteHostMonitor: SessionMonitor {
         /// than every ten seconds.
         var lastWarnings: [String] = []
         /// Each home's sessions as last read, for a home a later snapshot
-        /// does not look at (RemoteDiscovery.carryingFrozenHomes).
+        /// does not look at (RemoteDiscovery.carryingFrozenHomes). Kept from
+        /// one stream to the next: a new one starts by shipping everything,
+        /// and may take a few polls over it.
         var lastByHome: [String: [AgentTool: [AgentSession]]] = [:]
+        /// Since when each row that was not read last time has been carried.
+        var carriedSince: [UUID: Date] = [:]
 
         /// Setup can only be asked of a host that answers. When the ping,
         /// the push or the snapshot itself failed, the host reads
@@ -101,7 +113,9 @@ struct RemoteHostMonitor: SessionMonitor {
         var state = PollState()
         while !Task.isCancelled {
             var delay = pollInterval
-            if !store.isPaused && connection.host.isEnabled {
+            // Paused, nothing is read but what somebody's answer has to know.
+            let isWanted = connection.takePollWanted()
+            if (isWanted || !store.isPaused) && connection.host.isEnabled {
                 delay = await poll(into: store, state: &state)
             }
             if Task.isCancelled { break }
@@ -118,13 +132,17 @@ struct RemoteHostMonitor: SessionMonitor {
     /// wait is: a backoff after a failure is kept whole, since the answer
     /// cannot be sent to a host that is failing anyway.
     private func rest(for delay: Duration) async {
+        if let pause {
+            await pause(delay)
+            return
+        }
         guard delay == pollInterval else {
             try? await Task.sleep(for: delay)
             return
         }
         let clock = ContinuousClock()
         let deadline = clock.now + delay
-        while !Task.isCancelled, clock.now < deadline, !connection.takePollWanted() {
+        while !Task.isCancelled, clock.now < deadline, !connection.isPollWanted {
             try? await Task.sleep(for: min(.milliseconds(250), deadline - clock.now))
         }
     }
@@ -240,11 +258,17 @@ struct RemoteHostMonitor: SessionMonitor {
         state.stream = snapshot.stream
 
         // Off the main actor, exactly as the local monitors run their own
-        // discovery: it is on the order of a megabyte of string work.
-        let now = Date.now, hostID = host.id
-        let result = await Task.detached {
-            RemoteDiscovery.discover(
+        // discovery: it is on the order of a megabyte of string work. With it
+        // what earlier passes read, which is looked up by the homes' names,
+        // and those are the host's to choose.
+        let now = clock(), hostID = host.id
+        let earlier = state.lastByHome, since = state.carriedSince, existing = store.discoveredRows(host: name)
+        let (result, carried, warnings) = await Task.detached {
+            let result = RemoteDiscovery.discover(
                 snapshot: snapshot, mirror: mirror, hostID: hostID, hostName: name, now: now)
+            let carried = RemoteDiscovery.carryingFrozenHomes(
+                result, previous: earlier, existing: existing, since: since, now: now)
+            return (result, carried, Self.warnings(from: snapshot.warnings, about: mirrorWarnings + result.warnings))
         }.value
         if Task.isCancelled { return pollInterval }
 
@@ -259,19 +283,18 @@ struct RemoteHostMonitor: SessionMonitor {
         // A tool this pass cannot vouch for keeps its previous rows. Its
         // sessions may only be missing because the evidence could not be
         // read, and syncing would turn "could not look" into "nothing there".
-        // A home this pass did not look at keeps its last reading in place
-        // of nothing, and only that home.
-        let carried = RemoteDiscovery.carryingFrozenHomes(
-            result, previous: state.lastByHome, existing: store.discoveredRows(host: name))
+        // A home this pass did not look at, or that it was not shown all of,
+        // keeps its last reading in place of nothing, and only that home.
         state.lastByHome = carried.byHome
+        state.carriedSince = carried.since
         let synced = AgentTool.allCases.filter { !result.unverifiedTools.contains($0) }
         for tool in synced {
             store.sync(tool: tool, host: name, sessions: carried.sessions[tool] ?? [])
         }
-        // Only rows this poll synced can be vouched for: a tool it could
-        // not vouch for keeps rows read on an earlier pass.
-        let syncedIDs = Set(synced.flatMap { carried.sessions[$0] ?? [] }.map(\.id))
-        if connection.noteVouched(result.vouched.intersection(syncedIDs)) {
+        // Only rows this poll read and synced can be vouched for: a tool it
+        // could not vouch for keeps rows read on an earlier pass, and so does
+        // a session of which it read some files.
+        if connection.noteVouched(result.vouched.intersection(carried.read.keys)) {
             store.noteRemotePanesChanged()
         }
         if connection.noteRead(carried.read) { store.noteRemotePanesChanged() }
@@ -283,12 +306,33 @@ struct RemoteHostMonitor: SessionMonitor {
         // what discovery could not see, including a failed process list.
         // Logged only when the set changes, not every poll while the same
         // condition persists.
-        let warnings = snapshot.warnings + mirrorWarnings + result.warnings
         if !warnings.isEmpty && warnings != state.lastWarnings {
             SwarmLog.log("SwarmBar: \(name) reported warnings: \(warnings)")
         }
         state.lastWarnings = warnings
+        // Last, after every store write: this waits on the channel, and a
+        // write after a wait could bring back rows the supervisor has just
+        // cleared.
+        await channel.notePollCompleted()
         return pollInterval
+    }
+
+    /// The most warnings of one poll that are kept, those of a host and
+    /// those about it each. No helper sends more of its own (MAX_WARNINGS in
+    /// swarmbar-helper.py).
+    nonisolated static let maxWarnings = 1024
+
+    /// What a poll warned of, as it is kept for the next one and logged: what
+    /// the host said, a line each, and what this Mac has to say of it, which
+    /// names nothing of the host's at any length but may do so once for each
+    /// home there is. As they came they could be every megabyte of a reply,
+    /// compared and written out on the main actor.
+    nonisolated static func warnings(from host: [String], about it: [String]) -> [String] {
+        func cut(_ all: [String]) -> [String] {
+            let more = all.count - maxWarnings
+            return more > 0 ? all.prefix(maxWarnings) + ["\(more) more warnings, not logged"] : all
+        }
+        return cut(host).map { DisplayText.line($0) } + cut(it)
     }
 
     private func push(_ host: RemoteHost, _ channel: SSHChannel) async -> InstallOutcome {

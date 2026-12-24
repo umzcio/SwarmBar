@@ -32,7 +32,8 @@ struct WizardDoneStep: View {
 
     private func title(_ rows: [RemoteWizardModel.Row]) -> String {
         if model.mode == .undo, rows.count == 1, let row = rows.first {
-            return WizardCopy.undoTitle(name: model.watchedName(row.id), undone: model.isUndone(row.id))
+            return WizardCopy.undoTitle(name: model.watchedName(row.id), undone: model.isUndone(row.id),
+                                        mayBeSorted: model.mayBeSorted(row.id))
         }
         return rows.isEmpty ? "No hosts added" : "Watching \(WizardCopy.hosts(rows.count))"
     }
@@ -71,13 +72,16 @@ private struct WizardDoneRow: View {
     }
 
     /// "5 sessions · approvals on", or "Just u · 2 sessions run as root and
-    /// aren't shown", in the mockup's two shapes.
+    /// aren't shown", in the mockup's two shapes. The second half can be the
+    /// host's own words, so it goes in as verbatim text: this literal is a
+    /// localized string, where Markdown is read, and SwiftUI doesn't promise
+    /// to leave a plain value placed in one alone.
     private func headline(_ name: String, _ pill: RemoteWizardModel.Pill?) -> Text {
         if pill == .partial, let context = model.watchContext(for: row.id),
            let hidden = WizardCopy.hiddenLine(context) {
-            return Text("\(Text(verbatim: "Just \(context.loginUser)").bold()) · \(hidden)")
+            return Text("\(Text(verbatim: "Just \(context.loginUser)").bold()) · \(Text(verbatim: hidden))")
         }
-        return Text("\(Text(verbatim: sessions(name)).bold()) · \(status)")
+        return Text("\(Text(verbatim: sessions(name)).bold()) · \(Text(verbatim: status))")
     }
 
     /// From the store, which the host's monitor fills, so this is live.

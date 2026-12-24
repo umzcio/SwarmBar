@@ -11,6 +11,7 @@ import Foundation
 /// rules for which files count stay in one place.
 struct RemoteProcessFacts: ProcessFacts {
     private let processes: [RemoteProcessRecord]
+    private let failed: Bool
     private let mirror: RemoteMirror
 
     /// Pids whose open files the helper could not read. Their `open` is
@@ -24,6 +25,7 @@ struct RemoteProcessFacts: ProcessFacts {
         // marks every tool unverified in that case, so those answers are
         // never synced as sessions having ended.
         self.processes = failed ? [] : processes
+        self.failed = failed
         self.mirror = mirror
         self.unreadablePids = failed ? [] : processes.filter(\.openFailed).map(\.pid)
     }
@@ -60,6 +62,48 @@ struct RemoteProcessFacts: ProcessFacts {
         processes.contains { $0.pid == pid && names.contains($0.comm) }
     }
 
+    /// Whether the process that ran a row of `tool` when it was last read
+    /// has gone. By its pid, or for a tool whose sessions are only matched by
+    /// directory, by there being none of it left there. False when nothing
+    /// says, as when one of them is somewhere the helper could not see. The
+    /// table is gone through once, however many rows are asked of.
+    nonisolated func hasEnded(_ tool: AgentTool) -> (AgentSession) -> Bool {
+        switch tool {
+        case .claudeCode, .codex, .grokBuild, .antigravity:
+            let pids = Set(running(tool).map(\.pid))
+            return { row in row.processAlive && row.pid.map { !pids.contains(Int($0)) } ?? false }
+        case .kimiCode, .bearCode, .openCode:
+            guard let directories = directories(of: tool) else { return { _ in false } }
+            return { row in row.processAlive && row.projectPath.map { directories[$0.path] == nil } ?? false }
+        }
+    }
+
+    /// `rows` of `tool` in the home, some read and some only kept, with no
+    /// more of them open in a folder than it has processes there: the newest
+    /// are, and the rest are over. The tool's own reader has it so when it
+    /// reads them all. The other tools say themselves which process has which
+    /// session.
+    nonisolated func capLive(_ rows: [AgentSession], of tool: AgentTool) -> [AgentSession] {
+        switch tool {
+        case .claudeCode, .codex, .grokBuild, .antigravity: rows
+        case .kimiCode, .bearCode, .openCode: directories(of: tool).map { KimiMonitor.capLive(rows, counts: $0) } ?? rows
+        }
+    }
+
+    private nonisolated func running(_ tool: AgentTool) -> [RemoteProcessRecord] {
+        processes.filter {
+            ProbeResult.tool(forProcess: $0.comm) == tool
+                || tool == .bearCode && $0.args.contains(KimiMonitor.BearCode.commandPattern)
+        }
+    }
+
+    /// How many processes of `tool` run in each directory, or nil when one of
+    /// them is somewhere the helper could not see.
+    private nonisolated func directories(of tool: AgentTool) -> [String: Int]? {
+        let running = running(tool)
+        return running.contains(where: \.cwd.isEmpty) ? nil : counts(running)
+    }
+
     nonisolated func directoryCounts(processNames: [String]) -> [String: Int] {
         counts(processes.filter { processNames.contains($0.comm) })
     }
@@ -71,11 +115,14 @@ struct RemoteProcessFacts: ProcessFacts {
         counts(processes.filter { $0.comm == processName || $0.args.contains(orCommandPattern) })
     }
 
-    nonisolated func codexPidsBySessionSuffix(sessionsRoot: String) -> [String: Int] {
-        guard let root = remotePath(sessionsRoot) else { return [:] }
-        return TerminalFocuser.codexPids(
-            inLsofOutput: lsofOutput(processes.filter { $0.comm == "codex" }),
-            sessionsRoot: root)
+    /// Nil when the table failed, or holds a Codex process whose open files
+    /// are unknown: any rollout may be open in that one. (RemoteDiscovery
+    /// keeps that home's earlier Codex rows either way.)
+    nonisolated func codexPidsBySessionSuffix(sessionsRoot: String) -> [String: Int]? {
+        let codex = processes.filter { $0.comm == "codex" }
+        guard !failed, !codex.contains(where: \.openFailed), let root = remotePath(sessionsRoot)
+        else { return nil }
+        return TerminalFocuser.codexPids(inLsofOutput: lsofOutput(codex), sessionsRoot: root)
     }
 
     /// Keys are the host's paths. Callers only read the last component,
@@ -101,12 +148,6 @@ struct RemoteProcessFacts: ProcessFacts {
             .max()
     }
 
-    /// The process's screen, which the helper captures only for tools that
-    /// need it.
-    nonisolated func screen(pid: Int) -> String? {
-        processes.first { $0.pid == pid }?.screen
-    }
-
     private nonisolated func counts(_ matching: [RemoteProcessRecord]) -> [String: Int] {
         var counts: [String: Int] = [:]
         for record in matching where !record.cwd.isEmpty {
@@ -121,12 +162,14 @@ struct RemoteProcessFacts: ProcessFacts {
 
     /// `lsof -F pn` output for these records: a p line, then an n line per
     /// open file. A record whose files are unknown is left out entirely, so
-    /// it can never be read as holding nothing in particular.
+    /// it can never be read as holding nothing in particular. So is a path
+    /// with a newline in it, looked for as a byte, since text does not see
+    /// one that follows a carriage return.
     private nonisolated func lsofOutput(_ records: [RemoteProcessRecord]) -> String {
         var lines: [String] = []
         for record in records where !record.openFailed {
             lines.append("p\(record.pid)")
-            for path in record.open where !path.contains("\n") {
+            for path in record.open where !path.utf8.contains(UInt8(ascii: "\n")) {
                 lines.append("n\(path)")
             }
         }

@@ -46,11 +46,22 @@ struct RemoteFileRecord: Sendable, Equatable {
     /// Discard whatever the mirror holds for this path before writing.
     let reset: Bool
     let chunks: [RemoteChunk]
+    /// Set on the first record of a file after snapshots that left it out,
+    /// unless it ships whole: when the file last changed as the helper sent
+    /// it before that, which is what this record goes on from. Nil from an
+    /// older helper, which ships such a file whole.
+    var since: TimeInterval? = nil
+
+    /// The file as it was listed, without the bytes that came along.
+    var asListed: RemoteFileRecord {
+        RemoteFileRecord(
+            path: path, size: size, mtime: mtime, created: created, reset: reset, chunks: [], since: since)
+    }
 }
 
 extension RemoteFileRecord: Decodable {
     enum CodingKeys: String, CodingKey {
-        case path, size, mtime, created, reset, chunks
+        case path, size, mtime, created, reset, chunks, since
     }
 
     init(from decoder: Decoder) throws {
@@ -68,7 +79,8 @@ extension RemoteFileRecord: Decodable {
             mtime: try container.decode(TimeInterval.self, forKey: .mtime),
             created: try container.decodeIfPresent(TimeInterval.self, forKey: .created),
             reset: try container.decode(Bool.self, forKey: .reset),
-            chunks: try container.decode([RemoteChunk].self, forKey: .chunks))
+            chunks: try container.decode([RemoteChunk].self, forKey: .chunks),
+            since: try container.decodeIfPresent(TimeInterval.self, forKey: .since))
     }
 }
 
@@ -80,21 +92,64 @@ struct RemoteDirRecord: Decodable, Sendable, Equatable {
     let created: TimeInterval?
 }
 
-/// A file the helper found but could not ship this time. It says nothing
-/// about the session, so the mirror keeps whatever it already holds.
+/// A file the helper found but could not ship this time, or a directory it
+/// did not get through. It says nothing about the session, so the mirror
+/// keeps whatever it already holds.
 struct RemoteOmission: Decodable, Sendable, Equatable {
     let path: String
     let reason: String
+    /// Set when all that was left out of `path`, a home, lies in these
+    /// directories of it. Nil from an older helper, and wherever it cannot
+    /// say. Only for reading a reply: RemoteSnapshot.decode turns such an
+    /// omission into one for each of them.
+    var only: [String]? = nil
+
+    /// What was left out, a path at a time.
+    var each: [RemoteOmission] {
+        (only ?? [path]).map { RemoteOmission(path: $0, reason: reason) }
+    }
 }
 
 /// A home the helper scanned, and the user who owns it.
 struct RemoteHome: Decodable, Sendable, Equatable {
     let path: String
+    /// The owner, spelled exactly as the helper spells the user of a
+    /// process and of `processes_over`. For matching those and never for
+    /// showing: what a person reads is `ownerLabel`.
     let user: String
+
+    /// The longest name taken for an account's, in UTF-8 bytes. Linux makes
+    /// none past 32 characters, and a directory account spelled with its
+    /// domain runs to several dozen.
+    static let maxOwnerBytes = 128
+
+    /// `user` when it can be an account's name: short, not blank, and one
+    /// line of text that shows as itself. The helper decides what it sends,
+    /// and a name of megabytes, or one with line breaks or bidi marks in
+    /// it, went into every badge, reply heading and banner of the home's
+    /// rows. Nil for such a name: the home is still read, but nobody can be
+    /// told whose it is, so its rows say so and take no keys or reply.
+    var owner: String? {
+        guard user.utf8.count <= Self.maxOwnerBytes,
+              !user.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              DisplayText.line(user) == user
+        else { return nil }
+        return user
+    }
+
+    /// Who the home's rows say it belongs to. Never empty: a row that named
+    /// nobody would read as the person's own.
+    var ownerLabel: String { owner ?? Self.unnamedOwner }
+
+    static let unnamedOwner = "unknown user"
+
+    /// Whether `account` owns this home, told as `RemoteProcessRecord.isRun`
+    /// tells whose a process is.
+    func isOwned(by account: String) -> Bool { ExactName(user) == ExactName(account) }
 }
 
 /// The tmux pane an agent runs in, which is how keystrokes reach it.
-struct RemotePane: Codable, Sendable, Equatable {
+struct RemotePane: Codable, Sendable, Hashable {
     let socket: String
     let id: String
 }
@@ -115,7 +170,6 @@ struct RemoteProcessRecord: Sendable, Equatable {
     /// True when the helper could not read this process's open files, so
     /// an empty `open` means unknown rather than none.
     let openFailed: Bool
-    let screen: String?
     /// When the process started, as the helper's process_start token. Sent
     /// only for the Kimi family, whose sessions are bound to a process by
     /// pid and start time (RemoteProcessBinding). Nil from an older helper.
@@ -127,13 +181,37 @@ struct RemoteProcessRecord: Sendable, Equatable {
     /// holds it on this Mac. Nil from an older helper, or when the helper
     /// could not read it.
     var startedAt: TimeInterval? = nil
+    /// Whether this is the server in the background that Codex runs a home's
+    /// sessions in, and one the helper can answer through (its codex_answer).
+    /// It has no terminal, so its sessions take an answer with no pane and no
+    /// reply at all. False from a helper that cannot, which does not say.
+    var isServer = false
+    /// The pid of the nearest agent that started this one, directly or
+    /// through other processes. With it an agent and its launcher or worker,
+    /// which are one agent, are told from two that share a pane
+    /// (`RemoteSnapshot.agentsSharingAPane`).
+    var agentAbove: Int? = nil
+
+    /// Whether `owner` runs this process. By the names' bytes, as the host
+    /// tells accounts apart: a String equals another whose accents are
+    /// composed differently, and that is another account's.
+    func isRun(by owner: String) -> Bool { ExactName(user) == ExactName(owner) }
+
+    /// The longest agent's name or start time, and the longest pane, taken
+    /// from a host, in UTF-8 bytes. The main actor compares these at every
+    /// poll and wherever a row is drawn, and to find that half a megabyte of
+    /// combining marks is not "claude" takes it seconds. No agent's name is
+    /// past ten characters, and no socket's path past 108.
+    private static let maxWordBytes = 64, maxPaneBytes = 256
 }
 
 extension RemoteProcessRecord: Decodable {
     enum CodingKeys: String, CodingKey {
-        case pid, ppid, user, comm, args, cwd, tty, pane, open, screen, started
+        case pid, ppid, user, comm, args, cwd, tty, pane, open, started
         case openFailed = "open_failed"
         case startedAt = "started_at"
+        case isServer = "server"
+        case agentAbove = "agent_above"
     }
 
     init(from decoder: Decoder) throws {
@@ -157,21 +235,30 @@ extension RemoteProcessRecord: Decodable {
             pid: pid,
             ppid: ppid,
             user: try container.decode(String.self, forKey: .user),
-            comm: try container.decode(String.self, forKey: .comm),
+            // One no agent has is left as no name.
+            comm: Self.short(try container.decode(String.self, forKey: .comm)) ?? "",
             args: try container.decode(String.self, forKey: .args),
             cwd: try container.decode(String.self, forKey: .cwd),
             tty: try container.decode(String.self, forKey: .tty),
-            pane: try container.decodeIfPresent(RemotePane.self, forKey: .pane),
+            pane: try container.decodeIfPresent(RemotePane.self, forKey: .pane).flatMap {
+                $0.socket.utf8.count + $0.id.utf8.count <= Self.maxPaneBytes ? $0 : nil
+            },
             open: try container.decode([String].self, forKey: .open),
             // The helper only sends the key when the read failed.
             openFailed: try container.decodeIfPresent(Bool.self, forKey: .openFailed) ?? false,
-            screen: try container.decodeIfPresent(String.self, forKey: .screen),
-            // Anything but a string is no start time, never a failed
+            // Anything but a short string is no start time, never a failed
             // snapshot: it only decides whether keys may be aimed.
-            started: (try? container.decodeIfPresent(String.self, forKey: .started)) ?? nil,
+            started: Self.short((try? container.decodeIfPresent(String.self, forKey: .started)) ?? nil),
             // The same: anything but a finite number is no start time.
             startedAt: ((try? container.decodeIfPresent(Double.self, forKey: .startedAt)) ?? nil)
-                .flatMap { $0.isFinite ? $0 : nil })
+                .flatMap { $0.isFinite ? $0 : nil },
+            // And these: they only decide where an answer may go.
+            isServer: (try? container.decodeIfPresent(Bool.self, forKey: .isServer)) == true,
+            agentAbove: (try? container.decodeIfPresent(Int.self, forKey: .agentAbove)) ?? nil)
+    }
+
+    private static func short(_ word: String?) -> String? {
+        word.flatMap { $0.utf8.count <= maxWordBytes ? $0 : nil }
     }
 }
 
@@ -179,6 +266,10 @@ extension RemoteProcessRecord: Decodable {
 /// a RemoteMirror, and the same readers the local monitors use run against
 /// it, so there is no second parser to drift.
 struct RemoteSnapshot: Decodable, Sendable {
+    /// Which snapshot this is, on this Mac alone, so that what was worked
+    /// out of one is not taken for another's. Nothing in it can say that,
+    /// since the host decides every field.
+    var id = UUID()
     let ok: Bool
     let protocolVersion: Int
     /// Fixed for the life of one helper process. A new value means the
@@ -189,9 +280,9 @@ struct RemoteSnapshot: Decodable, Sendable {
     let system: String
     let now: TimeInterval
     let homes: [RemoteHome]
-    let files: [RemoteFileRecord]
+    var files: [RemoteFileRecord]
     let dirs: [RemoteDirRecord]
-    let omitted: [RemoteOmission]
+    var omitted: [RemoteOmission]
     let warnings: [String]
     let processes: [RemoteProcessRecord]
     /// True when `ps` itself failed on the remote. An empty process list
@@ -241,7 +332,8 @@ struct RemoteSnapshot: Decodable, Sendable {
             throw RemoteSnapshotError.tooLarge(
                 "reply of \(data.count) bytes is over the \(limits.lineBytes) byte limit")
         }
-        let snapshot = try JSONDecoder().decode(RemoteSnapshot.self, from: data)
+        var snapshot = try JSONDecoder().decode(RemoteSnapshot.self, from: data)
+        snapshot.omitted = snapshot.omitted.flatMap(\.each)
         let records = snapshot.homes.count + snapshot.files.count + snapshot.dirs.count
             + snapshot.omitted.count + snapshot.warnings.count + snapshot.processes.count
             + snapshot.files.reduce(0) { $0 + $1.chunks.count }
@@ -257,7 +349,60 @@ struct RemoteSnapshot: Decodable, Sendable {
             throw RemoteSnapshotError.tooLarge(
                 "\(chunkBytes) chunk bytes is over the \(limits.chunkBytes) byte limit")
         }
+        // Sixteen characters from every helper there has been, and compared
+        // on the main actor with the last snapshot's.
+        guard snapshot.stream.utf8.count <= 128 else {
+            throw RemoteSnapshotError.tooLarge("a stream name of \(snapshot.stream.utf8.count) bytes is no helper's")
+        }
         return snapshot
+    }
+
+    /// The agents that the owners of the homes listed here run, which leaves
+    /// out everyone else's on a host watched as the login user alone. By the
+    /// names' bytes, as `isRun` tells accounts apart, and only names an
+    /// account could have (RemoteHome.maxOwnerBytes): Settings asks each time
+    /// a host is drawn, and to look up a long enough one stopped the app.
+    var agentsOfHomeOwners: [RemoteProcessRecord] {
+        func name(_ user: String) -> [UInt8]? {
+            user.utf8.count <= RemoteHome.maxOwnerBytes ? Array(user.utf8) : nil
+        }
+        let owners = Set(homes.compactMap { name($0.user) })
+        return processes.filter { name($0.user).map(owners.contains) ?? false }
+    }
+}
+
+extension RemoteSnapshot {
+    /// The pids of the agents whose pane another agent is in as well.
+    ///
+    /// What is typed into a pane goes to whichever of them reads it: the one
+    /// started after another was suspended, or either of two when one
+    /// started the other. The helper sends nothing then, whichever the keys
+    /// are for (target_still_there), so a row of either offers none. The
+    /// same exception holds as there: a launcher goes by its tool's name, and
+    /// so do an agent's own workers, and each of those is one agent with the
+    /// one above it. That one of a name started another is all a snapshot can
+    /// tell of it. The helper asks for more, and may still refuse.
+    ///
+    /// A process no key could reach, a server above all, names no pane.
+    static func agentsSharingAPane(_ processes: [RemoteProcessRecord]) -> Set<Int> {
+        let inPanes = Dictionary(
+            processes.filter { $0.pane != nil }.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
+        /// The topmost process of the agent this one belongs to. Whoever
+        /// runs these names them, so a chain is followed no further than
+        /// the helper follows one.
+        func top(of process: RemoteProcessRecord) -> Int {
+            var top = process
+            for _ in 0..<32 {
+                guard let above = top.agentAbove.flatMap({ inPanes[$0] }),
+                      above.comm == top.comm, above.pane == top.pane
+                else { break }
+                top = above
+            }
+            return top.pid
+        }
+        var agents: [RemotePane?: Set<Int>] = [:]
+        for process in inPanes.values { agents[process.pane, default: []].insert(top(of: process)) }
+        return Set(inPanes.values.filter { (agents[$0.pane]?.count ?? 0) > 1 }.map(\.pid))
     }
 }
 

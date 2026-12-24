@@ -34,8 +34,8 @@ struct RemoteMonitorSupervisorTests {
         init() {
             let log = MonitorLog()
             let counter = FactoryCounter()
-            let store = SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
-            let registry = RemoteHostRegistry(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+            let store = SessionStore(defaults: TestPreferences())
+            let registry = RemoteHostRegistry(defaults: TestPreferences())
             self.store = store
             self.registry = registry
             self.log = log
@@ -179,7 +179,7 @@ struct RemoteMonitorSupervisorTests {
     }
 
     @Test func clearHostLeavesOtherHostsAndLocalRows() {
-        let store = SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+        let store = SessionStore(defaults: TestPreferences())
         let local = session(host: nil), a = session(host: "alpha"), b = session(host: "beta")
         store.sync(tool: .claudeCode, host: nil, sessions: [local])
         store.sync(tool: .claudeCode, host: "alpha", sessions: [a])

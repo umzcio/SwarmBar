@@ -4,6 +4,8 @@ struct ParsedStatus: Equatable, Sendable {
     var status: SessionStatus
     var cwd: String?
     var attentionEventID: String? = nil
+    /// The call of a Codex approval, where it is known exactly.
+    var codexCall: CodexSessionParser.Call? = nil
 }
 
 /// Maps the tail of a Claude Code session JSONL to a SessionStatus.

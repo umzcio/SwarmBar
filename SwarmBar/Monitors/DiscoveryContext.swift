@@ -17,7 +17,11 @@ protocol ProcessFacts: Sendable {
     func isNamedAgent(_ pid: Int, names: Set<String>) -> Bool
     func directoryCounts(processNames: [String]) -> [String: Int]
     func directoryCounts(processName: String, orCommandPattern: String) -> [String: Int]
-    func codexPidsBySessionSuffix(sessionsRoot: String) -> [String: Int]
+    /// The process holding each Codex rollout beneath `sessionsRoot` open,
+    /// by the "<uuid>.jsonl" its name ends in, or nil when that could not
+    /// be read. The two differ: a rollout no process has open is asking
+    /// nothing, and one whose holder is unknown may be.
+    func codexPidsBySessionSuffix(sessionsRoot: String) -> [String: Int]?
     func heldFiles(processName: String, inDirectory: String) -> [String: Int]
     func cwd(pid: Int) -> String?
     func pid(processNames: [String], cwd: String) -> Int?
@@ -46,6 +50,19 @@ extension pid_t {
     nonisolated init?(processID value: Int) {
         guard value > 0, let pid = pid_t(exactly: value) else { return nil }
         self = pid
+    }
+}
+
+extension URL {
+    /// A session's working directory, from the path its tool or its host
+    /// gave. Said to be a directory rather than looked up:
+    /// `URL(fileURLWithPath:)` asks the disk which it is, and a remote
+    /// host's directory is not on this disk. /home is worse than missing,
+    /// since macOS keeps it for an automounter that takes some 25 ms to
+    /// find nothing there, so a Linux host's rows cost a second a poll for
+    /// every forty.
+    nonisolated static func workingDirectory(_ path: String) -> URL {
+        URL(fileURLWithPath: path, isDirectory: true)
     }
 }
 
@@ -80,7 +97,7 @@ struct LocalProcessFacts: ProcessFacts {
         ProcessLiveness.directoryCounts(processName: processName, orCommandPattern: orCommandPattern)
     }
 
-    nonisolated func codexPidsBySessionSuffix(sessionsRoot: String) -> [String: Int] {
+    nonisolated func codexPidsBySessionSuffix(sessionsRoot: String) -> [String: Int]? {
         TerminalFocuser.codexPidsBySessionSuffix(sessionsRoot: sessionsRoot)
     }
 
@@ -108,7 +125,19 @@ struct DiscoveryContext: Sendable {
     var processes: any ProcessFacts
     /// A path written inside a state file (Kimi's sessionDir), to where it can be read.
     var locate: @Sendable (String) -> URL
-    var screen: @Sendable (Int) -> String?
+    /// Codex rollouts whose session the caller has to know afterwards
+    /// (CodexMonitor.knownSession), whether or not they make a row: the ones
+    /// a host's snapshot left out. None on this Mac.
+    var rolloutsLeftOut: [URL] = []
+    /// Whether the caller's look at a host left something out at this path,
+    /// relative to `home`: the file or directory itself, one above it, or,
+    /// for a directory, something right in it. What is there is then older
+    /// than the rest, or less than there was. Never on this Mac.
+    var isLeftOut: @Sendable (String) -> Bool = { _ in false }
+    /// When the home was looked at, by the clock of the machine it is on.
+    /// That stamped what is in it, and a host's need not agree with this
+    /// Mac's. Nil on this Mac.
+    var hostNow: Date?
     /// Whether discovery should look up a pid for tools with no session to
     /// pid registry (Kimi, BearCode, OpenCode). That lookup costs a pgrep
     /// and an lsof per live session, and locally nothing reads `pid` from
@@ -116,13 +145,24 @@ struct DiscoveryContext: Sendable {
     /// poll here would only slow the Mac down. A remote host's facts come
     /// from a table already in memory, and remote answering needs the pid.
     var resolvesPids: Bool = false
+    /// What this pass may spend on the home's databases, on what is read
+    /// beside each to make sense of it, and on the Kimi family's files. A
+    /// context is made for one pass over one home, and its copies share
+    /// this, so a home with a thousand databases has no more to spend than a
+    /// home with one.
+    var budget = SQLiteSnapshot.Budget()
+
+    /// What the row of a live session says when a pass did not get to what
+    /// it is doing. That it runs is known and nothing else is, so it must
+    /// not read as ended, as asking or as quiet. Short, because a row gives
+    /// it one line.
+    nonisolated static let notLookedAt = "Not checked. Look at its terminal."
 
     nonisolated static func local() -> DiscoveryContext {
         DiscoveryContext(
             home: FileManager.default.homeDirectoryForCurrentUser,
             processes: LocalProcessFacts(),
             locate: { URL(fileURLWithPath: $0) },
-            screen: { TerminalFocuser.screenText(pid: $0) },
             resolvesPids: false
         )
     }

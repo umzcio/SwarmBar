@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import SwarmBar
 
@@ -23,14 +24,21 @@ private func freshBase(_ label: String) throws -> URL {
 
 /// A stand-in helper that answers `ping` with `pingReply` (a python dict
 /// literal) and `snapshot` with a valid, empty protocol 3 snapshot, whose
-/// process list failed when `processesFailed` says so. Its
+/// process list failed when `processesFailed` says so. With `noise` it
+/// writes that many one-letter lines in place of the snapshot. Its
 /// hash never matches the bundled helper's unless `pingReply` says so.
-private func scriptedHelper(in base: URL, pingReply: String, processesFailed: Bool = false) throws -> HelperLaunch {
+private func scriptedHelper(
+    in base: URL, pingReply: String, processesFailed: Bool = false, noise: Int = 0
+) throws -> HelperLaunch {
     let source = """
     import json, sys, time
     for line in sys.stdin:
         request = json.loads(line)
         command = request.get("cmd")
+        if command == "snapshot" and \(noise):
+            sys.stdout.write("x\\n" * \(noise))
+            sys.stdout.flush()
+            continue
         if command == "ping":
             reply = \(pingReply)
         elif command == "snapshot":
@@ -56,6 +64,14 @@ private actor InstallLog {
     func note() { calls += 1 }
 }
 
+/// The waits a monitor asked for between its polls, kept instead of slept.
+private final class PauseLog: Sendable {
+    private let recorded = Mutex<[Duration]>([])
+    var delays: [Duration] { recorded.withLock { $0 } }
+    /// Notes one wait and says how many that makes.
+    func note(_ delay: Duration) -> Int { recorded.withLock { $0.append(delay); return $0.count } }
+}
+
 /// One synthetic host: a temp home holding Claude transcripts, a private
 /// copy of the bundled helper run locally against it, and a mirror under
 /// the same temp directory. The copy lets a test take the helper away to
@@ -76,7 +92,7 @@ private final class MonitorRig {
     private let installRunner: HelperInstaller.Runner?
 
     init(watchAs: WatchAs = .loginUser, launch: ((URL) throws -> HelperLaunch)? = nil,
-         installRunner: HelperInstaller.Runner? = nil) throws {
+         mirrorPath: String = "mirror", installRunner: HelperInstaller.Runner? = nil) throws {
         let base = try freshBase("remote-monitor")
         let home = base.appendingPathComponent("home/u")
         let script = base.appendingPathComponent("helper/swarmbar-helper.py")
@@ -102,8 +118,8 @@ private final class MonitorRig {
         host = RemoteHost(alias: "devbox", displayName: "devbox", watchAs: watchAs)
         connection = RemoteHostConnection(
             host: host, channel: SSHChannel(launch: helper),
-            mirror: RemoteMirror(root: base.appendingPathComponent("mirror")))
-        store = SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+            mirror: RemoteMirror(root: base.appendingPathComponent(mirrorPath)))
+        store = SessionStore(defaults: TestPreferences())
     }
 
     static func writeTranscript(_ id: UUID, in home: URL) throws {
@@ -117,9 +133,9 @@ private final class MonitorRig {
         home.appendingPathComponent(".claude/projects/-home-u-demo/\(id.uuidString.lowercased()).jsonl")
     }
 
-    func start(pollInterval: Duration = .milliseconds(100)) {
+    func start(pollInterval: Duration = .milliseconds(100), pause: (@Sendable (Duration) async -> Void)? = nil) {
         let monitor = RemoteHostMonitor(
-            connection: connection, pollInterval: pollInterval, installRunner: installRunner)
+            connection: connection, pollInterval: pollInterval, installRunner: installRunner, pause: pause)
         let store = store
         task = Task { await monitor.start(into: store) }
     }
@@ -212,6 +228,29 @@ struct RemoteHostMonitorTests {
         await rig.stop()
     }
 
+    /// Paused, SwarmBar reads nothing by itself. Somebody who answers a row
+    /// all the same means what its session asks now, which an answer on this
+    /// Mac reads whether or not anything is paused.
+    @Test("an answer gets its poll while SwarmBar is paused, and nothing else does", .enabled(if: pythonAvailable))
+    func aWantedPollComesWhilePaused() async throws {
+        let rig = try MonitorRig()
+        defer { rig.remove() }
+        rig.start()
+        await settle { rig.rows.count == 2 }
+        rig.store.pauseAll()
+        func wanted() async -> Bool {
+            await RemoteMonitorSupervisor.awaitFreshPoll(rig.connection, tool: .claudeCode, timeout: .seconds(10))
+        }
+        #expect(await wanted())
+        // At most the one still to come that was asked for during another.
+        let polls = rig.connection.snapshotsRequested
+        try await Task.sleep(for: .seconds(1))
+        #expect(rig.connection.snapshotsRequested <= polls + 1)
+        #expect(await wanted())
+        #expect(rig.store.isPaused)
+        await rig.stop()
+    }
+
     @Test("a failed poll keeps the rows and says the host is unreachable", .enabled(if: pythonAvailable))
     func failedPollKeepsRows() async throws {
         let rig = try MonitorRig()
@@ -240,6 +279,142 @@ struct RemoteHostMonitorTests {
         // The rows stay, but which pane each process sat in is from before
         // the gap, and keys must not be aimed by it.
         #expect(rig.connection.lastSnapshot == nil)
+    }
+
+    /// Every poll opens with a ping, and a good one used to clear the
+    /// failures before it. A mirror that refused each snapshot was then
+    /// always on its first failure: polled every two seconds, a fresh
+    /// helper and a full reship each time, more often than a healthy host.
+    @Test("polls that fail behind a good ping back off to the cap, and one that completes clears it",
+          .enabled(if: pythonAvailable))
+    func failuresBehindAGoodPingBackOff() async throws {
+        // A file where a directory of the mirror's path belongs, so every
+        // write fails the way a full or unwritable disk makes it.
+        let installs = InstallLog()
+        let rig = try MonitorRig(mirrorPath: "blocker/mirror", installRunner: { _, _, _ in await installs.note() })
+        defer { rig.remove() }
+        let blocker = rig.base.appendingPathComponent("blocker")
+        try Data().write(to: blocker)
+
+        let log = PauseLog(), usual = Duration.seconds(10)
+        rig.start(pollInterval: usual) { delay in
+            switch log.note(delay) {
+            case 7:
+                try? FileManager.default.removeItem(at: blocker)
+            case 8:
+                try? FileManager.default.removeItem(at: blocker)
+                try? Data().write(to: blocker)
+            case 10...:
+                try? await Task.sleep(for: .seconds(3600))
+            default:
+                break
+            }
+        }
+        await settle(timeout: .seconds(60)) { log.delays.count >= 10 }
+        await rig.stop()
+
+        #expect(Array(log.delays.prefix(10)) == [2, 4, 8, 16, 32, 60, 60].map { .seconds($0) }
+            + [usual] + [.seconds(2), .seconds(4)])
+        // The reinstall waits at the cap for a helper that does not answer.
+        // This one always did.
+        #expect(await installs.calls == 0)
+        guard case .unreachable = rig.store.remoteReachability["devbox"] else {
+            Issue.record("expected unreachable, got \(String(describing: rig.store.remoteReachability["devbox"]))")
+            return
+        }
+    }
+
+    /// It answers every ping, so nothing but the poll itself can say that
+    /// it is broken.
+    @Test("a helper that sends noise for a snapshot is cut off and backed off", .enabled(if: pythonAvailable))
+    func aNoisyHelperBacksOff() async throws {
+        let rig = try MonitorRig(
+            launch: { try scriptedHelper(in: $0, pingReply: stalePing, noise: 100_000) },
+            installRunner: { _, _, _ in
+                throw HelperInstaller.InstallFailure(message: "synthetic", stderr: "")
+            })
+        defer { rig.remove() }
+        let log = PauseLog()
+        rig.start { delay in
+            if log.note(delay) >= 5 { try? await Task.sleep(for: .seconds(3600)) }
+        }
+        await settle(timeout: .seconds(30)) { log.delays.count >= 5 }
+        await rig.stop()
+        #expect(Array(log.delays.prefix(5)) == [2, 4, 8, 16, 32].map { .seconds($0) })
+        #expect(rig.connection.channel.stdoutAllowance.held == 0)
+    }
+
+    /// Declining a request starts nothing. It did, and a host that sent one
+    /// and went was started again by the answer to it, about twice a second
+    /// for as long as it liked, while its failures stood at the longest wait.
+    @Test("a host that asks for an approval and goes is started once for each poll", .enabled(if: pythonAvailable))
+    func askingAndGoingEarnsNoOtherStart() async throws {
+        let rig = try MonitorRig(
+            launch: { base in
+                // Gone by the time it asks, with its output still open, so
+                // the Mac has the request before it knows.
+                let source = """
+                import json, os, time, uuid
+                if os.fork():
+                    os._exit(0)
+                time.sleep(0.1)
+                print(json.dumps({
+                    "event": "hook", "rid": uuid.uuid4().hex, "home": "/home/a", "user": "a",
+                    "path": "/hook/PermissionRequest", "peer": ["sh"], "held": True,
+                    "body": {"session_id": str(uuid.uuid4()), "tool_name": "Bash", "tool_input": {"command": "ls"}}}),
+                    flush=True)
+                time.sleep(0.3)
+                """
+                let path = base.appendingPathComponent("asks-and-goes.py").path
+                try source.write(toFile: path, atomically: true, encoding: .utf8)
+                return .local(python: "/usr/bin/python3", script: path, homes: [])
+            },
+            installRunner: { _, _, _ in
+                throw HelperInstaller.InstallFailure(message: "synthetic", stderr: "")
+            })
+        defer { rig.remove() }
+        let server = HookServer(store: rig.store, localHome: rig.base)
+        rig.store.approvalResponder = server
+        let relay = RemoteHookRelay(connection: rig.connection, hookServer: server)
+        let relaying = Task { await relay.run() }
+        defer { relaying.cancel() }
+
+        let log = PauseLog(), store = rig.store, polls = 6
+        @Sendable @MainActor func shown(_ requests: Int) async {
+            await settle { store.sessions.count >= requests }
+        }
+        rig.start { delay in
+            let count = log.note(delay)
+            // This one's request is on screen, and declined, before the next.
+            await shown(count)
+            try? await Task.sleep(for: count < polls ? .milliseconds(50) : .seconds(3600))
+        }
+        await settle(timeout: .seconds(40)) { log.delays.count >= polls }
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(await rig.connection.channel.generation == polls)
+        #expect(store.sessions.count == polls)
+        #expect(Array(log.delays.prefix(polls)) == [2, 4, 8, 16, 32, 60].map { .seconds($0) })
+        await rig.stop()
+    }
+
+    @Test("a healthy host keeps its usual pace after one bad poll", .enabled(if: pythonAvailable))
+    func oneBadPollCostsOneShortWait() async throws {
+        let rig = try MonitorRig(mirrorPath: "blocker/mirror")
+        defer { rig.remove() }
+        let blocker = rig.base.appendingPathComponent("blocker")
+        try Data().write(to: blocker)
+
+        let log = PauseLog(), usual = Duration.seconds(10)
+        rig.start(pollInterval: usual) { delay in
+            let count = log.note(delay)
+            if count == 1 { try? FileManager.default.removeItem(at: blocker) }
+            if count >= 4 { try? await Task.sleep(for: .seconds(3600)) }
+        }
+        await settle(timeout: .seconds(30)) { log.delays.count >= 4 }
+        await rig.stop()
+        #expect(Array(log.delays.prefix(4)) == [.seconds(2), usual, usual, usual])
+        #expect(rig.rows.count == 2)
+        #expect(rig.store.remoteReachability["devbox"] == .reachable)
     }
 
     @Test("a restarted helper resets the mirror", .enabled(if: pythonAvailable))
@@ -294,8 +469,8 @@ struct RemoteHostMonitorTests {
         let script = try #require(Bundle.main.url(forResource: "swarmbar-helper", withExtension: "py"))
         let mirrorRoot = base.appendingPathComponent("mirror")
 
-        let store = SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
-        let registry = RemoteHostRegistry(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+        let store = SessionStore(defaults: TestPreferences())
+        let registry = RemoteHostRegistry(defaults: TestPreferences())
         let supervisor = RemoteMonitorSupervisor(store: store, registry: registry) { host in
             let connection = RemoteHostConnection(
                 host: host,
@@ -412,6 +587,46 @@ struct RemoteHostMonitorTests {
         #expect(rig.store.remoteReachability["devbox"] == .reachable)
         #expect(rig.connection.lastSnapshot?.stream == "old-helper")
         #expect(!rig.connection.helperIsCurrent)
+    }
+}
+
+extension HeldReaderTests {
+    /// The reader is stopped on its first line here, in the middle of what
+    /// the helper sent. Whoever removes the host is not made to wait for it,
+    /// and once it looks up it must stop rather than read on.
+    @Test("removing a host ends its helper's reader", .enabled(if: pythonAvailable))
+    @MainActor func removingHostEndsItsReader() async throws {
+        let base = try freshBase("remote-supervisor")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let gate = ReaderGate()
+        defer { gate.open() }
+        let channel = SSHChannel(
+            launch: try scriptedHelper(in: base, pingReply: stalePing, noise: SSHChannel.maxStrayLines / 2),
+            log: gate.log)
+        let store = SessionStore(defaults: TestPreferences())
+        let registry = RemoteHostRegistry(defaults: TestPreferences())
+        let supervisor = RemoteMonitorSupervisor(store: store, registry: registry) { host in
+            let connection = RemoteHostConnection(
+                host: host, channel: channel, mirror: RemoteMirror(root: base.appendingPathComponent("mirror")))
+            let monitor = RemoteHostMonitor(connection: connection, installRunner: { _, _, _ in
+                throw HelperInstaller.InstallFailure(message: "synthetic", stderr: "")
+            })
+            return (monitor, connection)
+        }
+        registry.onChange = { [supervisor] in supervisor.reconcile() }
+        let host = RemoteHost(alias: "devbox", displayName: "devbox")
+        registry.upsert(host)
+        await settle { gate.lines == 1 }
+        #expect(channel.stdoutAllowance.readers == 1)
+
+        registry.remove(id: host.id)
+        var events = channel.events.makeAsyncIterator()
+        #expect(await events.next()?.name == HelperEvent.helperExited)
+        gate.open()
+        await settle { channel.stdoutAllowance.readers == 0 }
+        #expect(channel.stdoutAllowance.readers == 0)
+        #expect(channel.stdoutAllowance.held == 0)
+        #expect(gate.lines == 1)
     }
 }
 

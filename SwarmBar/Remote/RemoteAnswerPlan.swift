@@ -1,50 +1,58 @@
 import Foundation
 
-/// What to press in a remote session's tmux pane, and what must still be
-/// on its screen when the helper presses it. The helper re-reads the pane
-/// immediately before sending and sends nothing if any `expect` string is
-/// missing, any `expectOnce` string is not there exactly once, or any
-/// `expectOption` is not what the bottom-most line drawn as that option
-/// carries, which is the remote form of the local path's one-script read
-/// and press.
-struct RemoteKeyCommand: Equatable, Sendable {
-    var keys: [String]
-    var expect: [String]
-    var expectOnce: [String] = []
-    /// Each option's label, confirmed AT its number: on the bottom-most
-    /// line that opens "N." once cursor markers and box edges are trimmed,
-    /// exactly and with case, as TerminalFocuser.optionLineHandlers reads
-    /// it on this Mac.
-    var expectOption: [TuiPromptLayout.Option] = []
-    /// For Grok: the events.jsonl the row's request was read from, and how
-    /// much of it was read (GrokAnswerCheck.remoteBinding).
-    var events: RemoteEventsAnchor?
-    /// For the Kimi family: the prompt's panel, header to key hint, as
-    /// KimiAnswerCheck read it off the capture, one right-trimmed line
-    /// each. The helper presses only while it is still the last copy on the
-    /// pane with nothing below that reads as an option, as the local digit
-    /// script's blockStillAtBottom checks it.
-    var kimiBlock: [String]?
+/// What to press in a remote session's tmux pane, by what must still be on
+/// its screen when the helper presses it. The helper reads the pane again
+/// immediately before sending and sends nothing unless that is there, which
+/// is the remote form of the local path's one-script read and press.
+///
+/// There is no command without it. Codex's `y` used to go to a host with
+/// nothing to confirm, and answered whatever prompt was in front.
+enum RemoteKeyCommand: Equatable, Sendable {
+    /// For Codex, Grok and Antigravity: the whole prompt, which its tool's
+    /// reader has found to draw the very request the row showed. The screen
+    /// must still end in it (PromptScreen.stillShows). For Grok also the
+    /// events.jsonl the request was read from, and how much of it was read
+    /// (GrokAnswerCheck.remoteWaiting), and for Codex the rollout.
+    case prompt(PromptAnswer, events: RemoteEventsAnchor? = nil, rollout: RemoteRolloutAnchor? = nil)
+    /// For the Kimi family: an option's own number, on the bottom-most line
+    /// that opens "N." once cursor markers and box edges are trimmed, with
+    /// that very label, as TerminalFocuser.optionLineHandlers reads it on
+    /// this Mac. And the prompt's panel, header to key hint, as
+    /// KimiAnswerCheck read it off the capture, one right-trimmed line each:
+    /// it must still be the last copy on the pane with nothing below that
+    /// reads as an option, as the local digit script's blockStillAtBottom
+    /// checks it.
+    case digit(TuiPromptLayout.Option, panel: [String])
 
-    /// The request's `expect` list: each `expect` string as itself, each
-    /// `expectOnce` one as {"once": text}, each `expectOption` as
-    /// {"option": {"number", "label"}}, `events` as {"grok_events":
-    /// {"path", "size"}}, and `kimiBlock` as {"kimi_block": {"lines"}}. A
-    /// helper from before a form requires every item to be one it knows and
-    /// answers "bad keys", so a mixed install presses nothing rather than
-    /// checking less.
+    var keys: [String] {
+        switch self {
+        case .prompt(let answer, _, _): answer.keys
+        case .digit(let option, _): ["\(option.number)"]
+        }
+    }
+
+    /// The request's `expect` list. A helper from before one of these forms
+    /// requires every item to be one it knows and answers "bad keys", so a
+    /// mixed install presses nothing rather than checking less.
     var expectJSON: JSONValue {
-        .array(expect.map(JSONValue.string)
-            + expectOnce.map { .object(["once": .string($0)]) }
-            + expectOption.map { .object(["option": .object([
-                "number": .int($0.number), "label": .string($0.label),
-            ])]) }
-            + (events.map { [.object(["grok_events": .object([
-                "path": .string($0.path), "size": .int($0.size),
-            ])])] } ?? [])
-            + (kimiBlock.map { [.object(["kimi_block": .object([
-                "lines": .array($0.map(JSONValue.string)),
-            ])])] } ?? []))
+        func texts(_ list: [String]) -> JSONValue { .array(list.map(JSONValue.string)) }
+        func anchor(_ name: String, _ path: String, _ size: Int) -> JSONValue {
+            .object([name: .object(["path": .string(path), "size": .int(size)])])
+        }
+        switch self {
+        case .prompt(let answer, let events, let rollout):
+            return .array([.object(["prompt": .object([
+                "rows": texts(answer.rows), "not_above": texts(answer.notAbove), "once": texts(answer.once),
+            ])])] + [
+                events.map { anchor("grok_events", $0.path, $0.size) },
+                rollout.map { anchor("codex_rollout", $0.path, $0.size) },
+            ].compactMap(\.self))
+        case .digit(let option, let panel):
+            return .array([
+                .object(["option": .object(["number": .int(option.number), "label": .string(option.label)])]),
+                .object(["kimi_block": .object(["lines": texts(panel)])]),
+            ])
+        }
     }
 }
 
@@ -60,107 +68,117 @@ struct RemoteEventsAnchor: Equatable, Sendable {
     var size: Int
 }
 
-/// Turns the route `ApprovalRouter` chose into a key command, from a screen
-/// the helper captured. Pure, so the one table that decides which keys land
-/// in somebody's live session on a server is assertable without one.
+/// The same for a Codex session: its rollout, which Codex only ever adds to.
+/// It writes down what one call came to, and the next call, before it asks
+/// about that, and while it waits next to nothing. So the helper presses only
+/// while the rollout is no longer than this. Codex draws neither the folder a
+/// command runs in nor a tab in it, and a prompt that came in the place of
+/// the row's could look just like it.
+struct RemoteRolloutAnchor: Equatable, Sendable {
+    var path: String
+    var size: Int
+}
+
+/// What is sent to a host to answer a prompt there, and what its helper's
+/// replies come to. Pure, so what decides which keys land in somebody's
+/// live session on a server is assertable without one.
 ///
-/// Every rule here is the local path's, unchanged: the same router, the same
-/// selector reader, the same fixed sequences and the same strings
-/// re-confirmed before pressing. A remote session gets no answer the local
-/// one would not, so nothing settled by a live round is re-derived.
+/// Every rule here is the local path's, unchanged: the same readers of the
+/// same screens, the same keys and the same check before pressing. A remote
+/// session gets no answer the local one would not, so nothing settled by a
+/// live round is re-derived.
 enum RemoteAnswerPlan {
-    /// Nil whenever nothing can be pressed safely, which leaves the row as
-    /// it is rather than guessing at a prompt nobody read.
+    /// The digit that answers a Kimi-family prompt, or nil whenever none can
+    /// be pressed safely.
     ///
-    /// `kimi` is what a numbered selector's digit is bound to: the prompt
-    /// the row showed and the one request its session's hooks say is
-    /// waiting (KimiRequests.answerable). Without it no digit is pressed.
-    static func command(
-        route: ApprovalRoute, screen: String?,
-        choose: (String) -> TuiPromptLayout.Option?,
-        tool: AgentTool? = nil,
-        kimi: (shown: ApprovalPrompt, request: KimiRequestLedger.Request?)? = nil
+    /// The digit is read off the screen, never assumed, and the helper
+    /// re-confirms the label is still AT that digit, on the line the selector
+    /// draws for it: between the capture and the press the prompt can be
+    /// answered at the terminal and redrawn, with "Reject" still showing at
+    /// another number, and "N. Label" as a bare substring was satisfied by
+    /// the agent's prose or a command echo quoting it, or by a longer label
+    /// that opens with it.
+    ///
+    /// Every Kimi prompt carries the same options, so the label says nothing
+    /// about which request is drawn: two gated calls in one message leave
+    /// the pane drawing one while the row shows the other. The capture must
+    /// show the row's own request, the one its session's hooks say is
+    /// waiting (KimiRequests.answerable), as the panel at its bottom
+    /// (KimiAnswerCheck), and the helper finds that panel again, last on the
+    /// pane, in the read that presses.
+    static func digit(
+        on screen: String, choose: (String) -> TuiPromptLayout.Option?,
+        shown: ApprovalPrompt, request: KimiRequestLedger.Request?
     ) -> RemoteKeyCommand? {
-        switch route {
-        case .keys(let keys):
-            // Fixed sequences are positional or hotkeys, verified live as
-            // they are and sent unconfirmed exactly as the local path sends
-            // them to a tty.
-            return RemoteKeyCommand(keys: keys, expect: [])
-
-        case .numberedSelector:
-            // The digit is read off the screen, never assumed, and the helper
-            // re-confirms the label is still AT that digit, on the line the
-            // selector draws for it: between the capture and the press the
-            // prompt can be answered at the terminal and redrawn, with
-            // "Reject" still showing at another number, and "N. Label" as
-            // a bare substring was satisfied by the agent's prose or a
-            // command echo quoting it, or by a longer label that opens
-            // with it.
-            //
-            // Every Kimi prompt carries the same options, so the label says
-            // nothing about which request is drawn: two gated calls in one
-            // message leave the pane drawing one while the row shows the
-            // other. The capture must show the row's own request as the
-            // panel at its bottom (KimiAnswerCheck), and the helper finds
-            // that panel again, last on the pane, in the read that presses.
-            guard let screen, let option = choose(screen), let kimi,
-                  let block = KimiAnswerCheck.promptBlock(
-                    shown: kimi.shown, screen: screen, request: kimi.request)
-            else { return nil }
-            return RemoteKeyCommand(
-                keys: ["\(option.number)"], expect: [], expectOption: [option],
-                kimiBlock: block.components(separatedBy: "\n"))
-
-        case .navigateSelector:
-            // Walked by label from the marked line, only ever the distance
-            // within the list, so a wrapping selector cannot come into it.
-            // The marked line is confirmed as well as the label, since the
-            // label is on screen wherever the cursor happens to be, and it
-            // must be there exactly once, as in
-            // TerminalFocuser.answerByNavigation: the Mac's read refused two
-            // marked lines, but the pane can change before the press. So is
-            // the target's own line, number included: with the marked line
-            // alone, a selector redrawn with the cursor where it was and
-            // another option at the target's place takes the same presses
-            // to that option.
-            guard let screen, let option = choose(screen) else { return nil }
-            // Antigravity's gate is its own selector last on screen, never a
-            // list the model wrote, as on this Mac.
-            if tool == .antigravity, !TuiPromptLayout.endsInAgyGate(screen) { return nil }
-            let selector = TuiPromptLayout.selector(in: screen)
-            guard let cursor = selector.cursor,
-                  let cursorLine = selector.cursorLine,
-                  let targetLine = TuiPromptLayout.drawnLine(of: option, in: screen),
-                  let move = TuiPromptLayout.navigation(from: cursor, to: option.number)
-            else { return nil }
-            return RemoteKeyCommand(
-                keys: Array(repeating: move.key, count: move.presses) + ["\n"],
-                expect: [option.label, targetLine], expectOnce: [cursorLine])
-
-        case .focusTerminal, .mockTransition:
-            return nil
-        }
+        guard let option = choose(screen),
+              let panel = KimiAnswerCheck.promptBlock(shown: shown, screen: screen, request: request)
+        else { return nil }
+        return .digit(option, panel: panel.components(separatedBy: "\n"))
     }
 
-    /// Whether the route chooses its keys from the screen, and so needs a
-    /// capture first. A fixed sequence is pressed without one, as locally.
-    static func needsScreen(_ route: ApprovalRoute) -> Bool {
-        switch route {
-        case .numberedSelector, .navigateSelector: true
-        case .keys, .focusTerminal, .mockTransition: false
-        }
+    /// A pane as the helper's `capture` read it.
+    struct Screen: Equatable, Sendable {
+        /// What it shows, without its history.
+        var text: String
+        /// How wide it is, which decides where a prompt wraps its command. 0
+        /// from a reply that does not say, which is too narrow for any.
+        var columns = 0
+        /// Whether it is in one of tmux's modes, copy mode above all, which
+        /// somebody scrolling back is in. The pane then takes keys itself.
+        var isInMode = false
     }
 
     /// The visible screen from a `capture` reply, or nil for an error reply
     /// or anything unreadable. Success replies carry no `ok` field, so an
     /// explicit `ok: false` is the error and the text is the success.
-    static func screen(fromCapture data: Data) -> String? {
+    static func screen(fromCapture data: Data) -> Screen? {
         guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              object["ok"] as? Bool != false
+              object["ok"] as? Bool != false, let text = object["text"] as? String
         else { return nil }
-        return object["text"] as? String
+        return Screen(
+            text: text, columns: object["columns"] as? Int ?? 0, isInMode: object["in_mode"] as? Bool ?? false)
     }
+
+    /// What an answer through Codex's own server came to, from the reply to
+    /// `codex_answer`, in the words CodexServer has for it on this Mac. The
+    /// helper gives a code for them, and nothing else of its reply is shown.
+    ///
+    /// `ok: false` always means that nothing was sent, as from a helper that
+    /// does not know the command. Any other reply that cannot be read may
+    /// stand for an answer that went out.
+    static func codexOutcome(from data: Data) -> CodexServer.Outcome {
+        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else { return .unconfirmed(CodexServer.Reason.unconfirmed) }
+        if object["ok"] as? Bool == false { return .refused(CodexServer.Reason.unchecked) }
+        let reason = (object["reason"] as? String).flatMap { codexReasons[$0] }
+        switch object["outcome"] as? String {
+        case "answered": return .answered
+        case "not_served": return .notServed(reason ?? CodexServer.Reason.noServer)
+        case "refused": return .refused(reason ?? unknownCodexReason)
+        default: return .unconfirmed(reason ?? CodexServer.Reason.unconfirmed)
+        }
+    }
+
+    static let unknownCodexReason = "Codex's background server did not take the answer. Answer it in the terminal."
+
+    /// The sentence for each code the helper can give (CODEX_REASONS there),
+    /// which are the names of `CodexServer.Reason`'s constants. A test reads
+    /// the helper's list and holds this one to it.
+    static let codexReasons: [String: String] = {
+        typealias Reason = CodexServer.Reason
+        return [
+            "no_server": Reason.noServer, "not_loaded": Reason.notLoaded,
+            "unchecked": Reason.unchecked, "misplaced": Reason.misplaced, "unclear": Reason.unclear,
+            "slow": Reason.slow, "closed": Reason.closed, "restarting": Reason.restarting,
+            "not_waiting": Reason.notWaiting, "subagent": Reason.subagent, "gone": Reason.gone,
+            "several": Reason.several, "different": Reason.different, "not_offered": Reason.notOffered,
+            "anything": Reason.other(Reason.anything), "unmatched": Reason.other(Reason.unmatched),
+            "input": Reason.other(Reason.input), "network": Reason.other(Reason.network),
+            "permissions": Reason.other(Reason.permissions), "environment": Reason.other(Reason.environment),
+            "unknown": Reason.other(Reason.unknown), "unreadable": Reason.other(Reason.unreadable),
+            "unconfirmed": Reason.unconfirmed, "overtaken": Reason.overtaken, "stopped": Reason.stopped,
+        ]
+    }()
 
     /// A reply as the helper will paste it: C0 controls other than newline
     /// and tab, and DEL, removed by the same rule as the helper's
@@ -228,28 +246,33 @@ enum RemoteAnswerPlan {
 
     enum KeysOutcome: Equatable {
         case sent
-        /// The helper's reason, or the error it returned instead.
-        case notSent(String)
+        /// Nothing was pressed: the helper's reason, or the error it
+        /// returned instead.
+        case refused(String)
+        /// A key failed on its way, so it and the ones before it may be in
+        /// the pane, or the reply could not be read.
+        case uncertain(String)
     }
 
-    /// Only an explicit `sent: true` counts. Anything else, including a
-    /// reply that does not parse, is treated as nothing pressed, because
-    /// moving the row on for keys that never landed would hide a prompt
-    /// that is still waiting.
+    /// Only an explicit `sent: true` counts as sent. What else may have
+    /// pressed something says so: a row that offered its request again then
+    /// would have it answered twice.
     static func keysOutcome(from data: Data) -> KeysOutcome {
         guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-            return .notSent("unreadable reply")
+            return .uncertain("unreadable reply")
         }
         if object["ok"] as? Bool == false {
-            return .notSent(object["error"] as? String ?? "error")
+            return .refused(object["error"] as? String ?? "error")
         }
         if object["sent"] as? Bool == true { return .sent }
         let reason = object["reason"] as? String ?? "not sent"
-        // A send that failed partway left some keys in the pane, and how
-        // many is the one thing the log reader needs to know.
+        // The two that the helper gives before it presses the first key.
+        if reason == "changed" || reason == "capture failed" { return .refused(reason) }
+        // How many keys are in the pane is the one thing the log reader
+        // needs to know.
         if let count = object["sent_count"] as? Int {
-            return .notSent("\(reason) (sent_count \(count))")
+            return .uncertain("\(reason) (sent_count \(count))")
         }
-        return .notSent(reason)
+        return .uncertain(reason)
     }
 }

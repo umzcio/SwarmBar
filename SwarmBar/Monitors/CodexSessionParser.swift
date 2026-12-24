@@ -22,9 +22,9 @@ enum CodexSessionParser {
         tail: String, now: Date = .now, reviewer: String? = nil, fromStart: Bool = false
     ) -> ParsedStatus? {
         switch pendingRequest(tail: tail, reviewer: reviewer, fromStart: fromStart) {
-        case .waiting(let prompt, let id):
+        case .waiting(let prompt, let id, let call):
             return ParsedStatus(status: .waitingApproval(command: prompt),
-                cwd: nil, attentionEventID: "call:\(id)")
+                cwd: nil, attentionEventID: "call:\(id)", codexCall: call)
         case .turnNotRead(let id):
             return ParsedStatus(
                 status: .waitingApproval(command: .unreadable(
@@ -33,16 +33,20 @@ enum CodexSessionParser {
         case .none:
             break
         }
-        for raw in tail.split(separator: "\n").reversed() {
-            guard let data = raw.data(using: .utf8),
-                  let line = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+        for raw in CodexRecord.lines(of: tail).reversed() {
+            guard let line = CodexRecord.parse(raw),
                   let type = line["type"] as? String,
                   let payload = line["payload"] as? [String: Any]
             else { continue }
-            let age = (line["timestamp"] as? String)
-                .flatMap { ClaudeSessionParser.date($0) }
-                .map { now.timeIntervalSince($0) }
-            let stale = (age ?? 0) > staleAfter
+            // Worked out only for the record that gives the status. Reading
+            // the time a record was written takes ten times as long as the
+            // record, and a window can hold thousands that say nothing.
+            var stale: Bool {
+                let age = (line["timestamp"] as? String)
+                    .flatMap { ClaudeSessionParser.date($0) }
+                    .map { now.timeIntervalSince($0) }
+                return (age ?? 0) > staleAfter
+            }
 
             func result(_ status: SessionStatus) -> ParsedStatus {
                 ParsedStatus(status: status, cwd: nil,
@@ -114,18 +118,50 @@ enum CodexSessionParser {
     /// /permissions: `user` asks the person, `auto_review` has Codex's own
     /// reviewer approve or reject every escalation without asking anyone.
     static func reviewer(inTurnContext raw: Substring) -> String? {
-        guard let data = raw.data(using: .utf8),
-              let line = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+        guard let line = CodexRecord.parse(raw),
               line["type"] as? String == "turn_context",
               let payload = line["payload"] as? [String: Any]
         else { return nil }
         return payload["approvals_reviewer"] as? String
     }
 
+    /// The one call waiting, in its own words, for what answers it
+    /// (WaitingCall). The row's text adds a line of its own to the command.
+    struct Call: Equatable, Sendable {
+        var command: String
+        /// The folder it runs in, as Codex spells it, or nil when the text
+        /// read does not say.
+        var folder: String?
+        /// Nil in code mode, where Codex names the command itself.
+        var callID: String?
+    }
+
+    /// `workdir`, a call's own, in the folder of its turn, joined the way
+    /// Codex does it: by text, with empty and `.` parts taken out and `..`
+    /// taking the part before it along. No link is followed, and nothing of
+    /// Foundation's is used, which strips /private: Codex compares and names
+    /// folders by these very bytes.
+    static func folder(_ workdir: String?, in cwd: String?) -> String? {
+        let slash = UInt8(ascii: "/")
+        let base = cwd.flatMap { $0.utf8.first == slash ? $0 : nil }
+        guard let workdir, !workdir.isEmpty else { return base }
+        var whole = Array(workdir.utf8)
+        if whole.first != slash {
+            guard let base else { return nil }
+            whole = Array(base.utf8) + [slash] + whole
+        }
+        var parts: [ArraySlice<UInt8>] = []
+        for part in whole.split(separator: slash) {
+            if part.elementsEqual(".".utf8) { continue }
+            if part.elementsEqual("..".utf8) { _ = parts.popLast() } else { parts.append(part) }
+        }
+        return "/" + String(decoding: Array(parts.joined(separator: [slash])), as: UTF8.self)
+    }
+
     private enum PendingState {
         case none
         /// The one request waiting, or a statement that there are several.
-        case waiting(ApprovalPrompt, id: String)
+        case waiting(ApprovalPrompt, id: String, call: Call?)
         /// An escalation is waiting, but the text does not reach back to
         /// the turn's start, so an earlier call of the turn may be waiting
         /// too. `id` is the newest waiting call.
@@ -142,8 +178,9 @@ enum CodexSessionParser {
         /// exec policy asks about). Alone it makes no row; beside an
         /// escalation it may be the prompt on screen.
         case nothing
-        /// A prompt, exact or saying it cannot be read.
-        case prompt(ApprovalPrompt)
+        /// A prompt, exact or saying it cannot be read. An exact one comes
+        /// with the call's own words.
+        case prompt(ApprovalPrompt, command: String? = nil, workdir: String? = nil)
         /// Its arguments could not be read and its source does not spell
         /// out an escalation marker. That is no proof it asks for nothing:
         /// Codex reads code mode with a JavaScript engine, which can build
@@ -203,7 +240,7 @@ enum CodexSessionParser {
     private static func pendingRequest(tail: String, reviewer: String? = nil, fromStart: Bool) -> PendingState {
         let scan = scan(tail, reviewer: reviewer, fromStart: fromStart)
         guard scan.reviewer != "auto_review" else { return .none }
-        var waiting: [(prompt: ApprovalPrompt, id: String)] = []
+        var waiting: [(prompt: ApprovalPrompt, id: String, call: Call?)] = []
         var unknown = scan.unparsed + scan.runningCells.count
         for call in scan.unanswered {
             let callId = call["call_id"] as? String
@@ -214,14 +251,17 @@ enum CodexSessionParser {
             switch request(in: call) {
             case .nothing, .unknown:
                 unknown += 1
-            case .prompt(let prompt):
+            case .prompt(let prompt, let command, let workdir):
                 // A call with no id can never be matched to its answer, so
                 // it is never the one request shown.
                 guard let callId else {
                     unknown += 1
                     continue
                 }
-                waiting.append((prompt, callId))
+                let isCodeMode = call["type"] as? String == "custom_tool_call"
+                waiting.append((prompt, callId, command.map {
+                    Call(command: $0, folder: folder(workdir, in: scan.turnCwd), callID: isCodeMode ? nil : callId)
+                }))
             }
         }
         guard let newest = waiting.last else { return .none }
@@ -229,9 +269,9 @@ enum CodexSessionParser {
         guard waiting.count == 1, unknown == 0 else {
             return .waiting(.unreadable(
                 "Codex has more than one command waiting, and SwarmBar cannot tell which one it is asking about. Review it in the terminal."),
-                id: newest.id)
+                id: newest.id, call: nil)
         }
-        return .waiting(newest.prompt, id: newest.id)
+        return .waiting(newest.prompt, id: newest.id, call: newest.prompt.offersApprove ? newest.call : nil)
     }
 
     /// Whether another thread of a session, a subagent with its own
@@ -271,6 +311,8 @@ enum CodexSessionParser {
         /// turn_context, or nil when the text does not hold it.
         var turnPolicy: String?
         var turnReviewer: String?
+        /// The folder of the current turn, from the same record.
+        var turnCwd: String?
         /// Whether the current turn ended (task_complete or turn_aborted)
         /// with nothing after it.
         var turnEnded: Bool
@@ -324,16 +366,14 @@ enum CodexSessionParser {
             result.wholeTurn = true
             result.turnEnded = false
         }
-        for raw in tail.split(separator: "\n") {
+        for raw in CodexRecord.lines(of: tail) {
             if raw.utf8.contains(0) {
                 result.wholeTurn = false
                 result.unparsed += 1
                 result.turnEnded = false
                 continue
             }
-            guard let data = raw.data(using: .utf8),
-                  let line = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-            else {
+            guard let line = CodexRecord.parse(raw) else {
                 result.unparsed += 1
                 result.turnEnded = false
                 continue
@@ -348,6 +388,7 @@ enum CodexSessionParser {
                 }
                 result.turnPolicy = payload["approval_policy"] as? String
                 result.turnReviewer = payload["approvals_reviewer"] as? String
+                result.turnCwd = payload["cwd"] as? String
                 continue
             }
             guard let type = payload["type"] as? String else { continue }
@@ -356,6 +397,7 @@ enum CodexSessionParser {
                 turnStarts()
                 result.turnPolicy = nil
                 result.turnReviewer = nil
+                result.turnCwd = nil
             case "event_msg" where type == "task_complete" || type == "turn_aborted":
                 result.turnEnded = true
             case "response_item":
@@ -415,8 +457,7 @@ enum CodexSessionParser {
     /// The cell a code-mode `wait` call names.
     private static func waitedCell(_ payload: [String: Any]) -> String? {
         guard let input = payload["arguments"] as? String,
-              let data = input.data(using: .utf8),
-              let arguments = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+              let arguments = CodexRecord.parse(input[...])
         else { return nil }
         if let cell = arguments["cell_id"] as? String { return cell }
         if let cell = arguments["cell_id"] as? Int { return String(cell) }
@@ -470,8 +511,9 @@ enum CodexSessionParser {
             return .prompt(.unreadable(
                 "SwarmBar cannot read the exact command Codex is asking to run. Review it in the terminal."))
         }
-        let workdir = (arguments["workdir"] as? String).map { "\nworkdir: \($0)" } ?? ""
-        return .prompt(ApprovalPrompt(command + workdir))
+        let workdir = arguments["workdir"] as? String
+        return .prompt(
+            ApprovalPrompt(command + (workdir.map { "\nworkdir: \($0)" } ?? "")), command: command, workdir: workdir)
     }
 
     /// Whether the row, which shows the command and `workdir`, accounts for
@@ -667,10 +709,26 @@ enum CodexSessionParser {
         return true
     }
 
-    /// The first line of a rollout file is session_meta with cwd and id.
-    static func meta(head: String) -> (cwd: String?, sessionId: String?) {
-        let payload = metaPayload(head: head)
-        return (payload?["cwd"] as? String, payload?["session_id"] as? String)
+    /// The first line of a rollout file is session_meta with cwd and id,
+    /// and what `isSubagent` reads.
+    ///
+    /// Only that line is read. A session_meta further on is another
+    /// thread's, copied in with the history a fork starts from. And looking
+    /// for one in every line of a head left what a head costs to whoever
+    /// wrote it: one of two-byte lines took two hundred times what a real
+    /// one does, for each such rollout at every poll it grew in.
+    ///
+    /// Split as bytes. The line runs to some 25 KB and is read for every
+    /// rollout that changed, and as text finding its end took longer than
+    /// everything else a head takes together.
+    static func meta(head: String) -> (cwd: String?, sessionId: String?, isSubagent: Bool) {
+        guard let first = head.utf8.split(separator: UInt8(ascii: "\n"), maxSplits: 1).first,
+              let line = CodexRecord.parse(Substring(first)),
+              line["type"] as? String == "session_meta",
+              let payload = line["payload"] as? [String: Any]
+        else { return (nil, nil, false) }
+        return (payload["cwd"] as? String, payload["session_id"] as? String,
+                payload["thread_source"] as? String == "subagent")
     }
 
     /// Whether this rollout belongs to a subagent rather than to the
@@ -686,18 +744,6 @@ enum CodexSessionParser {
     /// absent field means "not known to be a subagent", and treating it as
     /// one would silently hide genuine sessions.
     static func isSubagent(head: String) -> Bool {
-        metaPayload(head: head)?["thread_source"] as? String == "subagent"
-    }
-
-    private static func metaPayload(head: String) -> [String: Any]? {
-        for raw in head.split(separator: "\n") {
-            guard let data = raw.data(using: .utf8),
-                  let line = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                  line["type"] as? String == "session_meta",
-                  let payload = line["payload"] as? [String: Any]
-            else { continue }
-            return payload
-        }
-        return nil
+        meta(head: head).isSubagent
     }
 }

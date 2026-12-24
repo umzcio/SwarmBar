@@ -68,18 +68,25 @@ Monitors are strictly read-only. Nothing is ever written to an agent's session o
 | Agent | Detection | Approve / Deny | Notes |
 |-------|-----------|----------------|-------|
 | Claude Code | transcripts + hooks | held hook response | The only tool whose hook carries a decision |
-| Codex | rollout files | tty hotkeys | ESC is the only deny Codex offers |
+| Codex | rollout files | its own background server, or tty hotkeys | Deny also ends the turn, as ESC does |
 | Kimi Code | session index + wire log | on-screen selector | The selector is read, never assumed |
 | BearCode | same as Kimi | on-screen selector | Rides the Kimi family layout |
 | OpenCode | in-process plugin | plugin respond endpoint | Prompts only where config has ask rules |
 | Grok Build | update stream | tty keystrokes | Its hook runner ignores deny responses |
-| Antigravity | presence lock + transcript | on-screen selector | Walked to with arrows, never a digit |
+| Antigravity | presence lock + transcript + conversation database | tty keystrokes | Arrows and Enter, never a digit |
 
-Keystroke-answered tools require **iTerm2**, and that is a design choice rather than a gap.
-iTerm2 can deliver a keystroke to one specific session, addressed by its tty, without touching
-what you are looking at. Other terminals only offer "type into whatever is frontmost", which
-would mean stealing your focus and racing you for it. Everywhere else, Approve and Deny focus
-the terminal instead of answering for you.
+Since 0.157 Codex runs its sessions in its own background server by default. SwarmBar answers
+through that server, so any terminal will do. Only a Codex without one is answered by hotkeys.
+
+Keys are pressed only while the terminal shows the very request in the row. One it cannot show
+whole, such as most file edits, is yours to answer in the terminal.
+
+On this Mac, keys require **iTerm2**, and that is a design choice rather than a gap. iTerm2 can
+deliver a keystroke to one specific session, addressed by its tty, without touching what you are
+looking at. Other terminals only offer "type into whatever is frontmost", which would mean stealing
+your focus and racing you for it. Everywhere else, Approve and Deny focus the terminal instead of
+answering for you. With iTerm2's Broadcast Input on, the answers and replies SwarmBar types go to
+every session in the broadcast.
 
 ---
 
@@ -211,13 +218,13 @@ token to manage.
   in `opencode.json` or `opencode.jsonc`.
 - Hook entries go into each agent's own config: Claude Code's `settings.json` in each profile
   folder, Kimi Code's and BearCode's `config.toml`, and the OpenCode config. A one-time
-  `.backup-swarmbar` copy sits beside every changed file, and any config SwarmBar creates is 0600.
+  `.backup-swarmbar` copy sits beside every changed config, and any config SwarmBar creates is 0600.
 - `/etc/sudoers.d/swarmbar` is written only for the narrow sudo rule above, and is checked with
   `visudo` first.
 
 **Undo.** Settings, then Hosts, then Undo changes strips SwarmBar's entries from each agent config
-and removes the two bridge scripts and the OpenCode plugin. It leaves the helper, the
-`.backup-swarmbar` files, `~/.swarmbar` itself, and `/etc/sudoers.d/swarmbar` if you set up the sudo
+and removes the two bridge scripts and the OpenCode plugin. It leaves the helper, your configs'
+`.backup-swarmbar` copies, `~/.swarmbar` itself, and `/etc/sudoers.d/swarmbar` if you set up the sudo
 rule. That rule stays in force until you remove it. To clear the rest by hand:
 
 ```bash
@@ -225,10 +232,14 @@ sudo rm /etc/sudoers.d/swarmbar /usr/local/lib/swarmbar-helper
 rm -rf ~/.swarmbar    # only once SwarmBar no longer watches that host
 ```
 
-**Answering.** Claude Code and OpenCode can be approved and denied remotely without anything extra.
-Codex, Kimi Code, BearCode, Grok Build, and Antigravity need the agent to run inside tmux, because
-SwarmBar types into the tmux pane. Without tmux those sessions are still listed and still show when
-they need you, and Approve and Deny are unavailable. A host that drops off the network keeps its
+**Answering.** Claude Code and OpenCode can be approved and denied remotely without anything extra,
+and so can Codex when it runs its sessions in its own background server, as it does by default since
+0.157. Any other Codex session, Kimi Code, BearCode, Grok Build, and Antigravity need the agent to run
+inside tmux, with no other agent in its pane, because SwarmBar types into the tmux pane. Without that
+those sessions are still listed and still show when they need you, and Approve and Deny are
+unavailable. SwarmBar also types only into a prompt that shows the whole request. Shell commands
+mostly do. File edits and other tool calls in Grok Build, Kimi Code, and BearCode do not, nor do
+many in Antigravity, so answer those in the terminal. A host that drops off the network keeps its
 rows and is marked unreachable rather than ended.
 
 ---

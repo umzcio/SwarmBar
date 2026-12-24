@@ -38,7 +38,8 @@ struct GrokBuildMonitor: SessionMonitor {
             isLive: {
                 context.processes.isAgent($0, names: ProcessIdentity.grokNames, recordedAt: $1)
             },
-            isNamed: { context.processes.isNamedAgent($0, names: ProcessIdentity.grokNames) })
+            isNamed: { context.processes.isNamedAgent($0, names: ProcessIdentity.grokNames) },
+            isLeftOut: context.isLeftOut)
     }
 
     /// The session ids that are subagents of another session in the same
@@ -74,32 +75,24 @@ struct GrokBuildMonitor: SessionMonitor {
     /// says whether it is at least a Grok process of this user. Such an
     /// entry keeps its row alive and reports no pid (activeSessions).
     nonisolated static func discover(
-        root: URL, now: Date, isLive: (Int, Date?) -> Bool = defaultIsLive,
-        isNamed: (Int) -> Bool = defaultIsNamed
+        root: URL, now: Date, isLive: @escaping (Int, Date?) -> Bool = defaultIsLive,
+        isNamed: (Int) -> Bool = defaultIsNamed, isLeftOut: @escaping (String) -> Bool = { _ in false }
     ) -> [AgentSession] {
-        let fm = FileManager.default
         let active = activeSessions(root: root, isLive: isLive, isNamed: isNamed)
-
-        let sessionsRoot = root.appendingPathComponent("sessions")
-        let cwdDirs = (try? fm.contentsOfDirectory(
-            at: sessionsRoot, includingPropertiesForKeys: [.isDirectoryKey])) ?? []
+        let all = GrokSessions(root: root, isLive: isLive, isLeftOut: isLeftOut)
 
         var sessions: [AgentSession] = []
-        for cwdDir in cwdDirs {
-            guard isDirectory(cwdDir) else { continue }
-            let sessionDirs = (try? fm.contentsOfDirectory(
-                at: cwdDir, includingPropertiesForKeys: [.isDirectoryKey])) ?? []
+        for sessionDirs in all.projects {
             let subagents = subagentIDs(in: sessionDirs)
             for sessionDir in sessionDirs {
-                guard isDirectory(sessionDir),
-                      // A subagent gets a full session directory beside its
-                      // parent's, so promoting every directory turned one
-                      // Grok run into a row per subagent, all sharing the
-                      // project's name and flipping between Active and
-                      // Recent as they started and finished.
-                      !subagents.contains(sessionDir.lastPathComponent),
+                // A subagent gets a full session directory beside its
+                // parent's, so promoting every directory turned one Grok run
+                // into a row per subagent, all sharing the project's name and
+                // flipping between Active and Recent as they started and
+                // finished.
+                guard !subagents.contains(sessionDir.lastPathComponent),
                       let session = parseSession(
-                        dir: sessionDir, activeIds: active.ids, pids: active.pids, now: now)
+                        dir: sessionDir, activeIds: active.ids, pids: active.pids, among: all, now: now)
                 else { continue }
                 sessions.append(session)
             }
@@ -117,38 +110,21 @@ struct GrokBuildMonitor: SessionMonitor {
     /// The tool awaiting permission and, where events.jsonl records one,
     /// the id of the call it is about.
     nonisolated static func pendingPermission(dir: URL) -> (tool: String, callID: String?)? {
-        guard let tail = ClaudeCodeMonitor.tail(of: dir.appendingPathComponent("events.jsonl"))
-        else { return nil }
-        var requested: (tool: String?, callID: String?)?
-        for raw in tail.split(separator: "\n").reversed() {
-            guard let data = raw.data(using: .utf8),
-                  let line = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                  let type = line["type"] as? String
-            else { continue }
-            if type == "permission_requested", requested == nil {
-                let callID = ["tool_call_id", "toolCallId", "call_id"]
-                    .lazy.compactMap { line[$0] as? String }.first
-                requested = (line["tool_name"] as? String, callID)
-            }
-            if type == "phase_changed" {
-                guard (line["phase"] as? String) == "permission_prompt" else { return nil }
-                return (requested?.tool ?? "tool", requested?.callID)
-            }
-        }
-        return nil
+        guard case .open(let request) = GrokPrompt.read(in: dir) else { return nil }
+        return (request.tool ?? "tool", request.callID)
     }
 
-    /// The request the session's pending permission prompt is about, read
-    /// now, or nil when the session is not at one.
-    nonisolated static func pendingPrompt(dir: URL) -> ApprovalPrompt? {
-        guard let pending = pendingPermission(dir: dir) else { return nil }
+    /// The call that `request`, an open prompt of the session in `dir`, is
+    /// about, read now.
+    nonisolated static func call(of request: GrokPrompt.Request, in dir: URL) -> WaitingCall {
+        let tool = request.tool ?? "tool"
         guard let updates = promptUpdates(at: dir.appendingPathComponent("updates.jsonl")) else {
             return .unreadable(
-                "Grok has not recorded what this \(pending.tool) call would do. Review it in the terminal.")
+                "Grok has not recorded what this \(tool) call would do. Review it in the terminal.")
         }
-        return GrokUpdatesParser.pendingToolPrompt(
-            tail: updates.text, tool: pending.tool, callID: pending.callID,
-            fromStart: updates.fromStart)
+        return GrokUpdatesParser.pendingToolCall(
+            tail: updates.text, tool: tool, callID: request.callID,
+            fromStart: updates.fromStart, message: request.message)
     }
 
     /// updates.jsonl for finding a gated call: the whole file up to the
@@ -176,7 +152,7 @@ struct GrokBuildMonitor: SessionMonitor {
         return (text, false)
     }
 
-    private nonisolated static func isDirectory(_ url: URL) -> Bool {
+    nonisolated static func isDirectory(_ url: URL) -> Bool {
         var isDirectory: ObjCBool = false
         let exists = FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory)
         return exists && isDirectory.boolValue
@@ -187,7 +163,8 @@ struct GrokBuildMonitor: SessionMonitor {
     /// observed in the wild: entries can outlive a crashed process (dead
     /// pid), and the TUI can switch sessions within one process, leaving
     /// the abandoned session still registered under the same pid. Only the
-    /// newest opened_at per pid is genuinely attached.
+    /// newest opened_at per pid counts here. In Grok 1.0 the others are open
+    /// as well, and can have a prompt on the same screen (GrokSessions).
     ///
     /// `isLive` is this Mac's identity check by default, and the context's
     /// process table when discovery reads a remote host.
@@ -237,6 +214,30 @@ struct GrokBuildMonitor: SessionMonitor {
         return nil
     }
 
+    /// One entry of active_sessions.json.
+    struct ActiveEntry {
+        /// Nil when it names no session that can be read.
+        var id: String?
+        var pid: Int?
+        var openedAt: Date?
+    }
+
+    /// The entries of active_sessions.json, or nil when it cannot be read.
+    /// One that is not there has none: no session is open, and no terminal
+    /// is found for any.
+    nonisolated static func activeEntries(root: URL) -> [ActiveEntry]? {
+        let path = root.appendingPathComponent("active_sessions.json")
+        var info = stat()
+        if lstat(path.path, &info) != 0, errno == ENOENT { return [] }
+        guard let data = BoundedRead.data(of: path), let array = BoundedRead.json(data) as? [Any] else { return nil }
+        return array.map { element in
+            guard let entry = element as? [String: Any] else { return ActiveEntry(id: BoundedRead.name(element)) }
+            return ActiveEntry(
+                id: ["id", "session_id", "sessionId", "sessionID"].lazy.compactMap { BoundedRead.name(entry[$0]) }.first,
+                pid: entry["pid"] as? Int, openedAt: openedAt(entry))
+        }
+    }
+
     /// The active ids as above, plus the pid each one's entry names where
     /// it names one. Bare id strings and entries without a pid are active
     /// with no pid to report.
@@ -252,29 +253,17 @@ struct GrokBuildMonitor: SessionMonitor {
     private nonisolated static func activeSessions(
         root: URL, isLive: (Int, Date?) -> Bool, isNamed: (Int) -> Bool
     ) -> (ids: Set<String>, pids: [String: Int]) {
-        let path = root.appendingPathComponent("active_sessions.json")
-        guard let data = BoundedRead.data(of: path),
-              let array = (try? JSONSerialization.jsonObject(with: data)) as? [Any]
-        else { return ([], [:]) }
-        let idKeys = ["id", "session_id", "sessionId", "sessionID"]
-
         var ids = Set<String>()
         var newestPerPid: [Int: (id: String, openedAt: Date)] = [:]
         var unprovenPerPid: [Int: [String]] = [:]
         var claimedPids = Set<Int>()
-        for element in array {
-            if let string = element as? String {
-                ids.insert(string)
-                continue
-            }
-            guard let entry = element as? [String: Any],
-                  let id = idKeys.compactMap({ entry[$0] as? String }).first
-            else { continue }
-            guard let pid = entry["pid"] as? Int else {
+        for entry in activeEntries(root: root) ?? [] {
+            guard let id = entry.id else { continue }
+            guard let pid = entry.pid else {
                 ids.insert(id)
                 continue
             }
-            let recorded = Self.openedAt(entry)
+            let recorded = entry.openedAt
             if recorded != nil { claimedPids.insert(pid) }
             guard isLive(pid, recorded) else {
                 if recorded == nil, isNamed(pid) { unprovenPerPid[pid, default: []].append(id) }
@@ -295,11 +284,11 @@ struct GrokBuildMonitor: SessionMonitor {
     }
 
     private nonisolated static func parseSession(
-        dir: URL, activeIds: Set<String>, pids: [String: Int], now: Date
+        dir: URL, activeIds: Set<String>, pids: [String: Int], among sessions: GrokSessions, now: Date
     ) -> AgentSession? {
         let summaryPath = dir.appendingPathComponent("summary.json")
         guard let data = BoundedRead.data(of: summaryPath),
-              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+              let json = BoundedRead.json(data) as? [String: Any]
         else { return nil }
 
         let info = json["info"] as? [String: Any]
@@ -319,8 +308,8 @@ struct GrokBuildMonitor: SessionMonitor {
             // events.jsonl records permission prompts explicitly
             // (phase_changed to permission_prompt + permission_requested);
             // otherwise the update stream carries the working state.
-            if let prompt = pendingPrompt(dir: dir) {
-                status = .waitingApproval(command: prompt)
+            if let call = sessions.waiting(in: dir, id: infoId) {
+                status = .waitingApproval(command: call.prompt)
             } else {
                 status = ClaudeCodeMonitor.tail(of: dir.appendingPathComponent("updates.jsonl"))
                     .flatMap { GrokUpdatesParser.parse(tail: $0) }
@@ -361,82 +350,95 @@ struct GrokBuildMonitor: SessionMonitor {
     nonisolated static func sessionDir(
         id: UUID, root: URL, rowID mapped: (UUID) -> UUID = { $0 }
     ) -> URL? {
-        let fm = FileManager.default
-        let cwdDirs = (try? fm.contentsOfDirectory(
-            at: root.appendingPathComponent("sessions"), includingPropertiesForKeys: [.isDirectoryKey])) ?? []
-        var found: [URL] = []
-        for cwdDir in cwdDirs where isDirectory(cwdDir) {
-            let sessionDirs = (try? fm.contentsOfDirectory(
-                at: cwdDir, includingPropertiesForKeys: [.isDirectoryKey])) ?? []
-            for dir in sessionDirs where isDirectory(dir) {
-                guard let data = BoundedRead.data(of: dir.appendingPathComponent("summary.json")),
-                      let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-                else { continue }
-                let infoID = (json["info"] as? [String: Any])?["id"] as? String
-                if mapped(rowID(infoID: infoID, dir: dir)) == id { found.append(dir) }
-            }
+        session(id: id, among: GrokSessions(root: root, isLive: { _, _ in true }), rowID: mapped)?.dir
+    }
+
+    /// The same among sessions already found, with the id its summary names,
+    /// which is going to be looked up, and so is none when it is longer than
+    /// a name (BoundedRead.name).
+    nonisolated static func session(
+        id: UUID, among sessions: GrokSessions, rowID mapped: (UUID) -> UUID = { $0 }
+    ) -> (dir: URL, id: String?)? {
+        let found = sessions.projects.joined().compactMap { dir -> (dir: URL, id: String?)? in
+            guard let data = BoundedRead.data(of: dir.appendingPathComponent("summary.json")),
+                  let json = BoundedRead.json(data) as? [String: Any]
+            else { return nil }
+            let infoID = BoundedRead.name((json["info"] as? [String: Any])?["id"])
+            return mapped(rowID(infoID: infoID, dir: dir)) == id ? (dir, infoID) : nil
         }
         return found.count == 1 ? found[0] : nil
     }
 }
 
-/// Whether a Grok Approve or Deny may be pressed, judged on Grok's own
-/// state read at click time.
+/// What a Grok session asks, read from Grok's own state as somebody
+/// answers.
 ///
 /// The row is a poll behind the terminal: 5 s here, about 10 s through a
 /// host's mirror, and a hook pin can be older still. In between, the call
-/// it showed can be answered at the terminal and Grok can gate another,
-/// and the press-time checks confirm only an option label and the marked
-/// line, which read the same on every Grok gate. So the press goes ahead
-/// only when the prompt Grok records as pending, read again now, is the
-/// very request the row showed.
+/// it showed can be answered at the terminal and Grok can gate another. Nor
+/// does the gate on the screen say all there is about its request: not the
+/// folder, nor which session asks (GrokPromptScreen). So an answer goes
+/// ahead only when the prompt Grok records as pending, read again now, is
+/// the very request the row showed (WaitingCall.isWhat).
 enum GrokAnswerCheck {
-    nonisolated static func mayAnswer(shown: ApprovalPrompt, pending: ApprovalPrompt?) -> Bool {
-        guard shown.offersApprove, let pending else { return false }
-        return pending == shown
-    }
-
-    /// The pending prompt of the session behind a row on this Mac, read
+    /// The pending request of the session behind a row on this Mac, read
     /// from its state now. Nil when it is not at a prompt or its
     /// directory cannot be found.
-    nonisolated static func livePending(
-        sessionID: UUID, root: URL = GrokBuildMonitor.defaultRoot()
-    ) -> ApprovalPrompt? {
-        guard let dir = GrokBuildMonitor.sessionDir(id: sessionID, root: root) else { return nil }
-        return GrokBuildMonitor.pendingPrompt(dir: dir)
+    nonisolated static func waiting(
+        sessionID: UUID, root: URL = GrokBuildMonitor.defaultRoot(),
+        isLive: @escaping (Int, Date?) -> Bool = GrokBuildMonitor.defaultIsLive
+    ) -> WaitingCall? {
+        let sessions = GrokSessions(root: root, isLive: isLive)
+        guard let (dir, id) = GrokBuildMonitor.session(id: sessionID, among: sessions) else { return nil }
+        return sessions.waiting(in: dir, id: id)
     }
 
-    /// What a remote Grok answer is bound to: the pending prompt read from
+    /// What a remote Grok answer is bound to: the pending request read from
     /// the host's mirror now, the host path of the session's events.jsonl,
     /// and that file's size as the mirror holds it. The helper presses only
     /// if nothing written to the file since that size records a prompt
     /// opening, closing or changing phase, so the check runs on the host in
     /// the same step as the press, not only here a round trip earlier.
     ///
-    /// The size is read before the prompt. A snapshot landing in between
-    /// can only make the prompt newer than the size, and the helper then
-    /// checks more of the file, never less.
-    nonisolated static func remoteBinding(
+    /// The helper looks at that one file, so the size must never take in a
+    /// request that the prompt beside it does not name. Both are read with
+    /// no snapshot landing in between, and only from files the newest one
+    /// read: which call a prompt is about is told from another file than
+    /// the prompt itself (RemoteStateVouch.readsGrokPrompt). Nil otherwise,
+    /// though the row was vouched for: a poll can have written its snapshot
+    /// here and not yet reached the row.
+    nonisolated static func remoteWaiting(
         sessionID: UUID, hostID: UUID, homes: [String], mirror: RemoteMirror
-    ) -> (prompt: ApprovalPrompt?, events: RemoteEventsAnchor)? {
-        var found: [(home: String, dir: URL)] = []
-        for home in homes {
-            guard let local = mirror.local(home),
-                  let dir = GrokBuildMonitor.sessionDir(
-                    id: sessionID, root: GrokBuildMonitor.defaultRoot(home: local),
+    ) -> (call: WaitingCall?, events: RemoteEventsAnchor)? {
+        mirror.betweenSnapshots { read in
+            var found: [(home: String, sessions: GrokSessions, dir: URL, id: String?)] = []
+            for home in homes {
+                guard let local = mirror.home(home) else { continue }
+                // With no processes listed, any session of a process may be
+                // open in it.
+                let processes = mirror.processes(ofHome: home)
+                let sessions = GrokSessions(
+                    root: GrokBuildMonitor.defaultRoot(home: local),
+                    isLive: { processes?.isAgent($0, names: ProcessIdentity.grokNames, recordedAt: $1) ?? true },
+                    isLeftOut: { RemoteStateVouch.leavesOut(read, home: home, path: $0) })
+                guard let (dir, id) = GrokBuildMonitor.session(
+                    id: sessionID, among: sessions,
                     rowID: { RemoteIdentity.sessionID(hostID: hostID, home: home, localID: $0) })
-            else { continue }
-            found.append((home, dir))
+                else { continue }
+                found.append((home, sessions, dir, id))
+            }
+            guard found.count == 1, let (home, sessions, dir, id) = found.first else { return nil }
+            // Built from the names, not from the mirror path, which the file
+            // system may have spelled differently (/var against /private/var).
+            let cwdName = dir.deletingLastPathComponent().lastPathComponent
+            let directory = (home.hasSuffix("/") ? String(home.dropLast()) : home)
+                + "/.grok/sessions/\(cwdName)/\(dir.lastPathComponent)"
+            let events = dir.appendingPathComponent("events.jsonl")
+            guard RemoteStateVouch.readsGrokPrompt(read, home: home, directory: directory),
+                  let size = (try? FileManager.default.attributesOfItem(atPath: events.path))?[.size] as? Int
+            else { return nil }
+            return (sessions.waiting(in: dir, id: id),
+                    RemoteEventsAnchor(path: directory + "/events.jsonl", size: size))
         }
-        guard found.count == 1, let (home, dir) = found.first else { return nil }
-        let events = dir.appendingPathComponent("events.jsonl")
-        guard let size = (try? FileManager.default.attributesOfItem(atPath: events.path))?[.size] as? Int
-        else { return nil }
-        // Built from the names, not from the mirror path, which the file
-        // system may have spelled differently (/var against /private/var).
-        let cwdName = dir.deletingLastPathComponent().lastPathComponent
-        let path = (home.hasSuffix("/") ? String(home.dropLast()) : home)
-            + "/.grok/sessions/\(cwdName)/\(dir.lastPathComponent)/events.jsonl"
-        return (GrokBuildMonitor.pendingPrompt(dir: dir), RemoteEventsAnchor(path: path, size: size))
     }
 }

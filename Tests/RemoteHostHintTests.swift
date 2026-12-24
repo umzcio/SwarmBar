@@ -19,7 +19,7 @@ struct RemoteHostHintTests {
     private static func process(_ comm: String, user: String) -> RemoteProcessRecord {
         RemoteProcessRecord(
             pid: 100, ppid: 1, user: user, comm: comm, args: comm, cwd: "/home/dev/work", tty: "pts/1",
-            pane: nil, open: [], openFailed: false, screen: nil)
+            pane: nil, open: [], openFailed: false)
     }
 
     private static func probe(
@@ -31,8 +31,8 @@ struct RemoteHostHintTests {
             user: user, euid: user == "root" ? 0 : 1000, sudoOK: sudo,
             homes: homes.map { RemoteHome(path: $0, user: $0 == "/root" ? "root" : "dev") },
             processes: processes,
-            tools: Dictionary(uniqueKeysWithValues: homes.map { ($0, tools) }),
-            installed: Dictionary(uniqueKeysWithValues: homes.map { ($0, installed) }))
+            tools: .init(Dictionary(uniqueKeysWithValues: homes.map { ($0, tools) })),
+            installed: .init(Dictionary(uniqueKeysWithValues: homes.map { ($0, installed) })))
     }
 
     // MARK: Row text
@@ -161,7 +161,7 @@ struct RemoteHostHintTests {
         #expect(HostRowText.toggleTitle(.kimiCode) == "Kimi Code approvals")
         #expect(HostRowText.toggleTitle(.bearCode) == "BearCode approvals")
         #expect(HostRowText.toggleTitle(.openCode) == "OpenCode approvals")
-        #expect(HostRowText.toggleTitle(.codex) == "Codex keystroke answers")
+        #expect(HostRowText.toggleTitle(.codex) == "Codex approvals")
         #expect(HostRowText.toggleTitle(.grokBuild) == "Grok Build keystroke answers")
         #expect(HostRowText.toggleTitle(.antigravity) == "Antigravity keystroke answers")
     }
@@ -175,7 +175,7 @@ struct RemoteHostHintTests {
     }
 
     @Test func approvalsToggleWritesApprovalsOffThroughTheRegistry() {
-        let defaults = UserDefaults(suiteName: "test-\(UUID())")!
+        let defaults = TestPreferences()
         let registry = RemoteHostRegistry(defaults: defaults)
         let host = RemoteHost(alias: "devbox")
         registry.upsert(host)
@@ -193,7 +193,7 @@ struct RemoteHostHintTests {
     // MARK: Unreachable since
 
     @Test func storeRecordsWhenAnOutageBegan() {
-        let store = SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+        let store = SessionStore(defaults: TestPreferences())
         let t0 = Self.now, t1 = t0.addingTimeInterval(60), t2 = t0.addingTimeInterval(600)
         store.noteRemoteReachability(host: "alpha", .reachable, now: t0)
         #expect(store.remoteUnreachableSince["alpha"] == nil)
@@ -217,8 +217,8 @@ struct RemoteHostHintTests {
     // MARK: Check again
 
     @MainActor private final class Rig {
-        let store = SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
-        let registry = RemoteHostRegistry(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+        let store = SessionStore(defaults: TestPreferences())
+        let registry = RemoteHostRegistry(defaults: TestPreferences())
         let supervisor: RemoteMonitorSupervisor
 
         init() {
@@ -262,21 +262,60 @@ struct RemoteHostHintTests {
 
     @Test func removalNoteSaysWhatHappenedOnTheHost() {
         typealias Cleanup = RemoteMonitorSupervisor.Cleanup
+        let every = RemoteHost(alias: "devbox"), login = RemoteHost(alias: "devbox", watchAs: .loginUser)
         let notes = [
-            HostRowText.removalNote(name: "devbox", .cleaned(kept: [])),
-            HostRowText.removalNote(name: "devbox", .cleaned(kept: ["/root/.swarmbar", "/etc/sudoers.d/swarmbar"])),
-            HostRowText.removalNote(name: "devbox", .shared),
-            HostRowText.removalNote(name: "devbox", .failed("it couldn't be reached")),
-        ]
+            Cleanup.cleaned(kept: []), .cleaned(kept: ["/root/.swarmbar"]),
+            .cleaned(kept: ["/root/.swarmbar", "/etc/sudoers.d/swarmbar"]),
+            .cleaned(kept: ["/usr/local/lib/swarmbar-helper"]), .shared, .failed("it couldn't be reached"),
+        ].map { HostRowText.removalNote(every, $0, rootFiles: .there) }
+        // Root's helper, or the rule that runs it, stays in force until
+        // someone deletes it, so a note that leaves either says how.
+        let byHand = " If no other SwarmBar watches it, delete SwarmBar's root helper and sudo rule "
+            + "by running this on the host: sudo rm -f /usr/local/lib/swarmbar-helper /etc/sudoers.d/swarmbar"
         #expect(notes[0] == "Removed devbox. SwarmBar's helper and its files are gone from it. "
             + "Any .backup-swarmbar copies of your configs are still there.")
-        #expect(notes[1] == "Removed devbox. SwarmBar cleared what it could from it. "
-            + "Left in place: /root/.swarmbar, /etc/sudoers.d/swarmbar.")
-        #expect(notes[2] == "Removed devbox from this Mac. Another SwarmBar is still connected to it, "
-            + "so its files there were left in place.")
-        #expect(notes[3] == "Removed devbox from this Mac, but SwarmBar's files may still be on it: "
-            + "it couldn't be reached.")
+        #expect(notes[1] == "Removed devbox. SwarmBar cleared what it could from it. Left in place: /root/.swarmbar.")
+        #expect(notes[2] == "Removed devbox. SwarmBar cleared what it could from it. "
+            + "Left in place: /root/.swarmbar, /etc/sudoers.d/swarmbar." + byHand)
+        #expect(notes[3] == "Removed devbox. SwarmBar cleared what it could from it. "
+            + "Left in place: /usr/local/lib/swarmbar-helper." + byHand)
+        #expect(notes[4] == "Removed devbox from this Mac. Another SwarmBar is still connected to it, "
+            + "so its files there were left in place." + byHand)
+        #expect(notes[5] == "Removed devbox from this Mac, but SwarmBar's files may still be on it: "
+            + "it couldn't be reached." + byHand)
         #expect(!notes.joined().contains("\u{2014}"))
+
+        // Watched as just the login user, the helper is that account's own.
+        let ownByHand = " If no other SwarmBar watches it, delete SwarmBar's helper "
+            + "by running this on the host: rm -f ~/.swarmbar/swarmbar-helper"
+        #expect(HostRowText.removalNote(login, .cleaned(kept: []), rootFiles: .absent) == notes[0])
+        #expect(HostRowText.removalNote(login, .failed("it didn't answer"), rootFiles: .absent)
+            == "Removed devbox from this Mac, but SwarmBar's files may still be on it: it didn't answer." + ownByHand)
+        #expect(HostRowText.removalNote(login, .shared, rootFiles: .absent).hasSuffix(ownByHand))
+        #expect(HostRowText.removalNote(login, .cleaned(kept: ["/home/u/.swarmbar/swarmbar-helper"]), rootFiles: .absent)
+            == "Removed devbox. SwarmBar cleared what it could from it. "
+                + "Left in place: /home/u/.swarmbar/swarmbar-helper." + ownByHand)
+
+        // Switched to the login user since, it still has root's, or may.
+        #expect(HostRowText.removalNote(login, .cleaned(kept: ["/usr/local/lib/swarmbar-helper"]), rootFiles: .there) == notes[3])
+        #expect(HostRowText.removalNote(login, .cleaned(kept: [], rootUnknown: true), rootFiles: .unknown)
+            == "Removed devbox. SwarmBar cleared what it could from it. "
+                + "It can't tell whether root's helper is still there." + byHand)
+        #expect(HostRowText.removalNote(login, .cleaned(kept: ["/home/u/.swarmbar"], rootUnknown: true), rootFiles: .unknown)
+            == "Removed devbox. SwarmBar cleared what it could from it. Left in place: /home/u/.swarmbar. "
+                + "It can't tell whether root's helper is still there." + byHand)
+        // Nothing done there leaves that account's own helper as well.
+        let bothByHand = " If no other SwarmBar watches it, delete SwarmBar's helpers and sudo rule by running this on "
+            + "the host: rm -f ~/.swarmbar/swarmbar-helper; sudo rm -f /usr/local/lib/swarmbar-helper /etc/sudoers.d/swarmbar"
+        for known in [RemoteMonitorSupervisor.RootFiles.there, .unknown] {
+            for cleanup in [Cleanup.shared, .failed("it couldn't be reached")] {
+                #expect(HostRowText.removalNote(login, cleanup, rootFiles: known).hasSuffix(bothByHand))
+            }
+        }
+        // The command is SwarmBar's own words whatever the host said.
+        let said = HostRowText.removalNote(
+            every, .cleaned(kept: ["/etc/sudoers.d/swarmbar; id", "/etc/sudoers.d/swarmbar"]), rootFiles: .there)
+        #expect(said.hasSuffix(byHand))
     }
 
     @Test func wizardLookIsAdoptedForTheHostItNames() {

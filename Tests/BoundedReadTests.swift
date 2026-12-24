@@ -96,4 +96,129 @@ struct BoundedReadTests {
             hole: Self.gigabyte, tail: summary(huge, "/tmp/proj-huge"))
         #expect(GrokBuildMonitor.discover(root: root, now: .now).map(\.projectName) == ["proj-small"])
     }
+
+    // MARK: - The end of a file
+
+    /// The same lines ClaudeCodeMonitor.tail gives, for every shape a log's
+    /// end comes in, each stretch drawn from the budget once.
+    @Test func aTailIsTheWholeLinesAFileEndsIn() throws {
+        let file = try makeDir().appendingPathComponent("log.jsonl")
+        let window = ClaudeCodeMonitor.tailBytes, most = ClaudeCodeMonitor.maxTailBytes
+        func line(_ bytes: Int) -> String { "{" + String(repeating: "x", count: bytes - 3) + "}\n" }
+        // Each with the bytes it takes to find them: all of a file no longer
+        // than the first window, that window, or as many twice over as a
+        // last line that is longer calls for.
+        let shapes: [(text: String, cost: Int)] = [
+            ("", 0),
+            ("no line break", 13),
+            (line(100), 100),
+            (line(100) + line(60), 160),
+            (line(window) + line(100), window),
+            (String(repeating: line(100), count: 2000), window),
+            (String(repeating: line(100), count: 2000) + "{\"half", window),
+            (line(100) + line(3 * window), 3 * window + 100),
+            (String(repeating: line(100), count: 9000) + line(3 * window), 4 * window),
+        ]
+        for (text, cost) in shapes {
+            try Data(text.utf8).write(to: file)
+            let budget = BoundedRead.Budget(bytes: 100_000_000)
+            guard case .data(let tail) = BoundedRead.tail(of: file, budget: budget) else {
+                Issue.record("\(text.utf8.count) bytes not read"); continue
+            }
+            #expect(String(decoding: tail, as: UTF8.self) == ClaudeCodeMonitor.tail(of: file) ?? "")
+            #expect(100_000_000 - budget.remaining == cost)
+            // One byte short is too few, and what was read of it by then was
+            // not looked at either.
+            if cost > 0, case .overBudget = BoundedRead.tail(of: file, budget: BoundedRead.Budget(bytes: cost - 1)) {} else {
+                #expect(cost == 0)
+            }
+        }
+        // No line break within reach, however far back it was looked for.
+        try Data(repeating: 0x61, count: 2 * most).write(to: file)
+        let budget = BoundedRead.Budget(bytes: 100_000_000)
+        guard case .unreadable = BoundedRead.tail(of: file, budget: budget) else { Issue.record("read"); return }
+        #expect(100_000_000 - budget.remaining == most)
+    }
+
+    @Test func aTailIsOnlyReadOfAFile() throws {
+        let dir = try makeDir()
+        let fifo = dir.appendingPathComponent("fifo")
+        #expect(mkfifo(fifo.path, 0o600) == 0)
+        // Opening one for reading waits for a writer that never comes.
+        for path in [fifo, dir, dir.appendingPathComponent("absent")] {
+            guard case .unreadable = BoundedRead.tail(of: path) else { Issue.record("\(path.lastPathComponent)"); continue }
+        }
+        let huge = dir.appendingPathComponent("huge")
+        try writeSparse(huge, hole: Self.gigabyte, tail: "\n{\"type\":\"last\"}\n")
+        guard case .data(let tail) = BoundedRead.tail(of: huge) else { Issue.record("a sparse file"); return }
+        #expect(tail == Data("{\"type\":\"last\"}\n".utf8))
+    }
+
+    @Test func recordsComeNewestFirstAndNothingElseDoes() {
+        func records(_ text: String) -> [String] {
+            // As a slice too, which is how a tail comes.
+            let slice = Data(("junk" + text).utf8).dropFirst(4)
+            let whole = BoundedRead.Records(Data(text.utf8)).map { String(decoding: $0, as: UTF8.self) }
+            #expect(BoundedRead.Records(slice).map { String(decoding: $0, as: UTF8.self) } == whole)
+            return whole
+        }
+        let one = "{\"type\":\"number one\"}", two = "{\"type\":\"number two\"}"
+        for text in [one + "\n" + two, one + "\n" + two + "\n", "\n\n" + one + "\n\n\n" + two + "\n\n",
+                     one + "\n1\n{}\n[1,2,3,4,5,6,7,8,9]\n" + two + "\nnot a record at all\n"] {
+            #expect(records(text) == [two, one])
+        }
+        #expect(records("").isEmpty && records("\n\n").isEmpty)
+        #expect(records(one + "\r\n") == [one + "\r"])
+    }
+
+    // MARK: - JSON and names
+
+    @Test func jsonIsParsedOnlyWhereItCostsWhatItWeighs() {
+        func isRead(_ text: String) -> Bool { BoundedRead.json(Data(text.utf8)) != nil }
+        func object(_ keys: Int, _ bytes: Int = 6) -> String {
+            "{" + (0..<keys).map { "\"" + String(repeating: "k", count: bytes - 5) + "\(10_000 + $0)\":0" }.joined(separator: ",") + "}"
+        }
+        #expect(isRead(object(BoundedRead.maxKeys)) && !isRead(object(BoundedRead.maxKeys + 1)))
+        #expect(!isRead("[" + object(BoundedRead.maxKeys / 2) + "," + object(BoundedRead.maxKeys / 2 + 1) + "]"))
+        #expect(isRead(object(2, BoundedRead.maxKeyBytes)) && !isRead(object(2, BoundedRead.maxKeyBytes + 1)))
+        let long = 1000, fit = BoundedRead.maxAllKeyBytes / long
+        #expect(isRead(object(fit, long)) && !isRead(object(fit + 1, long)))
+        func nested(_ levels: Int) -> String {
+            String(repeating: "[", count: levels) + String(repeating: "]", count: levels)
+        }
+        #expect(isRead(nested(BoundedRead.maxDepth)) && !isRead(nested(BoundedRead.maxDepth + 1)))
+        #expect(isRead("[" + Array(repeating: nested(BoundedRead.maxDepth - 1), count: 50).joined(separator: ",") + "]"))
+
+        // Text that is JSON itself counts for nothing: a file full of keys
+        // and brackets is what an agent writes all day.
+        let file = String(repeating: #"{\"key\":[1,{\"other\\\"\":2}],"#, count: 3000)
+        // (Six backslashes in each, which reading it takes away.)
+        #expect((BoundedRead.json(Data("{\"content\":\"\(file)\"}".utf8)) as? [String: String])?["content"]?.utf8.count
+            == file.utf8.count - 3000 * 6)
+        // A string that ends in a backslash still ends.
+        #expect(!isRead("{\"a\":\"\\\\\"," + object(BoundedRead.maxKeys).dropFirst()))
+
+        // One that never closes is not even handed over: the parser would
+        // refuse it, at more than it takes to read a good one.
+        for text in ["{", "{\"a\":1", "{\"a", "[[1]", "{\"a\":\"\\\"}"] {
+            #expect(!BoundedRead.isSafeToParse(Data(text.utf8)), "\(text)")
+        }
+        #expect(!isRead("") && !isRead("nonsense"))
+        // Nor is one that is not UTF-8, whose keys would not be seen.
+        for encoding in [String.Encoding.utf16LittleEndian, .utf16BigEndian, .utf32LittleEndian] {
+            let data = object(3).data(using: encoding)!
+            #expect((try? JSONSerialization.jsonObject(with: data)) != nil, "what this is there to stop")
+            #expect(BoundedRead.json(data) == nil)
+        }
+    }
+
+    @Test func aNameIsOnlySoLong() {
+        let name = String(repeating: "n", count: BoundedRead.maxNameBytes)
+        #expect(BoundedRead.name(name) == name && BoundedRead.name(name + "n") == nil)
+        // By bytes, which is what a run of marks has many of.
+        #expect(BoundedRead.name("e" + String(repeating: "\u{301}", count: 200)) == nil)
+        #expect(BoundedRead.name(nil) == nil && BoundedRead.name(7) == nil)
+        let path = "/" + String(repeating: "p", count: BoundedRead.maxPathBytes - 1)
+        #expect(BoundedRead.path(path) == path && BoundedRead.path(path + "p") == nil)
+    }
 }

@@ -32,6 +32,9 @@ struct SessionRow: View {
                         Text(badge)
                             .swarmFont(.meta)
                             .foregroundStyle(.tertiary)
+                            // Middle, so the account and the host both show.
+                            .lineLimit(1)
+                            .truncationMode(.middle)
                             .padding(.horizontal, 4)
                             .padding(.vertical, 1)
                             .background(.quaternary, in: RoundedRectangle(cornerRadius: 3))
@@ -50,9 +53,12 @@ struct SessionRow: View {
                         .swarmFont(.metaEmphasis)
                         .foregroundStyle(session.status.tint)
                     if let account = session.accountLabel {
+                        // One line: every hook can bring another, and one
+                        // that wrapped moved the rows below.
                         Text(account)
                             .swarmFont(.captionEmphasis)
                             .foregroundStyle(.tertiary)
+                            .lineLimit(1)
                     }
                     Spacer(minLength: 0)
                 }

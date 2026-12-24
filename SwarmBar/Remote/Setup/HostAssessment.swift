@@ -35,18 +35,27 @@ struct HostAssessment: Equatable, Sendable {
     static let rootViewMissingReason =
         "SwarmBar couldn't look at every user's sessions on this host. Check again."
     static let processesFailedReason = "SwarmBar couldn't list the processes on this host. Check again."
+    /// A watched home was reported in a way that can't be used
+    /// (ProbeResult.homesLeftOut), or none was reported at all. It was not
+    /// looked at, which must not read as nothing to do there.
+    static let homesLeftOutReason = "SwarmBar couldn't read every home on this host. Check again."
     static let noAgents = "No agents running"
     /// ps failed on the host. Not "No agents running": could not look is
     /// not the same as nothing there.
     static let processesUnknown = "Couldn't list running agents"
 
     /// The tools whose approvals need something installed on the host.
-    /// Codex and Grok are answered with keystrokes and Antigravity is walked
-    /// by label, so nothing is installed for them.
+    /// Codex, Grok and Antigravity are answered in their own prompt, or by
+    /// Codex's own server, so nothing is installed for them.
     static let toolsWithBridges: [AgentTool] = [.claudeCode, .kimiCode, .bearCode, .openCode]
 
     static func missingBridgeReason(_ tool: AgentTool) -> String {
         "\(tool.label) approvals not set up"
+    }
+
+    /// The bridge is in place and is not the one this build bundles.
+    static func outdatedBridgeReason(_ tool: AgentTool) -> String {
+        "\(tool.label) approvals out of date"
     }
 
     static func unreadableBridgeReason(_ tool: AgentTool) -> String {
@@ -58,10 +67,11 @@ struct HostAssessment: Equatable, Sendable {
     /// `failure` is why a probe failed: the login user's, or root's after
     /// the login user's worked. `watchAs` is the user's pick, nil until they
     /// make one. `helperSHA256` is this build's helper, which an installed
-    /// root helper must match.
+    /// root helper must match, and `bridges` its bridge files, which the
+    /// ones on the host must.
     static func assess(
         user: ProbeResult?, root: ProbeResult?, failure: HostProblem?, watchAs: WatchAs?,
-        helperSHA256: String? = HelperInstaller.bundledDigest
+        helperSHA256: String? = HelperInstaller.bundledDigest, bridges: BundledBridges? = .inApp
     ) -> HostAssessment {
         guard let user else {
             return HostAssessment(status: .cantConnect(failure ?? .other("No answer from the host")),
@@ -76,7 +86,7 @@ struct HostAssessment: Equatable, Sendable {
             suggested = nil
         } else if user.sudoOK {
             suggested = .everyUser
-        } else if user.processes.allSatisfy({ $0.user == user.user }) {
+        } else if user.processes.allSatisfy({ $0.isRun(by: user.user) }) {
             suggested = .loginUser
         } else {
             suggested = nil
@@ -115,23 +125,29 @@ struct HostAssessment: Equatable, Sendable {
             reasons.insert(pickReason, at: 0)
         }
         if judgeTools {
+            // Exactly the homes the plan covers, so each reason is one that
+            // setting the host up can clear. A root login sees every home
+            // and, watched as itself, sets up only its own.
+            let homes = chosen == .loginUser ? effective.homes.filter { $0.isOwned(by: user.user) } : effective.homes
             for tool in toolsWithBridges {
-                if let reason = bridgeReason(tool, in: effective) { reasons.append(reason) }
+                reasons += bridgeReasons(tool, in: homes, of: effective, bundled: bridges)
             }
+            // None listed is none looked at, never none with anything to do.
+            if homes.isEmpty || (effective.homesLeftOut && chosen != .loginUser) { reasons.append(homesLeftOutReason) }
         }
         // Under the narrow rule the root view came from root's installed
-        // helper, which says what it is. Unreadable (root's 700 file, seen
+        // helper, which says what it is, and the plan is made from that same
+        // word, so the two never disagree. Without one there is only what
+        // the login user can see, where unreadable (root's 700 file, seen
         // without sudo) is unknown, not stale.
         if chosen == .everyUser && !user.sudoOK {
-            let installed = [root?.selfSHA256]
-                + user.helper.filter { $0.path == HelperLaunch.rootHelperPath }.map(\.sha256)
-            if installed.contains(where: { $0 != nil && $0 != helperSHA256 }) {
-                reasons.append(HelperInstaller.updateNeedsSetupMessage)
-            }
+            let seen = user.helper.filter { $0.path == HelperLaunch.rootHelperPath }.compactMap(\.sha256)
+            let stale = root.map { !$0.hasRootHelper(helperSHA256) } ?? seen.contains { $0 != helperSHA256 }
+            if stale { reasons.append(HelperInstaller.updateNeedsSetupMessage) }
         }
 
         let hidden: Int? = !processesKnown ? nil
-            : chosen == .loginUser ? user.processes.filter { $0.user != user.user }.count : 0
+            : chosen == .loginUser ? user.processes.count { !$0.isRun(by: user.user) } : 0
         return HostAssessment(
             status: reasons.isEmpty ? .ready : .needsSetup(reasons),
             suggestedWatchAs: suggested,
@@ -140,21 +156,31 @@ struct HostAssessment: Equatable, Sendable {
     }
 
     /// Why a tool's approvals are not ready in any watched home, if they
-    /// are not: its bridge is missing, or a config that would say is
-    /// unreadable.
-    private static func bridgeReason(_ tool: AgentTool, in probe: ProbeResult) -> String? {
-        var unreadable = false
-        for home in probe.homes {
-            let tools = { (names: [String]?) in (names ?? []).compactMap(ProbeResult.tool(named:)) }
-            guard tools(probe.tools[home.path]).contains(tool),
-                  !tools(probe.installed[home.path]).contains(tool) else { continue }
-            if tools(probe.installedUnknown[home.path]).contains(tool) {
+    /// are not: its bridge is missing, which setting the host up puts right
+    /// with everything else here, or a config that would say is unreadable,
+    /// or the bridge file is some other version's.
+    ///
+    /// The last is judged by the hash the probe reports. Only presence was
+    /// once, so a fixed script or plugin never reached a host that had the
+    /// old one. A file that was unreadable or not reported is not old.
+    private static func bridgeReasons(
+        _ tool: AgentTool, in homes: [RemoteHome], of probe: ProbeResult, bundled: BundledBridges?
+    ) -> [String] {
+        let tools = { (names: [String]?) in (names ?? []).compactMap(ProbeResult.tool(named:)) }
+        let current = bundled?.sha256(for: tool)
+        var unreadable = false, outdated = false
+        for home in homes where tools(probe.tools[home.path]).contains(tool) {
+            if tools(probe.installed[home.path]).contains(tool) {
+                let path = BundledBridges.path(for: tool, home: home.path)
+                let there = probe.bridges?[home.path]?.first { $0.path == path }?.sha256
+                if let there, let current, there != current { outdated = true }
+            } else if tools(probe.installedUnknown[home.path]).contains(tool) {
                 unreadable = true
             } else {
-                return missingBridgeReason(tool)
+                return [missingBridgeReason(tool)]
             }
         }
-        return unreadable ? unreadableBridgeReason(tool) : nil
+        return (unreadable ? [unreadableBridgeReason(tool)] : []) + (outdated ? [outdatedBridgeReason(tool)] : [])
     }
 
     /// "3 Claude Code, 1 Kimi Code, 1 Grok Build": counts in AgentTool

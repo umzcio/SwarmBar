@@ -28,9 +28,13 @@ import Foundation
 /// of that the answer is "may be": a file past the ceiling, a line past its
 /// own, a line that does not parse, a NUL (a hole in a remote mirror where
 /// the helper shipped nothing, or the mirror trimmed before this read it),
-/// a read that fails, or a pass that ran out of its byte budget. Progress
+/// a read that fails, or a pass that ran out of its budget. Progress
 /// already made is kept, so a spent budget only puts the answer off to a
 /// later pass.
+///
+/// On its way through it also notes the reviewer each turn_context names,
+/// which CodexMonitor.latestReviewer would otherwise look for backwards
+/// through the same bytes every time the file grew.
 enum CodexCellLedger {
     /// Past this a rollout is not read for cells, and a row on it never
     /// offers Approve. The largest seen on the machine where this was
@@ -38,24 +42,78 @@ enum CodexCellLedger {
     nonisolated static let maxFileBytes: UInt64 = 2 << 30
     /// A single line longer than this cannot be weighed.
     nonisolated static let maxLineBytes = 64 << 20
-    /// What one discovery pass, or one press, may read for cells in all.
+    /// What one discovery pass, or one press, may read of its rollouts in
+    /// all, past the tail and head each keeps cached.
     nonisolated static let passBudgetBytes = 256 << 20
+    /// How long it may go on starting to read more. A pass over an honest
+    /// home takes a fraction of a second.
+    nonisolated static let passBudgetSeconds: TimeInterval = 5
     /// Cells and pending waits held per file. A rollout holding more is
     /// "may be" for good.
     nonisolated static let maxTrackedIDs = 4096
     private nonisolated static let chunkBytes = 1 << 20
 
-    /// Bytes a pass may still read. Shared by every file of one pass.
+    /// What a pass may still read, in bytes and in time. Shared by every
+    /// file of one pass, for the ledger and for everything else CodexMonitor
+    /// reads. The first window of a rollout's tail and of its head, which
+    /// every rollout has, costs only the time.
+    ///
+    /// The time is there because bytes do not bound it. A megabyte of records
+    /// takes anything from a hundredth of a second to most of one to parse,
+    /// as whoever wrote them likes, and a host's homes are read one after
+    /// another: one home's pass is what every other home waits for. It is
+    /// looked at before each read and not during one, so what a single read
+    /// can cost is held to its size as well (CodexRecord,
+    /// CodexMonitor.minRecordBytes).
+    ///
+    /// The clock starts at the first read and not when the pass does. Before
+    /// that a pass on this Mac asks lsof which rollouts are open and walks
+    /// the directory. Counted in, a look that took longer than the time there
+    /// is (lsof waits on a share that cannot be reached) left every pass
+    /// none to read with, and no session here ever said what it was doing.
     final class Budget: @unchecked Sendable {
         private let lock = NSLock()
+        private let bytes: Int
         private var remaining: Int
+        private let seconds: TimeInterval
+        private let uptime: @Sendable () -> TimeInterval
+        /// When the time is up, once the clock has started.
+        private var deadline: TimeInterval?
 
-        nonisolated init(bytes: Int = CodexCellLedger.passBudgetBytes) {
+        /// `uptime` is the time this Mac has been awake, so a pass that a
+        /// sleep interrupts does not wake up out of time.
+        nonisolated init(
+            bytes: Int = CodexCellLedger.passBudgetBytes, seconds: TimeInterval = CodexCellLedger.passBudgetSeconds,
+            uptime: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+        ) {
+            self.bytes = bytes
             remaining = bytes
+            self.seconds = seconds
+            self.uptime = uptime
         }
 
-        /// Takes `wanted` bytes if they are all left, else nothing.
+        /// What has been taken so far.
+        nonisolated var spent: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return bytes - remaining
+        }
+
+        /// Whether another read may start. Asked before each, so the first
+        /// to ask starts the clock.
+        nonisolated var hasTime: Bool {
+            let now = uptime()
+            lock.lock()
+            defer { lock.unlock() }
+            let end = deadline ?? now + seconds
+            deadline = end
+            return now < end
+        }
+
+        /// Takes `wanted` bytes if they are all left and there is time to
+        /// read them, else nothing.
         nonisolated func take(_ wanted: Int) -> Bool {
+            guard hasTime else { return false }
             lock.lock()
             defer { lock.unlock() }
             guard wanted <= remaining else { return false }
@@ -70,6 +128,9 @@ enum CodexCellLedger {
         /// Where the next unread line starts.
         var offset: UInt64
         var cells = CodexSessionParser.CodeModeCells()
+        /// The reviewer named by the newest turn_context before `offset`
+        /// that names one.
+        var reviewer: String?
         /// Something was met that can never be weighed in this file.
         var poisoned = false
         /// The file's first bytes and the bytes just before `offset`, as
@@ -86,7 +147,7 @@ enum CodexCellLedger {
     private nonisolated static let anchorBytes = 256
 
     /// `count` bytes at `offset`, or nil when they cannot all be read.
-    private nonisolated static func bytes(_ fd: Int32, at offset: UInt64, count: Int) -> [UInt8]? {
+    nonisolated static func bytes(_ fd: Int32, at offset: UInt64, count: Int) -> [UInt8]? {
         var out = [UInt8](repeating: 0, count: count)
         guard count > 0 else { return out }
         let got = out.withUnsafeMutableBytes { pread(fd, $0.baseAddress, count, off_t(offset)) }
@@ -107,6 +168,28 @@ enum CodexCellLedger {
 
     private nonisolated static let store = Store()
 
+    /// What earlier passes read of the file open at `fd`, or nil when they
+    /// read nothing or the file has since been rewritten under its name.
+    private nonisolated static func known(_ path: String, fd: Int32, info: stat) -> Entry? {
+        store.lock.lock()
+        let entry = store.entries[path]
+        store.lock.unlock()
+        guard let entry, entry.device == UInt64(bitPattern: Int64(info.st_dev)), entry.inode == UInt64(info.st_ino),
+              entry.offset > UInt64(info.st_size) || stillHolds(entry, fd: fd)
+        else { return nil }
+        return entry
+    }
+
+    /// Where the lines earlier passes did not reach start in the file open at
+    /// `fd`, and the reviewer the newest turn_context before them names. Nil
+    /// when nothing was read. Reads only what shows the file is the same.
+    nonisolated static func reviewerSoFar(
+        in file: URL, fd: Int32, info: stat
+    ) -> (reviewer: String?, unreadFrom: Int)? {
+        guard let entry = known(file.path, fd: fd, info: info), entry.offset <= UInt64(info.st_size) else { return nil }
+        return (entry.reviewer, Int(entry.offset))
+    }
+
     /// Whether `file` may have a code-mode cell running: true unless every
     /// complete line of it has been read and no cell is left running.
     nonisolated static func mayHaveRunningCell(_ file: URL, budget: Budget) -> Bool {
@@ -122,17 +205,8 @@ enum CodexCellLedger {
         let inode = UInt64(info.st_ino)
         guard size <= maxFileBytes else { return true }
 
-        store.lock.lock()
-        var entry = store.entries[path]
-        store.lock.unlock()
-        if let known = entry, known.device != device || known.inode != inode {
-            entry = nil
-        }
         let fd = handle.fileDescriptor
-        if let known = entry, known.offset <= size, !stillHolds(known, fd: fd) {
-            entry = nil
-        }
-        var current = entry ?? Entry(device: device, inode: inode, offset: 0)
+        var current = known(path, fd: fd, info: info) ?? Entry(device: device, inode: inode, offset: 0)
         // Shorter than what was read: a mirror being trimmed in place. What
         // was read came from the same append-only rollout, so it is kept,
         // but nothing is said until the file is whole again.
@@ -187,7 +261,10 @@ enum CodexCellLedger {
         while position < size {
             let wanted = Int(min(UInt64(chunkBytes), size - position))
             guard budget.take(wanted) else { return false }
-            guard let chunk = try? handle.read(upToCount: wanted), !chunk.isEmpty else { return false }
+            // Foundation's copy goes at once, not at the end of the pass,
+            // which may read a quarter of a gigabyte.
+            guard let chunk = autoreleasepool(invoking: { try? handle.read(upToCount: wanted) }), !chunk.isEmpty
+            else { return false }
             position += UInt64(chunk.count)
             pending.append(contentsOf: chunk)
 
@@ -203,7 +280,7 @@ enum CodexCellLedger {
                         break
                     }
                     let line = UnsafeRawBufferPointer(rebasing: raw[lineStart..<newline])
-                    switch weigh(line, into: &entry.cells) {
+                    switch weigh(line, into: &entry) {
                     case .weighed:
                         lineStart = newline + 1
                         entry.offset += UInt64(line.count + 1)
@@ -249,31 +326,50 @@ enum CodexCellLedger {
     }
 
     private nonisolated static func weigh(
-        _ line: UnsafeRawBufferPointer, into cells: inout CodexSessionParser.CodeModeCells
+        _ line: UnsafeRawBufferPointer, into entry: inout Entry
     ) -> LineOutcome {
         if let nul = index(of: 0, in: line, from: 0) { return .hole(at: nul) }
+        if contains(turnContextMarker, in: line), let reviewer = reviewer(in: line) { entry.reviewer = reviewer }
         guard mayCarryCell(line) else { return .weighed }
-        guard let record = (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any]
-        else { return .unreadable }
-        if record["type"] as? String == "response_item",
-           let payload = record["payload"] as? [String: Any] {
-            cells.apply(payload)
+        // What a record is parsed into goes with it, not at the end of the
+        // pass: it takes seven times the room of one that lists small values.
+        return autoreleasepool {
+            guard let record = CodexRecord.parse(line) else { return .unreadable }
+            if record["type"] as? String == "response_item",
+               let payload = record["payload"] as? [String: Any] {
+                entry.cells.apply(payload)
+            }
+            return .weighed
         }
-        return .weighed
     }
 
     private nonisolated static let markers: [[UInt8]] = [Array("Script ".utf8), Array("cell_id".utf8)]
 
-    private nonisolated static func mayCarryCell(_ line: UnsafeRawBufferPointer) -> Bool {
-        guard let base = line.baseAddress, !line.isEmpty else { return false }
-        return markers.contains { marker in
-            marker.withUnsafeBytes { needle in
-                memmem(base, line.count, needle.baseAddress, needle.count) != nil
-            }
+    /// In every turn_context record. Quoted in another record's text it
+    /// carries a backslash before each quote, so few other lines hold it.
+    nonisolated static let turnContextMarker = Array("\"turn_context\"".utf8)
+
+    /// The reviewer `line` names when it is a turn_context that names one.
+    /// Cut short, past any real name, since it is kept for as long as the
+    /// rollout is.
+    nonisolated static func reviewer(in line: some Collection<UInt8>) -> String? {
+        autoreleasepool {
+            CodexSessionParser.reviewer(inTurnContext: Substring(String(decoding: line, as: UTF8.self)))
+                .map { String(decoding: $0.utf8.prefix(64), as: UTF8.self) }
         }
     }
 
-    private nonisolated static func index(of byte: UInt8, in raw: UnsafeRawBufferPointer, from start: Int) -> Int? {
+    private nonisolated static func mayCarryCell(_ line: UnsafeRawBufferPointer) -> Bool {
+        markers.contains { contains($0, in: line) }
+    }
+
+    nonisolated static func contains(_ marker: [UInt8], in raw: UnsafeRawBufferPointer) -> Bool {
+        guard let base = raw.baseAddress, !raw.isEmpty else { return false }
+        return marker.withUnsafeBytes { memmem(base, raw.count, $0.baseAddress, $0.count) != nil }
+    }
+
+    /// Where `byte` first stands in `raw` at or after `start`.
+    nonisolated static func index(of byte: UInt8, in raw: UnsafeRawBufferPointer, from start: Int) -> Int? {
         guard let base = raw.baseAddress, start < raw.count else { return nil }
         guard let found = memchr(base + start, Int32(byte), raw.count - start) else { return nil }
         return base.distance(to: UnsafeRawPointer(found))

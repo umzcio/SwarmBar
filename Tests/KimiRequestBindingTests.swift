@@ -18,7 +18,7 @@ struct KimiRequestLedgerHookTests {
     private let cwd = "/nonexistent-swarmbar-test/proj"
 
     private func rig() throws -> (SessionStore, HookServer, URL) {
-        let store = SessionStore(defaults: UserDefaults(suiteName: "test-\(UUID())")!)
+        let store = SessionStore(defaults: TestPreferences())
         store.approveSettleInterval = 0
         let localHome = FileManager.default.temporaryDirectory
             .appendingPathComponent("kimi-ledger-local-\(UUID().uuidString)", isDirectory: true)

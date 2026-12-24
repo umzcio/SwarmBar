@@ -7,6 +7,10 @@ enum SetupCommand {
     static let releases = "https://github.com/umzcio/SwarmBar/releases/download"
     /// Past this the command is too long to paste into a terminal reliably.
     static let maxBlobBytes = 100 * 1024
+    /// The most file contents a command is made from. That is far more than
+    /// packs down to that limit unless it is one script many times over, and
+    /// finding out means packing it, on the main actor.
+    private static let maxContents = 2 * 1024 * 1024
 
     /// Why there is no command to show.
     enum Unavailable: Error, Equatable {
@@ -20,9 +24,9 @@ enum SetupCommand {
         var reason: String {
             switch self {
             case .helperMissing: "SwarmBar's helper is missing from the app."
-            case .nothingToRun: "There's nothing for the setup command to change on this host."
+            case .nothingToRun: "There's nothing for the setup command to change."
             case .couldNotEncode: "SwarmBar couldn't build the setup command."
-            case .tooLarge: "The setup command would be too long to paste. Let SwarmBar make the changes instead."
+            case .tooLarge: "The setup command would be too long to paste."
             }
         }
     }
@@ -38,6 +42,14 @@ enum SetupCommand {
         "This lets \(user) act as root through SwarmBar's helper. Only set this up for an account you'd trust with root."
     }
 
+    /// The setup command, and the indexes of the changes left out of it.
+    struct Command: Equatable, Sendable {
+        var text: String
+        /// Changes it would be too long to paste with. Never the helper or
+        /// the sudo rule: nothing but this command puts those in place.
+        var omitted: [Int]
+    }
+
     /// One line, run as one subshell: download the helper this version
     /// released into a fresh private directory, check its sha256, and run
     /// its `apply` on the plan. Never a fixed /tmp path, where another
@@ -50,34 +62,120 @@ enum SetupCommand {
     /// starts no process. As an argument it would sit in the process list
     /// of sudo and python for as long as sudo waits for a password, where
     /// on Linux every local account can read it.
+    ///
+    /// A plan too long for one command gets one with the helper, the rule
+    /// and the changes there is room for. It once got none, so an account
+    /// with one big config in its home could keep root's old helper, and
+    /// whatever has been fixed in it since, on the host for good.
     static func command(
         plan: SetupPlan, system: String, version: String, helperSHA256: String
-    ) -> Result<String, Unavailable> {
-        // Deflate could not bring contents past this back under the limit,
-        // so they are not encoded, packed and thrown away.
-        let contents = plan.changes.reduce(0) { total, change in
-            guard case .write(let text, _) = change.action else { return total }
-            return total + text.utf8.count
+    ) -> Result<Command, Unavailable> {
+        let sent = Set(plan.changes.indices.filter { plan.changes[$0].isSent })
+        guard plan.installHelper || plan.sudoersUser != nil || !sent.isEmpty else { return .failure(.nothingToRun) }
+        var carried = sent
+        var packed = pack(sent, of: plan, helperSHA256)
+        if case .failure(.tooLarge) = packed {
+            carried = fitting(plan) { if case .success = pack($0, of: plan, helperSHA256) { true } else { false } }
+            if plan.installHelper || plan.sudoersUser != nil || !carried.isEmpty {
+                packed = pack(carried, of: plan, helperSHA256)
+            }
         }
-        guard contents <= maxBlobBytes * 64 else { return .failure(.tooLarge(bytes: contents)) }
-        let operations = operations(plan: plan, helperSHA256: helperSHA256)
-        guard !operations.isEmpty else { return .failure(.nothingToRun) }
-        let blob = blob(operations)
-        guard !blob.isEmpty else { return .failure(.couldNotEncode) }
-        guard blob.utf8.count <= maxBlobBytes else { return .failure(.tooLarge(bytes: blob.utf8.count)) }
+        let blob: String
+        switch packed {
+        case .success(let text): blob = text
+        case .failure(let why): return .failure(why)
+        }
         let check = system == "Darwin" ? "shasum -a 256 -c -" : "sha256sum -c -"
         let sudo = plan.useSudo ? "sudo " : ""
-        return .success(
-            #"( d=$(mktemp -d) && curl -fsSL \#(helperURL(version: version)) -o "$d/swarmbar-helper.py" && "#
-                + #"echo "\#(helperSHA256)  $d/swarmbar-helper.py" | \#(check) && "#
-                + #"printf '%s\n' '\#(blob)' | \#(sudo)python3 -B "$d/swarmbar-helper.py" apply -; "#
-                + #"s=$?; rm -rf "$d"; exit $s )"#)
+        let text = #"( d=$(mktemp -d) && curl -fsSL \#(helperURL(version: version)) -o "$d/swarmbar-helper.py" && "#
+            + #"echo "\#(helperSHA256)  $d/swarmbar-helper.py" | \#(check) && "#
+            + #"printf '%s\n' '\#(blob)' | \#(sudo)python3 -I -B "$d/swarmbar-helper.py" apply -; "#
+            + #"s=$?; rm -rf "$d"; exit $s )"#
+        return .success(Command(text: text, omitted: sent.subtracting(carried).sorted()))
+    }
+
+    /// The blob for these of a plan's changes, or that it would be too long.
+    private static func pack(
+        _ changes: Set<Int>, of plan: SetupPlan, _ helperSHA256: String
+    ) -> Result<String, Unavailable> {
+        let contents = changes.reduce(0) { $0 + contentBytes(plan.changes[$1]) }
+        guard contents <= maxContents else { return .failure(.tooLarge(bytes: contents)) }
+        let blob = blob(operations(plan: plan, helperSHA256: helperSHA256, changes: changes))
+        guard !blob.isEmpty else { return .failure(.couldNotEncode) }
+        return blob.utf8.count <= maxBlobBytes ? .success(blob) : .failure(.tooLarge(bytes: blob.utf8.count))
+    }
+
+    private static func contentBytes(_ change: PlannedChange) -> Int {
+        guard case .write(let text, _) = change.action else { return 0 }
+        return text.utf8.count
+    }
+
+    /// Whether a change is in root's home or the login user's, which belong
+    /// to who is setting the host up. Any other account's is that account's
+    /// to fill, and to change at any moment.
+    private static func isOwn(_ change: PlannedChange, _ plan: SetupPlan) -> Bool {
+        change.home.map { $0.isOwned(by: "root") || plan.isLogins($0) } ?? false
+    }
+
+    /// Changes in the order they are made: those in one's own homes, then
+    /// the rest, each as planned. `apply` stops at the first that fails, as
+    /// an agent is told to, and an account can make one in its own home fail
+    /// just by changing the file.
+    private static func ownFirst(_ changes: [Int], _ plan: SetupPlan) -> [Int] {
+        changes.filter { isOwn(plan.changes[$0], plan) } + changes.filter { !isOwn(plan.changes[$0], plan) }
+    }
+
+    /// The changes to carry when `fits` says not all of them can be. They
+    /// are taken home by home, root's and the login user's own first and
+    /// then the smallest, and one there is no room for is passed over, so a
+    /// home with too much in it costs itself its place and not the homes
+    /// around it. Whatever is left is offered again once these are made.
+    ///
+    /// Asking can mean packing them all, so it is asked of twice as many at a
+    /// time for as long as they fit, then of half as many until it is down
+    /// to the one with no room. Once eight had none, there is as good as
+    /// none left.
+    private static func fitting(_ plan: SetupPlan, _ fits: (Set<Int>) -> Bool) -> Set<Int> {
+        let sent = plan.changes.indices.filter { plan.changes[$0].isSent }
+        var bytes: [ExactName: Int] = [:]
+        for index in sent {
+            bytes[ExactName(plan.changes[index].home?.path ?? ""), default: 0] += contentBytes(plan.changes[index])
+        }
+        // By place in the plan within a home, where what a change waits for
+        // comes before it.
+        let order = sent.map { index -> (Int, Int, ExactName, Int) in
+            let change = plan.changes[index], path = ExactName(change.home?.path ?? "")
+            return (isOwn(change, plan) ? 0 : 1, bytes[path] ?? 0, path, index)
+        }.sorted(by: <).map(\.3)
+        var taken: Set<Int> = []
+        var next = 0, step = 1, refused = 0, isGrowing = true
+        while next < order.count, refused < 8 {
+            let end = min(next + step, order.count)
+            var more = taken
+            for index in order[next..<end] where plan.changes[index].dependsOn.allSatisfy(more.contains) {
+                more.insert(index)
+            }
+            if more == taken || fits(more) {
+                taken = more
+                next = end
+                if isGrowing { step *= 2 }
+            } else if end - next > 1 {
+                step = (end - next) / 2
+                isGrowing = false
+            } else {
+                next = end
+                refused += 1
+                isGrowing = true
+            }
+        }
+        return taken
     }
 
     /// The helper's operations, in the order `apply` runs them: the helper
     /// and the sudo rule that names it first, then each change that is
-    /// sent. A hand edit is the person's, never the command's.
-    static func operations(plan: SetupPlan, helperSHA256: String) -> [JSONValue] {
+    /// sent, of those in `changes`. A hand edit is the person's, never the
+    /// command's.
+    static func operations(plan: SetupPlan, helperSHA256: String, changes: Set<Int>) -> [JSONValue] {
         var operations: [JSONValue] = []
         if plan.installHelper {
             operations.append(.object([
@@ -88,7 +186,8 @@ enum SetupCommand {
         if let user = plan.sudoersUser {
             operations.append(.object(["op": .string("sudoers"), "user": .string(user)]))
         }
-        for change in plan.changes {
+        for index in ownFirst(changes.sorted(), plan) {
+            let change = plan.changes[index]
             switch change.action {
             case .write(let text, let mode):
                 operations.append(.object([
@@ -128,7 +227,7 @@ enum SetupCommand {
     /// and a terminal's paste are both unreliable well before a config's
     /// real size limit.
     static let maxPasteBytes = 24 * 1024
-    /// And past this much in all, the writes after it are not pasted.
+    /// And no more than this much in all, shared out as a command is.
     static let maxPasteTotal = 256 * 1024
     /// The files of a plan run under sudo belong to other users, so an
     /// agent working as the login user would fail on them, or worse, make
@@ -181,13 +280,13 @@ enum SetupCommand {
     /// agent may well be root regardless.
     private static func runAs(_ change: PlannedChange, _ plan: SetupPlan) -> RunAs {
         guard plan.watchAs == .everyUser else { return .asIs }
-        guard let user = change.home?.user, isSafeOwner(user) else { return .unknown }
+        guard let home = change.home, isSafeOwner(home.user) else { return .unknown }
         if plan.sudoersUser != nil {
-            return user == plan.loginUser ? .asIs : .elsewhere
+            return plan.isLogins(home) ? .asIs : .elsewhere
         }
         // The agent is root here: the prompt says run as root, or the login
         // itself is root.
-        return user == "root" ? .asIs : .owner(user)
+        return home.isOwned(by: "root") ? .asIs : .owner(home.user)
     }
 
     /// A name sudo -u takes as a user name and nothing else: never empty,
@@ -283,14 +382,27 @@ enum SetupCommand {
             out.append("SwarmBar's helper is not part of this. Install it with the setup command instead.")
         }
 
+        // Each write's encoded size, known without encoding it. One that is
+        // left out for whose it is takes up none of the prompt.
+        let sizes = plan.changes.map { change -> Int in
+            guard case .write(let text, _) = change.action, isSpeakable(change, plan) else { return 0 }
+            return switch runAs(change, plan) {
+            case .asIs, .owner: (text.utf8.count + 2) / 3 * 4
+            case .unknown, .elsewhere: 0
+            }
+        }
+        let room = fitting(plan) {
+            $0.reduce(0) { $0 + (sizes[$1] <= maxPasteBytes ? sizes[$1] : 0) } <= maxPasteTotal
+        }
+
         var omitted: [Int] = []
         var left: Set<Int> = []
-        var pasted = 0
         var tooLarge: Set<Int> = []
         var finalChecks: [String] = []
         var madeFolder = false
         var number = 0
-        for (index, change) in plan.changes.enumerated() where change.isSent {
+        for index in ownFirst(plan.changes.indices.filter { plan.changes[$0].isSent }, plan) {
+            let change = plan.changes[index]
             number += 1
             // Before anything names the file: its description and every
             // line below carry the path.
@@ -302,18 +414,6 @@ enum SetupCommand {
             }
             let path = shellQuoted(change.path)
             var step = ["\(number). \(change.description).", "File: \(path)"]
-            if case .write(let text, _) = change.action {
-                // Its encoded size, known without encoding it.
-                let size = (text.utf8.count + 2) / 3 * 4
-                if size > maxPasteBytes || pasted + size > maxPasteTotal {
-                    omitted.append(index)
-                    left.insert(index)
-                    tooLarge.insert(index)
-                    step.append(tooLargeToPaste)
-                    out.append(step.joined(separator: "\n"))
-                    continue
-                }
-            }
             if let waiting = change.dependsOn.first(where: left.contains) {
                 omitted.append(index)
                 left.insert(index)
@@ -323,6 +423,14 @@ enum SetupCommand {
                     : tooLarge.contains(waiting)
                     ? "Skip this one: it needs \(needed.path), which is too large to paste."
                     : "Skip this one: it needs \(needed.path), which this prompt leaves out.")
+                out.append(step.joined(separator: "\n"))
+                continue
+            }
+            if case .write = change.action, sizes[index] > maxPasteBytes || !room.contains(index) {
+                omitted.append(index)
+                left.insert(index)
+                tooLarge.insert(index)
+                step.append(tooLargeToPaste)
                 out.append(step.joined(separator: "\n"))
                 continue
             }
@@ -341,6 +449,7 @@ enum SetupCommand {
                 out.append(step.joined(separator: "\n"))
                 continue
             }
+            let backup = shellQuoted(change.path + ".backup-swarmbar")
             switch change.action {
             case .write(let text, let mode):
                 if !madeFolder {
@@ -349,11 +458,12 @@ enum SetupCommand {
                 }
                 let after = HelperInstaller.sha256(Data(text.utf8))
                 let encoded = Data(text.utf8).base64EncodedString()
-                pasted += encoded.utf8.count
                 let folder = (change.path as NSString).deletingLastPathComponent
                 let temp = "t=$(mktemp \(shellQuoted(folder + "/.swarmbar.XXXXXX")))"
                 let new = change.expectSHA256 == SetupPlanner.absent
-                let backup = shellQuoted(change.path + ".backup-swarmbar")
+                // Of the person's own configs, as the helper takes one. An
+                // old script of SwarmBar's is nothing to keep.
+                let takesBackup = !SetupPlanner.isBridge(change.path)
                 // The temporary file goes whether or not cat worked, so a
                 // failed write never leaves a copy of a config beside it.
                 let install = "cat \"$t\" > \(path); s=$?; rm -f \"$t\"; [ $s -eq 0 ]"
@@ -380,7 +490,7 @@ enum SetupCommand {
                         step.append("Before: it must have sha256 \(change.expectSHA256).")
                         script.append("\(hashCheck(change.expectSHA256, path)) || "
                             + "{ echo 'SwarmBar: the file has changed, nothing was written. Stop and report.'; exit 1; }")
-                        script.append("{ [ -e \(backup) ] || cp -p \(path) \(backup); } || exit 1")
+                        if takesBackup { script.append("{ [ -e \(backup) ] || cp -p \(path) \(backup); } || exit 1") }
                     }
                     script.append("\(temp) || exit 1")
                     script += write
@@ -395,7 +505,7 @@ enum SetupCommand {
                         step.append("Prepare: (umask 077 && mkdir -p -m 700 \(shellQuoted(folder)))")
                     } else {
                         step.append("Before: it must have sha256 \(change.expectSHA256). Check: \(hashCheck(change.expectSHA256, path))")
-                        step.append("Backup: [ -e \(backup) ] || cp -p \(path) \(backup)")
+                        if takesBackup { step.append("Backup: [ -e \(backup) ] || cp -p \(path) \(backup)") }
                     }
                     // One script, so it is followed whole or not at all.
                     step.append(saveScript)
@@ -407,11 +517,13 @@ enum SetupCommand {
                 }
                 step.append("After: it must have sha256 \(after).")
             case .remove:
+                // Only ever a file of SwarmBar's own, and with it the backup
+                // an earlier version took of one.
                 if case .owner(let owner) = runAs {
-                    step.append("Remove: \(asOwner(owner, "rm -f \(path)"))")
+                    step.append("Remove: \(asOwner(owner, "rm -f \(path) \(backup)"))")
                     finalChecks.append(asOwner(owner, "[ ! -e \(path) ] && echo removed"))
                 } else {
-                    step.append("Remove: rm -f \(path)")
+                    step.append("Remove: rm -f \(path) \(backup)")
                     finalChecks.append("[ ! -e \(path) ] && echo removed")
                 }
             case .byHand, .skipped:
@@ -459,9 +571,9 @@ enum SetupCommand {
     static func isSpeakable(_ change: PlannedChange, _ plan: SetupPlan) -> Bool {
         guard plan.watchAs == .everyUser else { return true }
         guard let home = change.home else { return false }
-        if home.user == "root" || home.user == plan.loginUser { return true }
+        if isOwn(change, plan) { return true }
         guard let relative = SetupPlanner.relative(change.path, under: [home.path]) else { return false }
-        return ownNames.contains(relative)
+        return ownNames.contains { $0.utf8.elementsEqual(relative.utf8) }
     }
 
     /// The line a left-out change gets in place of its own.
@@ -495,7 +607,7 @@ enum SetupCommand {
     /// agent is root, a home whose owner is not root is written as that
     /// owner instead and never gets here.
     private static func handOver(_ change: PlannedChange, _ plan: SetupPlan) -> (user: String, paths: [String])? {
-        guard plan.watchAs == .everyUser, let home = change.home, home.user != plan.loginUser else { return nil }
+        guard plan.watchAs == .everyUser, let home = change.home, !plan.isLogins(home) else { return nil }
         let root = home.path.hasSuffix("/") ? String(home.path.dropLast()) : home.path
         var folders: [String] = []
         var folder = (change.path as NSString).deletingLastPathComponent

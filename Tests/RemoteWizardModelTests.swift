@@ -98,13 +98,18 @@ final class FakeWizardServices: RemoteWizardServices {
         }
     }
 
-    func plan(probe: ProbeResult, watchAs: WatchAs, loginEUID: Int, loginUser: String) throws -> SetupPlan {
+    func plan(
+        probe: ProbeResult, watchAs: WatchAs, loginEUID: Int, loginUser: String, loginSudoOK: Bool
+    ) throws -> SetupPlan {
         planCalls.append(PlanCall(probeUser: probe.user, watchAs: watchAs, loginEUID: loginEUID,
                                   loginUser: loginUser, undo: false))
         if let planError { throw planError }
         return try SetupPlanner.plan(probe: probe, watchAs: watchAs, bundled: SetupPlannerTests.bridges,
-                                     kimiEvents: [:], loginEUID: loginEUID, loginUser: loginUser)
+                                     kimiEvents: [:], loginEUID: loginEUID, loginUser: loginUser,
+                                     loginSudoOK: loginSudoOK, helperSHA256: helperSHA256)
     }
+
+    let bundledBridges: BundledBridges? = SetupPlannerTests.bridges
 
     func undoPlan(probe: ProbeResult, watchAs: WatchAs, loginEUID: Int, loginUser: String) throws -> SetupPlan {
         planCalls.append(PlanCall(probeUser: probe.user, watchAs: watchAs, loginEUID: loginEUID,
@@ -145,7 +150,7 @@ final class FakeWizardServices: RemoteWizardServices {
 @Suite("Remote wizard model")
 @MainActor
 struct RemoteWizardModelTests {
-    private let defaults = UserDefaults(suiteName: "test-\(UUID())")!
+    private let defaults = TestPreferences()
     private let services = FakeWizardServices()
 
     private func model() -> (RemoteWizardModel, RemoteHostRegistry) {
@@ -158,7 +163,7 @@ struct RemoteWizardModelTests {
     static func process(_ comm: String, user: String = "u") -> RemoteProcessRecord {
         RemoteProcessRecord(
             pid: 100, ppid: 1, user: user, comm: comm, args: comm, cwd: "/home/u/work", tty: "pts/1",
-            pane: nil, open: [], openFailed: false, screen: nil)
+            pane: nil, open: [], openFailed: false)
     }
 
     static func probe(
@@ -172,9 +177,9 @@ struct RemoteWizardModelTests {
             user: user, euid: user == "root" ? 0 : 1000, sudoOK: sudo,
             homes: homes.keys.sorted().map { RemoteHome(path: $0, user: homes[$0]!) },
             processes: processes,
-            tools: Dictionary(uniqueKeysWithValues: homes.keys.map { ($0, tools) }),
-            installed: Dictionary(uniqueKeysWithValues: homes.keys.map { ($0, installed) }),
-            configs: configs, bridges: bridges, helper: helper)
+            tools: .init(Dictionary(uniqueKeysWithValues: homes.keys.map { ($0, tools) })),
+            installed: .init(Dictionary(uniqueKeysWithValues: homes.keys.map { ($0, installed) })),
+            configs: .init(configs), bridges: bridges.map { .init($0) }, helper: helper)
     }
 
     static let settings = "/home/u/.claude/settings.json"
@@ -500,6 +505,128 @@ struct RemoteWizardModelTests {
         #expect(registry.hosts.map(\.alias) == ["beta"])
     }
 
+    // MARK: Homes that were not looked at
+
+    private static let hook = SetupPlanner.claudeScript(home: "/home/v")
+    private static let vSettings = "/home/v/.claude/settings.json"
+
+    /// Root's reply for a host with a clean home u and a home v SwarmBar has
+    /// set up, read as it is off the wire. `odd` gives v one path past the
+    /// longest there can be, so nothing said of v can be used.
+    private static func everyUser(odd: Bool = false, setUp: Bool = true) throws -> ProbeResult {
+        let hooked = try ClaudeHookTransform.install("{}\n", scriptPath: hook, family: .remote)
+        let text = setUp ? hooked : "{}\n"
+        return try ProbeReplyTests.answered {
+            $0["user"] = "root"
+            $0["euid"] = 0
+            $0["sudo_ok"] = true
+            $0["homes"] = [["path": "/home/u", "user": "u"], ["path": "/home/v", "user": "v"]]
+            $0["tools"] = ["/home/u": [String](), "/home/v": ["claude"]]
+            $0["installed"] = ["/home/v": setUp ? ["claude"] : []]
+            $0["configs"] = ["/home/v": [
+                ["tool": "claude", "path": vSettings, "sha256": SetupPlannerTests.sha(text), "text": text],
+            ] + (odd ? [["tool": "claude", "path": "/home/v/" + String(repeating: "d/", count: 600) + "settings.json",
+                         "sha256": SetupPlannerTests.sha("{}\n"), "text": "{}\n"]] : [])]
+            $0["bridges"] = ["/home/v": setUp ? [
+                ["path": hook, "sha256": SetupPlannerTests.sha(SetupPlannerTests.bridges.claudeHook)],
+            ] : [[String: String]]()]
+        }
+    }
+
+    private func undo(_ outcomes: HostAssessmentInput...) async -> RemoteWizardModel {
+        services.outcomes = ["devbox": outcomes]
+        let (model, registry) = model()
+        registry.upsert(RemoteHost(alias: "devbox", watchAs: .everyUser))
+        await model.startUndo(alias: "devbox")
+        return model
+    }
+
+    /// Undo said "SwarmBar's changes were removed" of a host with a home it
+    /// had not looked at, where the hooks and their script were still in
+    /// place, and until then that there was nothing to change on the host.
+    @Test func undoIsNotDoneWhileAHomeWasLeftOut() async throws {
+        let login = Self.probe("devbox", sudo: true)
+        let model = await undo((login, try Self.everyUser(odd: true), nil), (login, try Self.everyUser(odd: true), nil),
+                               (login, try Self.everyUser(), nil), (login, try Self.everyUser(setUp: false), nil))
+        func expectUnfinished() {
+            #expect(model.step == .setup(hostIndex: 0))
+            #expect(!model.isUndone("devbox"))
+        }
+        #expect(model.plan(for: "devbox")?.changes == [])
+        #expect(model.nothingListed(for: "devbox") == "Nothing to change in the homes this plan covers.")
+        #expect(model.planWarning(for: "devbox") == RemoteWizardModel.homesLeftOutOfUndo)
+        await model.confirmPastedOrRan()
+        expectUnfinished()
+        // Looked at in full, that home still has all of it, and the undo is
+        // done once a look finds it gone.
+        await model.confirmPastedOrRan()
+        expectUnfinished()
+        #expect(model.planWarning(for: "devbox") == nil)
+        #expect(model.sentChanges(for: "devbox").map(\.path) == [Self.vSettings, Self.hook])
+        await model.makeChanges()
+        #expect(model.step == .done)
+        #expect(model.isUndone("devbox"))
+    }
+
+    /// Nor while every other home went unseen because root's view did not
+    /// come back, whatever the reason, or while a config is left for the
+    /// person to edit and still runs the hook.
+    @Test func undoIsNotDoneOverWhatMayStillBeThere() async throws {
+        let sudo = Self.probe("devbox", sudo: true), narrow = Self.probe("devbox")
+        for outcome in [(sudo, nil, HostProblem.timedOut), (sudo, nil, nil), (narrow, nil, nil)] as [HostAssessmentInput] {
+            let model = await undo(outcome)
+            #expect(model.plan(for: "devbox")?.changes == [])
+            #expect(model.planWarning(for: "devbox") == RemoteWizardModel.otherHomesNotUndone)
+            await model.confirmPastedOrRan()
+            #expect(model.step == .setup(hostIndex: 0))
+            #expect(!model.isUndone("devbox"))
+        }
+        // A root login sees every home itself.
+        let root = await undo((Self.probe("devbox", user: "root", homes: ["/root": "root"]), nil, nil))
+        #expect(root.planWarning(for: "devbox") == nil)
+        await root.confirmPastedOrRan()
+        #expect(root.step == .done)
+
+        var byHand = try Self.everyUser()
+        byHand.configs["/home/v"] = [.init(tool: "claude", path: Self.vSettings, sha256: nil, text: nil)]
+        let model = await undo((sudo, byHand, nil))
+        #expect(model.handEdits(for: "devbox").count == 1)
+        await model.confirmPastedOrRan()
+        #expect(model.step == .setup(hostIndex: 0))
+        #expect(!model.isUndone("devbox"))
+    }
+
+    /// Set up is held up by the same home, and step 3 said only that there
+    /// was nothing to change, again after every run.
+    @Test func setUpSaysWhyAHostIsNotDone() async throws {
+        let left = try Self.everyUser(odd: true)
+        services.outcomes = ["devbox": [(Self.probe("devbox", sudo: true), left, nil)]]
+        let (model, registry) = model()
+        registry.upsert(RemoteHost(alias: "devbox", watchAs: .everyUser))
+        await model.startSetUp(alias: "devbox")
+        for _ in 0..<2 {
+            #expect(model.plan(for: "devbox")?.changes == [])
+            #expect(model.reasons(for: "devbox") == [HostAssessment.homesLeftOutReason])
+            #expect(model.nothingListed(for: "devbox") == "Nothing to change in the homes this plan covers.")
+            await model.makeChanges()
+            #expect(model.step == .setup(hostIndex: 0))
+        }
+        // With no view of every home there is no saying what they need.
+        services.outcomes = ["devbox": [(Self.probe("devbox", sudo: true), nil, nil)]]
+        await model.startSetUp(alias: "devbox")
+        #expect(model.reasons(for: "devbox") == [HostAssessment.rootViewMissingReason])
+        #expect(model.nothingListed(for: "devbox") == "Nothing to change in the homes this plan covers.")
+        // What an undo is for is no reason to hold it up.
+        await model.startUndo(alias: "devbox")
+        #expect(model.reasons(for: "devbox") == [])
+        // The login user's own home left out is not one that isn't there.
+        let own = try ProbeReplyTests.answered { $0["real_homes"] = ["/home/u": "/" + String(repeating: "d", count: 2_000)] }
+        services.outcomes = ["beta": [(own, nil, nil)]]
+        registry.upsert(RemoteHost(alias: "beta", watchAs: .loginUser))
+        await model.startSetUp(alias: "beta")
+        #expect(try row(model, "beta").problem == HostAssessment.homesLeftOutReason)
+    }
+
     @Test func narrowRuleHostIsReplannedAfterTheCommandRuns() async throws {
         services.aliases = ["devbox"]
         let withRule = Self.probe(
@@ -530,6 +657,180 @@ struct RemoteWizardModelTests {
         // Root's view plans, but the login user is who runs the command.
         #expect(services.planCalls.last == .init(probeUser: "root", watchAs: .everyUser, loginEUID: 1000,
                                                   loginUser: "u", undo: false))
+    }
+
+    /// The whole way round for a host set up with the narrow rule by an
+    /// older SwarmBar and otherwise finished: the app update is the only
+    /// thing it needs, and only the command can bring it.
+    @Test func anOldRootHelperIsOfferedAloneAndTheHostReadsReadyAfterTheCommand() async throws {
+        let bundled = try #require(services.helperSHA256)
+        let login = Self.probe("devbox", processes: [Self.process("codex", user: "root")],
+                               helper: [.init(path: HelperLaunch.rootHelperPath, sha256: nil)])
+        func rootView(_ digest: String) -> ProbeResult {
+            var view = Self.probe("devbox", user: "root", homes: ["/root": "root"],
+                                  processes: [Self.process("codex", user: "root")], tools: ["codex"])
+            view.selfSHA256 = digest
+            return view
+        }
+        let old = rootView(String(repeating: "2", count: 64))
+        services.outcomes = ["devbox": [(login, old, nil), (login, old, nil), (login, rootView(bundled), nil)]]
+        let (model, registry) = model()
+        registry.upsert(RemoteHost(alias: "devbox", watchAs: .everyUser))
+        await model.startSetUp(alias: "devbox")
+        #expect(try row(model, "devbox").assessment?.status == .needsSetup([HelperInstaller.updateNeedsSetupMessage]))
+
+        let install = "Install SwarmBar's helper at \(HelperLaunch.rootHelperPath)"
+        #expect(model.path["devbox"] == .command)
+        #expect(model.changeGroups(for: "devbox", forCommand: true)
+            == [.init(title: "Codex", lines: [RemoteWizardModel.nothingToInstall(for: .codex)]), .init(title: "Shared", lines: [install])])
+        let command = try #require(try model.command(for: "devbox")?.get())
+        let operations = try SetupPlannerTests.operations(in: command)
+        #expect(operations.map { $0["op"] as? String } == ["install_helper"])
+        #expect(operations.first?["expect_sha256"] as? String == bundled)
+        #expect(command.contains("echo \"\(bundled)  "))
+        // The rule is in place, so nobody is warned about setting it up, and
+        // the paste path says what it leaves out rather than that there is
+        // nothing to change.
+        #expect(model.everyUserWarning(for: "devbox") == nil)
+        #expect(model.commandOnlyChanges(for: "devbox") == [install])
+        #expect(model.nothingListed(for: "devbox") == "Nothing for the agent to change.")
+
+        // Checked before the command was run, it still asks.
+        await model.confirmPastedOrRan()
+        #expect(model.step == .setup(hostIndex: 0))
+        #expect(model.commandOnlyChanges(for: "devbox") == [install])
+        // And after it, it is done.
+        await model.confirmPastedOrRan()
+        #expect(model.step == .done)
+        #expect(try row(model, "devbox").assessment?.status == .ready)
+    }
+
+    /// The command that replaces root's old helper carries every home's
+    /// changes as well, and there was no command at all once one account's
+    /// home made it too long to paste or the plan too big. That account is
+    /// who the old helper's flaws are open to, and on such a host nothing
+    /// but the command can replace it.
+    @Test(arguments: ["a big config", "4,200 profiles"])
+    func oneAccountsHomeNeverCostsTheHostItsHelperUpdate(shape: String) async throws {
+        let bundled = try #require(services.helperSHA256)
+        let login = Self.probe("devbox", processes: [Self.process("codex", user: "root")],
+                               helper: [.init(path: HelperLaunch.rootHelperPath, sha256: nil)])
+        func rootView(_ digest: String) -> ProbeResult {
+            var view = Self.probe(
+                "devbox", user: "root", homes: ["/root": "root", "/home/v": "v"], tools: ["claude"],
+                configs: ["/root": [SetupPlannerTests.config("claude", "/root/.claude/settings.json", "{}\n")]])
+            if shape == "a big config" {
+                view.configs["/home/v"] = [SetupPlannerTests.config(
+                    "claude", "/home/v/.claude/settings.json", "{\"x\": \"\(SetupPlannerTests.noise(110 * 1024))\"}\n")]
+            } else {
+                view.claudeDirs = ["/home/v": (0..<4_200).map { .init(path: "/home/v/.claude-\($0)", settings: "missing") }]
+            }
+            view.selfSHA256 = digest
+            return view
+        }
+        services.outcomes = ["devbox": [(login, rootView(String(repeating: "2", count: 64)), nil),
+                                        (login, rootView(bundled), nil)]]
+        let (model, registry) = model()
+        registry.upsert(RemoteHost(alias: "devbox", watchAs: .everyUser))
+        await model.startSetUp(alias: "devbox")
+        #expect(!model.canLetSwarmBarDoIt("devbox"))
+        #expect(try row(model, "devbox").problem == nil)
+        #expect(model.path["devbox"] == .command)
+        let command = try #require(try model.command(for: "devbox")?.get())
+        let operations = try SetupPlannerTests.operations(in: command)
+        #expect(operations.first?["op"] as? String == "install_helper")
+        #expect(operations.first?["expect_sha256"] as? String == bundled)
+        // Nor does it cost root its own changes.
+        let paths = operations.compactMap { $0["path"] as? String }
+        #expect(paths.contains("/root/.claude/settings.json"))
+
+        // The sheet lists what the command makes, and says what it doesn't.
+        let install = "Install SwarmBar's helper at \(HelperLaunch.rootHelperPath)"
+        let ofV = "Add 4 hook entries to /home/v/.claude/settings.json"
+        let listed = model.changeGroups(for: "devbox", forCommand: true).flatMap(\.lines)
+        #expect(listed.contains(install) && listed.contains("Add 4 hook entries to /root/.claude/settings.json"))
+        #expect(!listed.contains(ofV))
+        let isBig = shape == "a big config"
+        #expect(model.commandNotice(for: "devbox") == (isBig ? "\(WizardCopy.commandHasNoRoom)\n• \(ofV)" : nil))
+        #expect(model.pasteNotices(for: "devbox")
+            == ["Left out of the prompt. Use the command for these:\n• \(install)"]
+            + (isBig ? ["\(WizardCopy.commandHasNoRoom)\n• \(ofV)"] : []))
+        #expect(model.planWarning(for: "devbox") == (isBig ? nil : RemoteWizardModel.homesLeftOut))
+
+        // Run, it leaves that home to do and nothing about the helper.
+        await model.confirmPastedOrRan()
+        #expect(model.step == .setup(hostIndex: 0))
+        #expect(model.reasons(for: "devbox") == [HostAssessment.missingBridgeReason(.claudeCode)])
+        #expect(model.commandOnlyChanges(for: "devbox").isEmpty)
+        #expect(model.planWarning(for: "devbox") == (isBig ? nil : RemoteWizardModel.homesLeftOut))
+    }
+
+    /// What neither the prompt nor the command has room for, where SwarmBar
+    /// can't do it either, and where it can.
+    @Test func whatNoCommandHoldsIsSaidWithTheWayThatIsLeft() async throws {
+        let big = SetupPlannerTests.config("claude", Self.settings, "{\"x\": \"\(SetupPlannerTests.noise(110 * 1024))\"}\n")
+        let line = "\n• Add 4 hook entries to \(Self.settings)"
+        let script = ProbeResult.BridgeFile(path: SetupPlanner.claudeScript(home: "/home/u"),
+                                            sha256: SetupPlannerTests.sha(SetupPlannerTests.bridges.claudeHook))
+        var root = Self.probe("devbox", user: "root", tools: ["claude"], configs: ["/home/u": [big]],
+                              bridges: ["/home/u": [script]])
+        root.selfSHA256 = services.helperSHA256
+        let login = Self.probe("devbox", helper: [.init(path: HelperLaunch.rootHelperPath, sha256: nil)])
+        var sudo = login
+        sudo.sudoOK = true
+        for (user, lead) in [
+            (login, "Left out of the prompt. Neither other way is available here, so these can't be made from this window:"),
+            (sudo, "Left out of the prompt. Use Let SwarmBar do it for these:"),
+        ] {
+            services.outcomes = ["devbox": [(user, root, nil)]]
+            let (model, registry) = model()
+            registry.upsert(RemoteHost(alias: "devbox", watchAs: .everyUser))
+            await model.startSetUp(alias: "devbox")
+            guard case .failure(let why)? = model.command(for: "devbox") else {
+                Issue.record("a config too big for any command was put in one")
+                return
+            }
+            #expect(why.reason == "The setup command would be too long to paste.")
+            #expect(model.commandNotice(for: "devbox") == nil)
+            #expect(model.path["devbox"] == (user.sudoOK ? .swarmBar : .paste))
+            #expect(model.pasteNotices(for: "devbox") == [lead + line])
+        }
+    }
+
+    /// A host that is set up but has an older version's hook script goes
+    /// through step 3 like any other, and one tap puts the new one there.
+    @Test func anOldBridgeFileIsReplacedByLettingSwarmBarDoIt() async throws {
+        let script = SetupPlanner.claudeScript(home: "/home/u")
+        let wired = try ClaudeHookTransform.install("{}\n", scriptPath: script, family: .remote)
+        func probe(_ sha: String) -> HostAssessmentInput {
+            (Self.probe("alpha", processes: [Self.process("claude")], tools: ["claude"], installed: ["claude"],
+                        configs: ["/home/u": [SetupPlannerTests.config("claude", Self.settings, wired)]],
+                        bridges: ["/home/u": [.init(path: script, sha256: sha)]]), nil, nil)
+        }
+        services.aliases = ["alpha"]
+        services.outcomes = ["alpha": [probe(String(repeating: "e", count: 64)),
+                                       probe(SetupPlannerTests.sha(SetupPlannerTests.bridges.claudeHook))]]
+        let (model, _) = model()
+        await model.lookForHosts()
+        #expect(try row(model, "alpha").assessment?.status == .needsSetup([HostAssessment.outdatedBridgeReason(.claudeCode)]))
+        #expect(model.primaryTitle == "Set up 1 host")
+        await model.continueFromPick()
+        #expect(model.changeGroups(for: "alpha")
+            == [.init(title: "Claude Code", lines: ["Update the Claude Code hook script at \(script)"])])
+        #expect(model.path["alpha"] == .swarmBar)
+        await model.makeChanges()
+        #expect(services.applied.first?.plan.changes.map(\.path) == [script])
+        #expect(model.step == .done)
+        #expect(try row(model, "alpha").assessment?.status == .ready)
+    }
+
+    @Test func aHostWithNothingToChangeSaysSo() async throws {
+        let (model, registry) = model()
+        registry.upsert(RemoteHost(alias: "alpha", watchAs: .loginUser))
+        services.outcomes = ["alpha": [Self.idle("alpha")]]
+        await model.startSetUp(alias: "alpha")
+        #expect(model.commandOnlyChanges(for: "alpha").isEmpty)
+        #expect(model.nothingListed(for: "alpha") == "Nothing to change on this host.")
     }
 
     @Test func everyUserWarningShownWhenTheSudoRuleIsPlanned() async {
@@ -595,7 +896,7 @@ struct RemoteWizardModelTests {
         model.watchAs["devbox"] = .everyUser
         await model.continueFromPick()
         let command = try #require(try model.command(for: "devbox")?.get())
-        #expect(command.contains("sudo python3 -B"))
+        #expect(command.contains("sudo python3 -I -B"))
         #expect(command.contains("/v0.2.0/swarmbar-helper.py"))
         let prompt = try #require(model.prompt(for: "devbox"))
         // The narrow rule's plan only reaches the login user's own files,
@@ -761,6 +1062,265 @@ struct RemoteWizardModelTests {
         #expect(registry.hosts.map(\.alias) == ["alpha"])
         await model.continueFromPick()
         #expect(model.step == .setup(hostIndex: 0))
+    }
+
+    // MARK: OpenCode's rule order
+
+    private static let openCode = "/home/u/.config/opencode/opencode.json"
+
+    /// A host whose OpenCode config reads `text`, with the order its owner
+    /// wrote still in the backup, and whose plugin file is there or gone.
+    static func openCodeHost(_ host: String, _ text: String, hasPlugin: Bool = true) -> HostAssessmentInput {
+        (probe(host, processes: [process("opencode")], tools: ["opencode"], installed: hasPlugin ? ["opencode"] : [],
+               configs: ["/home/u": [SetupPlannerTests.config(
+                   "opencode", openCode, text, backup: ReorderedOpenCodeConfig.original)]],
+               bridges: ["/home/u": [.init(
+                   path: SetupPlanner.plugin(home: "/home/u"),
+                   sha256: hasPlugin ? SetupPlannerTests.sha(SetupPlannerTests.bridges.openCodePlugin) : nil)]]), nil, nil)
+    }
+
+    /// The sheet says a config's rules moved and changes nothing about it
+    /// until asked. Asked, it is part of the plan like any other change,
+    /// and the host is not done until a fresh look finds the order right,
+    /// even one that has nothing else left to set up.
+    @Test func aReorderedConfigIsToldAndPutBackWhenAsked() async throws {
+        let sorted = try ReorderedOpenCodeConfig.rewritten(plugins: [SetupPlanner.pluginSpec(home: "/home/u")])
+        let restored = try #require(ReorderedOpenCodeConfig.restored(sorted))
+        services.outcomes = ["beta": [sorted, sorted, restored].map { Self.openCodeHost("beta", $0) }]
+        let (model, registry) = model()
+        registry.upsert(RemoteHost(alias: "beta", watchAs: .loginUser))
+        await model.startSetUp(alias: "beta")
+        #expect(try row(model, "beta").assessment?.status == .ready)
+        #expect(model.orderNotice(for: "beta") == "An earlier version of SwarmBar may have sorted the permission rules "
+            + "in \(Self.openCode), and OpenCode follows the last one that matches.")
+        #expect(model.sentChanges(for: "beta").isEmpty)
+
+        model.restoreOrder(for: "beta")
+        #expect(model.orderNotice(for: "beta") == nil)
+        #expect(model.changeGroups(for: "beta").flatMap(\.lines)
+            == ["Put the permission rules in \(Self.openCode) back in the order they had before SwarmBar"])
+        #expect(model.sentChanges(for: "beta").first.flatMap(SetupPlannerTests.newText) == restored)
+
+        // The file changed under the plan, so nothing was written.
+        services.applyOutcomes = [Self.openCode: .changed]
+        await model.makeChanges()
+        #expect(model.step == .setup(hostIndex: 0))
+        #expect(model.unfinishedRun)
+        #expect(model.sentChanges(for: "beta").map(\.path) == [Self.openCode])
+
+        services.applyOutcomes = [:]
+        await model.makeChanges()
+        #expect(model.step == .done)
+    }
+
+    /// Not asked for, the order is no reason to keep a host in step 3, and
+    /// an undo of a file its owner has changed since takes only SwarmBar's
+    /// entry out.
+    @Test func theOrderIsLeftAloneUnlessAsked() async throws {
+        let spec = SetupPlanner.pluginSpec(home: "/home/u")
+        let sorted = try ReorderedOpenCodeConfig.rewritten(plugins: [spec])
+            .replacingOccurrences(of: "\"provider\" : {", with: "\"model\" : \"m\",\n  \"provider\" : {")
+        let undone = try OpenCodeConfigTransform.uninstall(sorted, family: .remote)
+        services.outcomes = ["beta": [
+            Self.openCodeHost("beta", sorted), Self.openCodeHost("beta", undone, hasPlugin: false),
+        ]]
+        let (model, registry) = model()
+        registry.upsert(RemoteHost(alias: "beta", watchAs: .loginUser))
+        await model.startUndo(alias: "beta")
+        #expect(model.orderNotice(for: "beta") != nil)
+        #expect(model.sentChanges(for: "beta").first.flatMap(SetupPlannerTests.newText) == undone)
+        await model.makeChanges()
+        let texts = services.applied.flatMap(\.plan.changes).compactMap(SetupPlannerTests.newText)
+        #expect(texts == [undone])
+        // Done, and it says what was left.
+        #expect(model.step == .done)
+        #expect(model.isUndone("beta") && model.mayBeSorted("beta"))
+        #expect(WizardCopy.undoTitle(name: "beta", undone: true, mayBeSorted: true) == "SwarmBar's changes were removed "
+            + "from beta, except perhaps the order of its OpenCode permission rules.")
+    }
+
+    /// Undone while nobody had touched the config since an earlier version
+    /// sorted it, the host has its owner's own file, and nothing is left.
+    @Test func undoingAnUntouchedOlderInstallLeavesNothing() async throws {
+        let sorted = try ReorderedOpenCodeConfig.rewritten(plugins: [SetupPlanner.pluginSpec(home: "/home/u")])
+        services.outcomes = ["beta": [
+            Self.openCodeHost("beta", sorted),
+            Self.openCodeHost("beta", ReorderedOpenCodeConfig.original, hasPlugin: false),
+        ]]
+        let (model, registry) = model()
+        registry.upsert(RemoteHost(alias: "beta", watchAs: .loginUser))
+        await model.startUndo(alias: "beta")
+        #expect(model.orderNotice(for: "beta") == nil)
+        #expect(model.sentChanges(for: "beta").first.flatMap(SetupPlannerTests.newText)
+            == ReorderedOpenCodeConfig.original)
+        await model.makeChanges()
+        #expect(model.step == .done)
+        #expect(model.isUndone("beta") && !model.mayBeSorted("beta"))
+    }
+
+    /// Asked for, and then the file changed so that only a person can put
+    /// the order back. The host is not called done: step 3 stays and says
+    /// what is left to do, until a fresh look finds it done.
+    @Test func anOrderAskedForStaysUntilItIsRight() async throws {
+        let sorted = try ReorderedOpenCodeConfig.rewritten(plugins: [SetupPlanner.pluginSpec(home: "/home/u")])
+        let restored = try #require(ReorderedOpenCodeConfig.restored(sorted))
+        let changed = sorted.replacingOccurrences(of: "\"git *\" : \"allow\"", with: "\"git *\" : \"ask\"")
+        #expect(OpenCodeRuleOrder.of(changed, backup: ReorderedOpenCodeConfig.original) == .sorted(restored: nil))
+        services.outcomes = ["beta": [sorted, changed, restored].map { Self.openCodeHost("beta", $0) }]
+        let (model, registry) = model()
+        registry.upsert(RemoteHost(alias: "beta", watchAs: .loginUser))
+        await model.startSetUp(alias: "beta")
+        model.restoreOrder(for: "beta")
+
+        services.applyOutcomes = [Self.openCode: .changed]
+        await model.makeChanges()
+        #expect(try row(model, "beta").assessment?.status == .ready)
+        #expect(model.step == .setup(hostIndex: 0))
+        #expect(model.orderNotice(for: "beta") == nil)
+        #expect(model.sentChanges(for: "beta").isEmpty)
+        #expect(model.handEdits(for: "beta").map { $0.hasSuffix("has the order from before.") } == [true])
+
+        await model.confirmPastedOrRan()
+        #expect(model.step == .done)
+    }
+
+    /// One view of a host whose OpenCode is set up in each of these homes,
+    /// where its config reads as `texts` has it. The backups have the order
+    /// their owners wrote.
+    private static func openCodeView(_ user: String, _ texts: [String: String]) -> ProbeResult {
+        probe("beta", user: user, sudo: true,
+              homes: Dictionary(uniqueKeysWithValues: texts.keys.map { ($0, $0 == "/root" ? "root" : "u") }),
+              tools: ["opencode"], installed: ["opencode"],
+              configs: Dictionary(uniqueKeysWithValues: texts.map { home, text in
+                  (home, [SetupPlannerTests.config("opencode", openCode(in: home), text, backup: ReorderedOpenCodeConfig.original)])
+              }),
+              bridges: Dictionary(uniqueKeysWithValues: texts.keys.map { home in
+                  (home, [.init(path: SetupPlanner.plugin(home: home),
+                                sha256: SetupPlannerTests.sha(SetupPlannerTests.bridges.openCodePlugin))])
+              }))
+    }
+
+    private static func openCode(in home: String) -> String { "\(home)/.config/opencode/opencode.json" }
+
+    private static func sorted(in home: String) throws -> String {
+        try ReorderedOpenCodeConfig.rewritten(plugins: [SetupPlanner.pluginSpec(home: home)])
+    }
+
+    /// "Restore order" is the say-so for the configs its notice was about.
+    /// It once went for every sorted one in the plan, so one that came into
+    /// view after it was pressed, root's or another account's, had its
+    /// rules moved too, and with the notice gone nobody had been told.
+    @Test func theOrderIsPutBackOnlyInWhatThePersonWasToldOf() async throws {
+        let mine = try Self.sorted(in: "/home/u"), roots = try Self.sorted(in: "/root")
+        let restored = try #require(ReorderedOpenCodeConfig.restored(mine))
+        let login = Self.openCodeView("u", ["/home/u": mine])
+        services.outcomes = ["beta": [
+            (login, nil, nil), (login, Self.openCodeView("root", ["/home/u": mine, "/root": roots]), nil),
+            (login, Self.openCodeView("root", ["/home/u": restored, "/root": roots]), nil),
+        ]]
+        let (model, registry) = model()
+        registry.upsert(RemoteHost(alias: "beta", watchAs: .loginUser))
+        await model.startSetUp(alias: "beta")
+        model.restoreOrder(for: "beta")
+        #expect(model.orderNotice(for: "beta") == nil)
+
+        // Root's config comes into view, and is asked about like the first.
+        model.watchAs["beta"] = .everyUser
+        await model.waitForChecks()
+        #expect(model.sentChanges(for: "beta").map(\.path) == [Self.openCode(in: "/home/u")])
+        #expect(model.orderNotice(for: "beta") == OpenCodeRuleOrder.sortedNotice(Self.openCode(in: "/root")))
+        let command = try #require(try model.command(for: "beta")?.get())
+        #expect(try SetupPlannerTests.operations(in: command).map { $0["path"] as? String } == [Self.openCode(in: "/home/u")])
+
+        // Left alone, it is written to by nothing and holds nothing up.
+        await model.makeChanges()
+        #expect(services.applied.flatMap(\.plan.changes).map(\.path) == [Self.openCode(in: "/home/u")])
+        #expect(model.step == .done)
+    }
+
+    /// And pressed again, it goes for that one as well.
+    @Test func aConfigThatComesIntoViewCanBeAskedForToo() async throws {
+        let mine = try Self.sorted(in: "/home/u"), roots = try Self.sorted(in: "/root")
+        let login = Self.openCodeView("u", ["/home/u": mine])
+        services.outcomes = ["beta": [
+            (login, nil, nil), (login, Self.openCodeView("root", ["/home/u": mine, "/root": roots]), nil),
+        ]]
+        let (model, registry) = model()
+        registry.upsert(RemoteHost(alias: "beta", watchAs: .loginUser))
+        await model.startSetUp(alias: "beta")
+        model.restoreOrder(for: "beta")
+        model.watchAs["beta"] = .everyUser
+        await model.waitForChecks()
+        model.restoreOrder(for: "beta")
+        #expect(model.orderNotice(for: "beta") == nil)
+        #expect(Set(model.sentChanges(for: "beta").map(\.path)) == [Self.openCode(in: "/home/u"), Self.openCode(in: "/root")])
+    }
+
+    /// The look that ends a run can be the first to show a sorted config, as
+    /// root's view is once the sudo rule is in place. No notice has named it
+    /// yet, so step 3 stays to ask, and goes on with the next look.
+    @Test(arguments: [RemoteWizardModel.Mode.setUp, .undo])
+    func aHostIsNotDoneOverASortedConfigNobodyWasToldOf(mode: RemoteWizardModel.Mode) async throws {
+        let isUndo = mode == .undo
+        func view(_ user: String, _ homes: [String]) throws -> ProbeResult {
+            var view = Self.openCodeView(user, Dictionary(uniqueKeysWithValues: try homes.map {
+                ($0, $0 == "/root" ? try ReorderedOpenCodeConfig.rewritten(plugins: isUndo ? nil : [SetupPlanner.pluginSpec(home: $0)])
+                    : isUndo ? "{}\n" : try OpenCodeConfigTransform.install("{}\n", pluginSpec: SetupPlanner.pluginSpec(home: $0), family: .remote))
+            }))
+            if isUndo { view.bridges = .init(Dictionary(uniqueKeysWithValues: homes.map { ($0, []) })) }
+            return view
+        }
+        let login = try view("u", ["/home/u"])
+        services.outcomes = ["beta": [
+            (login, nil, .timedOut), (login, try view("root", ["/home/u", "/root"]), nil),
+        ]]
+        let (model, registry) = model()
+        registry.upsert(RemoteHost(alias: "beta", watchAs: .everyUser))
+        if isUndo { await model.startUndo(alias: "beta") } else { await model.startSetUp(alias: "beta") }
+        #expect(model.orderNotice(for: "beta") == nil)
+
+        await model.confirmPastedOrRan()
+        #expect(model.step == .setup(hostIndex: 0))
+        #expect(model.orderNotice(for: "beta") == OpenCodeRuleOrder.sortedNotice(Self.openCode(in: "/root")))
+        #expect(model.sentChanges(for: "beta").isEmpty)
+        #expect(!model.unfinishedRun)
+        // Told now, they can go on without it.
+        await model.confirmPastedOrRan()
+        #expect(model.step == .done)
+    }
+
+    /// Rules only a person can put back in order hold no undo up: nothing of
+    /// SwarmBar's is left, and the order may be the one they want. Its entry
+    /// in that same config does, where only they can take that out too.
+    @Test(arguments: [false, true])
+    func anUndoWaitsForSwarmBarsEntryButNotForAnOrder(commented: Bool) async throws {
+        let edited = try ReorderedOpenCodeConfig.rewritten(plugins: [SetupPlanner.pluginSpec(home: "/home/u")])
+            .replacingOccurrences(of: "\"git *\" : \"allow\"", with: "\"git *\" : \"ask\"")
+        let undone = try OpenCodeConfigTransform.uninstall(edited, family: .remote)
+        func host(_ text: String, hasPlugin: Bool) -> HostAssessmentInput {
+            Self.openCodeHost("beta", (commented ? "// mine\n" : "") + text, hasPlugin: hasPlugin)
+        }
+        services.outcomes = ["beta": [
+            host(edited, hasPlugin: true), host(edited, hasPlugin: true), host(undone, hasPlugin: false),
+        ]]
+        let (model, registry) = model()
+        registry.upsert(RemoteHost(alias: "beta", watchAs: .loginUser))
+        await model.startUndo(alias: "beta")
+        #expect(model.plan(for: "beta")?.ordersByHand == [Self.openCode])
+        #expect(model.handEdits(for: "beta").count == (commented ? 2 : 1))
+        await model.confirmPastedOrRan()
+        #expect(model.step == .setup(hostIndex: 0))
+        #expect(!model.isUndone("beta"))
+
+        await model.confirmPastedOrRan()
+        #expect(model.step == .done)
+        #expect(model.isUndone("beta") && model.mayBeSorted("beta"))
+    }
+
+    @Test func theOrderNoticeCountsConfigs() {
+        #expect(WizardCopy.orderNotice([]) == nil)
+        #expect(WizardCopy.orderNotice(["/a", "/b"]) == "An earlier version of SwarmBar may have sorted the permission "
+            + "rules in 2 OpenCode configs here, and OpenCode follows the last one that matches.")
     }
 
     @Test func backDoesNothingWhenOpenedFromSettings() async {
@@ -1094,8 +1654,8 @@ struct RemoteWizardModelTests {
         let groups = model.changeGroups(for: "alpha")
         #expect(groups.map(\.title) == ["Claude Code", "Codex", "Kimi Code", "Grok Build"])
         #expect(groups[0].lines == plan.changes.filter { $0.tool == .claudeCode }.map(\.description))
-        #expect(groups[1].lines == [RemoteWizardModel.nothingToInstall])
-        #expect(groups[3].lines == [RemoteWizardModel.nothingToInstall])
+        #expect(groups[1].lines == [RemoteWizardModel.nothingToInstall(for: .codex)])
+        #expect(groups[3].lines == [RemoteWizardModel.nothingToInstall(for: .grokBuild)])
         #expect(groups.flatMap(\.lines).count == plan.changes.count + 2)
         #expect(model.changeGroups(for: "nobody").isEmpty)
     }
@@ -1152,6 +1712,31 @@ struct RemoteWizardModelTests {
         #expect(model.watchContext(for: "nobody") == nil)
     }
 
+    /// Step 3 says it at every draw, and draws again for each change it
+    /// makes. How many accounts there are and what they are called is for the
+    /// host to say, and putting 45,000 long names in order took the main
+    /// actor a third of a second each time.
+    @Test func whoRunsWhatIsWorkedOutOnceALook() async throws {
+        let many = (1...4_000).map { Self.process("claude", user: String(repeating: "\u{E9}", count: 200) + "\($0)") }
+        services.outcomes = ["devbox": [
+            (Self.probe("devbox", processes: many), nil, nil),
+            (Self.probe("devbox", processes: [Self.process("codex", user: "root")]), nil, nil),
+        ]]
+        let (model, registry) = model()
+        registry.upsert(RemoteHost(alias: "devbox", watchAs: .loginUser))
+        await model.startSetUp(alias: "devbox")
+        #expect(model.watchContext(for: "devbox")?.otherUsers.count == 4_000)
+        let took = processorSeconds {
+            for _ in 0..<200 { #expect(model.watchContext(for: "devbox")?.otherSessions == 4_000) }
+        }
+        #expect(took < 0.5, "\(took)")
+
+        // Another look says it anew, and no host is told of another's.
+        await model.confirmPastedOrRan()
+        #expect(model.watchContext(for: "devbox")?.otherUsers == ["root"])
+        #expect(model.watchContext(for: "alpha") == nil)
+    }
+
     @Test func copyCountsReadNaturally() {
         let two = RemoteWizardModel.WatchContext(loginUser: "u", sudoOK: true, otherSessions: 2,
                                                  otherUsers: ["root"], otherSummary: "2 Codex")
@@ -1165,6 +1750,16 @@ struct RemoteWizardModelTests {
                                                      otherUsers: [], otherSummary: "")
         #expect(WizardCopy.othersRunAs(unknown) == nil)
         #expect(WizardCopy.hiddenLine(unknown) == nil)
+        // A shared machine: the first few by name, the rest counted.
+        let shared = RemoteWizardModel.WatchContext(
+            loginUser: "u", sudoOK: false, otherSessions: 9, otherUsers: ["a", "b", "c", "d", "e", "f", "g"],
+            otherSummary: "9 Codex")
+        #expect(WizardCopy.othersRunAs(shared) == "The 9 Codex sessions here run as a, b, c, d, e and 2 others.")
+        #expect(WizardCopy.partialLine(shared) == "Just u · 9 sessions run as a, b, c, d, e and 2 others and aren't shown")
+        var six = shared
+        six.otherUsers.removeLast()
+        #expect(WizardCopy.hiddenLine(six) == "9 sessions run as a, b, c, d, e and 1 other and aren't shown")
+        #expect(WizardCopy.partialLine(unknown) == nil)
         #expect(WizardCopy.hosts(1) == "1 host")
         #expect(WizardCopy.hosts(4) == "4 hosts")
         #expect(WizardCopy.sessions(1) == "1 session")
@@ -1175,7 +1770,7 @@ struct RemoteWizardModelTests {
         let pane = RemotePane(socket: "/tmp/tmux-1000/default", id: "%1")
         func process(_ comm: String, pane: RemotePane?) -> RemoteProcessRecord {
             RemoteProcessRecord(pid: 100, ppid: 1, user: "u", comm: comm, args: comm, cwd: "/home/u/work",
-                                tty: "pts/1", pane: pane, open: [], openFailed: false, screen: nil)
+                                tty: "pts/1", pane: pane, open: [], openFailed: false)
         }
         services.aliases = ["alpha"]
         services.outcomes = ["alpha": [(Self.probe("alpha", processes: [
@@ -1188,6 +1783,25 @@ struct RemoteWizardModelTests {
         #expect(model.notInTmuxLines(for: "alpha") == [
             "2 Codex sessions aren't in tmux: answer them in their terminals",
             "1 Kimi Code session isn't in tmux: answer it in its terminal",
+        ])
+    }
+
+    /// Codex runs its sessions in a server of its own, off every terminal,
+    /// and those are answered through it. Counted, a host with nothing but
+    /// that said its sessions had to be answered in their terminals. One that
+    /// the helper cannot answer through does not say what it is.
+    @Test func codexsOwnServerIsNotASessionOutsideTmux() async throws {
+        services.aliases = ["alpha"]
+        services.outcomes = ["alpha": [(try ProbeReplyTests.answered { reply in
+            reply["processes"] = [["server": true], [:], ["server": false]].enumerated().map { index, more in
+                ["pid": 700 + index, "ppid": 1, "user": "u", "comm": "codex", "args": "codex", "cwd": "/home/u/work",
+                 "tty": "", "open": [String]()].merging(more) { $1 } as [String: Any]
+            }
+        }, nil, nil)]]
+        let (model, _) = model()
+        await model.lookForHosts()
+        #expect(model.notInTmuxLines(for: "alpha") == [
+            "2 Codex sessions aren't in tmux: answer them in their terminals",
         ])
     }
 

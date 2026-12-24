@@ -40,13 +40,15 @@ actor ProbeRunner {
     /// The `--` ends option parsing before the alias, as in every ssh argv
     /// the app builds. `-B` keeps python from writing bytecode caches, which
     /// Apple's python 3.9 otherwise does under ~/Library/Caches before the
-    /// helper's first line runs.
+    /// helper's first line runs. `-I` keeps it from loading anything named by
+    /// the environment or lying in the login's home before that line too: as
+    /// root, that would be whatever the login chose.
     static func userArguments(alias: String) -> [String] {
-        sshOptions + ["--", alias, "python3", "-B", "-", "probe"]
+        sshOptions + ["--", alias, "python3", "-I", "-B", "-", "probe"]
     }
 
     static func rootArguments(alias: String) -> [String] {
-        sshOptions + ["--", alias, "sudo", "-n", "python3", "-B", "-", "probe"]
+        sshOptions + ["--", alias, "sudo", "-n", "python3", "-I", "-B", "-", "probe"]
     }
 
     /// The view of every user under the narrow sudo rule, which lets the
@@ -64,7 +66,10 @@ actor ProbeRunner {
         self.runner = runner ?? ProbeRunner.sshRunner
     }
 
-    func probe(alias: String) async -> Outcome {
+    /// Not on the actor: a reply is read where it arrives, and one host's is
+    /// as long as that host likes. Read here one after another, it kept
+    /// every other host waiting.
+    nonisolated func probe(alias: String) async -> Outcome {
         // An alias that ssh could read as an option never reaches an argv.
         guard SSHConfigParser.isSafeAlias(alias) else { return (nil, nil, .other("unsafe alias")) }
         let user: ProbeResult
@@ -129,26 +134,30 @@ actor ProbeRunner {
     static func interpret(_ run: RunResult, alias: String) -> Reply {
         if run.timedOut { return .failed(.timedOut) }
         let stderr = String(decoding: run.stderr, as: UTF8.self)
-        if let line = jsonLine(in: run.stdout) {
+        if let line = jsonLine(in: run.stdout), !hasUnusableName(line) {
             let decoder = JSONDecoder()
             if let envelope = try? decoder.decode(ProbeResult.Envelope.self, from: line), !envelope.ok {
-                if let python = envelope.python, !supportsHelper(python: python) {
+                // The host's own words, which a row shows as they are.
+                if let python = DisplayText.line(envelope.python), !supportsHelper(python: python) {
                     return .failed(.pythonTooOld(python))
                 }
-                return .failed(.other(envelope.error ?? "The probe failed on the host"))
+                let said = DisplayText.line(envelope.error ?? "")
+                return .failed(.other(said.allSatisfy(\.isWhitespace) ? "The probe failed on the host" : said))
             }
             if var result = try? decoder.decode(ProbeResult.self, from: line) {
                 result.alias = alias
                 // The probe itself may run on an older python and still
                 // answer, but the helper that would be installed needs 3.9.
-                guard supportsHelper(python: result.python) else {
-                    return .failed(.pythonTooOld(result.python))
+                let python = DisplayText.line(result.python)
+                guard supportsHelper(python: python) else {
+                    return .failed(.pythonTooOld(python))
                 }
                 // Before any assessment or plan is made of it.
-                if let excess = result.excess() {
-                    return .failed(.other("The host's reply was too large to use: \(excess)"))
+                do {
+                    return .answered(try result.usable())
+                } catch {
+                    return .failed(.other(error.reason))
                 }
-                return .answered(result)
             }
         }
         if run.status == 0 && stderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -165,13 +174,60 @@ actor ProbeRunner {
         return (major, minor) >= (3, 9)
     }
 
+    /// The first line that opens with a brace, looked for a line at a time:
+    /// cut up front, 32 MB of one-letter lines were 16 million pieces.
     private static func jsonLine(in data: Data) -> Data? {
-        for line in data.split(separator: UInt8(ascii: "\n")) {
-            if let first = line.first(where: { $0 != UInt8(ascii: " ") }), first == UInt8(ascii: "{") {
-                return Data(line)
+        data.withUnsafeBytes { bytes in
+            guard let base = bytes.baseAddress else { return nil }
+            var start = 0
+            while start < bytes.count {
+                let newline = memchr(base + start, Int32(UInt8(ascii: "\n")), bytes.count - start)
+                let end = newline.map { base.distance(to: UnsafeRawPointer($0)) } ?? bytes.count
+                if bytes[start..<end].first(where: { $0 != UInt8(ascii: " ") }) == UInt8(ascii: "{") {
+                    return Data(bytes: base + start, count: end - start)
+                }
+                start = end + 1
             }
+            return nil
         }
-        return nil
+    }
+
+    /// Whether a name in the reply is one that can't be looked up
+    /// (String.hasLongRunOfMarks), or more of them are past ASCII than any
+    /// host has homes for (ProbeResult.Limits.nameBytes). The decoder puts
+    /// every name in a table before anything here sees it, and 1 MB of marks
+    /// in one would keep it busy for minutes. That is the host's own doing:
+    /// the only names not the helper's own are the paths of its homes. So
+    /// the reply is not used at all.
+    private static func hasUnusableName(_ line: Data) -> Bool {
+        let decoder = JSONDecoder()
+        var room = ProbeResult.Limits.standard.nameBytes
+        return line.withUnsafeBytes { bytes in
+            func quote(from start: Int) -> Int? {
+                guard start < bytes.count, let base = bytes.baseAddress else { return nil }
+                return memchr(base + start, Int32(UInt8(ascii: "\"")), bytes.count - start)
+                    .map { base.distance(to: UnsafeRawPointer($0)) }
+            }
+            var next = quote(from: 0)
+            while let open = next, var end = quote(from: open + 1) {
+                // One after an odd number of backslashes is in the string.
+                while bytes[(open + 1)..<end].reversed().prefix(while: { $0 == UInt8(ascii: "\\") }).count % 2 == 1 {
+                    guard let further = quote(from: end + 1) else { return false }
+                    end = further
+                }
+                next = quote(from: end + 1)
+                guard bytes[(end + 1)...].first(where: { !JSONText.isWhitespace($0) }) == UInt8(ascii: ":"),
+                      bytes[open..<end].contains(where: { $0 >= 0x80 || $0 == UInt8(ascii: "\\") })
+                else { continue }
+                room -= end - open
+                guard room >= 0 else { return true }
+                // Any shorter, it has no room for a run that is too long.
+                guard end - open > StrictJSONObject.maxMarks else { continue }
+                let name = try? decoder.decode(String.self, from: Data(bytes[open...end]))
+                if name?.hasLongRunOfMarks == true { return true }
+            }
+            return false
+        }
     }
 
     // MARK: The real ssh
