@@ -4413,9 +4413,10 @@ FDINFO_MAX = 256
 
 def open_descriptors(pids, uid, seconds):
     """{pid: {number: (path, access)}} for these processes of `uid`: every
-    descriptor each holds, by the path it was opened under, "" for a pipe or
-    a socket, and for a terminal how: "r", "w" or "u" for both. One whose
-    descriptors could not all be read is left out."""
+    descriptor each holds, by the path it was opened under, or which pipe or
+    socket it is ("pipe:..." and "socket:..."), and for a terminal how: "r",
+    "w" or "u" for both. One whose descriptors could not all be read is left
+    out."""
     if not pids or seconds <= 0:
         return {}
     if platform.system() != "Darwin":
@@ -4435,22 +4436,24 @@ def open_descriptors(pids, uid, seconds):
         # it says of the rest still stands. It escapes a line break in a
         # path, so no file's name can add to it.
         done = run_command(["lsof", "-n", "-P", "-a", "-p", ",".join(str(pid) for pid in pids),
-                            "-d", "0-1048575", "-Fpfatn"], timeout=seconds, charge=uid)
+                            "-d", "0-1048575", "-Fpfatdn"], timeout=seconds, charge=uid)
     except (OSError, subprocess.SubprocessError):
         return {}
-    found, mine, number, fields = {}, {}, None, {}
+    found, mine, fields = {}, {}, {}
     for line in done.stdout.decode("utf-8", "replace").split("\n"):
         kind, value = line[:1], line[1:]
-        if kind == "p":
+        if kind == "p" and value.isdigit():
             mine = found[int(value)] = {}
         elif kind == "f":
-            number, fields = int(value), {}
-        elif kind in ("a", "t"):
+            fields = {"f": value}
+        elif kind and kind != "n":
             fields[kind] = value
-        elif kind == "n":
-            # The last of each. A blank access is one lsof does not know.
-            plain = fields.get("t") in ("PIPE", "FIFO", "unix")
-            mine[number] = "" if plain else value, fields.get("a", "").strip() or "u"
+        elif kind and fields.get("f", "").isdigit():
+            # The name comes last. A pipe has none once its other end is
+            # gone, but always a device, which is the pipe.
+            family = {"PIPE": "pipe:", "FIFO": "pipe:", "unix": "socket:"}.get(fields.get("t"))
+            mine[int(fields["f"])] = (family + fields.get("d", "") if family else value,
+                                      fields.get("a", "").strip() or "u")
     return found
 
 
@@ -4467,12 +4470,20 @@ def proc_descriptors(pid):
             if path == "/dev/tty" or TERMINAL_PATH.match(path):
                 info = proc_bytes(pid, "fdinfo/" + number, FDINFO_MAX)
                 flags = [line.split()[1] for line in info.split(b"\n") if line.startswith(b"flags:")]
-                access = "rwuu"[int(flags[0], 8) & os.O_ACCMODE] if flags else "u"
+                # The low two bits: O_RDONLY, O_WRONLY, O_RDWR.
+                access = "rwuu"[int(flags[0], 8) & 3] if flags else "u"
         except FileNotFoundError:
             # Closed since they were listed.
             continue
-        held[int(number)] = ("" if path.startswith(("pipe:[", "socket:[")) else path, access)
+        held[int(number)] = path, access
     return held
+
+
+def passed_on(path):
+    """Whether this standard input, when a process and its child share it,
+    shows that the one handed it to the other: the terminal does, and one
+    and the same pipe or socket. Two of them given /dev/null do not."""
+    return bool(path) and path != "/dev/null" and path not in ("pipe:", "socket:")
 
 
 def reads_terminal(held, terminal):
@@ -4494,8 +4505,10 @@ def reads_terminal(held, terminal):
     others = [each for number, each in held.items() if number > 2 and each[0] in ours and each[1] != "w"]
     if any(each != (terminal, "u") for each in others):
         return True
+    if path is None or path != "/dev/null" and not path.startswith(("pipe:", "socket:")):
+        return None
     prints = any(held.get(number, ("", ""))[0] in ours for number in (1, 2))
-    return False if path in ("", "/dev/null") and (prints or not others) else None
+    return False if prints or not others else None
 
 
 # How each agent is started when it is there for another program, or answers
@@ -4606,7 +4619,7 @@ def launched(parent, child, rows):
         if script_runner(rows[between], name) is None:
             return False
         between = rows[between]["ppid"]
-    if child["input"] is None or child["input"] != parent["input"]:
+    if child["input"] != parent["input"] or not passed_on(child["input"]):
         return False
     began, followed = process_started_at(parent["pid"]), process_started_at(child["pid"])
     return began is not None and followed is not None and 0 <= followed - began <= LAUNCH_SECONDS

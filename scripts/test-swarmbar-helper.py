@@ -1900,7 +1900,7 @@ class FakeTable(object):
         return dict((number, each) for number, each in held.items() if each)
 
     def lsof(self, argv):
-        """(output, exit status) of `lsof -p <pids> -d <first>-<last> -Fpfatn`."""
+        """(output, exit status) of `lsof -p <pids> -d <first>-<last> -Fpfatdn`."""
         first, _, last = argv[argv.index("-d") + 1].partition("-")
         lines, code = [], 0
         for pid in argv[argv.index("-p") + 1].split(","):
@@ -1914,8 +1914,10 @@ class FakeTable(object):
                 kind = "PIPE" if path.startswith("pipe:") else "unix" if path.startswith("socket:") \
                     else "CHR" if path.startswith("/dev/") else "REG"
                 named = kind in ("CHR", "REG")
-                lines += ["f%d" % number, "a" + (how if named else " "), "t" + kind,
-                          "n" + (path if named else "->0x1")]
+                # A pipe has a handle of its own, and no name once the other
+                # end is gone.
+                lines += ["f%d" % number, "a" + (how if named else " "), "t" + kind]
+                lines += ["n" + path] if named else ["d0x" + path.partition("[")[2].rstrip("]"), "n"]
         return "".join(line + "\n" for line in lines), code
 
     def proc_names(self, pid, name, limit):
@@ -4020,6 +4022,16 @@ class PaneInputTests(unittest.TestCase):
             inner = dict(behind, stdin="pipe:[9]", fds={3: ("/dev/tty", "u")})
             for pid in (700, 710):
                 self.assertFalse(self.press(table, {700: behind, 710: inner}, (pid, name), started=together))
+        # Being given a pipe as well is not being given the same one, and
+        # /dev/null is what an agent's tools give whatever they start.
+        table = self.agent(700, "claude") + self.agent(710, "claude", ppid=700)
+        for outer, inner, expected in (("pipe:[3]", "pipe:[3]", True), ("pipe:[3]", "pipe:[9]", False),
+                                       ("socket:[3]", "pipe:[3]", False), ("/dev/null", "/dev/null", False),
+                                       ("", "", False)):
+            both = [dict(behind, stdin=stdin, fds={3: ("/dev/tty", "u")}) for stdin in (outer, inner)]
+            for pid in (700, 710):
+                self.assertIs(self.press(table, {700: both[0], 710: both[1]}, (pid, "claude"),
+                                         started=together), expected, (outer, inner))
         # An interpreter is no proof either: this could be the agent.
         table = self.agent(700, "codex", "node /usr/bin/codex") + self.agent(710, "codex", ppid=700)
         recorder = TmuxRecorder(ps=self.SHELL + table, facts=facts)
@@ -4130,6 +4142,20 @@ class PaneInputTests(unittest.TestCase):
         table = self.agent(700, "claude") + self.agent(710, "claude", "claude --resume x", ppid=700)
         self.assertFalse(self.press(table, {700: group, 710: dict(group, stdin="pipe:[1]", fds=self.READERS[0])},
                                     (710, "claude"), started={700: 1000.0, 710: 1002.0}))
+
+    def test_lsofs_words_are_taken_for_what_they_are(self):
+        said = ("p700\nf0\na \ntPIPE\nd0xab\nn\nf1\nau\ntCHR\nn/dev/ttys002\nf3\nar\ntCHR\nn/dev/tty\n"
+                # A name with a line break, as lsof spells one; what is not
+                # a number; and what is not known of one.
+                "f4\naw\ntREG\nn/x/a\\nf0\\nn/dev/ttys002\nfcwd\na \ntDIR\nn/x\nf5\nn/dev/ttys002\n"
+                "p701\nf0\nau\ntunix\nd0xcd\nn->0xef\n\n")
+        for code in (0, 1):
+            with on_darwin(), mock.patch.object(helper, "run_command", return_value=completed([], code, said)):
+                held = helper.open_descriptors([700, 701, 702], self.ME, 5)
+            self.assertEqual(held, {
+                700: {0: ("pipe:0xab", "u"), 1: ("/dev/ttys002", "u"), 3: ("/dev/tty", "r"),
+                      4: ("/x/a\\nf0\\nn/dev/ttys002", "w"), 5: ("/dev/ttys002", "u")},
+                701: {0: ("socket:0xcd", "u")}})
 
     def test_one_look_says_what_all_of_them_hold(self):
         # An agent may have a dozen workers. Asked about one at a time, a
