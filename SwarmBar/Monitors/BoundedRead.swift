@@ -142,7 +142,7 @@ enum BoundedRead {
 
         nonisolated mutating func next() -> Data? {
             var end = end
-            let record = lines.withUnsafeBytes { bytes -> Range<Int>? in
+            let record = lines.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> Range<Int>? in
                 while end > 0 {
                     var start = end
                     while start > 0, bytes[start - 1] != UInt8(ascii: "\n") { start -= 1 }
