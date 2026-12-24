@@ -708,6 +708,45 @@ struct RemoteCallAnswerTests {
         }
     }
 
+    /// What no screen could prove is known before the click, from the
+    /// request itself: the row has no buttons for it, and says where to go.
+    /// Offered all the same, it took each click, refused it, and offered it
+    /// again, for as long as the agent waited.
+    @Test func aRequestNoScreenCanProveIsNotOffered() async throws {
+        for command in ["echo\thi", "echo \u{200B}"] {
+            let asking = AskingHost(.codex, command)
+            let rig = Rig(replies: Self.replies(asking.screen))
+            let row = try rig.read(asking)
+            #expect(rig.store.remoteAnswerability(for: row) == .terminalOnly)
+            #expect(await rig.supervisor.performAnswer(row, allow: true) == false)
+            #expect(await rig.helper.commands.isEmpty)
+            #expect(rig.status == row.status && rig.store.canReply(row))
+            // Codex's own server has no screen to go by.
+            var served = asking
+            served.inServer = true
+            let server = Rig(replies: ["codex_answer": Self.answered])
+            let other = try server.read(served)
+            #expect(server.store.remoteAnswerability(for: other) == .server)
+            #expect(await server.supervisor.performAnswer(other, allow: true))
+        }
+        for tool in [AgentTool.grokBuild, .antigravity] {
+            let asking = AskingHost(tool)
+            let rig = Rig(replies: Self.replies(asking.screen))
+            var row = try rig.read(asking)
+            guard case .waitingApproval(let shown) = row.status else {
+                Issue.record("no request on the row")
+                continue
+            }
+            row.status = .waitingApproval(command: shown.answeredInTerminal(because: "Answer it there."))
+            rig.store.upsert(row)
+            #expect(rig.store.remoteAnswerability(for: row) == .terminalOnly, "\(tool)")
+            for allow in [true, false] {
+                #expect(await rig.supervisor.performAnswer(row, allow: allow) == false, "\(tool)")
+            }
+            #expect(await rig.helper.commands.isEmpty, "\(tool)")
+        }
+    }
+
     // MARK: - Through Codex's own server
 
     private static let repliedToAServer = SessionStore.ReplyResult.failed(

@@ -486,6 +486,30 @@ struct RemoteAnswerTests {
         #expect(await !rig.helper.commands.contains("keys"))
     }
 
+    /// Kimi draws a few lines of a file write, which two different ones can
+    /// share, so no screen lets such an answer through, nor for a command of
+    /// more lines than its panel has. The row does not offer what every click
+    /// would be refused.
+    @Test func aKimiRequestItsPanelNeverDrawsIsNotOffered() async throws {
+        let rig = Rig(replies: ["capture": Self.kimiCapture, "keys": #"{"sent":true}"#])
+        rig.land(try Self.snapshot(pid: 4242, pane: Self.pane))
+        let session = rig.bind(kimi())
+        rig.store.upsert(session)
+        defer { KimiRequests.forget(session.id) }
+        func answerability(_ request: KimiRequestLedger.Request) -> RemoteAnswerability {
+            KimiRequests.forget(session.id)
+            _ = KimiRequests.requested(session.id, request)
+            return rig.supervisor.answerability(for: session)
+        }
+        #expect(answerability(Self.kimiRequest("rm -rf build")) == .keystrokes)
+        #expect(answerability(Self.kimiRequest("a\nb\nc\nd")) == .keystrokes)
+        #expect(answerability(Self.kimiRequest("a\nb\nc\nd\ne")) == .terminalOnly)
+        #expect(answerability(.init(key: "call_1", prompt: "Write /work/a", drawn: nil)) == .terminalOnly)
+        #expect(await rig.supervisor.performAnswer(session, allow: true) == false)
+        #expect(await rig.helper.commands.isEmpty)
+        #expect(rig.store.canReply(session))
+    }
+
     /// A pid the host has handed to a new process is not the one the
     /// prompt came from, and a table with no start time to compare (an
     /// older helper) proves nothing.

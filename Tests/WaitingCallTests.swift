@@ -218,6 +218,42 @@ struct WaitingCallTests {
         }
     }
 
+    /// A request that no gate draws whole can never be told from another by
+    /// its screen, and a row that offered Approve for one refused every click
+    /// for as long as the agent waited. Its row shows it, and points to the
+    /// terminal. Codex's server needs no screen, so its requests keep theirs.
+    @Test func aRequestNoGateDrawsWholeIsForTheTerminal() throws {
+        func offered(_ asked: WaitingCall.Asked) -> Bool { WaitingCall(prompt: "x", asked: asked).prompt.takesAnswerHere }
+        #expect(offered(Self.codex("make test")) && offered(Self.codex("make\ttest")))
+        #expect(offered(.grok(tool: "run_terminal_command", arguments: #"{"command":"ls","description":"List"}"#)))
+        #expect(offered(.antigravity(.command("ls"))))
+        for asked: WaitingCall.Asked in [
+            .grok(tool: "write", arguments: #"{"file_path":"/work/a","content":"x"}"#),
+            .grok(tool: "run_terminal_command", arguments: #"{"command":"ls","description":"List","cwd":"/"}"#),
+            .grok(tool: "run_terminal_command", arguments: "ls"),
+            // More than any screen holds is not even read.
+            .grok(tool: "run_terminal_command",
+                  arguments: #"{"command":"\#(String(repeating: "x", count: 1 << 17))","description":"x"}"#),
+            .antigravity(.other("edit_file")), .antigravity(.command("ls\npwd")),
+        ] {
+            let call = WaitingCall(prompt: "x", asked: asked)
+            #expect(!call.prompt.takesAnswerHere && call.prompt == "x" && call.asked == asked)
+            let reason = try #require(call.prompt.terminalReason)
+            #expect(DisplayText.line(reason) == reason && reason.hasSuffix(".") && !reason.contains("\u{2014}"))
+        }
+        // Read from a tool's own record, for the row as for the answer.
+        let write = GrokUpdatesParser.pendingToolPrompt(
+            tail: #"{"params":{"update":{"sessionUpdate":"tool_call","toolCallId":"c1","title":"write","rawInput":{"file_path":"/work/a","content":"x"}}}}"#,
+            tool: "write", callID: "c1", fromStart: true)
+        #expect(write.isExact && !write.takesAnswerHere)
+        let edit = try #require(AntigravityConversation.pending(inMetadata: step(
+            "edit_file", #"{"Path":"/work/a","Target":"a","Replacement":"b"}"#)))
+        #expect(edit.prompt.isExact && !edit.prompt.takesAnswerHere)
+        let question = try #require(AntigravityConversation.pending(inMetadata: step(
+            "ask_question", #"{"questions":[{"question":"Ship it?","options":["Approve","Deny"]}]}"#)))
+        #expect(question.prompt.takesAnswerHere)
+    }
+
     /// Only the request on the row that was clicked, and only one the row
     /// could show whole.
     @Test func onlyTheRowsRequestIsAnswered() {

@@ -224,6 +224,7 @@ struct AgyPromptScreenTests {
                     sourceLocation: sourceLocation)
         }
         #expect(AgyPromptScreen.showsGate(screen), comment, sourceLocation: sourceLocation)
+        #expect(AgyPromptScreen.drawsWhole(request), comment, sourceLocation: sourceLocation)
     }
 
     private func walk(_ key: String, _ count: Int) -> [String] {
@@ -620,6 +621,24 @@ struct AgyPromptScreenTests {
             #expect(AgyPromptScreen.showsGate(screen), "gate \(index)")
             for request in requests { expectRefused(request, screen, "gate \(index), \(request)") }
         }
+    }
+
+    /// A row offers no Approve that no screen could ever let through.
+    @Test func whatNoGateDrawsWholeIsKnownFromTheRequest() {
+        for (request, _) in oneOfEach { #expect(AgyPromptScreen.drawsWhole(request), "\(request)") }
+        // How wide a terminal is, or how tall, no request can tell.
+        #expect(AgyPromptScreen.drawsWhole(.command(String(repeating: "long ", count: 900) + "end")))
+        let tall = Array(repeating: "line", count: 900).joined(separator: "\n")
+        #expect(AgyPromptScreen.drawsWhole(.create(path: "/work/x", content: tall)))
+        #expect(!AgyPromptScreen.drawsWhole(.create(path: "/work/x", content: tall + "\n" + tall)))
+        let never: [Request] = [
+            .other("edit_file"), .other(""), .command(""), .command(" ls"), .command("ls "), .command("ls\npwd"),
+            .command("echo\thi"), .command("echo ..."), .fileRead(path: "/work/a\u{200B}b"), .url("https://example.com/a\nb"),
+            .create(path: "/work/x", content: ""), .create(path: "/work/x", content: "\tone"),
+            .create(path: "/work/x ", content: "one"), .question(text: "Go\non?", options: ["Approve", "Deny"]),
+            .question(text: "Go on?", options: ["Approve"]), .question(text: "Go on?", options: ["Approve", "approve", "Deny"]),
+        ]
+        for request in never { #expect(!AgyPromptScreen.drawsWhole(request), "\(request)") }
     }
 
     /// Only the plain pair, where agy puts it: an option that is worded any

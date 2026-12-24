@@ -230,8 +230,10 @@ and so can Codex when it runs its sessions in its own background server, as it d
 0.157. Any other Codex session, Kimi Code, BearCode, Grok Build, and Antigravity need the agent to run
 inside tmux, with no other agent in its pane, because SwarmBar types into the tmux pane. Without that
 those sessions are still listed and still show when they need you, and Approve and Deny are
-unavailable. A host that drops off the network keeps its rows and is marked unreachable rather than
-ended.
+unavailable. SwarmBar also types only into a prompt that shows the whole request. Shell commands
+mostly do. File edits and other tool calls in Grok Build, Kimi Code, and BearCode do not, nor do
+many in Antigravity, so answer those in the terminal. A host that drops off the network keeps its
+rows and is marked unreachable rather than ended.
 
 ---
 

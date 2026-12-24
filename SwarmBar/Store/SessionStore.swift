@@ -1004,9 +1004,10 @@ final class SessionStore {
         // The row as drawn may be a poll behind the request it answers.
         guard isStillAsking(session) else { return }
         // A request the row could not show whole is never approved from
-        // it, whatever the caller: the row offers the terminal instead,
-        // and this is the backstop for any path that forgets.
-        guard command.offersApprove else {
+        // it, whatever the caller, nor one that only its terminal can answer:
+        // the row offers the terminal instead, and this is the backstop for
+        // any path that forgets.
+        guard command.takesAnswerHere else {
             if session.host == nil, session.projectPath != nil { openInTerminal(session) }
             return
         }

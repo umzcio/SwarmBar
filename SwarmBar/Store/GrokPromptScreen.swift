@@ -72,6 +72,19 @@ enum GrokPromptScreen {
         }
     }
 
+    /// Whether some gate may draw the whole of this call, as far as the call
+    /// itself says. The screen may still not: a command that takes more rows
+    /// than Grok gives one is cut, and how many it takes is up to the pane.
+    nonisolated static func drawsWhole(tool: String, arguments: [String: Any]) -> Bool {
+        guard let call = try? shellCall(tool: tool, arguments: arguments) else { return false }
+        return call.command.unicodeScalars.count { $0 == "\n" } < maxRows
+    }
+
+    /// The most rows Grok gives a command, in a pane of any size. Of one that
+    /// needs more it draws four and a mark, until somebody at the terminal has
+    /// it open out the rest, and that person can answer it there.
+    private nonisolated static let maxRows = 5
+
     /// Counted in rows: Grok's numbers skip, and its last option has none.
     private nonisolated static func steps(from marked: Int, to wanted: Int) -> [String] {
         Array(repeating: wanted < marked ? "UP" : "DOWN", count: abs(wanted - marked))

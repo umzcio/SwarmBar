@@ -84,6 +84,13 @@ struct GrokPromptScreenTests {
             }
             #expect(answer == PromptAnswer(rows: gate.rows, notAbove: ["┃"], keys: answer.keys))
             #expect(PromptScreen.stillShows(answer, on: gate.screen))
+            // A longer command is on a screen only once somebody there has
+            // had Grok open it out, and is not offered on the row.
+            if gate.command.count <= 5 {
+                #expect(GrokPromptScreen.drawsWhole(
+                    tool: "run_terminal_command",
+                    arguments: more.merging(["command": command, "description": description]) { $1 }))
+            }
             return answer.keys
         }
     }
@@ -748,6 +755,29 @@ struct GrokPromptScreenTests {
         gate.options[3] = "5 (○) Never allow: echo"
         gate.hint = "2/5:select  │  Tab:next option"
         #expect(refusal(gate) == "the options are not a shell command's")
+    }
+
+    /// A row offers no Approve that no screen could ever let through. That
+    /// has to be told from the call alone, so where the screen decides, by
+    /// how wide a pane is above all, the row offers it and the screen refuses.
+    @Test func whatNoGateDrawsWholeIsKnownFromTheCall() {
+        func drawsWhole(_ command: String, tool: String = "run_terminal_command", more: [String: Any] = [:]) -> Bool {
+            GrokPromptScreen.drawsWhole(
+                tool: tool, arguments: more.merging(["command": command, "description": Self.title]) { $1 })
+        }
+        #expect(drawsWhole(Self.echo))
+        #expect(drawsWhole(String(repeating: "long ", count: 2_000)))
+        for tool in ["write", "search_replace", "web_fetch", "monitor", "labmcp__echo_text", ""] {
+            #expect(!drawsWhole(Self.echo, tool: tool), "\(tool)")
+        }
+        for command in ["", "  ", "echo hi\n", "echo\thi", "echo \u{200B}", "echo '·'"] {
+            #expect(!drawsWhole(command), "\(command.debugDescription)")
+        }
+        #expect(!drawsWhole(Self.echo, more: ["cwd": "/work"]))
+        #expect(!GrokPromptScreen.drawsWhole(tool: "run_terminal_command", arguments: ["command": Self.echo]))
+        // Five lines have their rows, and of six Grok draws four and a mark.
+        #expect(drawsWhole((1...5).map { "echo \($0)" }.joined(separator: "\n")))
+        #expect(!drawsWhole((1...6).map { "echo \($0)" }.joined(separator: "\n")))
     }
 
     @Test func whenGrokStopsWaitingDoesNotChangeWhatRuns() {

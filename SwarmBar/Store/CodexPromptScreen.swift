@@ -41,7 +41,7 @@ enum CodexPromptScreen {
         func refuse(_ reason: String) -> Result<PromptAnswer, PromptScreen.Refusal> {
             .failure(PromptScreen.Refusal(reason))
         }
-        guard command.unicodeScalars.allSatisfy(isDrawn) else {
+        guard drawsWhole(command) else {
             return refuse("the command holds a character the screen cannot show")
         }
         // Narrower than this the footer wraps, and the prompt has no last row
@@ -112,6 +112,10 @@ enum CodexPromptScreen {
         return .success(PromptAnswer(
             rows: Array(rows[top...]), once: titleOpenings, keys: [allow ? "y" : "ESC"]))
     }
+
+    /// Whether some prompt may draw the whole of a command, as far as its
+    /// characters say. `text` may hold more than the command, as a row does.
+    nonisolated static func drawsWhole(_ text: String) -> Bool { text.unicodeScalars.allSatisfy(isDrawn) }
 
     // MARK: - The prompt's own rows
 

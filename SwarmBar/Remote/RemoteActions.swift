@@ -747,12 +747,25 @@ extension RemoteMonitorSupervisor: RemoteActing {
         return target
     }
 
-    /// `paneTarget`, for an approval.
+    /// `paneTarget`, for an approval that the prompt there could prove.
     private func keystrokeTarget(for session: AgentSession) -> PaneTarget? {
         guard let target = paneTarget(for: session, forAnswer: true), !target.process.isServer,
-              takesAnswers(session, on: target.connection)
+              takesAnswers(session, on: target.connection), mayBeShownWhole(session)
         else { return nil }
         return target
+    }
+
+    /// Whether the row's request is one that some screen may draw whole. Keys
+    /// go only into a prompt that provably draws it, so for any other the row
+    /// would offer what every click is refused. It points to the terminal
+    /// from the start instead.
+    private func mayBeShownWhole(_ session: AgentSession) -> Bool {
+        guard case .waitingApproval(let prompt) = session.status else { return true }
+        switch session.tool {
+        case .codex: return CodexPromptScreen.drawsWhole(prompt.text)
+        case .kimiCode, .bearCode: return KimiRequests.answerable(session.id).map { $0.drawn?.fitsPanel == true } ?? true
+        default: return prompt.terminalReason == nil
+        }
     }
 
     /// Whether the row may be answered from here at all: not when approvals

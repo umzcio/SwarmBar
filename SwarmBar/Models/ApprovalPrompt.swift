@@ -29,6 +29,15 @@ struct ApprovalPrompt: Equatable, Sendable, ExpressibleByStringLiteral {
 
     let text: String
     let fidelity: Fidelity
+    /// Why only the agent's own terminal can answer an exact request, in the
+    /// row's words. Nil for one that can be answered from here, which is any
+    /// until its tool's record says otherwise (`WaitingCall`).
+    ///
+    /// Keys are pressed only into a prompt that provably draws the row's
+    /// request, and some requests no prompt ever draws whole: a file edit in
+    /// Grok, a tool's arguments in Antigravity. Every Approve and Deny of
+    /// such a row was refused, and offered again.
+    private(set) var terminalReason: String?
 
     /// Past this many scalars the request is not shown in the popover at
     /// all, and the row sends the person to the terminal. A real command
@@ -58,6 +67,20 @@ struct ApprovalPrompt: Equatable, Sendable, ExpressibleByStringLiteral {
         self.fidelity = fidelity
     }
 
+    /// Whether two prompts show the same request. Where it can be answered is
+    /// no part of that.
+    static func == (one: ApprovalPrompt, other: ApprovalPrompt) -> Bool {
+        one.text == other.text && one.fidelity == other.fidelity
+    }
+
+    /// The same request, to be answered in its agent's terminal alone where
+    /// there is a `reason`.
+    func answeredInTerminal(because reason: String?) -> ApprovalPrompt {
+        var prompt = self
+        prompt.terminalReason = reason
+        return prompt
+    }
+
     /// Both strings are row text, never the request, so they are bounded
     /// and made visible like any other (`DisplayText`).
     static func unreadable(_ reason: String, context: String = "") -> ApprovalPrompt {
@@ -71,6 +94,10 @@ struct ApprovalPrompt: Equatable, Sendable, ExpressibleByStringLiteral {
     /// The one rule every Approve path checks: only a request the row can
     /// show whole may be approved from it.
     var offersApprove: Bool { isExact }
+
+    /// Whether the row has Approve and Deny for it: a request it shows whole,
+    /// and that an answer from here could reach.
+    var takesAnswerHere: Bool { offersApprove && terminalReason == nil }
 
     // MARK: - Describing a tool call
 

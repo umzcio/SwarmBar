@@ -37,7 +37,7 @@ struct CompactSessionRow: View {
     /// the row from growing past a line or two.
     private var approvesInline: Bool {
         guard let prompt = approvalPrompt else { return false }
-        return prompt.offersApprove && ApprovalPreviewText.fitsOneLine(prompt.text)
+        return prompt.takesAnswerHere && ApprovalPreviewText.fitsOneLine(prompt.text)
     }
 
     var body: some View {
@@ -110,7 +110,7 @@ struct CompactSessionRow: View {
                         Text("$ \(first.text)\(first.isCut ? "…" : "")")
                             .swarmFont(.monoCompact)
                             .foregroundStyle(.orange)
-                            .help("Open the full request to review it")
+                            .help(prompt.terminalReason ?? "Open the full request to review it")
                     } else if case .unreadable(let reason) = prompt.fidelity {
                         // Why there is nothing to approve, which can be what
                         // became of an answer: "not readable" once stood here
@@ -149,7 +149,7 @@ struct CompactSessionRow: View {
                     MicroButton(.approve, help: "Approve") { store.approve(session) }
                         .countsOnceStill(session)
                     MicroButton(.deny, help: "Deny") { store.deny(session) }
-                } else if approvalPrompt?.offersApprove ?? false {
+                } else if approvalPrompt?.takesAnswerHere ?? false {
                     MicroButton(.review, help: reviewing ? "Hide request" : "Review request") {
                         reviewing.toggle()
                     }
