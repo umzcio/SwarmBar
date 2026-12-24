@@ -1398,17 +1398,46 @@ struct CodexServerTests {
 
     /// A server that has gone leaves its socket behind, so this is the path
     /// that is taken again and again.
+    ///
+    /// Tests beside this one open sockets too, so how many are open says
+    /// nothing. But theirs are soon connected, named or closed. One that was
+    /// refused and forgotten stays as it is.
     @Test func aRefusedConnectionLeavesNoDescriptor() throws {
         let layout = try Layout()
         defer { layout.remove() }
         close(try Layout.bind(layout.socket))
-        func open() -> Int { (0..<Int32(4096)).filter { fcntl($0, F_GETFD) != -1 }.count }
-        let before = open()
-        for _ in 0..<200 {
-            #expect(CodexServer.answer(layout.request(), allow: true, limits: .short, base: layout.base)
-                == .notServed(Reason.noServer))
+        for _ in 0..<200 { #expect(outcome(layout) == .notServed(Reason.noServer)) }
+        var left = Self.idleSockets()
+        let patience = ContinuousClock.now + .seconds(30)
+        while !left.isEmpty, ContinuousClock.now < patience {
+            usleep(1000)
+            left.formIntersection(Self.idleSockets())
         }
-        #expect(open() < before + 100)
+        #expect(left.isEmpty)
+    }
+
+    /// The unix sockets of this process with no name and nobody at the other
+    /// end. The kernel numbers every one of them anew, so none is taken for
+    /// another that had its descriptor before.
+    private static func idleSockets() -> Set<UInt64> {
+        Set((0..<Int32(4096)).compactMap { fd in
+            var found = stat(), name = sockaddr_un(), peer = sockaddr_un()
+            guard fstat(fd, &found) == 0, found.st_mode & S_IFMT == S_IFSOCK,
+                  address(of: fd, by: getsockname, &name), name.sun_family == AF_UNIX, name.sun_path.0 == 0,
+                  !address(of: fd, by: getpeername, &peer), errno == ENOTCONN
+            else { return nil }
+            return found.st_ino
+        })
+    }
+
+    private static func address(
+        of fd: Int32, by ask: (Int32, UnsafeMutablePointer<sockaddr>?, UnsafeMutablePointer<socklen_t>?) -> Int32,
+        _ address: inout sockaddr_un
+    ) -> Bool {
+        var size = socklen_t(MemoryLayout<sockaddr_un>.size)
+        return withUnsafeMutablePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { ask(fd, $0, &size) == 0 }
+        }
     }
 
     // MARK: Finding the server
